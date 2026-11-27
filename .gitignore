@@ -1,0 +1,40 @@
+# Rust build artifacts
+/target
+Cargo.rs.bk
+
+# Debug symbols & binaries
+*.pdb
+*.exe
+*.dll
+*.so
+*.dylib
+*.app
+*.dmg
+*.deb
+*.AppImage
+
+# Local state, databases, credentials & logs
+*.db
+*.db-wal
+*.db-shm
+*.dat
+*.zbak
+*.log
+/logs
+/cache
+/dist
+/.env
+/.env.*
+
+# Certificates & signing secrets
+*.pfx
+*.p12
+*.cer
+*.crt
+*.key
+*.mobileprovision
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini

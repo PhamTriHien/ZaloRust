@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/zalo-proto",
+    "crates/zalo-store",
+    "crates/zalo-app",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

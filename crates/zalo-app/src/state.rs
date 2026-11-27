@@ -1,0 +1,9586 @@
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::io::Cursor;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use chrono::{Local, TimeZone};
+use egui::{ColorImage, TextureHandle};
+use image::{AnimationDecoder, DynamicImage, ImageFormat};
+use zalo_proto::api::zcloud::{
+    ZCloudInfo, ZCloudSettings, ZCloudUsage, ZFamilyProfile, ZFamilyUsageItem,
+};
+use zalo_proto::auth::default_support_countries;
+use zalo_proto::models::{
+    AccountSettings, AutoReplyItem, AvatarHistoryItem, BackupMsgMetadata, BoardTopic,
+    BoardTopicRef, CatalogItem, ClientUpdateInfo, CommunityQuotaInfo, ConversationLabel,
+    CreatePollOptions, CreateTodoInput, FindUserResult, FriendOnlineItem, GifItem,
+    GroupInvitationItem, GroupLinkDetail, GroupLinkInfo, GroupMember, GroupSetting,
+    LinkedDevicesResponse, MuteDuration, OutgoingMention, OutgoingStyle, ParsedLink,
+    PendingGroupMember, PinnedTopicItem, PollDetail, ProductItem, RecommendedFriendItem,
+    ReminderItem, SentFriendRequestItem, StickerBasic, StickerCategory, StickerDetail, ThreadType,
+    TodoItem, TranslateSetting, UpdateTodoInput, User, VoipCallDetail,
+};
+use zalo_proto::{SecurityQuestionChallenge, SupportCountry};
+use zalo_store::{
+    AccountProfileSummary, CacheCategory, CacheCategoryStats, DbConversation, DbGroup,
+    DbMediaStoreItem, DbMessage, DbQuickMessage, DbQuote, DbReaction, DbScheduledMessage,
+    DbTodoComment, DbUser, DbZCloudItem, thread_type,
+};
+
+pub const DELIVERY_FAILED: i32 = -1;
+
+use crate::audio::{AudioPlaybackSnapshot, NotificationTone};
+use crate::platform::{SpellErrorSpan, WindowGeometry};
+use crate::theme::{AccentPreset, ThemeMode};
+use crate::ui::avatar::extract_initials;
+
+const MAX_ANIMATION_FRAMES: usize = 180;
+const MAX_ANIMATION_RGBA_BYTES: usize = 24 * 1024 * 1024;
+const MIN_FRAME_DELAY_MS: u64 = 20;
+const MAX_TEXTURE_CACHE_ENTRIES: usize = 250;
+const MAX_ANIMATED_IMAGE_CACHE_ENTRIES: usize = 200;
+const MAX_EMOJI_TEXTURE_ENTRIES: usize = 256;
+const MAX_PARSED_ATTACHMENT_CACHE: usize = 4096;
+const IMAGE_RETRY_COOLDOWN_MS: i64 = 30_000;
+
+mod theme_mode_serde {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use crate::theme::ThemeMode;
+
+    pub fn serialize<S>(mode: &ThemeMode, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let label = match mode {
+            ThemeMode::Light => "light",
+            ThemeMode::Dark => "dark",
+            ThemeMode::GlassLight => "glass_light",
+            ThemeMode::GlassDark => "glass_dark",
+            ThemeMode::System => "system",
+        };
+        serializer.serialize_str(label)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<ThemeMode, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("dark") {
+            Ok(ThemeMode::Dark)
+        } else if trimmed.eq_ignore_ascii_case("glass_light") {
+            Ok(ThemeMode::GlassLight)
+        } else if trimmed.eq_ignore_ascii_case("glass_dark") {
+            Ok(ThemeMode::GlassDark)
+        } else if trimmed.eq_ignore_ascii_case("system") {
+            Ok(ThemeMode::System)
+        } else {
+            Ok(ThemeMode::Light)
+        }
+    }
+}
+
+mod notification_tone_serde {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use crate::audio::NotificationTone;
+
+    pub fn serialize<S>(tone: &NotificationTone, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let label = match tone {
+            NotificationTone::DefaultChime => "default_chime",
+            NotificationTone::SoftPop => "soft_pop",
+            NotificationTone::BellDouble => "bell_double",
+        };
+        serializer.serialize_str(label)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<NotificationTone, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("soft_pop") {
+            Ok(NotificationTone::SoftPop)
+        } else if trimmed.eq_ignore_ascii_case("bell_double") {
+            Ok(NotificationTone::BellDouble)
+        } else {
+            Ok(NotificationTone::DefaultChime)
+        }
+    }
+}
+
+mod accent_preset_serde {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use crate::theme::AccentPreset;
+
+    pub fn serialize<S>(preset: &AccentPreset, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let label = match preset {
+            AccentPreset::ZaloBlue => "zalo_blue",
+            AccentPreset::Indigo => "indigo",
+            AccentPreset::Teal => "teal",
+            AccentPreset::Violet => "violet",
+        };
+        serializer.serialize_str(label)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<AccentPreset, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("indigo") {
+            Ok(AccentPreset::Indigo)
+        } else if trimmed.eq_ignore_ascii_case("teal") {
+            Ok(AccentPreset::Teal)
+        } else if trimmed.eq_ignore_ascii_case("violet") {
+            Ok(AccentPreset::Violet)
+        } else {
+            Ok(AccentPreset::ZaloBlue)
+        }
+    }
+}
+
+fn default_notification_volume() -> f32 {
+    0.7
+}
+
+fn default_dnd_start_hour() -> u8 {
+    22
+}
+
+fn default_dnd_end_hour() -> u8 {
+    7
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_auto_download_max_mb() -> u32 {
+    25
+}
+
+fn default_max_cache_mb() -> u32 {
+    512
+}
+
+fn default_voice_playback_speed() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ThreadKey {
+    pub thread_id: String,
+    pub thread_type: ThreadType,
+}
+
+impl Default for ThreadKey {
+    fn default() -> Self {
+        Self {
+            thread_id: String::new(),
+            thread_type: ThreadType::User,
+        }
+    }
+}
+
+impl ThreadKey {
+    pub fn user(id: impl Into<String>) -> Self {
+        Self {
+            thread_id: id.into(),
+            thread_type: ThreadType::User,
+        }
+    }
+
+    pub fn group(id: impl Into<String>) -> Self {
+        Self {
+            thread_id: id.into(),
+            thread_type: ThreadType::Group,
+        }
+    }
+
+    pub fn from_db(thread_id: impl Into<String>, ttype: i32) -> Self {
+        Self {
+            thread_id: thread_id.into(),
+            thread_type: if ttype == thread_type::GROUP {
+                ThreadType::Group
+            } else {
+                ThreadType::User
+            },
+        }
+    }
+
+    pub fn db_type(&self) -> i32 {
+        self.thread_type.as_i32()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LoginMethod {
+    #[default]
+    Qr,
+    PhonePassword,
+    Enterprise,
+    ResetPassword,
+    Register,
+}
+
+#[derive(Clone)]
+pub struct PasswordLoginState {
+    pub method: LoginMethod,
+    pub country_iso: String,
+    pub country_code: String,
+    pub country_dropdown_open: bool,
+    pub country_search: String,
+    pub often_countries: Vec<SupportCountry>,
+    pub all_countries: Vec<SupportCountry>,
+    pub phone: String,
+    pub password: String,
+    pub show_password: bool,
+    pub captcha_token: String,
+    pub captcha_text: String,
+    pub captcha_texture: Option<TextureHandle>,
+    pub captcha_expires_at_ms: i64,
+    pub captcha_loading: bool,
+    pub submitting: bool,
+    pub error_message: Option<String>,
+    pub failure_count: u8,
+    pub security_question: Option<SecurityQuestionChallenge>,
+    pub selected_answers: Vec<String>,
+    pub question_received_ms: i64,
+    pub enterprise_email: String,
+    pub auth_otp_code: String,
+    pub auth_otp_sent: bool,
+    pub auth_otp_token: String,
+    pub auth_otp_enk: String,
+    pub auth_new_password: String,
+    pub auth_confirm_password: String,
+    pub auth_otp_status: Option<String>,
+}
+
+impl Default for PasswordLoginState {
+    fn default() -> Self {
+        let countries = default_support_countries();
+        Self {
+            method: LoginMethod::Qr,
+            country_iso: "VN".to_string(),
+            country_code: "84".to_string(),
+            country_dropdown_open: false,
+            country_search: String::new(),
+            often_countries: countries.often_countries,
+            all_countries: countries.countries,
+            phone: String::new(),
+            password: String::new(),
+            show_password: false,
+            captcha_token: String::new(),
+            captcha_text: String::new(),
+            captcha_texture: None,
+            captcha_expires_at_ms: 0,
+            captcha_loading: false,
+            submitting: false,
+            error_message: None,
+            failure_count: 0,
+            security_question: None,
+            selected_answers: Vec::new(),
+            question_received_ms: 0,
+            enterprise_email: String::new(),
+            auth_otp_code: String::new(),
+            auth_otp_sent: false,
+            auth_otp_token: String::new(),
+            auth_otp_enk: String::new(),
+            auth_new_password: String::new(),
+            auth_confirm_password: String::new(),
+            auth_otp_status: None,
+        }
+    }
+}
+
+impl PasswordLoginState {
+    pub fn clear_sensitive(&mut self) {
+        self.country_dropdown_open = false;
+        self.country_search.clear();
+        self.password.clear();
+        self.show_password = false;
+        self.captcha_token.clear();
+        self.captcha_text.clear();
+        self.captcha_texture = None;
+        self.captcha_expires_at_ms = 0;
+        self.captcha_loading = false;
+        self.submitting = false;
+        self.error_message = None;
+        self.failure_count = 0;
+        self.security_question = None;
+        self.selected_answers.clear();
+        self.question_received_ms = 0;
+        self.enterprise_email.clear();
+        self.auth_otp_code.clear();
+        self.auth_otp_sent = false;
+        self.auth_otp_token.clear();
+        self.auth_otp_enk.clear();
+        self.auth_new_password.clear();
+        self.auth_confirm_password.clear();
+        self.auth_otp_status = None;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthPhase {
+    Initializing,
+    QrGenerating,
+    QrReady {
+        code: String,
+        generated_at_ms: i64,
+        timeout_secs: u64,
+    },
+    QrScanned {
+        display_name: String,
+        avatar_url: String,
+    },
+    QrExpired,
+    QrDeclined,
+    QrRateLimited {
+        retry_until_ms: i64,
+        message: String,
+    },
+    ConnectingSession,
+    RestoreNetworkError(String),
+    Authenticated,
+    Error(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WsConnectionStatus {
+    Connecting,
+    Connected,
+    Disconnected,
+    DuplicateConnection,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavTab {
+    Messages,
+    Contacts,
+    Cloud,
+    Todo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConvFilter {
+    #[default]
+    Priority,
+    Other,
+    Unread,
+    Groups,
+    Strangers,
+    Hidden,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum RightDrawerMediaTab {
+    #[default]
+    Images,
+    Files,
+    Links,
+    Voice,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContactsSubTab {
+    Friends,
+    Groups,
+    Requests,
+    GroupInvites,
+    OfficialAccounts,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    Notifications,
+    Appearance,
+    Storage,
+    Shortcuts,
+    Privacy,
+    QuickMessages,
+    Account,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ComposerTab {
+    #[default]
+    Emoji,
+    Sticker,
+    Gif,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CloudMediaFilter {
+    #[default]
+    All,
+    Media,
+    Files,
+    Links,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TodoFilterTab {
+    #[default]
+    AssignedToMe,
+    CreatedByMe,
+    Following,
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GroupMgmtTab {
+    #[default]
+    Settings,
+    Members,
+    Pending,
+    Blocked,
+    Danger,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum ExcelPasteMode {
+    #[default]
+    Ask,
+    Image,
+    Text,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    pub close_to_tray: bool,
+    pub sound_enabled: bool,
+    pub notifications_enabled: bool,
+    pub enter_to_send: bool,
+    pub font_scale: f32,
+    #[serde(with = "theme_mode_serde")]
+    pub theme: ThemeMode,
+    pub convert_emoticons: bool,
+    pub hide_notification_preview: bool,
+    pub auto_start_windows: bool,
+    pub custom_download_dir: Option<String>,
+    pub start_minimized: bool,
+    pub hidden_auto_lock_mins: u32,
+    #[serde(with = "notification_tone_serde")]
+    pub notification_tone: NotificationTone,
+    #[serde(default = "default_notification_volume")]
+    pub notification_volume: f32,
+    pub dnd_enabled: bool,
+    #[serde(default = "default_dnd_start_hour")]
+    pub dnd_start_hour: u8,
+    #[serde(default = "default_dnd_end_hour")]
+    pub dnd_end_hour: u8,
+    pub mic_device_id: Option<u32>,
+    #[serde(default = "default_true")]
+    pub voice_auto_play_next: bool,
+    #[serde(default = "default_true")]
+    pub send_photo_hd: bool,
+    #[serde(default = "default_auto_download_max_mb")]
+    pub auto_download_max_mb: u32,
+    #[serde(default = "default_max_cache_mb")]
+    pub max_cache_mb: u32,
+    pub screenshot_hotkey_mods: u32,
+    pub screenshot_hotkey_vk: u32,
+    pub screenshot_hotkey_hide_window: bool,
+    pub proxy_url: String,
+    #[serde(with = "accent_preset_serde")]
+    pub accent_preset: AccentPreset,
+    pub chat_wallpaper_preset: u8,
+    pub chat_wallpaper_path: Option<String>,
+    #[serde(default)]
+    pub app_lock_timeout_mins: u32,
+    #[serde(default = "default_translate_target_lang")]
+    pub translate_target_lang: String,
+    #[serde(default = "default_true")]
+    pub spellcheck_enabled: bool,
+    #[serde(default)]
+    pub always_on_top: bool,
+    #[serde(default = "default_true")]
+    pub send_typing_enabled: bool,
+    #[serde(default = "default_true")]
+    pub show_typing_indicator: bool,
+    #[serde(default)]
+    pub excel_paste_mode: ExcelPasteMode,
+    #[serde(default)]
+    pub use_system_proxy: bool,
+    #[serde(default)]
+    pub zalo_uri_registered: bool,
+    #[serde(default = "default_true")]
+    pub archived_chat_status: bool,
+    #[serde(default = "default_true")]
+    pub quick_message_status: bool,
+    #[serde(default = "default_voice_playback_speed")]
+    pub voice_playback_speed: f32,
+    #[serde(default)]
+    pub audio_output_device_id: Option<String>,
+    #[serde(default = "default_ui_language")]
+    pub ui_language: String,
+    #[serde(default = "default_true")]
+    pub sticker_suggestions_enabled: bool,
+    #[serde(default = "default_true")]
+    pub auto_play_animated_stickers: bool,
+    #[serde(default = "default_true")]
+    pub link_preview_enabled: bool,
+    #[serde(default = "default_true")]
+    pub double_click_react_enabled: bool,
+    #[serde(default)]
+    pub toggle_window_hotkey_mods: u32,
+    #[serde(default)]
+    pub toggle_window_hotkey_vk: u32,
+    #[serde(default)]
+    pub high_contrast_override: Option<bool>,
+    #[serde(default = "default_true")]
+    pub mic_noise_gate: bool,
+    #[serde(default = "default_true")]
+    pub mic_auto_gain: bool,
+    #[serde(default = "default_true")]
+    pub ai_translate_suggest_enabled: bool,
+}
+
+fn default_translate_target_lang() -> String {
+    "vi".to_string()
+}
+
+fn default_ui_language() -> String {
+    "vi".to_string()
+}
+
+impl AppSettings {
+    pub fn is_in_dnd_window(&self, hour: u8) -> bool {
+        if !self.dnd_enabled {
+            return false;
+        }
+        let h = hour % 24;
+        let start = self.dnd_start_hour % 24;
+        let end = self.dnd_end_hour % 24;
+        if start == end {
+            true
+        } else if start < end {
+            h >= start && h < end
+        } else {
+            h >= start || h < end
+        }
+    }
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            close_to_tray: true,
+            sound_enabled: true,
+            notifications_enabled: true,
+            enter_to_send: true,
+            font_scale: 1.0,
+            theme: ThemeMode::Light,
+            convert_emoticons: true,
+            hide_notification_preview: false,
+            auto_start_windows: false,
+            custom_download_dir: None,
+            start_minimized: false,
+            hidden_auto_lock_mins: 15,
+            notification_tone: NotificationTone::DefaultChime,
+            notification_volume: 0.7,
+            dnd_enabled: false,
+            dnd_start_hour: 22,
+            dnd_end_hour: 7,
+            mic_device_id: None,
+            voice_auto_play_next: true,
+            send_photo_hd: true,
+            auto_download_max_mb: 25,
+            max_cache_mb: 512,
+            screenshot_hotkey_mods: 0,
+            screenshot_hotkey_vk: 0,
+            screenshot_hotkey_hide_window: false,
+            proxy_url: String::new(),
+            accent_preset: AccentPreset::ZaloBlue,
+            chat_wallpaper_preset: 0,
+            chat_wallpaper_path: None,
+            app_lock_timeout_mins: 0,
+            translate_target_lang: default_translate_target_lang(),
+            spellcheck_enabled: true,
+            always_on_top: false,
+            send_typing_enabled: true,
+            show_typing_indicator: true,
+            excel_paste_mode: ExcelPasteMode::Ask,
+            use_system_proxy: false,
+            zalo_uri_registered: false,
+            archived_chat_status: true,
+            quick_message_status: true,
+            voice_playback_speed: default_voice_playback_speed(),
+            audio_output_device_id: None,
+            ui_language: default_ui_language(),
+            sticker_suggestions_enabled: true,
+            auto_play_animated_stickers: true,
+            link_preview_enabled: true,
+            double_click_react_enabled: true,
+            toggle_window_hotkey_mods: 0,
+            toggle_window_hotkey_vk: 0,
+            high_contrast_override: None,
+            mic_noise_gate: true,
+            mic_auto_gain: true,
+            ai_translate_suggest_enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingAttachment {
+    pub id: u64,
+    pub filename: String,
+    pub path: Option<PathBuf>,
+    pub bytes: Option<Vec<u8>>,
+    pub size_bytes: u64,
+    pub is_image: bool,
+    pub is_folder: bool,
+    pub is_hd: bool,
+    pub rotation_quarter_turns: u8,
+    pub edited_bytes: Option<Vec<u8>>,
+    pub edit_annotations: Vec<ScreenshotAnnotation>,
+    pub edit_crop: Option<[f32; 4]>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ThreadDraft {
+    pub text: String,
+    pub mentions: Vec<OutgoingMention>,
+    pub attachments: Vec<PendingAttachment>,
+    pub reply_to: Option<DbMessage>,
+    pub urgency: i32,
+    pub text_styles: Vec<OutgoingStyle>,
+    pub parsed_link: Option<ParsedLink>,
+    pub last_parsed_url: String,
+}
+
+impl ThreadDraft {
+    pub fn is_empty(&self) -> bool {
+        self.text.trim().is_empty() && self.attachments.is_empty() && self.reply_to.is_none()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveVoiceRecording {
+    pub thread: ThreadKey,
+    pub started_at_ms: i64,
+    pub live_duration_ms: u64,
+    pub live_peaks: Vec<f32>,
+    pub is_paused: bool,
+    pub is_max_duration_reached: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScreenshotTool {
+    #[default]
+    Select,
+    Pen,
+    Arrow,
+    Rect,
+    Ellipse,
+    Text,
+    Blur,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScreenshotAnnotation {
+    pub tool: ScreenshotTool,
+    pub points: Vec<(f32, f32)>,
+    pub color: [u8; 4],
+    pub stroke_width: f32,
+    pub text: String,
+}
+
+#[derive(Clone)]
+pub struct ScreenshotCropState {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Arc<Vec<u8>>,
+    pub tex: Option<TextureHandle>,
+    pub target_thread: Option<ThreadKey>,
+    pub active_tool: ScreenshotTool,
+    pub stroke_color: [u8; 4],
+    pub stroke_width: f32,
+    pub text_input: String,
+    pub annotations: Vec<ScreenshotAnnotation>,
+    pub redo_stack: Vec<ScreenshotAnnotation>,
+}
+
+#[derive(Clone)]
+pub struct VideoPlayerState {
+    pub msg_id: String,
+    pub url: String,
+    pub local_path: Option<PathBuf>,
+    pub title: String,
+    pub texture: Option<TextureHandle>,
+    pub duration_ms: i64,
+    pub position_ms: i64,
+    pub width: u32,
+    pub height: u32,
+    pub is_playing: bool,
+    pub volume: f32,
+    pub pre_mute_volume: f32,
+    pub playback_speed: f32,
+    pub fullscreen: bool,
+    pub error: Option<String>,
+    pub loading: bool,
+    pub gallery_items: Vec<LightboxGalleryItem>,
+}
+
+impl VideoPlayerState {
+    pub fn new_loading(msg_id: String, url: String, title: String) -> Self {
+        Self {
+            msg_id,
+            url,
+            local_path: None,
+            title,
+            texture: None,
+            duration_ms: 0,
+            position_ms: 0,
+            width: 0,
+            height: 0,
+            is_playing: true,
+            volume: 0.8,
+            pre_mute_volume: 0.8,
+            playback_speed: 1.0,
+            fullscreen: false,
+            error: None,
+            loading: true,
+            gallery_items: Vec::new(),
+        }
+    }
+
+    pub fn with_gallery_items(mut self, items: Vec<LightboxGalleryItem>) -> Self {
+        self.gallery_items = items;
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallSignalingAction {
+    Ring,
+    Cancel,
+    End,
+}
+
+#[derive(Debug, Clone)]
+pub struct TypingIndicator {
+    pub uid: String,
+    pub display_name: String,
+    pub expires_at_ms: i64,
+    pub is_file_sending: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct IncomingFriendRequest {
+    pub uid: String,
+    pub display_name: String,
+    pub avatar: String,
+    pub message: String,
+    pub ts: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadedImage {
+    pub key: String,
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+}
+
+#[derive(Clone)]
+pub struct AnimatedImageFrames {
+    pub key: String,
+    pub frames: Vec<(TextureHandle, u64)>,
+    pub total_duration_ms: u64,
+}
+
+impl AnimatedImageFrames {
+    pub fn frame_at(&self, elapsed_ms: u64) -> Option<(&TextureHandle, u64)> {
+        let first = self.frames.first()?;
+        if self.frames.len() == 1 || self.total_duration_ms == 0 {
+            return Some((&first.0, first.1));
+        }
+        let mut remaining = elapsed_ms % self.total_duration_ms;
+        for (handle, delay_ms) in &self.frames {
+            let step = (*delay_ms).max(1);
+            if remaining < step {
+                return Some((handle, step));
+            }
+            remaining -= step;
+        }
+        self.frames.last().map(|(handle, delay_ms)| (handle, *delay_ms))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ConfirmAction {
+    DeleteConversation(ThreadKey),
+    ClearHistory(ThreadKey),
+    RemoveFriend(String),
+    LeaveGroup {
+        group_id: String,
+        silent: bool,
+    },
+    KickMember {
+        group_id: String,
+        member_id: String,
+        member_name: String,
+    },
+    Logout,
+    BlockUser {
+        uid: String,
+        name: String,
+    },
+    DisperseGroup(String),
+    DeleteBatch {
+        thread: ThreadKey,
+        msgs: Vec<DbMessage>,
+        only_me: bool,
+    },
+    RecallBatch {
+        thread: ThreadKey,
+        msgs: Vec<DbMessage>,
+    },
+    TransferOwner {
+        group_id: String,
+        new_owner_id: String,
+        new_owner_name: String,
+    },
+    DeleteBoardItem {
+        thread: ThreadKey,
+        topic_id: String,
+        is_reminder: bool,
+    },
+    DeleteTodo {
+        todo_id: String,
+    },
+    ResetHiddenPin,
+}
+
+#[derive(Debug, Clone)]
+pub enum ModalKind {
+    None,
+    ProfileAndLogout,
+    AddFriend {
+        phone: String,
+        searching: bool,
+        result: Option<FindUserResult>,
+        greeting: String,
+        error: Option<String>,
+    },
+    CreateGroup {
+        name: String,
+        search: String,
+        selected_uids: HashSet<String>,
+        avatar_path: Option<PathBuf>,
+        error: Option<String>,
+    },
+    AddGroupMembers {
+        group_id: String,
+        search: String,
+        selected_uids: HashSet<String>,
+    },
+    RenameGroup {
+        group_id: String,
+        name: String,
+    },
+    ForwardMessage {
+        msg: DbMessage,
+        search: String,
+        selected_targets: Vec<ThreadKey>,
+        comment: String,
+    },
+    ForwardMessages {
+        msgs: Vec<DbMessage>,
+        search: String,
+        selected_targets: Vec<ThreadKey>,
+        comment: String,
+    },
+    ImageLightbox {
+        title: String,
+        url: String,
+        image_key: String,
+        thread: Option<ThreadKey>,
+        msg_id: Option<String>,
+        zoom: f32,
+        rotation_quarter_turns: u8,
+        fullscreen: bool,
+        gallery_items: Vec<LightboxGalleryItem>,
+    },
+    Settings {
+        tab: SettingsTab,
+    },
+    UserProfile(String),
+    EditSelfProfile {
+        name: String,
+        gender: i32,
+        dob_str: String,
+        avatar_path: Option<PathBuf>,
+        saving: bool,
+    },
+    CreatePoll {
+        group_id: String,
+        question: String,
+        options: Vec<String>,
+        allow_multi: bool,
+        allow_add_option: bool,
+        anonymous: bool,
+        expired_days: i32,
+        is_hide_vote_preview: bool,
+        pin_to_board: bool,
+    },
+    LabelManager {
+        editing_id: Option<String>,
+        name_input: String,
+        emoji_input: String,
+        color_idx: usize,
+    },
+    GroupManagement {
+        group_id: String,
+        tab: GroupMgmtTab,
+        pending_loading: bool,
+        blocked_loading: bool,
+        pending: Vec<PendingGroupMember>,
+        blocked: Vec<GroupMember>,
+        confirm_owner_uid: Option<String>,
+        setting_draft: Option<GroupSetting>,
+    },
+    JoinGroupByLink {
+        link_input: String,
+        loading: bool,
+        preview: Option<GroupLinkInfo>,
+        error: Option<String>,
+    },
+    CreateBoardItem {
+        thread: ThreadKey,
+        is_reminder: bool,
+        title: String,
+        hours_from_now: i32,
+        repeat: i32,
+        pin: bool,
+        edit_topic_id: Option<String>,
+        date_str: String,
+        time_str: String,
+    },
+    EditTodo {
+        todo: TodoItem,
+        content: String,
+        description: String,
+        due_date_str: String,
+        due_time_str: String,
+        assignee_uids: Vec<String>,
+    },
+    CreateTodoFromMessage {
+        thread: ThreadKey,
+        msg_id: String,
+        preview: String,
+        content: String,
+        assignee_uids: Vec<String>,
+        due_date_str: String,
+        due_time_str: String,
+    },
+    MediaGallery {
+        thread: ThreadKey,
+        filter: RightDrawerMediaTab,
+    },
+    HiddenPinSetup {
+        target_thread: Option<ThreadKey>,
+        pin_input: String,
+        confirm_pin: String,
+        is_reset: bool,
+    },
+    HiddenUnlockPrompt {
+        pin_input: String,
+        error: Option<String>,
+    },
+    AliasEdit {
+        uid: String,
+        current_name: String,
+        alias_input: String,
+    },
+    ReactionDetails {
+        title: String,
+        thread: ThreadKey,
+        msg_id: String,
+        cli_msg_id: String,
+        entries: Vec<ReactionDetailEntry>,
+    },
+    StarredMessages {
+        search: String,
+    },
+    ScreenshotCrop,
+    VideoPlayer,
+    DocumentPreview {
+        title: String,
+        filename: String,
+        content_text: String,
+        truncated: bool,
+        is_binary: bool,
+        local_path: PathBuf,
+    },
+    PollVoters {
+        group_id: String,
+        poll_id: i64,
+    },
+    StickerStore,
+    PendingImageEdit {
+        thread: ThreadKey,
+        attachment_id: u64,
+    },
+    AvatarHistory,
+    ReportAbuse {
+        target_uid: String,
+        display_name: String,
+    },
+    TodoDetail {
+        todo_id: String,
+    },
+    AutoReplyManager,
+    LinkedDevices,
+    BackupExport,
+    QrScanner,
+    IncomingCall(VoipCallDetail),
+    Confirm(ConfirmAction),
+    CatalogManager,
+    BroadcastComposer,
+    ScheduledMessages,
+    CalendarModal,
+    WebcamCapture {
+        target_thread: Option<ThreadKey>,
+    },
+    CustomStickerMaker {
+        source_path: Option<PathBuf>,
+        name: String,
+        error: Option<String>,
+    },
+    AccountSwitcher,
+    ChangePassword {
+        cur_password: String,
+        new_password: String,
+        confirm_password: String,
+        tfa_enabled: bool,
+        has_password: Option<bool>,
+        submitting: bool,
+        error: Option<String>,
+    },
+    AppLockSetup {
+        disabling: bool,
+        passcode: String,
+        confirm_passcode: String,
+        current_passcode: String,
+        timeout_mins: u32,
+        error: Option<String>,
+    },
+    TextFileEditor,
+    BankTransfer,
+    MyDocuments,
+    MessageInfo,
+    OcrResult,
+    ExcelPastePrompt,
+    DownloadManager,
+    MultiGroupMemberAction {
+        target_uid: String,
+        target_name: String,
+        is_kick: bool,
+        selected_gids: HashSet<String>,
+        search: String,
+    },
+    ZCloudManager,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ZCloudTab {
+    #[default]
+    Overview,
+    Media,
+    Family,
+    Backup,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ZCloudMediaFilter {
+    #[default]
+    All,
+    Photos,
+    Videos,
+    Files,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct VoipUiState {
+    pub sidecar_available: bool,
+    pub sidecar_path: Option<String>,
+    pub sidecar_active: bool,
+    pub in_call: bool,
+    pub call_id: Option<String>,
+    pub peer_uid: Option<String>,
+    pub group_id: Option<String>,
+    pub peer_name: String,
+    pub is_video: bool,
+    pub is_group: bool,
+    pub status_text: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct E2eeUiState {
+    pub initialized: bool,
+    pub device_id: i32,
+    pub registration_id: u32,
+    pub enabled_thread_uids: HashSet<String>,
+    pub waiting_ack_uids: HashSet<String>,
+    pub enabled_group_ids: HashSet<String>,
+    pub waiting_group_ids: HashSet<String>,
+    pub last_error: Option<String>,
+}
+
+impl E2eeUiState {
+    pub fn is_thread_enabled(&self, thread_id: &str, is_group: bool) -> bool {
+        if is_group {
+            self.enabled_group_ids.contains(thread_id)
+        } else {
+            self.enabled_thread_uids.contains(thread_id)
+        }
+    }
+
+    pub fn is_thread_waiting(&self, thread_id: &str, is_group: bool) -> bool {
+        if is_group {
+            self.waiting_group_ids.contains(thread_id)
+        } else {
+            self.waiting_ack_uids.contains(thread_id)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ZCloudUiState {
+    pub active_tab: ZCloudTab,
+    pub filter: ZCloudMediaFilter,
+    pub sort_by_size: bool,
+    pub loading: bool,
+    pub has_rsa_key: bool,
+    pub rsa_key_version: i32,
+    pub usage: ZCloudUsage,
+    pub info: ZCloudInfo,
+    pub settings: ZCloudSettings,
+    pub family_profile: Option<ZFamilyProfile>,
+    pub family_usage: Vec<ZFamilyUsageItem>,
+    pub backup_metadata: Option<BackupMsgMetadata>,
+    pub local_usage_bytes: i64,
+    pub local_item_count: usize,
+    pub items: Vec<DbZCloudItem>,
+    pub offset: usize,
+    pub has_more: bool,
+    pub selected_noise_ids: HashSet<String>,
+    pub bulk_progress: Option<(usize, usize)>,
+    pub key_sync_status: Option<String>,
+    pub backup_status: Option<String>,
+    pub pc2mb_uploading: bool,
+    pub pc2mb_progress: f32,
+    pub pc2mb_status: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AppLockState {
+    pub enabled: bool,
+    pub locked: bool,
+    pub timeout_mins: u32,
+    pub unlock_input: String,
+    pub unlock_error: Option<String>,
+    pub last_activity_ms: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AccountSwitchState {
+    pub accounts: Vec<AccountProfileSummary>,
+    pub active_uid: Option<String>,
+    pub switching: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CustomStickerItem {
+    pub id: String,
+    pub name: String,
+    pub file_path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct DocumentPreviewMeta {
+    pub kind_label: String,
+    pub is_pdf: bool,
+    pub pdf_page_count: u32,
+    pub pdf_current_page: u32,
+    pub pdf_zoom: f32,
+    pub pdf_loading: bool,
+    pub pdf_error: Option<String>,
+}
+
+impl Default for DocumentPreviewMeta {
+    fn default() -> Self {
+        Self {
+            kind_label: String::new(),
+            is_pdf: false,
+            pdf_page_count: 0,
+            pdf_current_page: 0,
+            pdf_zoom: 1.0,
+            pdf_loading: false,
+            pdf_error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CatalogManagerState {
+    pub catalogs: Vec<CatalogItem>,
+    pub selected_catalog_id: Option<String>,
+    pub products_by_catalog: HashMap<String, Vec<ProductItem>>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub new_catalog_name: String,
+    pub edit_product_id: Option<String>,
+    pub form_name: String,
+    pub form_price: String,
+    pub form_desc: String,
+    pub form_photo_paths: Vec<PathBuf>,
+    pub form_existing_photos: Vec<String>,
+    pub registered: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BroadcastComposerState {
+    pub selected_label_id: Option<String>,
+    pub selected_threads: HashSet<ThreadKey>,
+    pub search_query: String,
+    pub text: String,
+    pub sending: bool,
+    pub sent_done: usize,
+    pub sent_total: usize,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ScheduledMessagesState {
+    pub items: Vec<DbScheduledMessage>,
+    pub loading: bool,
+    pub target_thread: Option<ThreadKey>,
+    pub draft_text: String,
+    pub date_str: String,
+    pub time_str: String,
+    pub attachment_paths: Vec<PathBuf>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CalendarViewState {
+    pub year: i32,
+    pub month: u32,
+    pub selected_day: u32,
+}
+
+impl Default for CalendarViewState {
+    fn default() -> Self {
+        use chrono::Datelike as _;
+        let now = Local::now();
+        Self {
+            year: now.year(),
+            month: now.month(),
+            selected_day: now.day(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WebcamModalState {
+    pub devices: Vec<(usize, String)>,
+    pub selected_device_idx: usize,
+    pub active: bool,
+    pub recording: bool,
+    pub elapsed_ms: u64,
+    pub status_text: String,
+    pub error: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct PendingImageEditorState {
+    pub thread: ThreadKey,
+    pub attachment_id: u64,
+    pub src_width: u32,
+    pub src_height: u32,
+    pub src_rgba: Arc<Vec<u8>>,
+    pub texture: Option<TextureHandle>,
+    pub active_tool: ScreenshotTool,
+    pub stroke_color: [u8; 4],
+    pub stroke_width: f32,
+    pub text_input: String,
+    pub annotations: Vec<ScreenshotAnnotation>,
+    pub redo_stack: Vec<ScreenshotAnnotation>,
+    pub crop_rect: Option<[f32; 4]>,
+    pub rotation_quarter_turns: u8,
+    pub is_hd: bool,
+    pub zoom: f32,
+}
+
+#[derive(Clone)]
+pub struct DocumentPreviewState {
+    pub rotation_quarter_turns: u8,
+    pub page_jump_input: String,
+    pub continuous_scroll: bool,
+    pub rendered_scale: f32,
+    pub text_search_query: String,
+    pub pdf_page_textures: BTreeMap<usize, TextureHandle>,
+    pub per_page_scale: BTreeMap<usize, f32>,
+    pub opened_from_thread: Option<ThreadKey>,
+}
+
+impl Default for DocumentPreviewState {
+    fn default() -> Self {
+        Self {
+            rotation_quarter_turns: 0,
+            page_jump_input: String::new(),
+            continuous_scroll: false,
+            rendered_scale: 1.0,
+            text_search_query: String::new(),
+            pdf_page_textures: BTreeMap::new(),
+            per_page_scale: BTreeMap::new(),
+            opened_from_thread: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TransferItem {
+    pub key: String,
+    pub filename: String,
+    pub dest_path: Option<PathBuf>,
+    pub url: Option<String>,
+    pub progress: f32,
+    pub done_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub bytes_per_sec: u64,
+    pub eta_secs: Option<u64>,
+    pub paused: bool,
+    pub is_upload: bool,
+    pub finished: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TextFileEditorState {
+    pub filename: String,
+    pub content: String,
+    pub target_thread: Option<ThreadKey>,
+    pub source_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BankTransferState {
+    pub loading: bool,
+    pub banks: Vec<zalo_proto::BankInfo>,
+    pub cards: Vec<zalo_proto::BankCardItem>,
+    pub selected_bin: String,
+    pub bank_number: String,
+    pub holder_name: String,
+    pub editing_account_id: Option<i64>,
+    pub target_thread: Option<ThreadKey>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MyDocumentsState {
+    pub loading: bool,
+    pub query: String,
+    pub media_filter: Option<String>,
+    pub items: Vec<zalo_store::DbMediaStoreItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageInfoState {
+    pub thread: ThreadKey,
+    pub msg_key: String,
+    pub msg_id: String,
+    pub ts: i64,
+    pub sender_name: String,
+    pub delivered_to: Vec<String>,
+    pub seen_by: Vec<(String, i64)>,
+    pub not_seen: Vec<String>,
+    pub delivery_state: i32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OcrResultState {
+    pub loading: bool,
+    pub text: String,
+    pub error: Option<String>,
+    pub source_label: String,
+    pub target_thread: Option<ThreadKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExcelPastePromptState {
+    pub thread: ThreadKey,
+    pub text: String,
+    pub png_bytes: Vec<u8>,
+    pub remember_choice: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveMessageEffect {
+    pub id: i64,
+    pub title: String,
+    pub kind: i32,
+    pub started_ms: i64,
+    pub duration_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchDateFilter {
+    #[default]
+    All,
+    Days7,
+    Days30,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchTypeFilter {
+    #[default]
+    All,
+    Text,
+    Image,
+    Video,
+    File,
+    Link,
+    Voice,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoReplyEditorState {
+    pub editing_id: Option<i64>,
+    pub content: String,
+    pub start_str: String,
+    pub end_str: String,
+    pub scope: i32,
+    pub enable: bool,
+    pub target_uids: HashSet<String>,
+    pub uid_search: String,
+    pub weekday_enabled: [bool; 7],
+    pub weekly_mode: bool,
+}
+
+impl Default for AutoReplyEditorState {
+    fn default() -> Self {
+        Self {
+            editing_id: None,
+            content: String::new(),
+            start_str: "08:00".to_string(),
+            end_str: "22:00".to_string(),
+            scope: 0,
+            enable: true,
+            target_uids: HashSet::new(),
+            uid_search: String::new(),
+            weekday_enabled: [true; 7],
+            weekly_mode: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuickMsgPhotoEntry {
+    pub url: String,
+    pub thumb: String,
+    pub raw_url: String,
+    pub normal_url: String,
+    pub hd_url: String,
+    pub photo_id: String,
+    pub width: u32,
+    pub height: u32,
+    pub local_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuickMessageEditorState {
+    pub editing_id: Option<i64>,
+    pub keyword: String,
+    pub message: String,
+    pub msg_type: i32,
+    pub media_json: String,
+    pub extra_photos: Vec<QuickMsgPhotoEntry>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SpellCheckState {
+    pub checked_thread: Option<ThreadKey>,
+    pub checked_text: String,
+    pub spans: Vec<SpellErrorSpan>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StickerPickerState {
+    pub open: bool,
+    pub search_query: String,
+    pub categories: Vec<StickerCategory>,
+    pub selected_category: i64,
+    pub category_stickers: Vec<StickerDetail>,
+    pub pack_stickers_cache: HashMap<i64, Vec<StickerDetail>>,
+    pub search_results: Vec<StickerDetail>,
+    pub loading: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ConvListBannerState {
+    pub banner_id: String,
+    pub title: String,
+    pub action_url: String,
+    pub dismissed: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ThreadStorageEntry {
+    pub thread: ThreadKey,
+    pub title: String,
+    pub message_count: i64,
+    pub estimated_bytes: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LightboxGalleryItem {
+    pub url: String,
+    pub title: String,
+    pub msg_id: Option<String>,
+    pub is_video: bool,
+    pub sender_name: String,
+    pub ts: i64,
+    pub caption: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ParsedMessageAttachment {
+    pub kind: AttachmentRenderKind,
+    pub title: String,
+    pub description: String,
+    pub url: String,
+    pub thumb_url: String,
+    pub hd_url: String,
+    pub file_size: u64,
+    pub file_ext: String,
+    pub sticker_id: i64,
+    pub sticker_cate_id: i64,
+    pub width: u32,
+    pub height: u32,
+    pub duration_ms: u64,
+    pub contact_uid: String,
+    pub contact_avatar: String,
+    pub group_layout_id: i64,
+    pub total_in_group: usize,
+    pub poll_id: i64,
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
+    pub address: String,
+    pub item_id: String,
+    pub event_time_ms: i64,
+    pub task_status: Option<i32>,
+    pub member_count: u64,
+    pub is_deleted: bool,
+    pub bank_name: String,
+    pub bank_bin: String,
+    pub bank_account_num: String,
+    pub bank_account_name: String,
+    pub bank_amount: String,
+    pub catalog_id: String,
+    pub product_id: String,
+    pub product_price: String,
+    pub ecard_greeting: String,
+    pub ecard_sticker_url: String,
+    pub assignees: Vec<String>,
+    pub repeat: i32,
+    pub creator_uid: String,
+    pub poll_action: String,
+    pub poll_actor_name: String,
+    pub poll_is_anonymous: bool,
+    pub poll_msg_vi: String,
+    pub poll_msg_en: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AttachmentRenderKind {
+    #[default]
+    Text,
+    Image,
+    Gif,
+    Video,
+    File,
+    Sticker,
+    Link,
+    Voice,
+    ContactCard,
+    Ecard,
+    GroupInviteCard,
+    StickerPackCard,
+    TodoCard,
+    ReminderCard,
+    Location,
+    Poll,
+    CallLog,
+    GroupEvent,
+    BankCard,
+    CatalogProduct,
+    MiniApp,
+    OaZinstant,
+    Deleted,
+    SystemOrOther,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReactionDetailEntry {
+    pub emoji: String,
+    pub wire_icon: String,
+    pub uid: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToastNotice {
+    pub text: String,
+    pub is_error: bool,
+    pub expires_at_ms: i64,
+}
+
+pub struct AppState {
+    pub theme: ThemeMode,
+    pub settings: AppSettings,
+    pub auth_phase: AuthPhase,
+    pub qr_texture: Option<TextureHandle>,
+    pub password_login: PasswordLoginState,
+    pub login_proxy_open: bool,
+    pub login_proxy_input: String,
+    pub self_uid: String,
+    pub self_user: Option<User>,
+    pub send2me_id: String,
+
+    pub ws_status: WsConnectionStatus,
+    pub nav_tab: NavTab,
+    pub conv_filter: ConvFilter,
+    pub conv_search: String,
+    pub selected_label_filter: Option<String>,
+    pub labels: Vec<ConversationLabel>,
+    pub contacts_tab: ContactsSubTab,
+    pub contacts_search: String,
+
+    pub conversations: Vec<DbConversation>,
+    pub selected_thread: Option<ThreadKey>,
+    pub messages_by_thread: HashMap<String, Vec<DbMessage>>,
+    pub thread_has_more: HashMap<String, bool>,
+    pub thread_pending_unreads: HashMap<String, i32>,
+    pub loading_history_thread: Option<String>,
+    pub scroll_to_bottom_pending: bool,
+    pub scroll_to_bottom_threads: HashSet<ThreadKey>,
+
+    pub users: HashMap<String, DbUser>,
+    pub groups: HashMap<String, DbGroup>,
+    pub online_uids: HashSet<String>,
+    pub last_online_by_uid: HashMap<String, (bool, i64)>,
+    pub typing_by_thread: HashMap<String, HashMap<String, TypingIndicator>>,
+    pub pinned_topics_by_thread: HashMap<String, Vec<PinnedTopicItem>>,
+    pub media_store_by_thread: HashMap<String, Vec<DbMediaStoreItem>>,
+    pub poll_details: HashMap<i64, PollDetail>,
+    pub group_links: HashMap<String, GroupLinkDetail>,
+
+    pub incoming_requests: Vec<IncomingFriendRequest>,
+    pub sent_requests: Vec<SentFriendRequestItem>,
+
+    pub drafts: HashMap<ThreadKey, ThreadDraft>,
+    pub mention_selected_idx: usize,
+    pub next_attachment_id: u64,
+    pub last_typing_sent_ms: i64,
+    pub emoji_picker_open: bool,
+
+    pub in_chat_search_open: bool,
+    pub in_chat_search_query: String,
+    pub in_chat_search_results: Vec<DbMessage>,
+    pub global_search_messages: Vec<DbMessage>,
+    pub global_search_query: String,
+    pub highlight_msg_id: Option<(String, i64)>,
+    pub scroll_to_msg_id: Option<String>,
+
+    pub right_drawer_open: bool,
+    pub right_drawer_tab: RightDrawerMediaTab,
+    pub drawer_members_expanded: bool,
+    pub drawer_media_expanded: bool,
+    pub reaction_popover_msg_id: Option<String>,
+    pub sticker_picker: StickerPickerState,
+    pub sticker_details_cache: HashMap<i64, StickerDetail>,
+    pub requested_sticker_ids: HashSet<i64>,
+    pub recent_stickers: Vec<StickerDetail>,
+    pub recent_emojis: Vec<String>,
+    pub audio_snapshot: AudioPlaybackSnapshot,
+    pub cache_size_bytes: u64,
+    pub modal: ModalKind,
+    pub toast: Option<ToastNotice>,
+
+    pub textures: HashMap<String, TextureHandle>,
+    pub animated_images: HashMap<String, AnimatedImageFrames>,
+    pub anim_start_ms: i64,
+    pub texture_lru: VecDeque<String>,
+    pub pending_image_requests: HashSet<String>,
+    pub failed_image_timestamps: HashMap<String, i64>,
+
+    pub cloud_media_filter: CloudMediaFilter,
+    pub cloud_search: String,
+    pub multi_select_mode: bool,
+    pub selected_msg_ids: HashSet<String>,
+    pub composer_tab: ComposerTab,
+    pub show_format_bar: bool,
+    pub empty_groups_expanded: bool,
+    pub gif_trending: Vec<GifItem>,
+    pub gif_search_results: Vec<GifItem>,
+    pub gif_search_query: String,
+    pub gif_loading: bool,
+    pub suggested_stickers: Vec<StickerDetail>,
+    pub suggested_gifs: Vec<GifItem>,
+    pub last_suggest_keyword: String,
+    pub friend_suggestions: Vec<RecommendedFriendItem>,
+    pub quick_messages: Vec<DbQuickMessage>,
+    pub board_items_by_thread: HashMap<String, Vec<BoardTopic>>,
+    pub reminders_by_thread: HashMap<String, Vec<ReminderItem>>,
+    pub todos: Vec<TodoItem>,
+    pub todo_filter: TodoFilterTab,
+    pub todos_loading: bool,
+    pub common_groups_by_uid: HashMap<String, Vec<String>>,
+    pub blocked_users: Vec<DbUser>,
+    pub group_invitations: Vec<GroupInvitationItem>,
+    pub hidden_pin_md5: Option<String>,
+    pub hidden_unlocked_until_ms: i64,
+    pub voice_waveforms: HashMap<String, Vec<f32>>,
+    pub active_voice_recording: Option<ActiveVoiceRecording>,
+    pub screenshot_crop: Option<ScreenshotCropState>,
+    pub media_store_has_more: HashMap<(ThreadKey, RightDrawerMediaTab), bool>,
+    pub poll_failed_ids: HashMap<i64, i64>,
+    pub failed_send_ids: HashSet<String>,
+    pub drop_target_thread: Option<ThreadKey>,
+    pub thread_unread_anchor: HashMap<ThreadKey, (String, i64)>,
+    pub thread_viewing_history: HashSet<ThreadKey>,
+    pub failed_sticker_ids: HashMap<i64, i64>,
+    pub animated_image_lru: HashMap<String, u64>,
+    pub animated_image_tick: u64,
+    pub account_settings: AccountSettings,
+    pub account_settings_loaded: bool,
+    pub drawer_open_board_requested: bool,
+    pub mini_player_collapsed: bool,
+    pub active_voice_sender_label: String,
+    pub pending_hide_after_pin: Option<ThreadKey>,
+    pub contacts_label_filter: Option<String>,
+    pub in_chat_search_loading: bool,
+    pub in_chat_search_sender_filter: Option<String>,
+    pub transfer_progress: HashMap<String, (f32, u64, u64)>,
+    pub user_qr_codes: HashMap<String, String>,
+    pub reminder_responses: HashMap<String, (Vec<String>, Vec<String>)>,
+    pub starred_messages: Vec<DbMessage>,
+    pub friend_requests_loading: bool,
+    pub global_search_files: Vec<DbMediaStoreItem>,
+    pub global_search_links: Vec<DbMediaStoreItem>,
+    pub recent_searches: Vec<String>,
+    pub global_search_phone_result: Option<(String, Option<FindUserResult>)>,
+    pub media_sender_filter: Option<String>,
+    pub media_search_query: String,
+    pub user_online_status: HashMap<String, i64>,
+    pub personal_sticker_cates: Vec<i64>,
+    pub personal_sticker_version: i64,
+    pub previous_messages_thread: Option<ThreadKey>,
+    pub voice_items_by_thread: HashMap<String, Vec<DbMessage>>,
+    pub scroll_to_selected_conv: bool,
+    pub video_player: Option<VideoPlayerState>,
+    pub popout_threads: Vec<ThreadKey>,
+    pub board_versions: HashMap<String, i64>,
+    pub block_sharing_threads: HashSet<String>,
+    pub close_friend_uids: HashSet<String>,
+    pub translated_messages: HashMap<String, (String, bool)>,
+    pub voice_transcripts: HashMap<String, (String, bool)>,
+    pub scanned_url_safety: HashMap<String, bool>,
+    pub media_renewing_ids: HashSet<String>,
+    pub gif_recents: Vec<GifItem>,
+    pub gif_favorites: Vec<GifItem>,
+    pub gif_has_more: bool,
+    pub gif_next_offset: u32,
+    pub favorite_stickers: Vec<StickerDetail>,
+    pub recommended_stickers_json: Option<serde_json::Value>,
+    pub avatar_history: Vec<AvatarHistoryItem>,
+    pub avatar_history_next_id: Option<String>,
+    pub avatar_history_has_more: bool,
+    pub linked_devices: Option<LinkedDevicesResponse>,
+    pub auto_replies: Vec<AutoReplyItem>,
+    pub blocked_users_has_more: bool,
+    pub blocked_users_page: i32,
+    pub blocked_group_members_has_more: HashMap<String, bool>,
+    pub group_invitations_has_more: bool,
+    pub cloud_custom_tags: Vec<String>,
+    pub cloud_message_tags: HashMap<String, String>,
+    pub media_store_tags: HashMap<String, String>,
+    pub todo_has_more: bool,
+    pub todo_scroll_id: String,
+    pub todo_comments: HashMap<String, Vec<DbTodoComment>>,
+    pub cache_category_stats: CacheCategoryStats,
+    pub incoming_call: Option<VoipCallDetail>,
+    pub audio_input_devices: Vec<(u32, String)>,
+    pub parsed_attachment_cache: HashMap<(i64, String, usize), Arc<ParsedMessageAttachment>>,
+    pub conv_label_ids_cache: HashMap<String, (String, Vec<String>)>,
+    pub color_emoji_textures: HashMap<(String, u32), TextureHandle>,
+    pub color_emoji_lru: VecDeque<(String, u32)>,
+    pub app_lock: AppLockState,
+    pub account_switch: AccountSwitchState,
+    pub custom_stickers: Vec<CustomStickerItem>,
+    pub client_update_info: Option<ClientUpdateInfo>,
+    pub pdf_preview_texture: Option<TextureHandle>,
+    pub webcam_preview_texture: Option<TextureHandle>,
+    pub doc_preview_meta: DocumentPreviewMeta,
+    pub doc_preview_gen: u64,
+    pub catalog_mgr: CatalogManagerState,
+    pub broadcast_composer: BroadcastComposerState,
+    pub scheduled_msgs: ScheduledMessagesState,
+    pub calendar_state: CalendarViewState,
+    pub webcam_state: WebcamModalState,
+    pub spell_check: SpellCheckState,
+    pub translate_settings_by_thread: HashMap<String, TranslateSetting>,
+    pub community_quota: Option<CommunityQuotaInfo>,
+    pub account_has_password: Option<bool>,
+    pub account_tfa_enabled: Option<bool>,
+    pub sticker_store_search: String,
+    pub transfer_items: BTreeMap<String, TransferItem>,
+    pub text_file_editor: Option<TextFileEditorState>,
+    pub bank_transfer: BankTransferState,
+    pub my_documents: MyDocumentsState,
+    pub message_info: Option<MessageInfoState>,
+    pub ocr_state: OcrResultState,
+    pub excel_paste_prompt: Option<ExcelPastePromptState>,
+    pub active_message_effect: Option<ActiveMessageEffect>,
+    pub pending_image_editor: Option<PendingImageEditorState>,
+    pub doc_preview_state: DocumentPreviewState,
+    pub auto_reply_editor: AutoReplyEditorState,
+    pub quick_message_editor: QuickMessageEditorState,
+    pub emoji_statuses: HashMap<String, zalo_proto::EmojiStatusItem>,
+    pub emoji_status_configs: HashMap<String, zalo_proto::EmojiStatusConfigItem>,
+    pub incoming_friend_requests: Vec<zalo_proto::RecommendedFriendItem>,
+    pub friend_suggestion_greeting: String,
+    pub windows_recent_files: Vec<crate::platform::RecentOsFile>,
+    pub emoji_picker_reaction_target: Option<(ThreadKey, String)>,
+    pub emoji_reaction_picker_open: bool,
+    pub active_picker_viewport: Option<egui::ViewportId>,
+    pub popout_always_on_top: HashSet<ThreadKey>,
+    pub search_date_filter: SearchDateFilter,
+    pub search_type_filter: SearchTypeFilter,
+    pub audio_output_devices: Vec<(String, String)>,
+    pub thread_scroll_offsets: HashMap<ThreadKey, f32>,
+    pub thread_pinned_to_bottom: HashSet<ThreadKey>,
+    pub thread_has_newer_window: HashSet<ThreadKey>,
+    pub conv_list_banner: Option<ConvListBannerState>,
+    pub selected_label_ids: Vec<String>,
+    pub storage_breakdown: Vec<ThreadStorageEntry>,
+    pub storage_breakdown_loading: bool,
+    pub offline_queue_count: usize,
+    pub giphy_categories: Vec<zalo_proto::models::GiphyCategoryItem>,
+    pub sticker_suggest_keywords: Vec<String>,
+    pub inline_link_previews: HashMap<String, zalo_proto::models::ParsedLinkResponse>,
+    pub inline_link_preview_requested: HashSet<String>,
+    pub pending_drag_out: Option<Vec<PathBuf>>,
+    pub pending_composer_paste_thread: Option<ThreadKey>,
+    pub thread_suppress_append_scroll: HashSet<ThreadKey>,
+    pub important_messages: Vec<DbMessage>,
+    pub important_messages_loading: bool,
+    pub important_messages_has_more: bool,
+    pub important_messages_last_id: Option<String>,
+    pub community_quota_by_group: HashMap<String, serde_json::Value>,
+    pub ai_compose_translation_suggestion: Option<(ThreadKey, String, String)>,
+    pub mic_test_active: bool,
+    pub mic_test_level: f32,
+    pub mic_test_loopback: bool,
+    pub qr_webcam_scanning: bool,
+    pub contact_tab_last_read_ts: i64,
+    pub mobile_sync_status: Option<String>,
+    pub catalog_inspected_product_id: Option<(String, String)>,
+    pub hotkey_recording_active: bool,
+    pub composer_autocomplete_open: bool,
+    pub popout_pinned_to_bottom: HashSet<ThreadKey>,
+    pub popout_search_open: HashSet<ThreadKey>,
+    pub composer_panel_height: f32,
+    pub voip: VoipUiState,
+    pub e2ee: E2eeUiState,
+    pub zcloud: ZCloudUiState,
+}
+
+impl AppState {
+    pub fn new(theme: ThemeMode) -> Self {
+        let settings = AppSettings {
+            theme,
+            ..Default::default()
+        };
+        Self::from_settings(settings)
+    }
+
+    pub fn from_settings(settings: AppSettings) -> Self {
+        let login_proxy_input = settings.proxy_url.clone();
+        Self {
+            theme: settings.theme,
+            settings,
+            auth_phase: AuthPhase::Initializing,
+            qr_texture: None,
+            password_login: PasswordLoginState::default(),
+            login_proxy_open: false,
+            login_proxy_input,
+            self_uid: String::new(),
+            self_user: None,
+            send2me_id: String::new(),
+            ws_status: WsConnectionStatus::Connecting,
+            nav_tab: NavTab::Messages,
+            conv_filter: ConvFilter::Priority,
+            conv_search: String::new(),
+            selected_label_filter: None,
+            labels: Vec::new(),
+            contacts_tab: ContactsSubTab::Friends,
+            contacts_search: String::new(),
+            conversations: Vec::new(),
+            selected_thread: None,
+            messages_by_thread: HashMap::new(),
+            thread_has_more: HashMap::new(),
+            thread_pending_unreads: HashMap::new(),
+            loading_history_thread: None,
+            scroll_to_bottom_pending: false,
+            scroll_to_bottom_threads: HashSet::new(),
+            users: HashMap::new(),
+            groups: HashMap::new(),
+            online_uids: HashSet::new(),
+            last_online_by_uid: HashMap::new(),
+            typing_by_thread: HashMap::new(),
+            pinned_topics_by_thread: HashMap::new(),
+            media_store_by_thread: HashMap::new(),
+            poll_details: HashMap::new(),
+            group_links: HashMap::new(),
+            incoming_requests: Vec::new(),
+            sent_requests: Vec::new(),
+            drafts: HashMap::new(),
+            mention_selected_idx: 0,
+            next_attachment_id: 1,
+            last_typing_sent_ms: 0,
+            emoji_picker_open: false,
+            in_chat_search_open: false,
+            in_chat_search_query: String::new(),
+            in_chat_search_results: Vec::new(),
+            global_search_messages: Vec::new(),
+            global_search_query: String::new(),
+            highlight_msg_id: None,
+            scroll_to_msg_id: None,
+            right_drawer_open: false,
+            right_drawer_tab: RightDrawerMediaTab::default(),
+            drawer_members_expanded: true,
+            drawer_media_expanded: true,
+            reaction_popover_msg_id: None,
+            sticker_picker: StickerPickerState::default(),
+            sticker_details_cache: HashMap::new(),
+            requested_sticker_ids: HashSet::new(),
+            recent_stickers: Vec::new(),
+            recent_emojis: Vec::new(),
+            audio_snapshot: AudioPlaybackSnapshot::default(),
+            cache_size_bytes: 0,
+            modal: ModalKind::None,
+            toast: None,
+            textures: HashMap::new(),
+            animated_images: HashMap::new(),
+            anim_start_ms: chrono::Utc::now().timestamp_millis(),
+            texture_lru: VecDeque::new(),
+            pending_image_requests: HashSet::new(),
+            failed_image_timestamps: HashMap::new(),
+            cloud_media_filter: CloudMediaFilter::All,
+            cloud_search: String::new(),
+            multi_select_mode: false,
+            selected_msg_ids: HashSet::new(),
+            composer_tab: ComposerTab::Emoji,
+            show_format_bar: false,
+            empty_groups_expanded: false,
+            gif_trending: Vec::new(),
+            gif_search_results: Vec::new(),
+            gif_search_query: String::new(),
+            gif_loading: false,
+            suggested_stickers: Vec::new(),
+            suggested_gifs: Vec::new(),
+            last_suggest_keyword: String::new(),
+            friend_suggestions: Vec::new(),
+            quick_messages: Vec::new(),
+            board_items_by_thread: HashMap::new(),
+            reminders_by_thread: HashMap::new(),
+            todos: Vec::new(),
+            todo_filter: TodoFilterTab::AssignedToMe,
+            todos_loading: false,
+            common_groups_by_uid: HashMap::new(),
+            blocked_users: Vec::new(),
+            group_invitations: Vec::new(),
+            hidden_pin_md5: None,
+            hidden_unlocked_until_ms: 0,
+            voice_waveforms: HashMap::new(),
+            active_voice_recording: None,
+            screenshot_crop: None,
+            media_store_has_more: HashMap::new(),
+            poll_failed_ids: HashMap::new(),
+            failed_send_ids: HashSet::new(),
+            drop_target_thread: None,
+            thread_unread_anchor: HashMap::new(),
+            thread_viewing_history: HashSet::new(),
+            failed_sticker_ids: HashMap::new(),
+            animated_image_lru: HashMap::new(),
+            animated_image_tick: 0,
+            account_settings: AccountSettings::default(),
+            account_settings_loaded: false,
+            drawer_open_board_requested: false,
+            mini_player_collapsed: false,
+            active_voice_sender_label: String::new(),
+            pending_hide_after_pin: None,
+            contacts_label_filter: None,
+            in_chat_search_loading: false,
+            in_chat_search_sender_filter: None,
+            transfer_progress: HashMap::new(),
+            user_qr_codes: HashMap::new(),
+            reminder_responses: HashMap::new(),
+            starred_messages: Vec::new(),
+            friend_requests_loading: false,
+            global_search_files: Vec::new(),
+            global_search_links: Vec::new(),
+            recent_searches: Vec::new(),
+            global_search_phone_result: None,
+            media_sender_filter: None,
+            media_search_query: String::new(),
+            user_online_status: HashMap::new(),
+            personal_sticker_cates: Vec::new(),
+            personal_sticker_version: 0,
+            previous_messages_thread: None,
+            voice_items_by_thread: HashMap::new(),
+            scroll_to_selected_conv: false,
+            video_player: None,
+            popout_threads: Vec::new(),
+            board_versions: HashMap::new(),
+            block_sharing_threads: HashSet::new(),
+            close_friend_uids: HashSet::new(),
+            translated_messages: HashMap::new(),
+            voice_transcripts: HashMap::new(),
+            scanned_url_safety: HashMap::new(),
+            media_renewing_ids: HashSet::new(),
+            gif_recents: Vec::new(),
+            gif_favorites: Vec::new(),
+            gif_has_more: false,
+            gif_next_offset: 0,
+            favorite_stickers: Vec::new(),
+            recommended_stickers_json: None,
+            avatar_history: Vec::new(),
+            avatar_history_next_id: None,
+            avatar_history_has_more: false,
+            linked_devices: None,
+            auto_replies: Vec::new(),
+            blocked_users_has_more: false,
+            blocked_users_page: 1,
+            blocked_group_members_has_more: HashMap::new(),
+            group_invitations_has_more: false,
+            cloud_custom_tags: Vec::new(),
+            cloud_message_tags: HashMap::new(),
+            media_store_tags: HashMap::new(),
+            todo_has_more: false,
+            todo_scroll_id: String::new(),
+            todo_comments: HashMap::new(),
+            cache_category_stats: CacheCategoryStats::default(),
+            incoming_call: None,
+            audio_input_devices: Vec::new(),
+            parsed_attachment_cache: HashMap::new(),
+            conv_label_ids_cache: HashMap::new(),
+            color_emoji_textures: HashMap::new(),
+            color_emoji_lru: VecDeque::new(),
+            app_lock: AppLockState::default(),
+            account_switch: AccountSwitchState::default(),
+            custom_stickers: Vec::new(),
+            client_update_info: None,
+            pdf_preview_texture: None,
+            webcam_preview_texture: None,
+            doc_preview_meta: DocumentPreviewMeta::default(),
+            doc_preview_gen: 0,
+            catalog_mgr: CatalogManagerState::default(),
+            broadcast_composer: BroadcastComposerState::default(),
+            scheduled_msgs: ScheduledMessagesState::default(),
+            calendar_state: CalendarViewState::default(),
+            webcam_state: WebcamModalState::default(),
+            spell_check: SpellCheckState::default(),
+            translate_settings_by_thread: HashMap::new(),
+            community_quota: None,
+            account_has_password: None,
+            account_tfa_enabled: None,
+            sticker_store_search: String::new(),
+            transfer_items: BTreeMap::new(),
+            text_file_editor: None,
+            bank_transfer: BankTransferState::default(),
+            my_documents: MyDocumentsState::default(),
+            message_info: None,
+            ocr_state: OcrResultState::default(),
+            excel_paste_prompt: None,
+            active_message_effect: None,
+            pending_image_editor: None,
+            doc_preview_state: DocumentPreviewState::default(),
+            auto_reply_editor: AutoReplyEditorState::default(),
+            quick_message_editor: QuickMessageEditorState::default(),
+            emoji_statuses: HashMap::new(),
+            emoji_status_configs: HashMap::new(),
+            incoming_friend_requests: Vec::new(),
+            friend_suggestion_greeting: "Xin chào, kết bạn với mình nhé!".to_string(),
+            windows_recent_files: Vec::new(),
+            emoji_picker_reaction_target: None,
+            emoji_reaction_picker_open: false,
+            active_picker_viewport: None,
+            popout_always_on_top: HashSet::new(),
+            search_date_filter: SearchDateFilter::All,
+            search_type_filter: SearchTypeFilter::All,
+            audio_output_devices: Vec::new(),
+            thread_scroll_offsets: HashMap::new(),
+            thread_pinned_to_bottom: HashSet::new(),
+            thread_has_newer_window: HashSet::new(),
+            conv_list_banner: None,
+            selected_label_ids: Vec::new(),
+            storage_breakdown: Vec::new(),
+            storage_breakdown_loading: false,
+            offline_queue_count: 0,
+            giphy_categories: Vec::new(),
+            sticker_suggest_keywords: Vec::new(),
+            inline_link_previews: HashMap::new(),
+            inline_link_preview_requested: HashSet::new(),
+            pending_drag_out: None,
+            pending_composer_paste_thread: None,
+            thread_suppress_append_scroll: HashSet::new(),
+            important_messages: Vec::new(),
+            important_messages_loading: false,
+            important_messages_has_more: false,
+            important_messages_last_id: None,
+            community_quota_by_group: HashMap::new(),
+            ai_compose_translation_suggestion: None,
+            mic_test_active: false,
+            mic_test_level: 0.0,
+            mic_test_loopback: false,
+            qr_webcam_scanning: false,
+            contact_tab_last_read_ts: 0,
+            mobile_sync_status: None,
+            catalog_inspected_product_id: None,
+            hotkey_recording_active: false,
+            composer_autocomplete_open: false,
+            popout_pinned_to_bottom: HashSet::new(),
+            popout_search_open: HashSet::new(),
+            composer_panel_height: 96.0,
+            voip: VoipUiState::default(),
+            e2ee: E2eeUiState::default(),
+            zcloud: ZCloudUiState::default(),
+        }
+    }
+
+    pub fn thread_map_key(thread_id: &str, thread_type: ThreadType) -> String {
+        format!("{}:{}", thread_type.as_i32(), thread_id)
+    }
+
+    pub fn total_unread(&self) -> i32 {
+        self.conversations.iter().map(|c| c.unread_count.max(0)).sum()
+    }
+
+    pub fn unread_badge_count(&self) -> i32 {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.unread_badge_count_at(now_ms)
+    }
+
+    pub fn unread_badge_count_at(&self, now_ms: i64) -> i32 {
+        let hidden_unlocked = self.is_hidden_unlocked(now_ms);
+        self.conversations
+            .iter()
+            .filter(|c| {
+                !c.is_muted
+                    && (!self.settings.archived_chat_status || !c.is_archived)
+                    && !(c.is_hidden && !hidden_unlocked)
+            })
+            .map(|c| c.unread_count.max(0))
+            .sum()
+    }
+
+    pub fn current_messages(&self) -> &[DbMessage] {
+        self.selected_thread
+            .as_ref()
+            .and_then(|k| {
+                self.messages_by_thread
+                    .get(&Self::thread_map_key(&k.thread_id, k.thread_type))
+            })
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn current_conversation(&self) -> Option<&DbConversation> {
+        let key = self.selected_thread.as_ref()?;
+        self.conversations
+            .iter()
+            .find(|c| c.thread_id == key.thread_id && c.thread_type == key.db_type())
+    }
+
+    pub fn active_draft(&self) -> Option<&ThreadDraft> {
+        let key = self.selected_thread.as_ref()?;
+        self.drafts.get(key)
+    }
+
+    pub fn active_draft_mut(&mut self) -> Option<&mut ThreadDraft> {
+        let key = self.selected_thread.clone()?;
+        Some(self.drafts.entry(key).or_default())
+    }
+
+    pub fn draft_for(&self, key: &ThreadKey) -> Option<&ThreadDraft> {
+        self.drafts.get(key)
+    }
+
+    pub fn has_draft(&self, key: &ThreadKey) -> bool {
+        self.drafts.get(key).is_some_and(|d| !d.is_empty())
+    }
+
+    pub fn is_image_failed(&self, key: &str, now_ms: i64) -> bool {
+        self.failed_image_timestamps
+            .get(key)
+            .is_some_and(|&ts| now_ms.saturating_sub(ts) < IMAGE_RETRY_COOLDOWN_MS)
+    }
+
+    pub fn insert_texture(&mut self, key: String, handle: TextureHandle) {
+        self.texture_lru.retain(|k| k != &key);
+        while self.textures.len() >= MAX_TEXTURE_CACHE_ENTRIES {
+            let Some(evict_key) = self.texture_lru.pop_front() else {
+                break;
+            };
+            self.textures.remove(&evict_key);
+        }
+        self.texture_lru.push_back(key.clone());
+        self.textures.insert(key, handle);
+    }
+
+    pub fn insert_animated_image(&mut self, key: String, anim: AnimatedImageFrames) {
+        self.animated_image_tick = self.animated_image_tick.saturating_add(1);
+        let tick = self.animated_image_tick;
+        while !self.animated_images.contains_key(&key)
+            && self.animated_images.len() >= MAX_ANIMATED_IMAGE_CACHE_ENTRIES
+        {
+            let Some(evict_key) = self
+                .animated_images
+                .keys()
+                .min_by_key(|k| self.animated_image_lru.get(*k).copied().unwrap_or(0))
+                .cloned()
+            else {
+                break;
+            };
+            self.animated_images.remove(&evict_key);
+            self.animated_image_lru.remove(&evict_key);
+            self.textures.remove(&evict_key);
+            self.texture_lru.retain(|k| k != &evict_key);
+        }
+        self.animated_image_lru.insert(key.clone(), tick);
+        self.animated_images.insert(key, anim);
+    }
+
+    pub fn request_scroll_to_bottom(&mut self, thread: &ThreadKey) {
+        self.scroll_to_bottom_threads.insert(thread.clone());
+        if self.selected_thread.as_ref() == Some(thread) {
+            self.scroll_to_bottom_pending = true;
+        }
+    }
+
+    pub fn take_scroll_to_bottom(&mut self, thread: &ThreadKey) -> bool {
+        let per_thread = self.scroll_to_bottom_threads.remove(thread);
+        let legacy = if self.selected_thread.as_ref() == Some(thread) {
+            std::mem::take(&mut self.scroll_to_bottom_pending)
+        } else {
+            false
+        };
+        per_thread || legacy
+    }
+
+    pub fn clear_transient_chat_state(&mut self) {
+        self.multi_select_mode = false;
+        self.selected_msg_ids.clear();
+        self.reaction_popover_msg_id = None;
+        self.sticker_picker.open = false;
+        self.emoji_picker_open = false;
+        self.suggested_stickers.clear();
+        self.suggested_gifs.clear();
+        self.last_suggest_keyword.clear();
+        self.in_chat_search_open = false;
+        self.in_chat_search_loading = false;
+        self.in_chat_search_sender_filter = None;
+    }
+
+    pub fn reset_transient_modal_state(&mut self) {
+        self.pending_image_editor = None;
+        self.doc_preview_state = DocumentPreviewState::default();
+        self.pdf_preview_texture = None;
+        self.text_file_editor = None;
+        self.message_info = None;
+        self.excel_paste_prompt = None;
+        self.auto_reply_editor = AutoReplyEditorState::default();
+        self.bank_transfer.editing_account_id = None;
+        self.emoji_picker_reaction_target = None;
+        self.emoji_reaction_picker_open = false;
+    }
+
+    pub fn user_display_label(&self, uid: &str, fallback: &str) -> String {
+        if uid == self.self_uid {
+            if let Some(me) = &self.self_user
+                && !me.display_name.is_empty()
+            {
+                return me.display_name.clone();
+            }
+            return "Bạn".to_string();
+        }
+        if let Some(u) = self.users.get(uid) {
+            if !u.alias.trim().is_empty() {
+                return u.alias.clone();
+            }
+            if !u.display_name.is_empty() {
+                return u.display_name.clone();
+            }
+            if !u.zalo_name.is_empty() {
+                return u.zalo_name.clone();
+            }
+        }
+        if !fallback.is_empty() {
+            return fallback.to_string();
+        }
+        uid.to_string()
+    }
+
+    pub fn resolve_display_name(&self, uid: &str, fallback: &str) -> String {
+        self.user_display_label(uid, fallback)
+    }
+
+    pub fn resolve_sender_real_name(&self, uid: &str, fallback: &str) -> String {
+        if uid == self.self_uid {
+            if let Some(me) = &self.self_user
+                && !me.display_name.is_empty()
+            {
+                return me.display_name.clone();
+            }
+            return "Bạn".to_string();
+        }
+        if let Some(u) = self.users.get(uid) {
+            if !u.display_name.is_empty() {
+                return u.display_name.clone();
+            }
+            if !u.zalo_name.is_empty() {
+                return u.zalo_name.clone();
+            }
+        }
+        if !fallback.is_empty() {
+            return fallback.to_string();
+        }
+        uid.to_string()
+    }
+
+    pub fn resolve_sender_name(&self, uid: &str, fallback: &str) -> String {
+        self.user_display_label(uid, fallback)
+    }
+
+    pub fn is_hidden_unlocked(&self, now_ms: i64) -> bool {
+        self.hidden_pin_md5.is_none() || self.hidden_unlocked_until_ms > now_ms
+    }
+
+    pub fn is_poll_failed_cooldown(&self, poll_id: i64, now_ms: i64) -> bool {
+        self.poll_failed_ids
+            .get(&poll_id)
+            .is_some_and(|&ts| now_ms.saturating_sub(ts) < IMAGE_RETRY_COOLDOWN_MS)
+    }
+
+    pub fn sync_failed_send_ids_for_thread(&mut self, msgs: &[DbMessage]) {
+        for m in msgs {
+            let key = db_msg_key(m);
+            if m.delivery_state == DELIVERY_FAILED {
+                self.failed_send_ids.insert(key);
+            } else {
+                self.failed_send_ids.remove(&key);
+            }
+        }
+    }
+
+    pub fn resolve_avatar_url(&self, uid: &str) -> Option<&str> {
+        if uid == self.self_uid {
+            return self
+                .self_user
+                .as_ref()
+                .map(|u| u.avatar.as_str())
+                .filter(|s| !s.is_empty());
+        }
+        self.users
+            .get(uid)
+            .map(|u| u.avatar.as_str())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn reaction_reactor_names(&self, msg: &DbMessage, display_emoji: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut seen = HashSet::new();
+        for reaction in &msg.reactions {
+            if reaction_display_emoji(&reaction.icon) != display_emoji {
+                continue;
+            }
+            if seen.insert(reaction.uid.clone()) {
+                let label = if reaction.uid == self.self_uid {
+                    "Bạn".to_string()
+                } else {
+                    self.resolve_sender_name(&reaction.uid, &reaction.uid)
+                };
+                names.push(label);
+            }
+        }
+        names
+    }
+
+    pub fn group_member_tiles(&self, group_id: &str) -> Vec<(Option<TextureHandle>, String)> {
+        let Some(grp) = self.groups.get(group_id) else {
+            return Vec::new();
+        };
+
+        let mut seen = HashSet::new();
+        let mut ordered_uids = Vec::new();
+        for member in &grp.members {
+            if !member.uid.is_empty() && seen.insert(member.uid.clone()) {
+                ordered_uids.push(member.uid.clone());
+            }
+        }
+        for uid in &grp.member_ids {
+            if !uid.is_empty() && seen.insert(uid.clone()) {
+                ordered_uids.push(uid.clone());
+            }
+        }
+
+        let mut tiles = Vec::with_capacity(4);
+        for uid in ordered_uids.into_iter().take(4) {
+            let member = grp.members.iter().find(|m| m.uid == uid);
+            let name = member
+                .map(|m| m.display_name.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| self.resolve_sender_name(&uid, &uid));
+            let avatar_url = member
+                .map(|m| m.avatar.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| self.resolve_avatar_url(&uid))
+                .unwrap_or("");
+            let tex = if avatar_url.is_empty() {
+                None
+            } else {
+                self.textures.get(&format!("avt:{avatar_url}")).cloned()
+            };
+            tiles.push((tex, extract_initials(&name)));
+        }
+        tiles
+    }
+
+    pub fn resolve_sticker_detail(&self, sticker_id: i64) -> Option<&StickerDetail> {
+        if sticker_id <= 0 {
+            return None;
+        }
+        self.sticker_details_cache
+            .get(&sticker_id)
+            .or_else(|| self.recent_stickers.iter().find(|s| s.id == sticker_id))
+            .or_else(|| {
+                self.sticker_picker
+                    .category_stickers
+                    .iter()
+                    .find(|s| s.id == sticker_id)
+            })
+            .or_else(|| {
+                self.sticker_picker
+                    .search_results
+                    .iter()
+                    .find(|s| s.id == sticker_id)
+            })
+    }
+
+    pub fn record_recent_sticker(&mut self, st: &StickerDetail) {
+        if st.id <= 0 {
+            return;
+        }
+        self.sticker_details_cache.insert(st.id, st.clone());
+        self.recent_stickers.retain(|item| item.id != st.id);
+        self.recent_stickers.insert(0, st.clone());
+        self.recent_stickers.truncate(24);
+    }
+
+    pub fn record_recent_emoji(&mut self, emoji: &str) {
+        let trimmed = emoji.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.recent_emojis.retain(|item| item != trimmed);
+        self.recent_emojis.insert(0, trimmed.to_string());
+        self.recent_emojis.truncate(24);
+    }
+
+    pub fn conversation_label_ids(conv: &DbConversation) -> Vec<String> {
+        serde_json::from_str::<Vec<String>>(&conv.labels_json).unwrap_or_default()
+    }
+
+    pub fn cached_conv_label_ids(&mut self, conv: &DbConversation) -> &[String] {
+        let ttype = ThreadKey::from_db(&conv.thread_id, conv.thread_type).thread_type;
+        let key = Self::thread_map_key(&conv.thread_id, ttype);
+        let needs_rebuild = match self.conv_label_ids_cache.get(&key) {
+            Some((raw, _)) => raw != &conv.labels_json,
+            None => true,
+        };
+        if needs_rebuild {
+            let parsed = Self::conversation_label_ids(conv);
+            self.conv_label_ids_cache
+                .insert(key.clone(), (conv.labels_json.clone(), parsed));
+        }
+        &self
+            .conv_label_ids_cache
+            .get(&key)
+            .expect("inserted conv label cache")
+            .1
+    }
+
+    pub fn cached_parsed_attachment(&mut self, msg: &DbMessage) -> Arc<ParsedMessageAttachment> {
+        let mut hasher = DefaultHasher::new();
+        msg.msg_type.hash(&mut hasher);
+        msg.content_text.hash(&mut hasher);
+        msg.content_json.hash(&mut hasher);
+        msg.extra_json.hash(&mut hasher);
+        msg.is_recalled.hash(&mut hasher);
+        msg.is_deleted.hash(&mut hasher);
+        let key = (msg.id, db_msg_key(msg), hasher.finish() as usize);
+        if let Some(cached) = self.parsed_attachment_cache.get(&key) {
+            return Arc::clone(cached);
+        }
+        if self.parsed_attachment_cache.len() >= MAX_PARSED_ATTACHMENT_CACHE {
+            self.parsed_attachment_cache.clear();
+        }
+        let parsed = Arc::new(parse_message_attachment(msg));
+        self.parsed_attachment_cache
+            .insert(key, Arc::clone(&parsed));
+        parsed
+    }
+
+    pub fn invalidate_thread_attachment_cache(&mut self, _thread_id: &str) {
+        self.parsed_attachment_cache.clear();
+    }
+
+    pub fn ensure_color_emoji_texture(
+        &mut self,
+        ctx: &egui::Context,
+        emoji: &str,
+        px: u32,
+    ) -> Option<&TextureHandle> {
+        let trimmed = emoji.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let clean_px = px.clamp(12, 96);
+        let key = (trimmed.to_string(), clean_px);
+        if !self.color_emoji_textures.contains_key(&key) {
+            let (w, h, rgba) =
+                crate::platform::media_win::rasterize_color_emoji_rgba(trimmed, clean_px)?;
+            let img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+            let tex = ctx.load_texture(
+                format!("emoji:{trimmed}:{clean_px}"),
+                img,
+                egui::TextureOptions::LINEAR,
+            );
+            while self.color_emoji_lru.len() >= MAX_EMOJI_TEXTURE_ENTRIES {
+                if let Some(evicted) = self.color_emoji_lru.pop_front() {
+                    self.color_emoji_textures.remove(&evicted);
+                } else {
+                    break;
+                }
+            }
+            self.color_emoji_textures.insert(key.clone(), tex);
+            self.color_emoji_lru.push_back(key.clone());
+        } else {
+            self.color_emoji_lru.retain(|item| item != &key);
+            self.color_emoji_lru.push_back(key.clone());
+        }
+        self.color_emoji_textures.get(&key)
+    }
+
+    pub fn open_popout_thread(&mut self, thread: ThreadKey) {
+        if !self.popout_threads.contains(&thread) {
+            self.popout_threads.push(thread);
+        }
+    }
+
+    pub fn close_popout_thread(&mut self, thread: &ThreadKey) {
+        self.popout_threads.retain(|t| t != thread);
+    }
+
+    pub fn show_toast(&mut self, text: impl Into<String>, is_error: bool) {
+        self.toast = Some(ToastNotice {
+            text: text.into(),
+            is_error,
+            expires_at_ms: chrono::Utc::now().timestamp_millis() + 4_000,
+        });
+    }
+
+    pub fn add_pending_file(&mut self, path: PathBuf) {
+        let Some(thread) = self.selected_thread.clone() else {
+            return;
+        };
+        self.add_pending_files_for_thread(&thread, vec![path]);
+    }
+
+    pub fn add_pending_files_for_thread(&mut self, thread: &ThreadKey, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut pending = Vec::with_capacity(paths.len());
+        let mut skipped_missing = false;
+        for path in paths {
+            let is_dir = path.is_dir();
+            let is_file = path.is_file();
+            if !is_file && !is_dir {
+                skipped_missing = true;
+                continue;
+            }
+            let filename = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(if is_dir { "ThuMuc" } else { "file" })
+                .to_string();
+            let size_bytes = if is_dir {
+                0
+            } else {
+                std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
+            };
+            let is_image = !is_dir && is_image_filename(&filename);
+            let is_hd = self.settings.send_photo_hd;
+            let id = self.next_attachment_id;
+            self.next_attachment_id += 1;
+            pending.push(PendingAttachment {
+                id,
+                filename,
+                path: Some(path),
+                bytes: None,
+                size_bytes,
+                is_image,
+                is_folder: is_dir,
+                is_hd,
+                rotation_quarter_turns: 0,
+                edited_bytes: None,
+                edit_annotations: Vec::new(),
+                edit_crop: None,
+            });
+        }
+        if pending.is_empty() {
+            if skipped_missing {
+                self.show_toast("Không tìm thấy tệp hoặc thư mục hợp lệ.", true);
+            }
+            return;
+        }
+        self.drafts
+            .entry(thread.clone())
+            .or_default()
+            .attachments
+            .extend(pending);
+    }
+
+    pub fn add_pending_bytes(&mut self, filename: String, bytes: Vec<u8>) {
+        let Some(thread) = self.selected_thread.clone() else {
+            return;
+        };
+        self.add_pending_bytes_for_thread(&thread, filename, bytes);
+    }
+
+    pub fn add_pending_bytes_for_thread(
+        &mut self,
+        thread: &ThreadKey,
+        filename: String,
+        bytes: Vec<u8>,
+    ) {
+        let size_bytes = bytes.len() as u64;
+        let is_image = is_image_filename(&filename);
+        let is_hd = self.settings.send_photo_hd;
+        let id = self.next_attachment_id;
+        self.next_attachment_id += 1;
+        let draft = self.drafts.entry(thread.clone()).or_default();
+        draft.attachments.push(PendingAttachment {
+            id,
+            filename,
+            path: None,
+            bytes: Some(bytes),
+            size_bytes,
+            is_image,
+            is_folder: false,
+            is_hd,
+            rotation_quarter_turns: 0,
+            edited_bytes: None,
+            edit_annotations: Vec::new(),
+            edit_crop: None,
+        });
+    }
+
+    pub fn prune_expired(&mut self, now_ms: i64) {
+        if let Some(t) = &self.toast
+            && now_ms >= t.expires_at_ms
+        {
+            self.toast = None;
+        }
+        if let Some((_, expires_at_ms)) = &self.highlight_msg_id
+            && now_ms >= *expires_at_ms
+        {
+            self.highlight_msg_id = None;
+        }
+        for map in self.typing_by_thread.values_mut() {
+            map.retain(|_, v| v.expires_at_ms > now_ms);
+        }
+        self.typing_by_thread.retain(|_, v| !v.is_empty());
+        self.failed_image_timestamps
+            .retain(|_, ts| now_ms.saturating_sub(*ts) < IMAGE_RETRY_COOLDOWN_MS * 2);
+    }
+
+    pub fn reset_for_logout(&mut self) {
+        self.self_uid.clear();
+        self.self_user = None;
+        self.send2me_id.clear();
+        self.conversations.clear();
+        self.selected_thread = None;
+        self.messages_by_thread.clear();
+        self.thread_has_more.clear();
+        self.thread_pending_unreads.clear();
+        self.loading_history_thread = None;
+        self.scroll_to_bottom_pending = false;
+        self.scroll_to_bottom_threads.clear();
+        self.active_picker_viewport = None;
+        self.labels.clear();
+        self.selected_label_filter = None;
+        self.users.clear();
+        self.groups.clear();
+        self.online_uids.clear();
+        self.last_online_by_uid.clear();
+        self.typing_by_thread.clear();
+        self.pinned_topics_by_thread.clear();
+        self.media_store_by_thread.clear();
+        self.poll_details.clear();
+        self.group_links.clear();
+        self.incoming_requests.clear();
+        self.sent_requests.clear();
+        self.drafts.clear();
+        self.mention_selected_idx = 0;
+        self.next_attachment_id = 1;
+        self.last_typing_sent_ms = 0;
+        self.emoji_picker_open = false;
+        self.in_chat_search_open = false;
+        self.in_chat_search_query.clear();
+        self.in_chat_search_results.clear();
+        self.global_search_messages.clear();
+        self.global_search_query.clear();
+        self.highlight_msg_id = None;
+        self.scroll_to_msg_id = None;
+        self.right_drawer_open = false;
+        self.right_drawer_tab = RightDrawerMediaTab::default();
+        self.drawer_members_expanded = true;
+        self.drawer_media_expanded = true;
+        self.reaction_popover_msg_id = None;
+        self.sticker_picker = StickerPickerState::default();
+        self.sticker_details_cache.clear();
+        self.requested_sticker_ids.clear();
+        self.recent_stickers.clear();
+        self.audio_snapshot = AudioPlaybackSnapshot::default();
+        self.animated_images.clear();
+        self.pending_image_requests.clear();
+        self.failed_image_timestamps.clear();
+        self.cloud_media_filter = CloudMediaFilter::All;
+        self.cloud_search.clear();
+        self.multi_select_mode = false;
+        self.selected_msg_ids.clear();
+        self.composer_tab = ComposerTab::Emoji;
+        self.show_format_bar = false;
+        self.empty_groups_expanded = false;
+        self.gif_trending.clear();
+        self.gif_search_results.clear();
+        self.gif_search_query.clear();
+        self.gif_loading = false;
+        self.suggested_stickers.clear();
+        self.suggested_gifs.clear();
+        self.last_suggest_keyword.clear();
+        self.friend_suggestions.clear();
+        self.quick_messages.clear();
+        self.board_items_by_thread.clear();
+        self.reminders_by_thread.clear();
+        self.todos.clear();
+        self.todo_filter = TodoFilterTab::AssignedToMe;
+        self.todos_loading = false;
+        self.common_groups_by_uid.clear();
+        self.blocked_users.clear();
+        self.group_invitations.clear();
+        self.hidden_pin_md5 = None;
+        self.hidden_unlocked_until_ms = 0;
+        self.voice_waveforms.clear();
+        self.active_voice_recording = None;
+        self.screenshot_crop = None;
+        self.media_store_has_more.clear();
+        self.poll_failed_ids.clear();
+        self.failed_send_ids.clear();
+        self.drop_target_thread = None;
+        self.thread_unread_anchor.clear();
+        self.thread_viewing_history.clear();
+        self.failed_sticker_ids.clear();
+        self.animated_image_lru.clear();
+        self.animated_image_tick = 0;
+        self.account_settings = AccountSettings::default();
+        self.account_settings_loaded = false;
+        self.drawer_open_board_requested = false;
+        self.mini_player_collapsed = false;
+        self.active_voice_sender_label.clear();
+        self.pending_hide_after_pin = None;
+        self.contacts_label_filter = None;
+        self.in_chat_search_loading = false;
+        self.in_chat_search_sender_filter = None;
+        self.transfer_progress.clear();
+        self.user_qr_codes.clear();
+        self.reminder_responses.clear();
+        self.starred_messages.clear();
+        self.friend_requests_loading = false;
+        self.global_search_files.clear();
+        self.global_search_links.clear();
+        self.recent_searches.clear();
+        self.global_search_phone_result = None;
+        self.media_sender_filter = None;
+        self.media_search_query.clear();
+        self.user_online_status.clear();
+        self.personal_sticker_cates.clear();
+        self.personal_sticker_version = 0;
+        self.previous_messages_thread = None;
+        self.voice_items_by_thread.clear();
+        self.scroll_to_selected_conv = false;
+        self.conv_filter = ConvFilter::Priority;
+        self.recent_emojis.clear();
+        self.video_player = None;
+        self.popout_threads.clear();
+        self.qr_texture = None;
+        self.nav_tab = NavTab::Messages;
+        self.contacts_tab = ContactsSubTab::Friends;
+        self.password_login.method = LoginMethod::Qr;
+        self.password_login.phone.clear();
+        self.password_login.clear_sensitive();
+        self.login_proxy_open = false;
+        self.toast = None;
+        self.account_switch.active_uid = None;
+        self.board_versions.clear();
+        self.block_sharing_threads.clear();
+        self.close_friend_uids.clear();
+        self.translated_messages.clear();
+        self.voice_transcripts.clear();
+        self.scanned_url_safety.clear();
+        self.media_renewing_ids.clear();
+        self.gif_recents.clear();
+        self.gif_favorites.clear();
+        self.gif_has_more = false;
+        self.gif_next_offset = 0;
+        self.favorite_stickers.clear();
+        self.recommended_stickers_json = None;
+        self.avatar_history.clear();
+        self.avatar_history_next_id = None;
+        self.avatar_history_has_more = false;
+        self.linked_devices = None;
+        self.auto_replies.clear();
+        self.blocked_users_has_more = false;
+        self.blocked_users_page = 1;
+        self.blocked_group_members_has_more.clear();
+        self.group_invitations_has_more = false;
+        self.cloud_custom_tags.clear();
+        self.cloud_message_tags.clear();
+        self.media_store_tags.clear();
+        self.todo_has_more = false;
+        self.todo_scroll_id.clear();
+        self.todo_comments.clear();
+        self.incoming_call = None;
+        self.parsed_attachment_cache.clear();
+        self.conv_label_ids_cache.clear();
+        self.pdf_preview_texture = None;
+        self.webcam_preview_texture = None;
+        self.doc_preview_meta = DocumentPreviewMeta::default();
+        self.doc_preview_gen = 0;
+        self.catalog_mgr = CatalogManagerState::default();
+        self.broadcast_composer = BroadcastComposerState::default();
+        self.scheduled_msgs = ScheduledMessagesState::default();
+        self.webcam_state = WebcamModalState::default();
+        self.spell_check = SpellCheckState::default();
+        self.translate_settings_by_thread.clear();
+        self.community_quota = None;
+        self.account_has_password = None;
+        self.account_tfa_enabled = None;
+        self.sticker_store_search.clear();
+        self.sticker_picker = StickerPickerState::default();
+        self.textures.clear();
+        self.texture_lru.clear();
+        self.custom_stickers.clear();
+        self.emoji_statuses.clear();
+        self.emoji_status_configs.clear();
+        self.bank_transfer = BankTransferState::default();
+        self.transfer_items.clear();
+        self.active_message_effect = None;
+        self.ocr_state = OcrResultState::default();
+        self.incoming_friend_requests.clear();
+        self.windows_recent_files.clear();
+        self.my_documents = MyDocumentsState::default();
+        self.text_file_editor = None;
+        self.message_info = None;
+        self.excel_paste_prompt = None;
+        self.pending_image_editor = None;
+        self.doc_preview_state = DocumentPreviewState::default();
+        self.auto_reply_editor = AutoReplyEditorState::default();
+        self.quick_message_editor = QuickMessageEditorState::default();
+        self.emoji_picker_reaction_target = None;
+        self.emoji_reaction_picker_open = false;
+        self.bank_transfer.editing_account_id = None;
+        self.popout_always_on_top.clear();
+        self.search_date_filter = SearchDateFilter::All;
+        self.search_type_filter = SearchTypeFilter::All;
+        self.conv_search.clear();
+        self.contacts_search.clear();
+        self.friend_suggestion_greeting = "Xin chào, kết bạn với mình nhé!".to_string();
+        self.calendar_state = CalendarViewState::default();
+        self.cache_size_bytes = 0;
+        self.cache_category_stats = CacheCategoryStats::default();
+        self.thread_scroll_offsets.clear();
+        self.thread_pinned_to_bottom.clear();
+        self.thread_has_newer_window.clear();
+        self.storage_breakdown.clear();
+        self.storage_breakdown_loading = false;
+        self.selected_label_ids.clear();
+        self.conv_list_banner = None;
+        self.offline_queue_count = 0;
+        self.giphy_categories.clear();
+        self.sticker_suggest_keywords.clear();
+        self.inline_link_previews.clear();
+        self.inline_link_preview_requested.clear();
+        self.pending_drag_out = None;
+        self.pending_composer_paste_thread = None;
+        self.thread_suppress_append_scroll.clear();
+        self.important_messages.clear();
+        self.important_messages_loading = false;
+        self.important_messages_has_more = false;
+        self.important_messages_last_id = None;
+        self.community_quota_by_group.clear();
+        self.ai_compose_translation_suggestion = None;
+        self.mic_test_active = false;
+        self.mic_test_level = 0.0;
+        self.mic_test_loopback = false;
+        self.qr_webcam_scanning = false;
+        self.contact_tab_last_read_ts = 0;
+        self.mobile_sync_status = None;
+        self.catalog_inspected_product_id = None;
+        self.hotkey_recording_active = false;
+        self.composer_autocomplete_open = false;
+        self.popout_pinned_to_bottom.clear();
+        self.popout_search_open.clear();
+        self.composer_panel_height = 96.0;
+        self.voip = VoipUiState::default();
+        self.e2ee = E2eeUiState::default();
+        self.zcloud = ZCloudUiState::default();
+        self.app_lock = AppLockState::default();
+        self.modal = ModalKind::None;
+        self.ws_status = WsConnectionStatus::Disconnected;
+    }
+}
+
+/// Commands sent from UI -> runtime coordinator.
+#[derive(Debug, Clone)]
+pub enum UiCommand {
+    RestartQrLogin,
+    SelectConversation(ThreadKey),
+    LoadOlderMessages(ThreadKey),
+    SendMessage {
+        thread: ThreadKey,
+        text: String,
+        mentions: Vec<OutgoingMention>,
+        reply_to: Box<Option<DbMessage>>,
+        attachments: Vec<PendingAttachment>,
+        urgency: i32,
+        styles: Vec<OutgoingStyle>,
+        parsed_link: Box<Option<ParsedLink>>,
+    },
+    RetryFailedMessage {
+        thread: ThreadKey,
+        msg: DbMessage,
+    },
+    JumpToMessage {
+        thread: ThreadKey,
+        msg_id: Option<String>,
+        cli_msg_id: Option<i64>,
+    },
+    SendSticker {
+        thread: ThreadKey,
+        sticker: StickerDetail,
+    },
+    ResolveStickerDetail(i64),
+    SendTyping(ThreadKey),
+    AddReaction {
+        thread: ThreadKey,
+        msg: DbMessage,
+        icon: String,
+    },
+    RecallMessage {
+        thread: ThreadKey,
+        msg: DbMessage,
+    },
+    DeleteMessageForMe {
+        thread: ThreadKey,
+        msg: DbMessage,
+    },
+    ForwardMessage {
+        msg: DbMessage,
+        targets: Vec<ThreadKey>,
+        comment: String,
+    },
+    SetPinned {
+        thread: ThreadKey,
+        pinned: bool,
+    },
+    SetMuted {
+        thread: ThreadKey,
+        muted: bool,
+        duration: MuteDuration,
+    },
+    MarkUnread {
+        thread: ThreadKey,
+        unread: bool,
+    },
+    DeleteConversation(ThreadKey),
+    ClearChatHistory(ThreadKey),
+    SetConversationLabels {
+        thread: ThreadKey,
+        label_ids: Vec<String>,
+    },
+    GlobalSearchMessages(String),
+    FindUserByPhone(String),
+    SendFriendRequest {
+        user_id: String,
+        message: String,
+    },
+    AcceptFriendRequest(String),
+    RejectFriendRequest(String),
+    UndoFriendRequest(String),
+    RemoveFriend(String),
+    BlockUser(String),
+    SendContactCard {
+        thread: ThreadKey,
+        contact_uid: String,
+    },
+    CreateGroup {
+        name: String,
+        members: Vec<String>,
+        avatar_path: Option<PathBuf>,
+    },
+    RenameGroup {
+        group_id: String,
+        name: String,
+    },
+    AddGroupMembers {
+        group_id: String,
+        members: Vec<String>,
+    },
+    RemoveGroupMember {
+        group_id: String,
+        member_id: String,
+    },
+    LeaveGroup {
+        group_id: String,
+        silent: bool,
+    },
+    FetchGroupLink(String),
+    RenewGroupLink(String),
+    AddGroupAdmin {
+        group_id: String,
+        member_id: String,
+    },
+    RemoveGroupAdmin {
+        group_id: String,
+        member_id: String,
+    },
+    PinMessage {
+        thread: ThreadKey,
+        msg: DbMessage,
+    },
+    UnpinTopic {
+        thread: ThreadKey,
+        topic_id: String,
+        topic_type: i32,
+    },
+    FetchPollDetail(i64),
+    VotePoll {
+        group_id: String,
+        poll_id: i64,
+        option_ids: Vec<i64>,
+    },
+    CreatePoll {
+        group_id: String,
+        options: CreatePollOptions,
+    },
+    LockPoll(i64),
+    LoadStickerCategories,
+    LoadStickerCategory(i64),
+    SearchStickers(String),
+    PickImagesForComposer(ThreadKey),
+    PickFilesForComposer(ThreadKey),
+    PickAndSaveMedia {
+        url: String,
+        default_filename: String,
+    },
+    LoadImage {
+        key: String,
+        url: String,
+    },
+    DownloadAndOpenFile {
+        url: String,
+        filename: String,
+    },
+    PlayVoiceMessage {
+        msg_id: String,
+        url: String,
+        duration_secs: f32,
+    },
+    ToggleVoicePause,
+    StopVoice,
+    SetVoiceSpeed(f32),
+    SeekVoiceFraction(f32),
+    CopyImageToClipboard {
+        url: String,
+        fallback_urls: Vec<String>,
+        msg_id: Option<String>,
+        rotation_quarter_turns: u8,
+    },
+    CopyFileToClipboard {
+        url: String,
+        fallback_urls: Vec<String>,
+        file_name: String,
+        msg_id: Option<String>,
+    },
+    RefreshCacheSize,
+    ClearMediaCache,
+    UpdateSettings(AppSettings),
+    SaveWindowGeometry(WindowGeometry),
+    SetTheme(ThemeMode),
+    ReconnectWs,
+    Logout,
+    UndoMessagesBatch {
+        thread: ThreadKey,
+        msgs: Vec<DbMessage>,
+    },
+    DeleteMessagesBatch {
+        thread: ThreadKey,
+        msgs: Vec<DbMessage>,
+        only_me: bool,
+    },
+    ForwardMessagesBatch {
+        msgs: Vec<DbMessage>,
+        targets: Vec<ThreadKey>,
+        comment: String,
+    },
+    ReloadLatestMessages(ThreadKey),
+    CaptureScreenshot {
+        target: Option<ThreadKey>,
+        hide_window: bool,
+    },
+    ProcessCroppedScreenshot {
+        rgba: Arc<Vec<u8>>,
+        src_width: u32,
+        src_height: u32,
+        x0: u32,
+        y0: u32,
+        crop_w: u32,
+        crop_h: u32,
+        target: Option<ThreadKey>,
+        send_now: bool,
+        save_to_disk: bool,
+        annotations: Vec<ScreenshotAnnotation>,
+        is_hd: bool,
+    },
+    StartVoiceRecord(ThreadKey),
+    CancelVoiceRecord,
+    SendRecordedVoice,
+    LoadGifTrending,
+    SearchGifs(String),
+    SendGifUrl {
+        thread: ThreadKey,
+        url: String,
+        thumb_url: String,
+        width: u32,
+        height: u32,
+        msg: String,
+        urgency: i32,
+    },
+    FetchStickerSuggestions(String),
+    ParseLinkPreview {
+        thread: ThreadKey,
+        url: String,
+    },
+    LoadVoiceWaveform {
+        msg_id: String,
+        url: String,
+    },
+    LoadThreadBoard(ThreadKey),
+    CreateBoardNote {
+        thread: ThreadKey,
+        title: String,
+        pin: bool,
+    },
+    UpdateBoardNote {
+        thread: ThreadKey,
+        topic_id: String,
+        title: String,
+        pin: bool,
+    },
+    CreateReminder {
+        thread: ThreadKey,
+        title: String,
+        start_time_ms: i64,
+        repeat: i32,
+        pin: bool,
+    },
+    UpdateReminder {
+        thread: ThreadKey,
+        topic_id: String,
+        title: String,
+        start_time_ms: i64,
+        repeat: i32,
+        pin: bool,
+    },
+    RemoveBoardTopic {
+        thread: ThreadKey,
+        topic_id: String,
+    },
+    RespondReminder {
+        group_id: String,
+        event_id: String,
+        response_type: i32,
+    },
+    FetchMediaStorePage {
+        thread: ThreadKey,
+        media_type: RightDrawerMediaTab,
+        last_id: Option<String>,
+    },
+    LoadQuickMessages,
+    SaveQuickMessage {
+        id: Option<i64>,
+        keyword: String,
+        message: String,
+        msg_type: i32,
+        media_json: String,
+    },
+    DeleteQuickMessages(Vec<i64>),
+    LoadTodos(TodoFilterTab),
+    CreateTodo(CreateTodoInput),
+    UpdateTodo(UpdateTodoInput),
+    DingTodo(String),
+    UpdateTodoStatus {
+        todo_id: String,
+        status: i32,
+    },
+    DeleteTodo(String),
+    SetUserAlias {
+        uid: String,
+        alias: String,
+    },
+    LoadCommonGroups(String),
+    LoadBlockedUsers,
+    UnblockUser(String),
+    UpdateSelfProfile {
+        name: String,
+        gender: i32,
+        dob_ymd: Option<String>,
+        avatar_path: Option<PathBuf>,
+    },
+    PickSelfAvatar,
+    LoadAccountSettings,
+    UpdateAccountSetting {
+        key: String,
+        value: i64,
+    },
+    SetAutoStart(bool),
+    UpdateHiddenPinAndHide {
+        pin: String,
+        hide_thread: Option<ThreadKey>,
+    },
+    ResetHiddenPin,
+    UnlockHiddenChats(String),
+    SetConversationHidden {
+        thread: ThreadKey,
+        hidden: bool,
+    },
+    SetConversationArchived {
+        thread: ThreadKey,
+        archived: bool,
+    },
+    PersistDraft {
+        thread: ThreadKey,
+        text: String,
+    },
+    SetAutoDeleteTtl {
+        thread: ThreadKey,
+        ttl_ms: i64,
+    },
+    UpdateGroupSettings {
+        group_id: String,
+        setting: GroupSetting,
+    },
+    PickAndUploadGroupAvatar(String),
+    LoadGroupPendingMembers(String),
+    ReviewGroupPendingMembers {
+        group_id: String,
+        uids: Vec<String>,
+        approve: bool,
+    },
+    LoadGroupBlockedMembers(String),
+    BlockGroupMember {
+        group_id: String,
+        uid: String,
+    },
+    UnblockGroupMember {
+        group_id: String,
+        uid: String,
+    },
+    TransferGroupOwner {
+        group_id: String,
+        new_owner_id: String,
+    },
+    DisperseGroup(String),
+    DisableGroupLink(String),
+    LookupGroupByLink(String),
+    JoinGroupByLink(String),
+    LoadGroupInvitations,
+    AcceptGroupInvitation(String),
+    DeclineGroupInvitations {
+        group_ids: Vec<String>,
+        block: bool,
+    },
+    AddPollOptions {
+        group_id: String,
+        poll_id: i64,
+        options: Vec<String>,
+        vote_option_ids: Vec<i64>,
+    },
+    RecordRecentSticker(StickerDetail),
+    RecordRecentEmoji(String),
+    LoadFriendRequests,
+    DismissFriendSuggestion {
+        uid: String,
+        src: i32,
+        rec_type: i32,
+    },
+    FetchUserProfile(String),
+    FetchUserQrCode(String),
+    RefreshGroupInfo(String),
+    UpdateGroupDescription {
+        group_id: String,
+        name: String,
+        desc: String,
+    },
+    LoadReminderResponses {
+        event_id: String,
+    },
+    ToggleMessageStar {
+        thread: ThreadKey,
+        msg: DbMessage,
+        starred: bool,
+    },
+    LoadStarredMessages,
+    MarkAllRead,
+    DeleteCloudMediaItem {
+        thread: ThreadKey,
+        media_type: String,
+        item_id: String,
+    },
+    TestNotificationSound,
+    OpenDownloadsFolder,
+    RevealDownloadedFile {
+        filename: String,
+    },
+    PickGroupAvatarForCreate,
+    LockHiddenChats,
+    CancelTransfer {
+        transfer_id: String,
+    },
+    WindowVisibilityChanged {
+        visible: bool,
+        focused: bool,
+    },
+    UpdateSelfStatus {
+        status: String,
+    },
+    SaveRecentSearch {
+        query: String,
+    },
+    ClearRecentSearches,
+    PickCustomDownloadDir,
+    ResetCustomDownloadDir,
+    RequestVideoLocalThumb {
+        msg_id: String,
+        url: String,
+    },
+    SendQuickMessageWithMedia {
+        thread: ThreadKey,
+        text: String,
+        media_json: String,
+    },
+    PinBoardTopic {
+        thread: ThreadKey,
+        topic_id: String,
+        topic_type: i32,
+    },
+    SharePoll {
+        poll_id: i64,
+    },
+    LoadPersonalizedStickers,
+    TogglePersonalStickerPack {
+        cate_id: i64,
+        add: bool,
+    },
+    PauseVoiceRecording,
+    ResumeVoiceRecording,
+    ToggleVoicePreview,
+    LoadThreadVoiceItems {
+        thread: ThreadKey,
+    },
+    PersistDraftRich {
+        thread: ThreadKey,
+        text: String,
+        styles: Vec<OutgoingStyle>,
+        mentions: Vec<OutgoingMention>,
+        urgency: i32,
+    },
+    OpenPopoutThread(ThreadKey),
+    ClosePopoutThread(ThreadKey),
+    UpdateProxy(String),
+    UpdateScreenshotHotkey {
+        mods: u32,
+        vk: u32,
+        hide_window: bool,
+    },
+    RefreshCacheStats,
+    ClearCacheCategory(CacheCategory),
+    RefreshAudioInputDevices,
+    SendReactReceipt {
+        thread: ThreadKey,
+        msg_id: String,
+        seen: bool,
+    },
+    ReorderPinnedTopics {
+        thread: ThreadKey,
+        items: Vec<BoardTopicRef>,
+    },
+    MultiUnpinTopics {
+        thread: ThreadKey,
+        items: Vec<BoardTopicRef>,
+    },
+    UploadQuickMessagePhotos {
+        editing_id: Option<String>,
+        keyword: String,
+        message: String,
+        msg_type: i32,
+        existing_items_json: Vec<serde_json::Value>,
+        new_local_paths: Vec<PathBuf>,
+    },
+    OpenVideoPlayer {
+        msg_id: String,
+        url: String,
+        title: String,
+    },
+    VideoSeekMs(i64),
+    VideoTogglePlay,
+    VideoSetVolume(f32),
+    CloseVideoPlayer,
+    OpenDocumentPreview {
+        url: String,
+        filename: String,
+        title: String,
+    },
+    OpenFileFromPath(PathBuf),
+    LoadStickerStore,
+    LoadStickerCategoryData(i64),
+    ToggleFavoriteSticker(StickerDetail),
+    LoadMoreGifTrending,
+    SearchGifWithOffset {
+        query: String,
+        offset: u32,
+    },
+    RecordRecentGif(GifItem),
+    ToggleFavoriteGif(GifItem),
+    LoadTodoDetail(String),
+    AckTodoDing(String),
+    AddTodoComment {
+        todo_id: String,
+        text: String,
+    },
+    LoadMoreTodos,
+    LoadBlockSharingConvers,
+    SetBlockSharing {
+        thread: ThreadKey,
+        blocked: bool,
+    },
+    ScanUrlSafety(String),
+    ReportAbuse {
+        target_uid: String,
+        reason: String,
+        detail: String,
+    },
+    LoadAvatarHistory {
+        next_photo_id: Option<String>,
+    },
+    ReuseAvatar(String),
+    DeleteAvatars(Vec<String>),
+    LoadCloseFriends,
+    SetCloseFriend {
+        uid: String,
+        is_close: bool,
+    },
+    LoadLinkedDevices,
+    LoadAutoReplies,
+    CreateAutoReply {
+        content: String,
+        start_time: i64,
+        end_time: i64,
+        recurrence: Vec<String>,
+        scope: i32,
+        uids: Vec<String>,
+        enable: bool,
+    },
+    UpdateAutoReply {
+        item: AutoReplyItem,
+    },
+    DeleteAutoReply(i64),
+    SetOaBlocked {
+        oa_id: String,
+        blocked: bool,
+    },
+    TranslateMessage {
+        thread: ThreadKey,
+        msg_id: String,
+        text: String,
+        target_lang: String,
+    },
+    RequestVoiceToText {
+        thread: ThreadKey,
+        msg_id: String,
+        url: String,
+    },
+    SendCallAction {
+        action: CallSignalingAction,
+        uid: String,
+        group_id: Option<String>,
+        call_id: Option<String>,
+        is_video: bool,
+    },
+    ScanQrFromImagePath(PathBuf),
+    ScanQrFromClipboard,
+    ScanQrFromScreen,
+    SetCloudMessageTag {
+        thread: ThreadKey,
+        msg_id: String,
+        tag: String,
+    },
+    DeleteCloudCustomTag(String),
+    ExportThreadMessagesJson {
+        thread: ThreadKey,
+    },
+    ExportFullBackupJson,
+    LoadBlockedUsersPage {
+        page: i32,
+    },
+    LoadBlockedGroupMembersPage {
+        group_id: String,
+        page: i32,
+    },
+    LoadMoreGroupInvitations {
+        page: usize,
+    },
+    SyncRecentSearchesCloud,
+    SwitchLoginMethod(LoginMethod),
+    LoadSupportCountries,
+    RefreshLoginCaptcha,
+    SubmitPasswordLogin {
+        phone: String,
+        iso_country_code: String,
+        password: String,
+        captcha_token: String,
+        captcha_answer: String,
+    },
+    SubmitSecurityQuestion {
+        question_type: i32,
+        answer_type: i32,
+        answers: Vec<String>,
+    },
+    RetrySessionRestore,
+    AbortRestoreToFreshLogin,
+    VideoSetSpeed(f32),
+    PickFolderForComposer(ThreadKey),
+    SetAppLock {
+        current_passcode: String,
+        new_passcode: String,
+        timeout_mins: u32,
+    },
+    DisableAppLock {
+        current_passcode: String,
+    },
+    UnlockApp(String),
+    UpdateAppLockTimeout(u32),
+    SwitchAccount(String),
+    AddNewAccount,
+    RemoveSavedAccount(String),
+    RefreshSavedAccounts,
+    ExportEncryptedBackup {
+        path: PathBuf,
+        password: String,
+    },
+    ImportBackupAuto {
+        path: PathBuf,
+        password: Option<String>,
+    },
+    LoadCatalogs,
+    RegisterCatalogFeature(bool),
+    CreateCatalog(String),
+    DeleteCatalog(String),
+    LoadCatalogProducts(String),
+    SaveProduct {
+        catalog_id: String,
+        product_id: Option<String>,
+        name: String,
+        price: String,
+        description: String,
+        existing_photos: Vec<String>,
+        new_photo_paths: Vec<PathBuf>,
+    },
+    DeleteProducts {
+        catalog_id: String,
+        product_ids: Vec<String>,
+    },
+    SendProductToThread {
+        thread: ThreadKey,
+        product: ProductItem,
+    },
+    SendBroadcast {
+        targets: Vec<ThreadKey>,
+        text: String,
+    },
+    LoadScheduledMessages,
+    ScheduleMessage {
+        thread: ThreadKey,
+        text: String,
+        attachment_paths: Vec<PathBuf>,
+        send_at_ms: i64,
+    },
+    DeleteScheduledMessage(i64),
+    RetryScheduledMessage(i64),
+    UpgradeGroupToCommunity(String),
+    LoadCommunityQuota(Option<String>),
+    LoadGroupMembersPage {
+        group_id: String,
+        page: i32,
+    },
+    LoadTranslateSetting(ThreadKey),
+    UpdateTranslateSetting {
+        thread: ThreadKey,
+        auto_enabled: bool,
+        src_lang: String,
+        des_lang: String,
+    },
+    CheckHasPassword,
+    UpdateAccountPassword {
+        current_pw: String,
+        new_pw: String,
+    },
+    UpdateTwoFactorAuth(bool),
+    CheckClientUpdate,
+    ListWebcamDevices,
+    StartWebcamSession {
+        device_index: usize,
+    },
+    StopWebcamSession,
+    CaptureWebcamPhoto {
+        thread: Option<ThreadKey>,
+    },
+    StartWebcamRecording,
+    StopWebcamRecording {
+        thread: Option<ThreadKey>,
+    },
+    PickAndCreateCustomSticker {
+        src_path: PathBuf,
+        name: String,
+    },
+    DeleteCustomSticker(String),
+    SendCustomSticker {
+        thread: ThreadKey,
+        sticker_id: String,
+    },
+    CheckComposerSpelling {
+        thread: ThreadKey,
+        text: String,
+    },
+    ToastQuickReply {
+        thread: ThreadKey,
+        text: String,
+    },
+    LockApp,
+    PauseTransfer(String),
+    ResumeTransfer(String),
+    RunImageOcrFromPath {
+        path: PathBuf,
+        label: String,
+    },
+    RunImageOcrFromRgba {
+        rgba: Vec<u8>,
+        width: u32,
+        height: u32,
+        label: String,
+    },
+    RenameCatalog {
+        catalog_id: String,
+        catalog_name: String,
+        catalog_photo: String,
+    },
+    LoadBankListAndCards,
+    SaveBankCard {
+        account_id: Option<i64>,
+        bin: String,
+        bank_number: String,
+        holder_name: String,
+    },
+    DeleteBankCard {
+        account_id: i64,
+        is_default: bool,
+    },
+    SendBankCard {
+        thread: ThreadKey,
+        card: zalo_proto::BankCardItem,
+    },
+    SendZInstantAction {
+        thread: ThreadKey,
+        query_src: String,
+        query_data: String,
+        tracking_data: String,
+    },
+    ForwardLocationMessage {
+        target_threads: Vec<ThreadKey>,
+        info: zalo_proto::ForwardLocationInfo,
+        comment: Option<String>,
+    },
+    CompactDatabase,
+    DetectSystemProxy,
+    SetZaloUriProtocol(bool),
+    LoadWindowsRecentFiles,
+    PrintDocumentPreview {
+        path: PathBuf,
+    },
+    SendTextFileDraft {
+        thread: ThreadKey,
+        filename: String,
+        content: String,
+    },
+    MarkFriendRequestsRead(Vec<String>),
+    LoadAllThreadRemindersForCalendar,
+    LoadMyDocuments {
+        query: String,
+        media_type: Option<String>,
+    },
+    SearchMessagesAdvanced {
+        query: String,
+        thread: Option<ThreadKey>,
+        sender_uid: Option<String>,
+        date_filter: SearchDateFilter,
+        type_filter: SearchTypeFilter,
+        from_ts: Option<i64>,
+        to_ts: Option<i64>,
+    },
+    LoadDocumentPreviewPageScaled {
+        page_index: usize,
+        zoom: f32,
+    },
+    ResolveZaloUriTarget {
+        id: Option<String>,
+        phone: Option<String>,
+        username: Option<String>,
+    },
+    RunImageOcrFromUrl {
+        url: String,
+        msg_id: String,
+        thread: ThreadKey,
+        label: String,
+    },
+    OpenTextFileAttachmentInEditor {
+        url: String,
+        msg_id: String,
+        thread: ThreadKey,
+        filename: String,
+    },
+    RevealFileAtPath(PathBuf),
+    HideMessageTranslation(String),
+    HideVoiceTranscript(String),
+    SetPopoutFocus(Option<ThreadKey>),
+    StopVoicePlayback,
+    SendPingActive(u8),
+    LoadNewerMessages(ThreadKey),
+    RetryAllFailedMessages,
+    AddConversationLabelV2 {
+        text: String,
+        color: String,
+        emoji: String,
+        add: Vec<String>,
+    },
+    UpdateConversationLabelV2 {
+        id: String,
+        text: String,
+        color: String,
+        emoji: String,
+        offset: i32,
+        add: Vec<String>,
+        remove: Vec<String>,
+    },
+    DeleteConversationLabelsV2(Vec<i64>),
+    ReorderConversationLabelsV2(Vec<(i64, i32)>),
+    GetProductInfo {
+        catalog_id: String,
+        product_id: String,
+    },
+    DeleteSingleProduct {
+        catalog_id: String,
+        product_id: String,
+    },
+    GetReminderDetail {
+        thread: ThreadKey,
+        topic_id: String,
+    },
+    CheckCommunityMemberQuota(String),
+    ForwardMessageWithQuote {
+        target_threads: Vec<ThreadKey>,
+        msg: Box<DbMessage>,
+        comment: Option<String>,
+        urgent: bool,
+    },
+    LoadGiphyCategories,
+    LoadGiphyCategoryGifs {
+        cate_id: i64,
+        offset: u32,
+        limit: u32,
+    },
+    MarkContactTabRead,
+    UpdateProfileLanguage(String),
+    FetchLinkPreviewForText {
+        url: String,
+    },
+    LoadStorageBreakdown,
+    ClearThreadLocalCache(ThreadKey),
+    RefreshAudioOutputDevices,
+    SetAudioOutputDevice(Option<String>),
+    UpdateTodoItem {
+        todo_id: String,
+        title: String,
+        content: String,
+        due_date: i64,
+        assignees: Vec<String>,
+        watchers: Vec<String>,
+    },
+    DeleteTodoItem(String),
+    LoadImportantMessages {
+        before_id: Option<String>,
+    },
+    RequestMessageStatus {
+        thread: ThreadKey,
+        msg_ids: Vec<String>,
+    },
+    StartQrWebcamScan {
+        device_index: usize,
+    },
+    StopQrWebcamScan,
+    PlaySpeakerTestTone,
+    StartMicTest {
+        loopback: bool,
+    },
+    StopMicTest,
+    RequestComposeTranslateSuggest {
+        thread: ThreadKey,
+        text: String,
+        target_lang: String,
+    },
+    BatchAutoTranslateMessages {
+        thread: ThreadKey,
+        msg_ids: Vec<String>,
+        target_lang: String,
+    },
+    InviteUserMultiGroups {
+        grids: Vec<String>,
+        member_uid: String,
+    },
+    KickoutUserMultiGroups {
+        grids: Vec<String>,
+        member_uid: String,
+    },
+    LoginEnterprise {
+        email: String,
+        password: String,
+        captcha_token: String,
+        captcha_answer: String,
+    },
+    RequestAuthOtp {
+        phone: String,
+        iso_code: String,
+        is_register: bool,
+        captcha_token: Option<String>,
+        captcha_answer: Option<String>,
+    },
+    VerifyAuthOtp {
+        phone: String,
+        iso_code: String,
+        otp_code: String,
+        is_register: bool,
+    },
+    CompletePasswordResetOrRegister {
+        phone: String,
+        iso_code: String,
+        password: String,
+        enk: String,
+        token: String,
+        is_register: bool,
+    },
+    RequestMobileMessageSync,
+    CancelMobileMessageSync,
+    SyncMediaDownloadAction {
+        thread: ThreadKey,
+        msg: Box<DbMessage>,
+    },
+    LoadContactTabLastRead,
+    StartVoiceCall {
+        peer_uid: String,
+        peer_name: String,
+        peer_avatar: String,
+    },
+    StartVideoCall {
+        peer_uid: String,
+        peer_name: String,
+        peer_avatar: String,
+    },
+    StartGroupVoiceCall {
+        group_id: String,
+        group_name: String,
+        member_uids: Vec<String>,
+    },
+    StartGroupVideoCall {
+        group_id: String,
+        group_name: String,
+        member_uids: Vec<String>,
+    },
+    AcceptIncomingCall {
+        call_id: String,
+        caller_uid: String,
+        caller_name: String,
+        is_video: bool,
+        is_group: bool,
+        group_id: Option<String>,
+    },
+    EndActiveCall,
+    DismissIncomingCall,
+    UpgradeThreadE2ee {
+        peer_uid: String,
+    },
+    DisableThreadE2ee {
+        peer_uid: String,
+    },
+    UpgradeGroupE2ee {
+        group_id: String,
+    },
+    DisableGroupE2ee {
+        group_id: String,
+    },
+    ReregisterE2eeKeys,
+    OpenZCloudManager,
+    RefreshZCloudDashboard,
+    SyncZCloudQueue {
+        force_reset: bool,
+    },
+    RequestZCloudKeyFromMobile,
+    DownloadZCloudItem {
+        noise_id: String,
+        suggested_name: String,
+    },
+    BulkDownloadZCloudItems {
+        noise_ids: Vec<String>,
+    },
+    CancelZCloudBulkDownload,
+    MigrateMessageToZCloud {
+        thread: ThreadKey,
+        msg: Box<DbMessage>,
+    },
+    TriggerZCloudBackupRestore,
+    ZCloudLoadMore {
+        offset: usize,
+        filter: ZCloudMediaFilter,
+        sort_by_size: bool,
+    },
+    RefreshZCloudItems {
+        filter: ZCloudMediaFilter,
+        sort_by_size: bool,
+    },
+    StartZCloudPc2MbBackup,
+}
+
+/// Events sent from runtime coordinator -> UI.
+#[derive(Debug, Clone)]
+pub enum AppEvent {
+    AuthPhaseChanged(AuthPhase),
+    QrImageReady {
+        png_bytes: Vec<u8>,
+        code: String,
+        timeout_secs: u64,
+    },
+    SettingsLoaded(AppSettings),
+    SessionHydrated {
+        self_uid: String,
+        self_user: Option<User>,
+        send2me_id: String,
+        conversations: Vec<DbConversation>,
+        users: Vec<DbUser>,
+        groups: Vec<DbGroup>,
+    },
+    SyncUpdated {
+        self_user: Option<User>,
+        conversations: Vec<DbConversation>,
+        users: Vec<DbUser>,
+        groups: Vec<DbGroup>,
+        sent_requests: Vec<SentFriendRequestItem>,
+    },
+    FriendOnlinesUpdated(Vec<FriendOnlineItem>),
+    LastOnlineUpdated {
+        uid: String,
+        show_online_status: bool,
+        last_online_ms: i64,
+    },
+    WsStatusChanged(WsConnectionStatus),
+    ThreadMessagesLoaded {
+        thread: ThreadKey,
+        messages: Vec<DbMessage>,
+        has_more: bool,
+        scroll_to_bottom: bool,
+        unread_anchor: Option<(String, i64)>,
+    },
+    ConversationsUpdated(Vec<DbConversation>),
+    GroupsUpdated(Vec<DbGroup>),
+    UsersUpdated(Vec<DbUser>),
+    LabelsLoaded(Vec<ConversationLabel>),
+    PinnedTopicsLoaded {
+        thread: ThreadKey,
+        topics: Vec<PinnedTopicItem>,
+    },
+    MediaStoreLoaded {
+        thread: ThreadKey,
+        items: Vec<DbMediaStoreItem>,
+        has_more: bool,
+    },
+    PollDetailLoaded(PollDetail),
+    GroupLinkLoaded {
+        group_id: String,
+        detail: GroupLinkDetail,
+    },
+    TypingReceived {
+        thread: ThreadKey,
+        uid: String,
+        display_name: String,
+        ts: i64,
+        is_file_sending: bool,
+    },
+    IncomingFriendRequest(IncomingFriendRequest),
+    IncomingRequestsLoaded(Vec<IncomingFriendRequest>),
+    SentRequestsUpdated(Vec<SentFriendRequestItem>),
+    SearchInThreadResults {
+        thread: ThreadKey,
+        results: Vec<DbMessage>,
+    },
+    GlobalSearchResults {
+        query: String,
+        results: Vec<DbMessage>,
+        files: Vec<DbMediaStoreItem>,
+        links: Vec<DbMediaStoreItem>,
+    },
+    FindUserCompleted {
+        result: Option<FindUserResult>,
+        error: Option<String>,
+    },
+    StickerCategoriesLoaded(Vec<StickerCategory>),
+    StickersLoaded {
+        is_search: bool,
+        stickers: Vec<StickerDetail>,
+        fallback_basics: Vec<StickerBasic>,
+    },
+    StickerDetailResolved(StickerDetail),
+    AudioPlaybackUpdated(AudioPlaybackSnapshot),
+    CacheSizeUpdated(u64),
+    ComposerFilesPicked {
+        thread: ThreadKey,
+        paths: Vec<PathBuf>,
+    },
+    ImageDecoded(LoadedImage),
+    AnimatedImageDecoded {
+        key: String,
+        width: usize,
+        height: usize,
+        frames: Vec<(Vec<u8>, u64)>,
+    },
+    ImageFailed {
+        key: String,
+    },
+    Toast {
+        text: String,
+        is_error: bool,
+    },
+    LoggedOut,
+    SessionExpired(String),
+    GroupCreatedAndSelected {
+        group: DbGroup,
+        thread: ThreadKey,
+    },
+    GroupDispersedOrLeft(String),
+    StickerDetailFailed(i64),
+    RecentStickersLoaded(Vec<StickerDetail>),
+    RecentEmojisLoaded(Vec<String>),
+    FriendSuggestionsUpdated(Vec<RecommendedFriendItem>),
+    GifTrendingLoaded(Vec<GifItem>),
+    GifSearchResults {
+        query: String,
+        items: Vec<GifItem>,
+    },
+    StickerSuggestionsLoaded {
+        keyword: String,
+        stickers: Vec<StickerDetail>,
+        gifs: Vec<GifItem>,
+    },
+    ParsedLinkReady {
+        thread: ThreadKey,
+        url: String,
+        link: Option<ParsedLink>,
+    },
+    VoiceWaveformReady {
+        url: String,
+        peaks: Vec<f32>,
+    },
+    VoiceRecorderStarted(ThreadKey),
+    VoiceRecorderTick {
+        duration_ms: u64,
+        peaks: Vec<f32>,
+        is_paused: bool,
+        is_max_duration_reached: bool,
+    },
+    VoiceRecorderStopped,
+    ScreenshotCaptured {
+        width: u32,
+        height: u32,
+        rgba: Arc<Vec<u8>>,
+        target_thread: Option<ThreadKey>,
+    },
+    ScreenshotProcessedAttach {
+        thread: ThreadKey,
+        filename: String,
+        png_bytes: Vec<u8>,
+    },
+    BoardLoaded {
+        thread: ThreadKey,
+        topics: Vec<BoardTopic>,
+        reminders: Vec<ReminderItem>,
+    },
+    QuickMessagesLoaded(Vec<DbQuickMessage>),
+    TodosLoaded {
+        items: Vec<TodoItem>,
+        error: Option<String>,
+    },
+    CommonGroupsLoaded {
+        uid: String,
+        group_ids: Vec<String>,
+    },
+    BlockedUsersLoaded(Vec<DbUser>),
+    GroupInvitationsLoaded(Vec<GroupInvitationItem>),
+    HiddenPinStateLoaded {
+        pin_md5: Option<String>,
+        unlocked_until_ms: Option<i64>,
+    },
+    HiddenUnlockResult {
+        success: bool,
+        unlocked_until_ms: i64,
+        error: Option<String>,
+    },
+    PollDetailFailed(i64),
+    GroupPendingMembersLoaded {
+        group_id: String,
+        members: Vec<PendingGroupMember>,
+    },
+    GroupPendingLoadFailed(String),
+    GroupBlockedMembersLoaded {
+        group_id: String,
+        members: Vec<GroupMember>,
+    },
+    GroupBlockedLoadFailed(String),
+    GroupPendingReviewFailed(String),
+    GroupUnblockFailed(String),
+    GroupLinkPreviewResult {
+        link: String,
+        preview: Option<GroupLinkInfo>,
+        error: Option<String>,
+    },
+    SelfAvatarPicked(PathBuf),
+    SelfProfileUpdated(DbUser),
+    SelfProfileUpdateFailed,
+    AccountSettingsLoaded(AccountSettings),
+    AccountSettingUpdateFailed {
+        key: String,
+        old_value: i64,
+    },
+    IncomingMessageArrived {
+        thread: ThreadKey,
+        messages: Vec<DbMessage>,
+        is_self: bool,
+        from_uid: String,
+    },
+    EvictTextureKeys(Vec<String>),
+    OpenConversationThread(ThreadKey),
+    JumpMessagesWindowLoaded {
+        thread: ThreadKey,
+        messages: Vec<DbMessage>,
+        highlight_msg_id: String,
+        is_historical: bool,
+        has_more: bool,
+    },
+    TransferProgress {
+        key: String,
+        progress: f32,
+        done_bytes: u64,
+        total_bytes: u64,
+    },
+    TransferFinished(String),
+    UserQrCodeLoaded {
+        uid: String,
+        qr_url: String,
+    },
+    ReminderResponsesLoaded {
+        event_id: String,
+        accept_uids: Vec<String>,
+        reject_uids: Vec<String>,
+    },
+    StarredMessagesLoaded(Vec<DbMessage>),
+    CreateGroupAvatarPicked(PathBuf),
+    FriendRequestsRefreshFinished,
+    ComposerFilesPickCanceled(ThreadKey),
+    ExpiredMessagesPurged {
+        removed: Vec<(String, i32, String)>,
+    },
+    RecentSearchesLoaded(Vec<String>),
+    GlobalSearchPhoneResult {
+        query: String,
+        result: Option<FindUserResult>,
+    },
+    ThreadVoiceItemsLoaded {
+        thread: ThreadKey,
+        items: Vec<DbMessage>,
+    },
+    PersonalizedStickerPacksLoaded {
+        version: i64,
+        sticker_cates: Vec<i64>,
+    },
+    UserOnlineStatusUpdated {
+        uid: String,
+        last_online_ms: i64,
+    },
+    SelfStatusUpdated {
+        status: String,
+    },
+    HiddenChatsLocked,
+    VideoPlayerLoaded {
+        msg_id: String,
+        url: String,
+        local_path: PathBuf,
+        title: String,
+        duration_ms: i64,
+        width: u32,
+        height: u32,
+    },
+    VideoFrameReady {
+        msg_id: String,
+        pts_ms: i64,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        is_playing: bool,
+    },
+    VideoPlaybackError {
+        msg_id: String,
+        error: String,
+    },
+    DocumentPreviewLoaded {
+        title: String,
+        filename: String,
+        content_text: String,
+        truncated: bool,
+        is_binary: bool,
+        local_path: PathBuf,
+    },
+    BoardVersionsLoaded(HashMap<String, i64>),
+    BoardVersionUpdated {
+        thread: ThreadKey,
+        board_version: i64,
+    },
+    BlockSharingThreadsLoaded(HashSet<String>),
+    BlockSharingUpdated {
+        thread_id: String,
+        blocked: bool,
+    },
+    CloseFriendsLoaded(HashSet<String>),
+    CloseFriendUpdated {
+        uid: String,
+        is_close: bool,
+    },
+    MessageTranslated {
+        msg_id: String,
+        translated_text: String,
+    },
+    MessageTranslateFailed {
+        msg_id: String,
+    },
+    VoiceTranscriptUpdated {
+        key: String,
+        text: String,
+        loading: bool,
+    },
+    VoiceToTextFailed {
+        msg_id: String,
+    },
+    UrlSafetyScanned {
+        url: String,
+        is_safe: bool,
+    },
+    MediaLinkRenewed {
+        msg_id: String,
+        old_url: String,
+        new_url: String,
+    },
+    MediaRenewFailed {
+        msg_id: String,
+        url: String,
+    },
+    GifRecentsLoaded(Vec<GifItem>),
+    GifFavoritesLoaded(Vec<GifItem>),
+    GifTrendingAppended {
+        items: Vec<GifItem>,
+        has_more: bool,
+        next_offset: u32,
+    },
+    GifSearchAppended {
+        query: String,
+        items: Vec<GifItem>,
+        has_more: bool,
+        next_offset: u32,
+    },
+    FavoriteStickersLoaded(Vec<StickerDetail>),
+    RecommendedStickersLoaded(serde_json::Value),
+    StickerCategoryDataLoaded {
+        cate_id: i64,
+        stickers: Vec<StickerDetail>,
+    },
+    AvatarHistoryLoaded {
+        photos: Vec<AvatarHistoryItem>,
+        next_photo_id: Option<String>,
+        has_more: bool,
+        append: bool,
+    },
+    LinkedDevicesLoaded(LinkedDevicesResponse),
+    AutoRepliesLoaded(Vec<AutoReplyItem>),
+    BlockedUsersPageLoaded {
+        users: Vec<DbUser>,
+        page: i32,
+        has_more: bool,
+    },
+    BlockedGroupMembersPageLoaded {
+        group_id: String,
+        members: Vec<GroupMember>,
+        has_more: bool,
+        append: bool,
+    },
+    GroupInvitationsAppended {
+        items: Vec<GroupInvitationItem>,
+        has_more: bool,
+    },
+    CloudTagsLoaded {
+        custom_tags: Vec<String>,
+        message_tags: HashMap<String, String>,
+    },
+    MediaStoreTagsLoaded(HashMap<String, String>),
+    CloudMessageTagUpdated {
+        msg_id: String,
+        tag: String,
+    },
+    TodosAppended {
+        items: Vec<TodoItem>,
+        has_more: bool,
+        scroll_id: String,
+    },
+    TodoDetailLoaded(TodoItem),
+    TodoCommentsLoaded {
+        todo_id: String,
+        comments: Vec<DbTodoComment>,
+    },
+    CacheCategoryStatsLoaded(CacheCategoryStats),
+    IncomingVoipCall(VoipCallDetail),
+    VoipCallUpdated(VoipCallDetail),
+    AudioInputDevicesLoaded(Vec<(u32, String)>),
+    DraftsRichLoaded(
+        HashMap<ThreadKey, (String, Vec<OutgoingStyle>, Vec<OutgoingMention>, i32)>,
+    ),
+    QrDecodedResult {
+        text: String,
+        group_preview: Option<GroupLinkInfo>,
+    },
+    PopoutThreadRequested(ThreadKey),
+    BackupImported {
+        restored_messages: usize,
+        restored_conversations: usize,
+    },
+    SupportCountriesLoaded {
+        often: Vec<SupportCountry>,
+        all: Vec<SupportCountry>,
+    },
+    LoginCaptchaReady {
+        token: String,
+        image_bytes: Vec<u8>,
+        expires_at_ms: i64,
+    },
+    LoginCaptchaError(String),
+    PasswordLoginSecurityQuestion(SecurityQuestionChallenge),
+    PasswordLoginFailed {
+        error_code: i64,
+        message: String,
+        reload_captcha: bool,
+        require_qr: bool,
+    },
+    RecentLoginInfoLoaded {
+        phone: Option<String>,
+        country_iso: String,
+        country_code: String,
+    },
+    VideoVolumeUpdated(f32),
+    VideoSpeedUpdated(f32),
+    DocumentPreviewMetaLoaded(DocumentPreviewMeta),
+    PdfPageRendered {
+        path: PathBuf,
+        page_index: u32,
+        page_count: u32,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+    PdfRenderError {
+        doc_gen: u64,
+        error: String,
+    },
+    AppLockStateLoaded {
+        enabled: bool,
+        locked: bool,
+        timeout_mins: u32,
+    },
+    AppLockUnlockResult {
+        ok: bool,
+        error: Option<String>,
+    },
+    SavedAccountsLoaded {
+        active_uid: Option<String>,
+        accounts: Vec<AccountProfileSummary>,
+    },
+    AccountSwitchStarted,
+    SwitchAccountFinished {
+        ok: bool,
+    },
+    CatalogsLoaded {
+        catalogs: Vec<CatalogItem>,
+        registered: Option<bool>,
+    },
+    CatalogProductsLoaded {
+        catalog_id: String,
+        products: Vec<ProductItem>,
+    },
+    CatalogOperationResult {
+        ok: bool,
+        message: String,
+    },
+    BroadcastProgress {
+        done: usize,
+        total: usize,
+        finished: bool,
+        error: Option<String>,
+    },
+    ScheduledMessagesLoaded(Vec<DbScheduledMessage>),
+    CommunityQuotaLoaded(CommunityQuotaInfo),
+    TranslateSettingLoaded(TranslateSetting),
+    RollbackTranslateSetting {
+        thread: ThreadKey,
+        prev: TranslateSetting,
+    },
+    AccountSecurityLoaded {
+        has_password: Option<bool>,
+        tfa_enabled: Option<bool>,
+    },
+    PasswordChangeResult {
+        ok: bool,
+        message: String,
+    },
+    ClientUpdateChecked(ClientUpdateInfo),
+    WebcamDevicesLoaded(Vec<(usize, String)>),
+    WebcamFrameReady {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        recording: bool,
+        elapsed_ms: u64,
+    },
+    WebcamCaptureError(String),
+    WebcamCapturedAttachment {
+        thread: Option<ThreadKey>,
+        path: PathBuf,
+        filename: String,
+    },
+    CustomStickersLoaded(Vec<CustomStickerItem>),
+    SpellCheckResult {
+        thread: ThreadKey,
+        text: String,
+        spans: Vec<SpellErrorSpan>,
+    },
+    OcrFinished {
+        label: String,
+        text: String,
+        error: Option<String>,
+    },
+    BankListLoaded(Vec<zalo_proto::BankInfo>),
+    BankCardsLoaded(Vec<zalo_proto::BankCardItem>),
+    EmojiStatusLoaded {
+        configs: Vec<zalo_proto::EmojiStatusConfigItem>,
+        statuses: Vec<zalo_proto::EmojiStatusItem>,
+    },
+    EmojiStatusUpdated {
+        act: String,
+        status: zalo_proto::EmojiStatusItem,
+    },
+    TransferItemUpdated(TransferItem),
+    MyDocumentsLoaded(Vec<zalo_store::DbMediaStoreItem>),
+    WindowsRecentFilesLoaded(Vec<crate::platform::RecentOsFile>),
+    MessageEffectTriggered(ActiveMessageEffect),
+    IncomingFriendRequestsLoaded(Vec<zalo_proto::RecommendedFriendItem>),
+    SystemProxyDetected(Option<String>),
+    DatabaseCompacted {
+        new_size_bytes: u64,
+    },
+    VoiceTranscriptsHydrated(Vec<(String, String)>),
+    MessageTranslationsHydrated(Vec<(String, String, String)>),
+    DocumentPreviewPageScaledReady {
+        doc_gen: u64,
+        page_index: usize,
+        zoom: f32,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+    ZaloUriTargetResolved(Option<ThreadKey>),
+    WsCriticalError(Option<String>),
+    BankTransferLoadFailed(String),
+    TextFileAttachmentLoaded {
+        filename: String,
+        content: String,
+        thread: ThreadKey,
+    },
+    ZaloUriRegisteredSynced(bool),
+    QuickMessageSaved,
+    ThreadNewerMessagesAppended {
+        thread: ThreadKey,
+        messages: Vec<DbMessage>,
+        has_more_newer: bool,
+    },
+    VoipCallEnded {
+        call_id: String,
+    },
+    VoipCallAnswered {
+        call_id: String,
+    },
+    OfflineQueueUpdated(usize),
+    StorageBreakdownLoaded(Vec<ThreadStorageEntry>),
+    AudioOutputDevicesLoaded(Vec<(String, String)>),
+    InlineLinkPreviewLoaded {
+        url: String,
+        parsed: Option<zalo_proto::models::ParsedLinkResponse>,
+    },
+    ConvListBannerUpdated(Option<ConvListBannerState>),
+    GiphyCategoriesLoaded(Vec<zalo_proto::models::GiphyCategoryItem>),
+    StickerSuggestKeywordsLoaded(Vec<String>),
+    ProductDetailLoaded {
+        catalog_id: String,
+        product: serde_json::Value,
+    },
+    ReminderDetailLoadedSingle(serde_json::Value),
+    CommunityMemberQuotaLoaded {
+        group_id: String,
+        info: serde_json::Value,
+    },
+    ImportantMessagesLoaded {
+        messages: Vec<DbMessage>,
+        has_more: bool,
+        append: bool,
+        last_id: Option<String>,
+    },
+    ComposeTranslationSuggested {
+        thread: ThreadKey,
+        original: String,
+        translated: String,
+    },
+    MicTestLevelUpdated(f32),
+    MicTestStateChanged(bool),
+    TodoItemUpdated(TodoItem),
+    ContactTabLastReadLoaded(i64),
+    AuthOtpSent {
+        is_register: bool,
+        message: String,
+    },
+    AuthOtpValidated {
+        enk: String,
+        token: String,
+        require_seq: bool,
+        question: Option<SecurityQuestionChallenge>,
+    },
+    AuthOtpFinished,
+    MobileSyncStatusUpdated(Option<String>),
+    MessageStatusRefreshed {
+        thread: ThreadKey,
+    },
+    VoipAvailability {
+        available: bool,
+        exe_path: Option<String>,
+    },
+    VoipSidecarState {
+        in_call: bool,
+        peer_uid: Option<String>,
+        group_id: Option<String>,
+        call_id: Option<String>,
+        peer_name: String,
+        is_video: bool,
+        is_group: bool,
+        status_text: String,
+    },
+    VoipSidecarHandlingIncoming {
+        active: bool,
+    },
+    E2eeStatusUpdated {
+        initialized: bool,
+        device_id: i32,
+        registration_id: u32,
+        enabled_uids: Vec<String>,
+        waiting_uids: Vec<String>,
+        enabled_groups: Vec<String>,
+        waiting_groups: Vec<String>,
+    },
+    E2eeThreadUpdated {
+        peer_uid: String,
+        is_group: bool,
+        enabled: bool,
+        waiting_ack: bool,
+        reason: Option<String>,
+    },
+    E2eeError(Option<String>),
+    ZCloudDashboardLoaded {
+        snapshot: Box<crate::zcloud_service::ZCloudDashboardSnapshot>,
+        items: Vec<DbZCloudItem>,
+        has_more: bool,
+    },
+    ZCloudItemsUpdated {
+        items: Vec<DbZCloudItem>,
+        local_usage_bytes: i64,
+        local_item_count: usize,
+        has_more: bool,
+    },
+    ZCloudKeySyncUpdated {
+        has_rsa_key: bool,
+        key_version: i32,
+        status: Option<String>,
+    },
+    ZCloudBulkProgress {
+        done: usize,
+        total: usize,
+        finished: bool,
+    },
+    ZCloudBulkFinished,
+    ZCloudError(String),
+    ZCloudBackupStatusUpdated(Option<String>),
+    ZCloudMoreItemsLoaded {
+        items: Vec<DbZCloudItem>,
+        offset: usize,
+        has_more: bool,
+    },
+    ZCloudPc2MbProgress {
+        uploaded_bytes: usize,
+        total_bytes: usize,
+    },
+    ZCloudPc2MbFinished {
+        metadata: Option<BackupMsgMetadata>,
+        error: Option<String>,
+    },
+}
+
+pub fn crop_rgba_bytes(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    x0: u32,
+    y0: u32,
+    crop_w: u32,
+    crop_h: u32,
+) -> Option<Vec<u8>> {
+    if src_w == 0 || src_h == 0 || crop_w == 0 || crop_h == 0 {
+        return None;
+    }
+    if x0 >= src_w || y0 >= src_h {
+        return None;
+    }
+    let cw = crop_w.min(src_w - x0) as usize;
+    let ch = crop_h.min(src_h - y0) as usize;
+    if cw == 0 || ch == 0 {
+        return None;
+    }
+    let expected_src = (src_w as usize).checked_mul(src_h as usize)?.checked_mul(4)?;
+    if src.len() < expected_src {
+        return None;
+    }
+    let stride = (src_w as usize).checked_mul(4)?;
+    let row_bytes = cw.checked_mul(4)?;
+    let out_len = ch.checked_mul(row_bytes)?;
+    let mut out = Vec::with_capacity(out_len);
+    for dy in 0..ch {
+        let src_row_start = (y0 as usize + dy)
+            .checked_mul(stride)?
+            .checked_add((x0 as usize).checked_mul(4)?)?;
+        let src_row_end = src_row_start.checked_add(row_bytes)?;
+        out.extend_from_slice(&src[src_row_start..src_row_end]);
+    }
+    Some(out)
+}
+
+pub fn bake_annotations_onto_rgba(
+    rgba: &mut [u8],
+    w: u32,
+    h: u32,
+    crop_x0: u32,
+    crop_y0: u32,
+    annotations: &[ScreenshotAnnotation],
+) {
+    if w == 0 || h == 0 || rgba.len() < (w as usize).saturating_mul(h as usize).saturating_mul(4) {
+        return;
+    }
+    let ox = crop_x0 as f32;
+    let oy = crop_y0 as f32;
+
+    for ann in annotations {
+        if ann.points.is_empty() {
+            continue;
+        }
+        let radius = (ann.stroke_width * 0.5).max(1.0);
+        match ann.tool {
+            ScreenshotTool::Select => {}
+            ScreenshotTool::Pen => {
+                if ann.points.len() == 1 {
+                    let (x, y) = (ann.points[0].0 - ox, ann.points[0].1 - oy);
+                    draw_disc_rgba(rgba, w, h, x, y, radius, ann.color);
+                } else {
+                    for seg in ann.points.windows(2) {
+                        draw_thick_line_rgba(
+                            rgba,
+                            w,
+                            h,
+                            (seg[0].0 - ox, seg[0].1 - oy),
+                            (seg[1].0 - ox, seg[1].1 - oy),
+                            radius,
+                            ann.color,
+                        );
+                    }
+                }
+            }
+            ScreenshotTool::Arrow => {
+                let p0 = (ann.points[0].0 - ox, ann.points[0].1 - oy);
+                let p1 = (
+                    ann.points[ann.points.len() - 1].0 - ox,
+                    ann.points[ann.points.len() - 1].1 - oy,
+                );
+                draw_thick_line_rgba(rgba, w, h, p0, p1, radius, ann.color);
+                let dx = p1.0 - p0.0;
+                let dy = p1.1 - p0.1;
+                let len = (dx * dx + dy * dy).sqrt();
+                if len > 2.0 {
+                    let head_len = (ann.stroke_width * 4.0).clamp(10.0, len * 0.45);
+                    let angle = dy.atan2(dx);
+                    for delta in [std::f32::consts::PI - 0.52, -std::f32::consts::PI + 0.52] {
+                        let wing = (
+                            p1.0 + head_len * (angle + delta).cos(),
+                            p1.1 + head_len * (angle + delta).sin(),
+                        );
+                        draw_thick_line_rgba(rgba, w, h, p1, wing, radius, ann.color);
+                    }
+                }
+            }
+            ScreenshotTool::Rect => {
+                let p0 = (ann.points[0].0 - ox, ann.points[0].1 - oy);
+                let p1 = (
+                    ann.points[ann.points.len() - 1].0 - ox,
+                    ann.points[ann.points.len() - 1].1 - oy,
+                );
+                let (x0, x1) = (p0.0.min(p1.0), p0.0.max(p1.0));
+                let (y0, y1) = (p0.1.min(p1.1), p0.1.max(p1.1));
+                draw_thick_line_rgba(rgba, w, h, (x0, y0), (x1, y0), radius, ann.color);
+                draw_thick_line_rgba(rgba, w, h, (x1, y0), (x1, y1), radius, ann.color);
+                draw_thick_line_rgba(rgba, w, h, (x1, y1), (x0, y1), radius, ann.color);
+                draw_thick_line_rgba(rgba, w, h, (x0, y1), (x0, y0), radius, ann.color);
+            }
+            ScreenshotTool::Ellipse => {
+                let p0 = (ann.points[0].0 - ox, ann.points[0].1 - oy);
+                let p1 = (
+                    ann.points[ann.points.len() - 1].0 - ox,
+                    ann.points[ann.points.len() - 1].1 - oy,
+                );
+                let cx = (p0.0 + p1.0) * 0.5;
+                let cy = (p0.1 + p1.1) * 0.5;
+                let rx = ((p1.0 - p0.0).abs() * 0.5).max(1.0);
+                let ry = ((p1.1 - p0.1).abs() * 0.5).max(1.0);
+                let steps = ((rx + ry) * 1.5).round().clamp(48.0, 720.0) as usize;
+                let mut prev = (cx + rx, cy);
+                for i in 1..=steps {
+                    let theta = (i as f32 / steps as f32) * std::f32::consts::TAU;
+                    let cur = (cx + rx * theta.cos(), cy + ry * theta.sin());
+                    draw_thick_line_rgba(rgba, w, h, prev, cur, radius, ann.color);
+                    prev = cur;
+                }
+            }
+            ScreenshotTool::Blur => {
+                let p0 = (ann.points[0].0 - ox, ann.points[0].1 - oy);
+                let p1 = (
+                    ann.points[ann.points.len() - 1].0 - ox,
+                    ann.points[ann.points.len() - 1].1 - oy,
+                );
+                let bx0 = (p0.0.min(p1.0).floor().max(0.0) as u32).min(w);
+                let by0 = (p0.1.min(p1.1).floor().max(0.0) as u32).min(h);
+                let bx1 = (p0.0.max(p1.0).ceil().max(0.0) as u32).min(w);
+                let by1 = (p0.1.max(p1.1).ceil().max(0.0) as u32).min(h);
+                if bx1 > bx0 && by1 > by0 {
+                    apply_mosaic_box_blur_rgba(rgba, (w, h), [bx0, by0, bx1, by1], 10);
+                }
+            }
+            ScreenshotTool::Text => {
+                let p0 = (ann.points[0].0 - ox, ann.points[0].1 - oy);
+                let tx = p0.0.round() as i32;
+                let ty = p0.1.round() as i32;
+                #[cfg(windows)]
+                let rendered = {
+                    let target_max_w = ((w as i32) - tx.max(0)).max(64) as u32;
+                    if let Some((tw, th, text_rgba)) = crate::platform::media_win::rasterize_text_rgba(
+                        &ann.text,
+                        (ann.stroke_width * 4.5).clamp(14.0, 96.0),
+                        [ann.color[0], ann.color[1], ann.color[2], ann.color[3]],
+                        target_max_w,
+                    ) && text_rgba.len()
+                        >= (tw as usize).saturating_mul(th as usize).saturating_mul(4)
+                    {
+                        for sy in 0..th {
+                            for sx in 0..tw {
+                                let sidx = ((sy as usize) * (tw as usize) + (sx as usize)) * 4;
+                                let px = [
+                                    text_rgba[sidx],
+                                    text_rgba[sidx + 1],
+                                    text_rgba[sidx + 2],
+                                    text_rgba[sidx + 3],
+                                ];
+                                if px[3] > 0 {
+                                    blend_pixel_rgba(
+                                        rgba,
+                                        w,
+                                        h,
+                                        tx + sx as i32,
+                                        ty + sy as i32,
+                                        px,
+                                    );
+                                }
+                            }
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                };
+                #[cfg(not(windows))]
+                let rendered = false;
+                if !rendered {
+                    let scale = ((ann.stroke_width * 0.75).round() as u32).clamp(2, 6);
+                    draw_bitmap_text_rgba(rgba, (w, h), (tx, ty), &ann.text, scale, ann.color);
+                }
+            }
+        }
+    }
+}
+
+fn blend_pixel_rgba(rgba: &mut [u8], w: u32, h: u32, x: i32, y: i32, color: [u8; 4]) {
+    if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 || color[3] == 0 {
+        return;
+    }
+    let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+    let alpha = color[3] as f32 / 255.0;
+    let inv = 1.0 - alpha;
+    rgba[idx] = (color[0] as f32 * alpha + rgba[idx] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+    rgba[idx + 1] = (color[1] as f32 * alpha + rgba[idx + 1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+    rgba[idx + 2] = (color[2] as f32 * alpha + rgba[idx + 2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+    rgba[idx + 3] = rgba[idx + 3].max(color[3]);
+}
+
+fn draw_disc_rgba(rgba: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, radius: f32, color: [u8; 4]) {
+    let r_ceil = radius.ceil() as i32;
+    let r_sq = radius * radius;
+    let x_min = (cx.floor() as i32 - r_ceil).max(0);
+    let x_max = (cx.ceil() as i32 + r_ceil).min(w as i32 - 1);
+    let y_min = (cy.floor() as i32 - r_ceil).max(0);
+    let y_max = (cy.ceil() as i32 + r_ceil).min(h as i32 - 1);
+    for py in y_min..=y_max {
+        let dy = py as f32 - cy;
+        for px in x_min..=x_max {
+            let dx = px as f32 - cx;
+            if dx * dx + dy * dy <= r_sq + 0.25 {
+                blend_pixel_rgba(rgba, w, h, px, py, color);
+            }
+        }
+    }
+}
+
+fn draw_thick_line_rgba(
+    rgba: &mut [u8],
+    w: u32,
+    h: u32,
+    p0: (f32, f32),
+    p1: (f32, f32),
+    radius: f32,
+    color: [u8; 4],
+) {
+    let dx = p1.0 - p0.0;
+    let dy = p1.1 - p0.1;
+    let dist = (dx * dx + dy * dy).sqrt();
+    let step = (radius * 0.45).max(0.5);
+    let steps = (dist / step).ceil().max(1.0) as usize;
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        draw_disc_rgba(rgba, w, h, p0.0 + dx * t, p0.1 + dy * t, radius, color);
+    }
+}
+
+fn apply_mosaic_box_blur_rgba(
+    rgba: &mut [u8],
+    dims: (u32, u32),
+    bounds: [u32; 4],
+    cell: u32,
+) {
+    let (w, h) = dims;
+    let [bx0, by0, bx1, by1] = bounds;
+    let step = cell.max(2);
+    let snapshot = rgba.to_vec();
+    let mut y = by0;
+    while y < by1 {
+        let y_end = (y + step).min(by1).min(h);
+        let mut x = bx0;
+        while x < bx1 {
+            let x_end = (x + step).min(bx1).min(w);
+            let mut sum = [0u64; 4];
+            let mut count = 0u64;
+            for sy in y..y_end {
+                for sx in x..x_end {
+                    let idx = ((sy as usize) * (w as usize) + (sx as usize)) * 4;
+                    sum[0] += u64::from(snapshot[idx]);
+                    sum[1] += u64::from(snapshot[idx + 1]);
+                    sum[2] += u64::from(snapshot[idx + 2]);
+                    sum[3] += u64::from(snapshot[idx + 3]);
+                    count += 1;
+                }
+            }
+            if let Some(nz) = std::num::NonZeroU64::new(count) {
+                let denom = nz.get();
+                let avg = [
+                    (sum[0] / denom) as u8,
+                    (sum[1] / denom) as u8,
+                    (sum[2] / denom) as u8,
+                    (sum[3] / denom) as u8,
+                ];
+                for sy in y..y_end {
+                    for sx in x..x_end {
+                        let idx = ((sy as usize) * (w as usize) + (sx as usize)) * 4;
+                        rgba[idx..idx + 4].copy_from_slice(&avg);
+                    }
+                }
+            }
+            x += step;
+        }
+        y += step;
+    }
+}
+
+fn normalize_bitmap_char(ch: char) -> char {
+    match ch {
+        'à' | 'á' | 'ạ' | 'ả' | 'ã' | 'â' | 'ầ' | 'ấ' | 'ậ' | 'ẩ' | 'ẫ' | 'ă' | 'ằ' | 'ắ' | 'ặ' | 'ẳ' | 'ẵ' => 'a',
+        'À' | 'Á' | 'Ạ' | 'Ả' | 'Ã' | 'Â' | 'Ầ' | 'Ấ' | 'Ậ' | 'Ẩ' | 'Ẫ' | 'Ă' | 'Ằ' | 'Ắ' | 'Ặ' | 'Ẳ' | 'Ẵ' => 'A',
+        'è' | 'é' | 'ẹ' | 'ẻ' | 'ẽ' | 'ê' | 'ề' | 'ế' | 'ệ' | 'ể' | 'ễ' => 'e',
+        'È' | 'É' | 'Ẹ' | 'Ẻ' | 'Ẽ' | 'Ê' | 'Ề' | 'Ế' | 'Ệ' | 'Ể' | 'Ễ' => 'E',
+        'ì' | 'í' | 'ị' | 'ỉ' | 'ĩ' => 'i',
+        'Ì' | 'Í' | 'Ị' | 'Ỉ' | 'Ĩ' => 'I',
+        'ò' | 'ó' | 'ọ' | 'ỏ' | 'õ' | 'ô' | 'ồ' | 'ố' | 'ộ' | 'ổ' | 'ỗ' | 'ơ' | 'ờ' | 'ớ' | 'ợ' | 'ở' | 'ỡ' => 'o',
+        'Ò' | 'Ó' | 'Ọ' | 'Ỏ' | 'Õ' | 'Ô' | 'Ồ' | 'Ố' | 'Ộ' | 'Ổ' | 'Ỗ' | 'Ơ' | 'Ờ' | 'Ớ' | 'Ợ' | 'Ở' | 'Ỡ' => 'O',
+        'ù' | 'ú' | 'ụ' | 'ủ' | 'ũ' | 'ư' | 'ừ' | 'ứ' | 'ự' | 'ử' | 'ữ' => 'u',
+        'Ù' | 'Ú' | 'Ụ' | 'Ủ' | 'Ũ' | 'Ư' | 'Ừ' | 'Ứ' | 'Ự' | 'Ử' | 'Ữ' => 'U',
+        'ỳ' | 'ý' | 'ỵ' | 'ỷ' | 'ỹ' => 'y',
+        'Ỳ' | 'Ý' | 'Ỵ' | 'Ỷ' | 'Ỹ' => 'Y',
+        'đ' => 'd',
+        'Đ' => 'D',
+        other => other.to_ascii_uppercase(),
+    }
+}
+
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match normalize_bitmap_char(ch) {
+        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+        '3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        '?' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04],
+        ',' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x08],
+        ':' => [0x00, 0x04, 0x00, 0x00, 0x04, 0x00, 0x00],
+        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+        ' ' => [0x00; 7],
+        _ => [0x1F, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1F],
+    }
+}
+
+fn draw_bitmap_text_rgba(
+    rgba: &mut [u8],
+    dims: (u32, u32),
+    origin: (i32, i32),
+    text: &str,
+    scale: u32,
+    color: [u8; 4],
+) {
+    let (w, h) = dims;
+    let (start_x, start_y) = origin;
+    let s = scale.max(1) as i32;
+    let mut cx = start_x;
+    let mut cy = start_y;
+    for ch in text.chars() {
+        if ch == '\n' {
+            cx = start_x;
+            cy += 9 * s;
+            continue;
+        }
+        let rows = glyph_5x7(ch);
+        for (ry, row_bits) in rows.iter().enumerate() {
+            for rx in 0..5 {
+                if (row_bits & (1 << (4 - rx))) != 0 {
+                    for dy in 0..s {
+                        for dx in 0..s {
+                            blend_pixel_rgba(
+                                rgba,
+                                w,
+                                h,
+                                cx + rx * s + dx,
+                                cy + (ry as i32) * s + dy,
+                                color,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        cx += 6 * s;
+    }
+}
+
+pub fn decode_rgba_image(bytes: &[u8], max_dim: u32) -> Option<(usize, usize, Vec<u8>)> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let resized = if img.width() > max_dim || img.height() > max_dim {
+        img.thumbnail(max_dim, max_dim)
+    } else {
+        img
+    };
+    let rgba = resized.to_rgba8();
+    let w = rgba.width() as usize;
+    let h = rgba.height() as usize;
+    Some((w, h, rgba.into_raw()))
+}
+
+pub type AnimatedFrameRgba = (Vec<u8>, u64);
+
+pub fn decode_animated_image(
+    bytes: &[u8],
+    max_dim: u32,
+) -> Option<(usize, usize, Vec<AnimatedFrameRgba>)> {
+    let format = image::guess_format(bytes).ok();
+    let raw_frames: Vec<image::Frame> = match format {
+        Some(ImageFormat::Gif) => {
+            let dec = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).ok()?;
+            dec.into_frames()
+                .take(MAX_ANIMATION_FRAMES)
+                .filter_map(Result::ok)
+                .collect()
+        }
+        Some(ImageFormat::WebP) => {
+            let dec = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).ok()?;
+            if dec.has_animation() {
+                dec.into_frames()
+                    .take(MAX_ANIMATION_FRAMES)
+                    .filter_map(Result::ok)
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
+    };
+
+    if raw_frames.is_empty() {
+        return decode_rgba_image(bytes, max_dim).map(|(w, h, rgba)| (w, h, vec![(rgba, 100)]));
+    }
+
+    let mut target_dims: Option<(usize, usize)> = None;
+    let mut frames_out = Vec::with_capacity(raw_frames.len());
+    let mut total_rgba_bytes = 0usize;
+    for frame in raw_frames {
+        let (numer, denom) = frame.delay().numer_denom_ms();
+        let delay_ms = u64::from(numer)
+            .checked_div(u64::from(denom.max(1)))
+            .unwrap_or(100)
+            .max(MIN_FRAME_DELAY_MS);
+        let dyn_img = DynamicImage::ImageRgba8(frame.into_buffer());
+        let resized = if dyn_img.width() > max_dim || dyn_img.height() > max_dim {
+            dyn_img.thumbnail(max_dim, max_dim)
+        } else {
+            dyn_img
+        };
+        let rgba_buf = match target_dims {
+            None => {
+                let buf = resized.to_rgba8();
+                target_dims = Some((buf.width() as usize, buf.height() as usize));
+                buf
+            }
+            Some((tw, th)) => {
+                if resized.width() as usize == tw && resized.height() as usize == th {
+                    resized.to_rgba8()
+                } else {
+                    resized
+                        .resize_exact(
+                            tw as u32,
+                            th as u32,
+                            image::imageops::FilterType::Triangle,
+                        )
+                        .to_rgba8()
+                }
+            }
+        };
+        let raw = rgba_buf.into_raw();
+        if !frames_out.is_empty()
+            && total_rgba_bytes.saturating_add(raw.len()) > MAX_ANIMATION_RGBA_BYTES
+        {
+            break;
+        }
+        total_rgba_bytes = total_rgba_bytes.saturating_add(raw.len());
+        frames_out.push((raw, delay_ms));
+    }
+
+    let (w, h) = target_dims?;
+    Some((w, h, frames_out))
+}
+
+pub fn color_image_from_rgba(w: usize, h: usize, rgba: &[u8]) -> ColorImage {
+    ColorImage::from_rgba_unmultiplied([w, h], rgba)
+}
+
+pub fn is_image_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".gif")
+        || lower.ends_with(".bmp")
+}
+
+pub fn format_file_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub fn format_short_time(ts_ms: i64) -> String {
+    if ts_ms <= 0 {
+        return String::new();
+    }
+    let Some(dt) = Local.timestamp_millis_opt(ts_ms).single() else {
+        return String::new();
+    };
+    let now = Local::now();
+    if dt.date_naive() == now.date_naive() {
+        dt.format("%H:%M").to_string()
+    } else if (now.date_naive() - dt.date_naive()).num_days() < 7 {
+        dt.format("%d/%m").to_string()
+    } else {
+        dt.format("%d/%m/%y").to_string()
+    }
+}
+
+pub fn format_clock_time(ts_ms: i64) -> String {
+    if ts_ms <= 0 {
+        return String::new();
+    }
+    Local
+        .timestamp_millis_opt(ts_ms)
+        .single()
+        .map(|dt| dt.format("%H:%M").to_string())
+        .unwrap_or_default()
+}
+
+pub fn format_date_divider(ts_ms: i64) -> String {
+    let Some(dt) = Local.timestamp_millis_opt(ts_ms).single() else {
+        return String::new();
+    };
+    let now = Local::now();
+    let days = (now.date_naive() - dt.date_naive()).num_days();
+    if days == 0 {
+        "Hôm nay".to_string()
+    } else if days == 1 {
+        "Hôm qua".to_string()
+    } else {
+        dt.format("%d/%m/%Y").to_string()
+    }
+}
+
+pub fn format_last_online(last_online_ms: i64) -> String {
+    if last_online_ms <= 0 {
+        return String::new();
+    }
+    let ts_ms = if last_online_ms < 10_000_000_000 {
+        last_online_ms.saturating_mul(1000)
+    } else {
+        last_online_ms
+    };
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let diff_secs = ((now_ms - ts_ms) / 1000).max(0);
+    if diff_secs < 60 {
+        "Truy cập vừa xong".to_string()
+    } else if diff_secs < 3600 {
+        format!("Truy cập {} phút trước", diff_secs / 60)
+    } else if diff_secs < 86_400 {
+        format!("Truy cập {} giờ trước", diff_secs / 3600)
+    } else {
+        format!("Truy cập {} ngày trước", diff_secs / 86_400)
+    }
+}
+
+pub fn same_local_day(ts_a: i64, ts_b: i64) -> bool {
+    let a = Local.timestamp_millis_opt(ts_a).single();
+    let b = Local.timestamp_millis_opt(ts_b).single();
+    match (a, b) {
+        (Some(da), Some(db)) => da.date_naive() == db.date_naive(),
+        _ => false,
+    }
+}
+
+fn json_val_str(val: Option<&serde_json::Value>) -> Option<&str> {
+    val.and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn json_val_i64(val: Option<&serde_json::Value>) -> Option<i64> {
+    let v = val?;
+    v.as_i64()
+        .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+}
+
+fn json_val_u64(val: Option<&serde_json::Value>) -> Option<u64> {
+    let v = val?;
+    v.as_u64()
+        .or_else(|| v.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+}
+
+fn json_val_f64(val: Option<&serde_json::Value>) -> Option<f64> {
+    let v = val?;
+    v.as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+}
+
+fn json_val_id_string(val: Option<&serde_json::Value>) -> Option<String> {
+    let v = val?;
+    match v {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn is_bubble_placeholder(s: &str) -> bool {
+    let t = s.trim();
+    t.is_empty()
+        || t.eq_ignore_ascii_case("sendbubblemessage")
+        || t.eq_ignore_ascii_case("[attachment]")
+        || (t.starts_with("[{") && t.ends_with("}]"))
+}
+
+fn clean_bubble_text(s: String) -> String {
+    if is_bubble_placeholder(&s) {
+        String::new()
+    } else {
+        s
+    }
+}
+
+fn clean_call_log_text(s: String) -> String {
+    let cleaned = clean_bubble_text(s);
+    if cleaned.trim().to_lowercase() == "cuộc gọi" {
+        String::new()
+    } else {
+        cleaned
+    }
+}
+
+fn is_video_filename_like(s: &str) -> bool {
+    let lower = s.trim().to_ascii_lowercase();
+    [".mp4", ".mov", ".mkv", ".webm", ".avi"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+fn parse_params_value(obj: Option<&serde_json::Map<String, serde_json::Value>>) -> serde_json::Value {
+    obj.and_then(|m| m.get("params"))
+        .and_then(|v| match v {
+            serde_json::Value::String(s) => serde_json::from_str(s).ok(),
+            other => Some(other.clone()),
+        })
+        .unwrap_or(serde_json::Value::Null)
+}
+
+fn expand_highlights_msg(
+    msg_val: &serde_json::Value,
+    highlights: Option<&serde_json::Value>,
+) -> Option<String> {
+    let raw = match msg_val {
+        serde_json::Value::String(s) => s.trim().to_string(),
+        serde_json::Value::Object(map) => map
+            .get("vi")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                map.get("en")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                map.values()
+                    .find_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+            })
+            .unwrap_or("")
+            .to_string(),
+        _ => String::new(),
+    };
+    if raw.is_empty() {
+        return None;
+    }
+    let mut expanded = raw;
+    if let Some(arr) = highlights.and_then(|v| v.as_array()) {
+        for (idx, item) in arr.iter().enumerate().rev() {
+            let replacement = match item {
+                serde_json::Value::String(s) => s.trim(),
+                _ => item
+                    .get("dpn")
+                    .or_else(|| item.get("text"))
+                    .or_else(|| item.get("name"))
+                    .or_else(|| item.get("title"))
+                    .or_else(|| item.get("value"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or(""),
+            };
+            if !replacement.is_empty() {
+                expanded = expanded
+                    .replace(&format!("${idx}"), replacement)
+                    .replace(&format!("{{{idx}}}"), replacement)
+                    .replace(&format!("%{}$s", idx + 1), replacement);
+            }
+        }
+    }
+    let cleaned = expanded.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!is_bubble_placeholder(&cleaned)).then_some(cleaned)
+}
+
+fn select_list_action_item(arr: &[serde_json::Value]) -> Option<&serde_json::Value> {
+    arr.iter()
+        .find(|item| {
+            item.get("type")
+                .or_else(|| item.get("action"))
+                .and_then(|v| v.as_str())
+                .is_some_and(|t| {
+                    let lower = t.trim().to_ascii_lowercase();
+                    lower == "l.a.header" || lower.starts_with("l.a.header.")
+                })
+        })
+        .or_else(|| {
+            arr.iter().find(|item| {
+                json_val_str(
+                    item.get("title")
+                        .or_else(|| item.get("description"))
+                        .or_else(|| item.get("desc"))
+                        .or_else(|| item.get("thumb"))
+                        .or_else(|| item.get("thumbUrl"))
+                        .or_else(|| item.get("href"))
+                        .or_else(|| item.get("url")),
+                )
+                .is_some()
+            })
+        })
+}
+
+fn normalize_ts_ms(raw: i64) -> i64 {
+    if raw <= 0 {
+        0
+    } else if raw < 10_000_000_000 {
+        raw.saturating_mul(1000)
+    } else {
+        raw
+    }
+}
+
+fn format_event_datetime(ts_ms: i64) -> String {
+    if ts_ms <= 0 {
+        return String::new();
+    }
+    Local
+        .timestamp_millis_opt(ts_ms)
+        .single()
+        .map(|dt| dt.format("%d/%m/%Y %H:%M").to_string())
+        .unwrap_or_default()
+}
+
+fn parse_call_duration_text(raw: &str) -> Option<u64> {
+    let parts: Vec<&str> = raw.trim().split(':').collect();
+    match parts.as_slice() {
+        [m, s] => {
+            let mins = m.parse::<u64>().ok()?;
+            let secs = s.parse::<u64>().ok()?;
+            Some((mins.saturating_mul(60).saturating_add(secs)).saturating_mul(1000))
+        }
+        [h, m, s] => {
+            let hrs = h.parse::<u64>().ok()?;
+            let mins = m.parse::<u64>().ok()?;
+            let secs = s.parse::<u64>().ok()?;
+            Some(
+                hrs.saturating_mul(3600)
+                    .saturating_add(mins.saturating_mul(60))
+                    .saturating_add(secs)
+                    .saturating_mul(1000),
+            )
+        }
+        _ => None,
+    }
+}
+
+fn json_pick_str<'a>(
+    params: &'a serde_json::Value,
+    obj: Option<&'a serde_json::Map<String, serde_json::Value>>,
+    keys: &[&str],
+) -> Option<&'a str> {
+    for k in keys {
+        if let Some(s) =
+            json_val_str(params.get(*k)).or_else(|| obj.and_then(|m| json_val_str(m.get(*k))))
+        {
+            return Some(s);
+        }
+    }
+    None
+}
+
+fn json_pick_display_string(
+    params: &serde_json::Value,
+    obj: Option<&serde_json::Map<String, serde_json::Value>>,
+    keys: &[&str],
+) -> Option<String> {
+    for k in keys {
+        if let Some(s) = json_val_id_string(params.get(*k))
+            .or_else(|| obj.and_then(|m| json_val_id_string(m.get(*k))))
+        {
+            return Some(s);
+        }
+    }
+    None
+}
+
+fn parse_bank_card_fields(
+    obj: Option<&serde_json::Map<String, serde_json::Value>>,
+    params_val: &serde_json::Value,
+    att: &mut ParsedMessageAttachment,
+) {
+    att.bank_amount = json_pick_display_string(params_val, obj, &["amount"]).unwrap_or_default();
+    att.bank_name = json_pick_str(params_val, obj, &["bankName", "bank_name", "shortName"])
+        .unwrap_or("")
+        .to_string();
+    att.bank_account_name = json_pick_str(
+        params_val,
+        obj,
+        &["nameAccBank", "holderName", "holder_name", "accountName"],
+    )
+    .unwrap_or("")
+    .to_string();
+    att.bank_account_num = json_pick_str(
+        params_val,
+        obj,
+        &["numAccBank", "bankNumber", "bank_number", "accountNumber"],
+    )
+    .unwrap_or("")
+    .to_string();
+    att.bank_bin = json_pick_str(params_val, obj, &["binBank", "bin"])
+        .unwrap_or("")
+        .to_string();
+    if let Some(qr) = json_pick_str(params_val, obj, &["qrCodeUrl", "qrUrl"]) {
+        if att.url.is_empty() {
+            att.url = qr.to_string();
+        }
+        if att.thumb_url.is_empty() {
+            att.thumb_url = qr.to_string();
+        }
+    }
+    if let Some(memo) = json_pick_str(params_val, obj, &["memo", "note", "description", "desc"]) {
+        att.description = clean_bubble_text(memo.to_string());
+    }
+    if att.title.trim().is_empty() {
+        att.title = if !att.bank_name.is_empty() {
+            att.bank_name.clone()
+        } else {
+            "Thông tin chuyển khoản".to_string()
+        };
+    }
+}
+
+fn parse_catalog_product_fields(
+    obj: Option<&serde_json::Map<String, serde_json::Value>>,
+    params_val: &serde_json::Value,
+    att: &mut ParsedMessageAttachment,
+) {
+    att.catalog_id =
+        json_pick_display_string(params_val, obj, &["catalogId", "catalog_id"]).unwrap_or_default();
+    att.product_id =
+        json_pick_display_string(params_val, obj, &["productId", "product_id", "id"])
+            .unwrap_or_default();
+    att.product_price =
+        json_pick_display_string(params_val, obj, &["priceStr", "formatPrice", "price"])
+            .unwrap_or_default();
+    if let Some(name) = json_pick_str(params_val, obj, &["productName", "name", "title"]) {
+        att.title = clean_bubble_text(name.to_string());
+    }
+    if att.description.trim().is_empty()
+        && let Some(desc) = json_pick_str(params_val, obj, &["description", "desc"])
+    {
+        att.description = clean_bubble_text(desc.to_string());
+    }
+    if att.url.is_empty()
+        && let Some(link) = json_pick_str(params_val, obj, &["href", "url", "link"])
+    {
+        att.url = link.to_string();
+    }
+    if att.thumb_url.is_empty() {
+        if let Some(t) = json_pick_str(params_val, obj, &["thumb", "thumbUrl", "photo", "image"]) {
+            att.thumb_url = t.to_string();
+        } else if let Some(first_photo) = params_val
+            .get("photos")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            att.thumb_url = first_photo.to_string();
+        }
+    }
+    if att.item_id.is_empty() {
+        att.item_id = if !att.product_id.is_empty() {
+            att.product_id.clone()
+        } else {
+            att.catalog_id.clone()
+        };
+    }
+}
+
+fn parse_miniapp_fields(
+    obj: Option<&serde_json::Map<String, serde_json::Value>>,
+    params_val: &serde_json::Value,
+    att: &mut ParsedMessageAttachment,
+) {
+    if let Some(name) = json_pick_str(params_val, obj, &["appName", "title", "name"]) {
+        att.title = clean_bubble_text(name.to_string());
+    }
+    if att.description.trim().is_empty()
+        && let Some(desc) = json_pick_str(params_val, obj, &["description", "desc"])
+    {
+        att.description = clean_bubble_text(desc.to_string());
+    }
+    if att.url.is_empty()
+        && let Some(link) = json_pick_str(params_val, obj, &["href", "url", "link"])
+    {
+        att.url = link.to_string();
+    }
+    if att.thumb_url.is_empty()
+        && let Some(t) = json_pick_str(
+            params_val,
+            obj,
+            &["thumb", "thumbUrl", "icon", "iconUrl", "banner", "image"],
+        )
+    {
+        att.thumb_url = t.to_string();
+    }
+    if att.item_id.is_empty() {
+        att.item_id =
+            json_pick_display_string(params_val, obj, &["appId", "miniAppId", "id"])
+                .unwrap_or_default();
+    }
+}
+
+fn parse_zinstant_fields(
+    obj: Option<&serde_json::Map<String, serde_json::Value>>,
+    params_val: &serde_json::Value,
+    att: &mut ParsedMessageAttachment,
+) {
+    if att.title.trim().is_empty()
+        && let Some(t) = json_pick_str(params_val, obj, &["title", "mediaTitle", "header"])
+    {
+        att.title = clean_bubble_text(t.to_string());
+    }
+    if att.description.trim().is_empty()
+        && let Some(d) = json_pick_str(params_val, obj, &["description", "desc", "body"])
+    {
+        att.description = clean_bubble_text(d.to_string());
+    }
+    if att.url.is_empty()
+        && let Some(u) = json_pick_str(params_val, obj, &["href", "url", "link"])
+    {
+        att.url = u.to_string();
+    }
+    if att.thumb_url.is_empty()
+        && let Some(t) = json_pick_str(params_val, obj, &["thumb", "thumbUrl", "banner", "image"])
+    {
+        att.thumb_url = t.to_string();
+    }
+    if att.item_id.is_empty() {
+        att.item_id =
+            json_pick_display_string(params_val, obj, &["zinstantId", "actionId", "id"])
+                .unwrap_or_default();
+    }
+}
+
+fn parse_oa_fields(
+    obj: Option<&serde_json::Map<String, serde_json::Value>>,
+    params_val: &serde_json::Value,
+    att: &mut ParsedMessageAttachment,
+) {
+    if att.title.trim().is_empty()
+        && let Some(t) = json_pick_str(params_val, obj, &["title", "header", "oaName", "name"])
+    {
+        att.title = clean_bubble_text(t.to_string());
+    }
+    if att.description.trim().is_empty()
+        && let Some(d) = json_pick_str(
+            params_val,
+            obj,
+            &["description", "desc", "content", "body", "subTitle"],
+        )
+    {
+        att.description = clean_bubble_text(d.to_string());
+    }
+    if att.url.is_empty()
+        && let Some(u) = json_pick_str(params_val, obj, &["href", "url", "link"])
+    {
+        att.url = u.to_string();
+    }
+    if att.thumb_url.is_empty()
+        && let Some(t) = json_pick_str(
+            params_val,
+            obj,
+            &["thumb", "thumbUrl", "banner", "image", "avatar"],
+        )
+    {
+        att.thumb_url = t.to_string();
+    }
+    if att.contact_uid.is_empty() {
+        att.contact_uid =
+            json_pick_display_string(params_val, obj, &["oaid", "oaId"]).unwrap_or_default();
+    }
+    if att.item_id.is_empty() {
+        att.item_id =
+            json_pick_display_string(params_val, obj, &["templateId", "orderId", "id"])
+                .unwrap_or_default();
+    }
+}
+
+fn parse_recommended_call_log(
+    action_lower: &str,
+    params_val: &serde_json::Value,
+    att: &mut ParsedMessageAttachment,
+) {
+    let call_type_val = params_val.get("callType").or_else(|| params_val.get("type"));
+    let is_video = params_val
+        .get("isVideo")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || json_val_i64(params_val.get("calltype")) == Some(1)
+        || matches!(json_val_i64(call_type_val), Some(1 | 2))
+        || json_val_str(call_type_val).is_some_and(|s| s.eq_ignore_ascii_case("video"))
+        || action_lower.contains("video");
+
+    let is_caller: Option<bool> = params_val.get("isCaller").and_then(|v| match v {
+        serde_json::Value::Bool(b) => Some(*b),
+        serde_json::Value::Number(n) => n
+            .as_i64()
+            .map(|x| x != 0)
+            .or_else(|| n.as_u64().map(|x| x != 0)),
+        serde_json::Value::String(s) => match s.trim() {
+            "1" => Some(true),
+            "0" => Some(false),
+            t if t.eq_ignore_ascii_case("true") => Some(true),
+            t if t.eq_ignore_ascii_case("false") => Some(false),
+            _ => None,
+        },
+        _ => None,
+    });
+    let reason = json_val_i64(params_val.get("reason"));
+
+    if let Some(ms) = json_val_u64(params_val.get("durationMs")) {
+        att.duration_ms = ms;
+    } else if let Some(raw_dur) = json_val_u64(
+        params_val
+            .get("duration")
+            .or_else(|| params_val.get("callDuration")),
+    ) {
+        att.duration_ms = if raw_dur == 0 {
+            0
+        } else if raw_dur < 86_400 {
+            raw_dur.saturating_mul(1000)
+        } else {
+            raw_dur
+        };
+    } else if let Some(dur_text) = json_val_str(
+        params_val
+            .get("duration")
+            .or_else(|| params_val.get("callDuration")),
+    ) && let Some(ms) = parse_call_duration_text(dur_text)
+    {
+        att.duration_ms = ms;
+    }
+
+    let is_misscall = action_lower.ends_with(".misscall") || action_lower == "misscall";
+    let (kind_label, reason_subtitle) =
+        if action_lower.ends_with(".missgroupcall") || action_lower == "missgroupcall" {
+            (
+                if is_video {
+                    "Cuộc gọi video nhóm nhỡ"
+                } else {
+                    "Cuộc gọi nhóm nhỡ"
+                },
+                Some("Không có phản hồi"),
+            )
+        } else if is_misscall {
+            if is_caller == Some(true) && matches!(reason, Some(4 | 5)) {
+                (
+                    if is_video {
+                        "Cuộc gọi video đi"
+                    } else {
+                        "Cuộc gọi thoại đi"
+                    },
+                    Some("Bạn đã hủy"),
+                )
+            } else if is_caller == Some(true) && reason == Some(1) {
+                (
+                    if is_video {
+                        "Cuộc gọi video đi"
+                    } else {
+                        "Cuộc gọi thoại đi"
+                    },
+                    Some("Người nhận bận"),
+                )
+            } else if is_caller == Some(true) && reason == Some(3) {
+                (
+                    if is_video {
+                        "Cuộc gọi video đi"
+                    } else {
+                        "Cuộc gọi thoại đi"
+                    },
+                    Some("Người nhận từ chối"),
+                )
+            } else if is_caller == Some(false) && reason == Some(3) {
+                (
+                    if is_video {
+                        "Cuộc gọi video đến"
+                    } else {
+                        "Cuộc gọi thoại đến"
+                    },
+                    Some("Bạn đã từ chối"),
+                )
+            } else {
+                let sub = if is_caller == Some(false) && reason == Some(2) {
+                    "Bạn bị nhỡ"
+                } else {
+                    "Không có phản hồi"
+                };
+                (
+                    if is_video {
+                        "Cuộc gọi video nhỡ"
+                    } else {
+                        "Cuộc gọi thoại nhỡ"
+                    },
+                    Some(sub),
+                )
+            }
+        } else if action_lower.ends_with(".groupcall") || action_lower == "groupcall" {
+            (
+                if is_video {
+                    "Cuộc gọi video nhóm"
+                } else {
+                    "Cuộc gọi nhóm"
+                },
+                None,
+            )
+        } else if action_lower.ends_with(".calling") {
+            (
+                if is_video {
+                    "Cuộc gọi video đi"
+                } else {
+                    "Cuộc gọi thoại đi"
+                },
+                None,
+            )
+        } else if action_lower.ends_with(".receivecall") {
+            (
+                if is_video {
+                    "Cuộc gọi video đến"
+                } else {
+                    "Cuộc gọi thoại đến"
+                },
+                None,
+            )
+        } else if att.duration_ms > 0 {
+            (
+                if is_video {
+                    "Cuộc gọi video"
+                } else {
+                    "Cuộc gọi thoại"
+                },
+                None,
+            )
+        } else {
+            let sub = match reason {
+                Some(1) => Some("Người nhận bận"),
+                Some(2) if is_caller == Some(false) => Some("Bạn bị nhỡ"),
+                Some(3) => Some(if is_caller == Some(false) {
+                    "Bạn đã từ chối"
+                } else {
+                    "Người nhận từ chối"
+                }),
+                Some(4 | 5) => Some(if is_caller == Some(true) {
+                    "Bạn đã hủy"
+                } else {
+                    "Cuộc gọi nhỡ"
+                }),
+                _ => None,
+            };
+            (
+                if is_video {
+                    "Cuộc gọi video đã kết thúc"
+                } else {
+                    "Cuộc gọi đã kết thúc"
+                },
+                sub,
+            )
+        };
+
+    att.title = clean_call_log_text(std::mem::take(&mut att.title));
+    if att.title.trim().is_empty() {
+        att.title = kind_label.to_string();
+    }
+
+    att.description = clean_call_log_text(std::mem::take(&mut att.description));
+    if att.description.trim().is_empty() {
+        if att.duration_ms > 0 {
+            let total_secs = att.duration_ms / 1000;
+            att.description = format!("Thời lượng {:02}:{:02}", total_secs / 60, total_secs % 60);
+        } else if let Some(sub) = reason_subtitle {
+            att.description = sub.to_string();
+        }
+    }
+}
+
+fn parse_recommended_attachment(
+    action: &str,
+    obj: Option<&serde_json::Map<String, serde_json::Value>>,
+    params_val: &serde_json::Value,
+    att: &mut ParsedMessageAttachment,
+) -> AttachmentRenderKind {
+    let action_lower = action.trim().to_ascii_lowercase();
+    let suffix = action_lower
+        .strip_prefix("recommened.")
+        .or_else(|| action_lower.strip_prefix("recommender."));
+
+    match suffix {
+        Some(
+            "misscall" | "calling" | "calltime" | "receivecall" | "call" | "groupcall"
+            | "missgroupcall",
+        ) => {
+            parse_recommended_call_log(&action_lower, params_val, att);
+            AttachmentRenderKind::CallLog
+        }
+        Some("miniapp") => {
+            parse_miniapp_fields(obj, params_val, att);
+            AttachmentRenderKind::MiniApp
+        }
+        Some("product") => {
+            parse_catalog_product_fields(obj, params_val, att);
+            AttachmentRenderKind::CatalogProduct
+        }
+        Some("user" | "vip" | "oa" | "userinfo") => {
+            if let Some(dname) = json_val_str(params_val.get("dName"))
+                .or_else(|| json_val_str(params_val.get("displayName")))
+                .or_else(|| json_val_str(params_val.get("name")))
+                .or_else(|| json_val_str(params_val.get("oaName")))
+            {
+                att.title = dname.to_string();
+            } else {
+                att.title = clean_bubble_text(std::mem::take(&mut att.title));
+            }
+            att.description = clean_bubble_text(std::mem::take(&mut att.description));
+            if att.contact_uid.is_empty()
+                && let Some(uid) = json_val_id_string(
+                    params_val
+                        .get("oaid")
+                        .or_else(|| params_val.get("oaId")),
+                )
+            {
+                att.contact_uid = uid;
+            }
+            if att.contact_avatar.is_empty()
+                && let Some(avt) = json_val_str(params_val.get("avatar_120"))
+            {
+                att.contact_avatar = avt.to_string();
+            }
+            AttachmentRenderKind::ContactCard
+        }
+        Some("group") => {
+            if let Some(gname) = json_val_str(params_val.get("groupName"))
+                .or_else(|| json_val_str(params_val.get("dName")))
+                .or_else(|| json_val_str(params_val.get("name")))
+                .or_else(|| json_val_str(params_val.get("title")))
+            {
+                att.title = gname.to_string();
+            } else {
+                att.title = clean_bubble_text(std::mem::take(&mut att.title));
+            }
+            if att.url.is_empty()
+                && let Some(link) = json_val_str(
+                    params_val
+                        .get("link")
+                        .or_else(|| params_val.get("href"))
+                        .or_else(|| params_val.get("url"))
+                        .or_else(|| params_val.get("qrCodeUrl")),
+                )
+            {
+                att.url = link.to_string();
+            }
+            if att.thumb_url.is_empty()
+                && let Some(avt) = json_val_str(
+                    params_val
+                        .get("avt")
+                        .or_else(|| params_val.get("avatar"))
+                        .or_else(|| params_val.get("thumb")),
+                )
+            {
+                att.thumb_url = avt.to_string();
+            }
+            if let Some(count) = json_val_u64(
+                params_val
+                    .get("totalMember")
+                    .or_else(|| params_val.get("memberCount"))
+                    .or_else(|| params_val.get("numMember"))
+                    .or_else(|| params_val.get("total")),
+            ) {
+                att.member_count = count;
+            }
+            att.description = clean_bubble_text(std::mem::take(&mut att.description));
+            if att.description.is_empty() && att.member_count > 0 {
+                att.description = format!("{} thành viên", att.member_count);
+            }
+            AttachmentRenderKind::GroupInviteCard
+        }
+        Some("stickerset") => {
+            if let Some(pack_name) = json_val_str(
+                params_val
+                    .get("name")
+                    .or_else(|| params_val.get("title")),
+            ) {
+                att.title = pack_name.to_string();
+            } else {
+                att.title = clean_bubble_text(std::mem::take(&mut att.title));
+            }
+            att.description = clean_bubble_text(std::mem::take(&mut att.description));
+            if att.sticker_cate_id == 0
+                && let Some(cid) = json_val_i64(
+                    params_val
+                        .get("cateId")
+                        .or_else(|| params_val.get("catId"))
+                        .or_else(|| params_val.get("packId"))
+                        .or_else(|| params_val.get("id"))
+                        .or_else(|| obj.and_then(|m| m.get("id"))),
+                )
+            {
+                att.sticker_cate_id = cid;
+            }
+            if att.item_id.is_empty() {
+                att.item_id = json_val_id_string(
+                    params_val
+                        .get("cateId")
+                        .or_else(|| params_val.get("packId"))
+                        .or_else(|| params_val.get("id")),
+                )
+                .unwrap_or_default();
+            }
+            if att.thumb_url.is_empty()
+                && let Some(icon) = json_val_str(
+                    params_val
+                        .get("iconUrl")
+                        .or_else(|| params_val.get("thumb")),
+                )
+            {
+                att.thumb_url = icon.to_string();
+            }
+            if att.url.is_empty()
+                && let Some(link) = json_val_str(
+                    params_val
+                        .get("href")
+                        .or_else(|| params_val.get("url")),
+                )
+            {
+                att.url = link.to_string();
+            }
+            AttachmentRenderKind::StickerPackCard
+        }
+        Some("link") => {
+            if att.url.is_empty()
+                && let Some(link) = json_val_str(
+                    params_val
+                        .get("href")
+                        .or_else(|| params_val.get("url"))
+                        .or_else(|| params_val.get("link")),
+                )
+            {
+                att.url = link.to_string();
+            }
+            att.title = clean_bubble_text(std::mem::take(&mut att.title));
+            if (att.title.trim().is_empty() || att.title.trim() == att.url.trim())
+                && let Some(media_title) = json_val_str(
+                    params_val
+                        .get("mediaTitle")
+                        .or_else(|| params_val.get("title")),
+                )
+            {
+                att.title = media_title.to_string();
+            }
+            att.description = clean_bubble_text(std::mem::take(&mut att.description));
+            if att.description.trim().is_empty()
+                && let Some(desc) = json_val_str(
+                    params_val
+                        .get("desc")
+                        .or_else(|| params_val.get("description")),
+                )
+            {
+                att.description = desc.to_string();
+            }
+            AttachmentRenderKind::Link
+        }
+        _ => {
+            att.title = clean_bubble_text(std::mem::take(&mut att.title));
+            att.description = clean_bubble_text(std::mem::take(&mut att.description));
+            if !att.url.is_empty() {
+                if (att.title.trim().is_empty() || att.title.trim() == att.url.trim())
+                    && let Some(media_title) = json_val_str(params_val.get("mediaTitle"))
+                {
+                    att.title = media_title.to_string();
+                }
+                AttachmentRenderKind::Link
+            } else {
+                AttachmentRenderKind::SystemOrOther
+            }
+        }
+    }
+}
+
+pub fn parse_message_attachment(msg: &DbMessage) -> ParsedMessageAttachment {
+    if msg.msg_type == "chat.undo" {
+        return ParsedMessageAttachment {
+            kind: AttachmentRenderKind::Text,
+            title: "Tin nhắn đã được thu hồi".to_string(),
+            ..Default::default()
+        };
+    }
+
+    if matches!(msg.msg_type.as_str(), "chat.delete" | "chat.delete.everyone") || msg.is_deleted {
+        return ParsedMessageAttachment {
+            kind: AttachmentRenderKind::Deleted,
+            title: "Tin nhắn đã bị xóa".to_string(),
+            is_deleted: true,
+            ..Default::default()
+        };
+    }
+
+    if matches!(msg.msg_type.as_str(), "chat.e2ee" | "group.e2ee") {
+        return ParsedMessageAttachment {
+            kind: AttachmentRenderKind::SystemOrOther,
+            title: "Tin nhắn được mã hóa đầu cuối".to_string(),
+            ..Default::default()
+        };
+    }
+
+    let val: serde_json::Value =
+        serde_json::from_str(&msg.content_json).unwrap_or(serde_json::Value::Null);
+
+    if let Some(s) = val.as_str() {
+        return ParsedMessageAttachment {
+            kind: AttachmentRenderKind::Text,
+            title: s.to_string(),
+            ..Default::default()
+        };
+    }
+
+    let extra_val: serde_json::Value = serde_json::from_str(&msg.extra_json).unwrap_or(serde_json::Value::Null);
+    let obj = val.as_object();
+    let params_val = parse_params_value(obj);
+    let title = obj
+        .and_then(|m| json_val_str(m.get("title")))
+        .filter(|s| !is_bubble_placeholder(s))
+        .or_else(|| json_pick_str(&params_val, obj, &["fileName"]))
+        .or_else(|| {
+            is_bubble_placeholder(&msg.content_text)
+                .then(|| json_val_str(params_val.get("title")))
+                .flatten()
+                .filter(|s| !is_bubble_placeholder(s))
+        })
+        .unwrap_or(&msg.content_text)
+        .to_string();
+    let description = obj
+        .and_then(|m| json_val_str(m.get("description").or_else(|| m.get("desc"))))
+        .unwrap_or("")
+        .to_string();
+    let href = obj
+        .and_then(|m| json_val_str(m.get("href")))
+        .or_else(|| {
+            json_pick_str(
+                &params_val,
+                obj,
+                &[
+                    "normalUrl",
+                    "rawUrl",
+                    "oriUrl",
+                    "fileUrl",
+                    "videoUrl",
+                    "voiceUrl",
+                    "m4aUrl",
+                    "hdUrl",
+                ],
+            )
+        })
+        .unwrap_or("")
+        .to_string();
+    let thumb = obj
+        .and_then(|m| json_val_str(m.get("thumb")).or_else(|| json_val_str(m.get("thumbUrl"))))
+        .or_else(|| json_val_str(params_val.get("thumb")))
+        .or_else(|| json_val_str(params_val.get("thumbUrl")))
+        .unwrap_or("")
+        .to_string();
+
+    let hd_url = json_pick_str(&params_val, obj, &["hd", "hdUrl", "oriUrl", "rawUrl"])
+        .unwrap_or(&href)
+        .to_string();
+
+    let file_size = [
+        params_val.get("fileSize"),
+        params_val.get("size"),
+        params_val.get("totalSize"),
+        obj.and_then(|m| m.get("fileSize")),
+        obj.and_then(|m| m.get("size")),
+        obj.and_then(|m| m.get("totalSize")),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|v| json_val_u64(Some(v)))
+    .unwrap_or(0);
+    let file_ext = json_pick_str(&params_val, obj, &["fileExt", "extension"])
+        .unwrap_or("")
+        .to_string();
+    let sticker_id = json_val_i64(
+        obj.and_then(|m| {
+            m.get("id")
+                .or_else(|| m.get("stickerId"))
+                .or_else(|| m.get("sticker_id"))
+        })
+        .or_else(|| {
+            params_val
+                .get("stickerId")
+                .or_else(|| params_val.get("sticker_id"))
+                .or_else(|| params_val.get("id"))
+        }),
+    )
+    .unwrap_or(0);
+    let sticker_cate_id = json_val_i64(
+        obj.and_then(|m| {
+            m.get("catId")
+                .or_else(|| m.get("cateId"))
+                .or_else(|| m.get("cate_id"))
+                .or_else(|| m.get("cat_id"))
+        })
+        .or_else(|| {
+            params_val
+                .get("cateId")
+                .or_else(|| params_val.get("catId"))
+                .or_else(|| params_val.get("cate_id"))
+                .or_else(|| params_val.get("cat_id"))
+        }),
+    )
+    .unwrap_or(0);
+    let width = json_val_u64(
+        params_val
+            .get("width")
+            .or_else(|| params_val.get("oriWidth"))
+            .or_else(|| params_val.get("video_width"))
+            .or_else(|| {
+                obj.and_then(|m| {
+                    m.get("width")
+                        .or_else(|| m.get("oriWidth"))
+                        .or_else(|| m.get("video_width"))
+                })
+            }),
+    )
+    .unwrap_or(0) as u32;
+    let height = json_val_u64(
+        params_val
+            .get("height")
+            .or_else(|| params_val.get("oriHeight"))
+            .or_else(|| params_val.get("video_height"))
+            .or_else(|| {
+                obj.and_then(|m| {
+                    m.get("height")
+                        .or_else(|| m.get("oriHeight"))
+                        .or_else(|| m.get("video_height"))
+                })
+            }),
+    )
+    .unwrap_or(0) as u32;
+
+    let duration_ms = json_val_u64(params_val.get("duration"))
+        .or_else(|| json_val_u64(params_val.get("durationMs")))
+        .or_else(|| json_val_u64(obj.and_then(|m| m.get("duration"))))
+        .unwrap_or(0);
+
+    let prop_ext = extra_val.get("propertyExt").unwrap_or(&extra_val);
+    let group_media_ext = prop_ext
+        .get("groupMediaMsg")
+        .or_else(|| extra_val.get("groupMediaMsg"));
+
+    let group_layout_id = json_val_i64(params_val.get("groupLayoutId"))
+        .or_else(|| json_val_i64(obj.and_then(|m| m.get("groupLayoutId"))))
+        .or_else(|| json_val_i64(group_media_ext.and_then(|g| g.get("groupLayoutId"))))
+        .or_else(|| json_val_i64(prop_ext.get("groupLayoutId")))
+        .unwrap_or(0);
+
+    let total_in_group = json_val_u64(params_val.get("totalItemInGroup"))
+        .or_else(|| json_val_u64(obj.and_then(|m| m.get("totalItemInGroup"))))
+        .or_else(|| json_val_u64(group_media_ext.and_then(|g| g.get("totalItemInGroup"))))
+        .or_else(|| json_val_u64(prop_ext.get("totalItemInGroup")))
+        .unwrap_or(0) as usize;
+
+    let contact_uid = json_val_id_string(params_val.get("uid"))
+        .or_else(|| json_val_id_string(params_val.get("contactId")))
+        .or_else(|| json_val_id_string(params_val.get("userId")))
+        .or_else(|| json_val_id_string(params_val.get("gid")))
+        .or_else(|| json_val_id_string(obj.and_then(|m| m.get("uid"))))
+        .or_else(|| json_val_id_string(obj.and_then(|m| m.get("contactId"))))
+        .or_else(|| json_val_id_string(obj.and_then(|m| m.get("userId"))))
+        .or_else(|| json_val_id_string(obj.and_then(|m| m.get("gid"))))
+        .unwrap_or_default();
+    let contact_avatar = json_val_str(params_val.get("avatar"))
+        .or_else(|| json_val_str(params_val.get("avt")))
+        .or((!thumb.is_empty()).then_some(thumb.as_str()))
+        .unwrap_or("")
+        .to_string();
+
+    let poll_id = json_val_i64(params_val.get("poll_id"))
+        .or_else(|| json_val_i64(params_val.get("pollId")))
+        .or_else(|| json_val_i64(obj.and_then(|m| m.get("poll_id"))))
+        .or_else(|| json_val_i64(obj.and_then(|m| m.get("id"))))
+        .unwrap_or(0);
+
+    let lat = json_val_f64(params_val.get("lat"))
+        .or_else(|| json_val_f64(params_val.get("latitude")))
+        .or_else(|| json_val_f64(obj.and_then(|m| m.get("lat"))));
+    let lon = json_val_f64(params_val.get("lon"))
+        .or_else(|| json_val_f64(params_val.get("lng")))
+        .or_else(|| json_val_f64(params_val.get("longitude")))
+        .or_else(|| json_val_f64(obj.and_then(|m| m.get("lon"))))
+        .or_else(|| json_val_f64(obj.and_then(|m| m.get("lng"))));
+    let fallback_addr = if !title.is_empty() && title.trim() != "[Vị trí]" {
+        title.as_str()
+    } else if !description.is_empty() && description.trim() != "[Vị trí]" {
+        description.as_str()
+    } else {
+        ""
+    };
+    let address = json_val_str(params_val.get("address"))
+        .or_else(|| json_val_str(params_val.get("locationName")))
+        .or_else(|| json_val_str(obj.and_then(|m| m.get("address"))))
+        .filter(|s| s.trim() != "[Vị trí]")
+        .unwrap_or(fallback_addr)
+        .to_string();
+
+    let action = obj
+        .and_then(|m| json_val_str(m.get("action")))
+        .unwrap_or("");
+    let mut att = ParsedMessageAttachment {
+        kind: AttachmentRenderKind::SystemOrOther,
+        title: clean_bubble_text(title),
+        description: clean_bubble_text(description),
+        url: href,
+        thumb_url: thumb,
+        hd_url,
+        file_size,
+        file_ext,
+        sticker_id,
+        sticker_cate_id,
+        width,
+        height,
+        duration_ms,
+        contact_uid,
+        contact_avatar,
+        group_layout_id,
+        total_in_group,
+        poll_id,
+        lat,
+        lon,
+        address,
+        ..Default::default()
+    };
+
+    att.kind = match msg.msg_type.as_str() {
+        "webchat" => {
+            if action.trim().eq_ignore_ascii_case("msginfo.actionlist") {
+                if let Some(msg_text) = params_val
+                    .get("msg")
+                    .and_then(|m| expand_highlights_msg(m, params_val.get("highLightsV2")))
+                {
+                    att.title = msg_text;
+                }
+                AttachmentRenderKind::SystemOrOther
+            } else {
+                AttachmentRenderKind::Text
+            }
+        }
+        "chat.text" | "chat.mention" | "chat.quote" => AttachmentRenderKind::Text,
+        "chat.photo" => AttachmentRenderKind::Image,
+        "chat.doodle" => {
+            if att.url.is_empty() {
+                if let Some(u) = json_val_str(params_val.get("url").or_else(|| params_val.get("hd"))) {
+                    att.url = u.to_string();
+                } else if !att.thumb_url.is_empty() {
+                    att.url = att.thumb_url.clone();
+                }
+            }
+            if att.hd_url.is_empty() && !att.url.is_empty() {
+                att.hd_url = att.url.clone();
+            }
+            AttachmentRenderKind::Image
+        }
+        "chat.gif" => AttachmentRenderKind::Gif,
+        "chat.video.msg" => AttachmentRenderKind::Video,
+        "share.file" => AttachmentRenderKind::File,
+        "chat.sticker" => AttachmentRenderKind::Sticker,
+        "chat.recommended" => {
+            parse_recommended_attachment(action, obj, &params_val, &mut att)
+        }
+        "chat.link" => {
+            if att.url.is_empty()
+                && let Some(link) = json_val_str(
+                    params_val
+                        .get("href")
+                        .or_else(|| params_val.get("url"))
+                        .or_else(|| params_val.get("link")),
+                )
+            {
+                att.url = link.to_string();
+            }
+            if !att.url.is_empty() {
+                if (att.title.trim().is_empty() || att.title.trim() == att.url.trim())
+                    && let Some(media_title) = json_val_str(
+                        params_val
+                            .get("mediaTitle")
+                            .or_else(|| params_val.get("title")),
+                    )
+                {
+                    att.title = media_title.to_string();
+                }
+                if att.description.trim().is_empty()
+                    && let Some(desc) = json_val_str(
+                        params_val
+                            .get("description")
+                            .or_else(|| params_val.get("desc")),
+                    )
+                {
+                    att.description = clean_bubble_text(desc.to_string());
+                }
+                AttachmentRenderKind::Link
+            } else {
+                AttachmentRenderKind::SystemOrOther
+            }
+        }
+        "chat.webcontent" | "chat.webcontent.v2" | "webcontent" => {
+            if let Some(custom_title) = params_val.pointer("/customMsg/msg").and_then(|m| {
+                expand_highlights_msg(m, params_val.pointer("/customMsg/highLightsV2"))
+            }) {
+                att.title = custom_title;
+            }
+            if att.url.is_empty()
+                && let Some(link) = json_val_str(
+                    params_val
+                        .pointer("/pcItem/data_url")
+                        .or_else(|| params_val.pointer("/item/data_url"))
+                        .or_else(|| params_val.get("href"))
+                        .or_else(|| params_val.get("url"))
+                        .or_else(|| params_val.get("link")),
+                )
+            {
+                att.url = link.to_string();
+            }
+            if att.hd_url.is_empty() && !att.url.is_empty() {
+                att.hd_url = att.url.clone();
+            }
+            if (att.title.trim().is_empty() || att.title.trim() == att.url.trim())
+                && let Some(media_title) = json_val_str(
+                    params_val
+                        .get("mediaTitle")
+                        .or_else(|| params_val.get("title")),
+                )
+            {
+                att.title = clean_bubble_text(media_title.to_string());
+            }
+            if att.description.trim().is_empty()
+                && let Some(desc) = json_val_str(
+                    params_val
+                        .get("description")
+                        .or_else(|| params_val.get("desc")),
+                )
+            {
+                att.description = clean_bubble_text(desc.to_string());
+            }
+            let has_rich_webcontent = params_val.get("customMsg").is_some()
+                || params_val.get("item").is_some()
+                || params_val.get("pcItem").is_some();
+            if !has_rich_webcontent && !att.url.is_empty() {
+                AttachmentRenderKind::Link
+            } else if !att.title.trim().is_empty()
+                || !att.url.trim().is_empty()
+                || !att.description.trim().is_empty()
+                || has_rich_webcontent
+            {
+                parse_zinstant_fields(obj, &params_val, &mut att);
+                AttachmentRenderKind::OaZinstant
+            } else {
+                AttachmentRenderKind::SystemOrOther
+            }
+        }
+        "chat.voice" => AttachmentRenderKind::Voice,
+        "chat.ecard" => {
+            if att.title.trim() == "[Danh thiếp]" {
+                att.title.clear();
+            }
+            if let Some(bg) = json_val_str(
+                params_val
+                    .get("bgImage")
+                    .or_else(|| params_val.get("image"))
+                    .or_else(|| params_val.get("bgUrl")),
+            ) {
+                if att.thumb_url.is_empty() {
+                    att.thumb_url = bg.to_string();
+                }
+                if att.url.is_empty() {
+                    att.url = bg.to_string();
+                    if att.hd_url.is_empty() {
+                        att.hd_url = bg.to_string();
+                    }
+                }
+            }
+            if let Some(ecard_title) = json_val_str(params_val.get("title"))
+                .or_else(|| json_val_str(params_val.get("dName")))
+                .or_else(|| json_val_str(params_val.get("displayName")))
+                .or_else(|| json_val_str(params_val.get("name")))
+                .filter(|s| !is_bubble_placeholder(s) && s.trim() != "[Danh thiếp]")
+            {
+                att.title = ecard_title.to_string();
+            }
+            att.ecard_greeting = json_pick_str(&params_val, obj, &["greeting"])
+                .unwrap_or("")
+                .to_string();
+            att.ecard_sticker_url =
+                json_pick_display_string(&params_val, obj, &["stickerUrl", "sticker"])
+                    .unwrap_or_default();
+            let phone_val = json_val_str(
+                params_val
+                    .get("phone")
+                    .or_else(|| params_val.get("phoneNumber"))
+                    .or_else(|| obj.and_then(|m| m.get("phone"))),
+            );
+            if att.description.is_empty()
+                && let Some(desc) = json_val_str(
+                    params_val
+                        .get("previewTxt")
+                        .or_else(|| params_val.get("description"))
+                        .or_else(|| params_val.get("desc"))
+                        .or_else(|| params_val.get("msg")),
+                )
+                .or(phone_val)
+                .or((!att.ecard_greeting.is_empty()).then_some(att.ecard_greeting.as_str()))
+            {
+                att.description = desc.to_string();
+            }
+            let has_ecard_bg = json_val_str(
+                params_val
+                    .get("bgImage")
+                    .or_else(|| params_val.get("image"))
+                    .or_else(|| params_val.get("bgUrl")),
+            )
+            .is_some();
+            let has_ecard_marker = has_ecard_bg
+                || !att.ecard_greeting.is_empty()
+                || !att.ecard_sticker_url.is_empty()
+                || [
+                    "previewTxt",
+                    "templateId",
+                    "template_id",
+                    "ecardId",
+                    "ecard_id",
+                    "cardId",
+                    "cardType",
+                ]
+                .iter()
+                .any(|k| {
+                    params_val.get(*k).is_some_and(|v| {
+                        !v.is_null() && v.as_str().map(|s| !s.trim().is_empty()).unwrap_or(true)
+                    })
+                });
+            if !has_ecard_marker && (!att.contact_uid.is_empty() || phone_val.is_some()) {
+                AttachmentRenderKind::ContactCard
+            } else {
+                AttachmentRenderKind::Ecard
+            }
+        }
+        "chat.todo" => {
+            if let Some(task_title) = json_val_str(params_val.get("content"))
+                .or_else(|| json_val_str(params_val.get("title")))
+                .or_else(|| obj.and_then(|m| json_val_str(m.get("content"))))
+            {
+                att.title = task_title.to_string();
+            }
+            att.item_id = json_val_id_string(
+                params_val
+                    .get("id")
+                    .or_else(|| params_val.get("todoId"))
+                    .or_else(|| params_val.get("taskId"))
+                    .or_else(|| obj.and_then(|m| m.get("id"))),
+            )
+            .unwrap_or_default();
+            att.event_time_ms = json_val_i64(
+                params_val
+                    .get("dueDate")
+                    .or_else(|| params_val.get("due_date"))
+                    .or_else(|| params_val.get("endTime")),
+            )
+            .map(normalize_ts_ms)
+            .unwrap_or(0);
+            att.task_status = json_val_i64(
+                params_val
+                    .get("status")
+                    .or_else(|| params_val.get("state")),
+            )
+            .map(|v| v as i32);
+            let mut assignees = Vec::new();
+            for single_key in ["assignTo", "assignee"] {
+                if let Some(uid) = json_val_id_string(params_val.get(single_key))
+                    && !assignees.contains(&uid)
+                {
+                    assignees.push(uid);
+                }
+            }
+            if let Some(arr) = params_val.get("assignees").and_then(|v| v.as_array()) {
+                for entry in arr {
+                    if let Some(uid) = json_val_id_string(Some(entry))
+                        && !assignees.contains(&uid)
+                    {
+                        assignees.push(uid);
+                    }
+                }
+            }
+            if att.contact_uid.is_empty()
+                && let Some(first_uid) = assignees.first()
+            {
+                att.contact_uid = first_uid.clone();
+            }
+            att.assignees = assignees;
+            if att.description.is_empty() {
+                let mut parts = Vec::new();
+                if let Some(status) = att.task_status {
+                    parts.push(if status == 1 || status == 2 {
+                        "Đã hoàn thành".to_string()
+                    } else {
+                        "Đang thực hiện".to_string()
+                    });
+                }
+                if att.event_time_ms > 0 {
+                    let due = format_event_datetime(att.event_time_ms);
+                    if !due.is_empty() {
+                        parts.push(format!("Hạn {due}"));
+                    }
+                }
+                att.description = parts.join(" • ");
+            }
+            AttachmentRenderKind::TodoCard
+        }
+        "chat.reminder" => {
+            if let Some(rem_title) = json_val_str(params_val.get("title"))
+                .or_else(|| json_val_str(params_val.get("content")))
+                .or_else(|| obj.and_then(|m| json_val_str(m.get("title"))))
+            {
+                att.title = rem_title.to_string();
+            }
+            att.item_id = json_val_id_string(
+                params_val
+                    .get("eventId")
+                    .or_else(|| params_val.get("id"))
+                    .or_else(|| params_val.get("topicId"))
+                    .or_else(|| obj.and_then(|m| m.get("id"))),
+            )
+            .unwrap_or_default();
+            att.event_time_ms = json_val_i64(
+                params_val
+                    .get("startTime")
+                    .or_else(|| params_val.get("time"))
+                    .or_else(|| params_val.get("start_time")),
+            )
+            .map(normalize_ts_ms)
+            .unwrap_or(0);
+            att.repeat = json_val_i64(
+                params_val
+                    .get("repeat")
+                    .or_else(|| params_val.get("repeatType"))
+                    .or_else(|| obj.and_then(|m| m.get("repeat").or_else(|| m.get("repeatType")))),
+            )
+            .unwrap_or(0) as i32;
+            att.creator_uid = json_pick_display_string(
+                &params_val,
+                obj,
+                &["creatorUid", "creatorId", "creator_id"],
+            )
+            .unwrap_or_default();
+            if att.description.is_empty() && att.event_time_ms > 0 {
+                let dt_str = format_event_datetime(att.event_time_ms);
+                if !dt_str.is_empty() {
+                    att.description = format!("Lúc {dt_str}");
+                }
+            }
+            AttachmentRenderKind::ReminderCard
+        }
+        "chat.undo" => {
+            att.title = "Tin nhắn đã được thu hồi".to_string();
+            AttachmentRenderKind::Text
+        }
+        "chat.delete" | "chat.delete.everyone" => {
+            att.title = "Tin nhắn đã bị xóa".to_string();
+            att.is_deleted = true;
+            AttachmentRenderKind::Deleted
+        }
+        "chat.location.new" => AttachmentRenderKind::Location,
+        "group.poll" | "chat.poll" => {
+            if let Some(q) = json_val_str(
+                params_val
+                    .get("question")
+                    .or_else(|| params_val.get("title")),
+            ) {
+                att.title = q.to_string();
+            }
+            att.poll_action = action.trim().to_ascii_lowercase();
+            att.poll_actor_name = json_val_str(params_val.get("dName"))
+                .unwrap_or(&msg.sender_name)
+                .to_string();
+            att.poll_is_anonymous = match params_val.get("isAnonymous") {
+                Some(serde_json::Value::Bool(b)) => *b,
+                Some(serde_json::Value::Number(n)) => n
+                    .as_i64()
+                    .map(|v| v != 0)
+                    .or_else(|| n.as_u64().map(|v| v != 0))
+                    .or_else(|| n.as_f64().map(|v| v != 0.0))
+                    .unwrap_or(false),
+                _ => false,
+            };
+            att.poll_msg_vi = params_val
+                .get("msg")
+                .and_then(|m| m.get("vi"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            att.poll_msg_en = params_val
+                .get("msg")
+                .and_then(|m| m.get("en"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            AttachmentRenderKind::Poll
+        }
+        "group.event" | "chat.group.event" => AttachmentRenderKind::GroupEvent,
+        "bank" | "chat.bank" | "chat.transfer" => {
+            parse_bank_card_fields(obj, &params_val, &mut att);
+            AttachmentRenderKind::BankCard
+        }
+        "catalog" | "chat.catalog" | "chat.product" => {
+            parse_catalog_product_fields(obj, &params_val, &mut att);
+            AttachmentRenderKind::CatalogProduct
+        }
+        "miniapp" | "chat.miniapp" => {
+            parse_miniapp_fields(obj, &params_val, &mut att);
+            AttachmentRenderKind::MiniApp
+        }
+        "zinstant" | "chat.zinstant" | "chat.list.action" => {
+            if msg.msg_type == "chat.list.action"
+                && let Some(arr) = val.as_array()
+            {
+                if is_bubble_placeholder(&att.title) {
+                    att.title.clear();
+                }
+                if let Some(item) = select_list_action_item(arr) {
+                    let item_obj = item.as_object();
+                    let item_params = parse_params_value(item_obj);
+                    if let Some(t) =
+                        json_pick_str(&item_params, item_obj, &["title", "mediaTitle", "header"])
+                            .filter(|s| !is_bubble_placeholder(s))
+                    {
+                        att.title = t.to_string();
+                    }
+                    if att.description.trim().is_empty()
+                        && let Some(d) =
+                            json_pick_str(&item_params, item_obj, &["description", "desc", "body"])
+                                .filter(|s| !is_bubble_placeholder(s))
+                    {
+                        att.description = d.to_string();
+                    }
+                    if att.thumb_url.is_empty()
+                        && let Some(t) = json_pick_str(
+                            &item_params,
+                            item_obj,
+                            &["thumb", "thumbUrl", "banner", "image"],
+                        )
+                    {
+                        att.thumb_url = t.to_string();
+                    }
+                    if att.url.is_empty()
+                        && let Some(u) =
+                            json_pick_str(&item_params, item_obj, &["href", "url", "link"])
+                    {
+                        att.url = u.to_string();
+                    }
+                    if let Some(hd) = json_pick_str(
+                        &item_params,
+                        item_obj,
+                        &["hd", "hdUrl", "oriUrl", "rawUrl"],
+                    ) {
+                        att.hd_url = hd.to_string();
+                    } else if att.hd_url.is_empty() && !att.url.is_empty() {
+                        att.hd_url = att.url.clone();
+                    }
+                }
+            } else {
+                parse_zinstant_fields(obj, &params_val, &mut att);
+            }
+            AttachmentRenderKind::OaZinstant
+        }
+        mt if mt.starts_with("oa.") => {
+            parse_oa_fields(obj, &params_val, &mut att);
+            AttachmentRenderKind::OaZinstant
+        }
+        mt if mt.starts_with("call.")
+            || mt.starts_with("voip.")
+            || matches!(mt, "chat.call" | "group.call") =>
+        {
+            let effective_action = if !action.trim().is_empty() {
+                action.trim().to_ascii_lowercase()
+            } else {
+                mt.to_ascii_lowercase()
+            };
+            if att.title.trim().is_empty() {
+                parse_recommended_call_log(&effective_action, &params_val, &mut att);
+            }
+            AttachmentRenderKind::CallLog
+        }
+        _ => {
+            if !att.url.is_empty() && (is_image_filename(&att.url) || !att.thumb_url.is_empty()) {
+                if msg.msg_type.contains("photo") {
+                    AttachmentRenderKind::Image
+                } else {
+                    AttachmentRenderKind::SystemOrOther
+                }
+            } else {
+                AttachmentRenderKind::SystemOrOther
+            }
+        }
+    };
+
+    att
+}
+
+pub fn format_poll_event_text(msg: &DbMessage, att: &ParsedMessageAttachment, lang: &str) -> String {
+    let template = if crate::i18n::is_en(lang) {
+        if !att.poll_msg_en.trim().is_empty() {
+            att.poll_msg_en.trim()
+        } else {
+            att.poll_msg_vi.trim()
+        }
+    } else if !att.poll_msg_vi.trim().is_empty() {
+        att.poll_msg_vi.trim()
+    } else {
+        att.poll_msg_en.trim()
+    };
+
+    let actor = if msg.is_self {
+        crate::i18n::tr(lang, "Bạn")
+    } else if att.poll_is_anonymous
+        && (!template.contains("%1$s") || att.poll_actor_name.trim().is_empty())
+    {
+        crate::i18n::tr(lang, "Một thành viên")
+    } else if !att.poll_actor_name.trim().is_empty() {
+        att.poll_actor_name.trim()
+    } else if !msg.sender_name.trim().is_empty() {
+        msg.sender_name.trim()
+    } else {
+        crate::i18n::tr(lang, "Một thành viên")
+    };
+
+    let question = att.title.trim();
+    let question_short = if question.chars().count() > 50 {
+        format!(
+            "{}...",
+            question.chars().take(50).collect::<String>().trim_end()
+        )
+    } else {
+        question.to_string()
+    };
+
+    if !template.is_empty() {
+        let rendered = template
+            .replace("%1$s", actor)
+            .replace("%2$s", &question_short);
+        return rendered.split_whitespace().collect::<Vec<_>>().join(" ");
+    }
+
+    let action_label = match att.poll_action.as_str() {
+        "create" => Some(crate::i18n::tr(lang, "tạo cuộc bình chọn mới")),
+        "vote" => Some(crate::i18n::tr(lang, "tham gia cuộc bình chọn")),
+        "update" => Some(crate::i18n::tr(lang, "đổi lựa chọn trong cuộc bình chọn")),
+        "close" => Some(crate::i18n::tr(lang, "đã khóa cuộc bình chọn")),
+        "share" => Some(crate::i18n::tr(lang, "đã chia sẻ cuộc bình chọn")),
+        _ => None,
+    };
+
+    if let Some(label) = action_label {
+        if question_short.is_empty() {
+            format!("{actor} {label}")
+        } else {
+            format!("{actor} {label}: {question_short}")
+        }
+    } else if !question_short.is_empty() {
+        format!("{actor}: {question_short}")
+    } else {
+        crate::i18n::tr(lang, "Bình chọn nhóm").to_string()
+    }
+}
+
+pub fn reaction_display_emoji(wire_icon: &str) -> &str {
+    match wire_icon {
+        "/-heart" => "❤️",
+        "/-strong" => "👍",
+        ":>" => "😂",
+        ":o" => "😮",
+        ":-(" | ":((" | "--b" | ":-<" => "😢",
+        ":-h" | ">-|" => "😡",
+        ":-*" => "😘",
+        ":')" => "🥹",
+        "/-shit" => "💩",
+        "/-rose" => "🌹",
+        "/-break" => "💔",
+        "/-weak" => "👎",
+        ";xx" | "/-loveu" => "😍",
+        "/-ok" => "👌",
+        "/-v" => "✌️",
+        "/-thanks" => "🙏",
+        "/-beer" => "🍻",
+        "/-bd" => "🎂",
+        ":handclap" => "👏",
+        _ => wire_icon,
+    }
+}
+
+fn is_quote_type_placeholder(msg_type: &str, text: &str) -> bool {
+    let t = text.trim();
+    if is_bubble_placeholder(t) {
+        return true;
+    }
+    match msg_type {
+        "chat.photo" => t == "[Hình ảnh]",
+        "chat.video.msg" => t == "[Video]",
+        "share.file" => t == "[Tệp đính kèm]",
+        "group.poll" | "chat.poll" => t == "[Bình chọn]",
+        "chat.ecard" => t == "[Danh thiếp]" || t == "[Thiệp]",
+        "chat.location.new" => t == "[Vị trí]",
+        "chat.recommended" | "chat.link" | "chat.webcontent" | "chat.webcontent.v2"
+        | "webcontent" => t == "[Liên kết]" || t == "[Cuộc gọi]" || t.eq_ignore_ascii_case("cuộc gọi"),
+        mt if mt.starts_with("call.")
+            || mt.starts_with("voip.")
+            || matches!(mt, "chat.call" | "group.call") =>
+        {
+            t == "[Cuộc gọi]" || t.eq_ignore_ascii_case("cuộc gọi")
+        }
+        _ => false,
+    }
+}
+
+fn format_quote_tagged(tag: &str, value: Option<&str>) -> String {
+    match value.map(str::trim).filter(|s| !is_bubble_placeholder(s)) {
+        Some(v) if v.starts_with(tag) => v.to_string(),
+        Some(v) => format!("{tag} {v}"),
+        None => tag.to_string(),
+    }
+}
+
+fn format_quote_call_summary(action_lower: &str, params_val: &serde_json::Value) -> String {
+    let mut att = ParsedMessageAttachment::default();
+    parse_recommended_call_log(action_lower, params_val, &mut att);
+    if att.duration_ms > 0 {
+        let total_secs = att.duration_ms / 1000;
+        format!(
+            "{} ({:02}:{:02})",
+            att.title,
+            total_secs / 60,
+            total_secs % 60
+        )
+    } else if !att.description.trim().is_empty() {
+        format!("{} ({})", att.title, att.description.trim())
+    } else {
+        att.title
+    }
+}
+
+pub fn quote_summary_line(q: &DbQuote) -> String {
+    if q.msg_type == "chat.undo" {
+        return "Tin nhắn đã được thu hồi".to_string();
+    }
+    if matches!(q.msg_type.as_str(), "chat.delete" | "chat.delete.everyone") {
+        return "[Tin nhắn đã bị xóa]".to_string();
+    }
+
+    let trimmed = q.content_text.trim();
+    if !is_quote_type_placeholder(&q.msg_type, trimmed) {
+        return q.content_text.clone();
+    }
+
+    let attach_val = q
+        .attach_json
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        .unwrap_or(serde_json::Value::Null);
+    let obj = attach_val.as_object();
+    let params_val = parse_params_value(obj);
+    let action_lower = obj
+        .and_then(|m| json_val_str(m.get("action")))
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    match q.msg_type.as_str() {
+        "webchat" => {
+            if action_lower == "msginfo.actionlist"
+                && let Some(msg_text) = params_val
+                    .get("msg")
+                    .and_then(|m| expand_highlights_msg(m, params_val.get("highLightsV2")))
+            {
+                return msg_text;
+            }
+            "[Tin nhắn]".to_string()
+        }
+        "chat.text" | "chat.mention" | "chat.quote" => "[Tin nhắn]".to_string(),
+        "chat.photo" => {
+            let cap = obj
+                .and_then(|m| json_val_str(m.get("title")))
+                .or_else(|| json_val_str(params_val.get("title")))
+                .filter(|s| !is_bubble_placeholder(s) && s.trim() != "[Hình ảnh]");
+            format_quote_tagged("[Hình ảnh]", cap)
+        }
+        "chat.sticker" => "[Sticker]".to_string(),
+        "share.file" => {
+            let file_name = obj
+                .and_then(|m| json_val_str(m.get("title")))
+                .filter(|s| !is_bubble_placeholder(s))
+                .or_else(|| {
+                    json_pick_str(&params_val, obj, &["fileName", "filename", "name", "title"])
+                        .filter(|s| !is_bubble_placeholder(s))
+                });
+            match file_name {
+                Some(name) if name.starts_with("[Tệp]") => name.to_string(),
+                Some(name) => format!("[Tệp] {name}"),
+                None => "[Tệp đính kèm]".to_string(),
+            }
+        }
+        "chat.video.msg" => {
+            let cap = obj
+                .and_then(|m| json_val_str(m.get("title")))
+                .or_else(|| json_val_str(params_val.get("title")))
+                .filter(|s| {
+                    !is_bubble_placeholder(s)
+                        && s.trim() != "[Video]"
+                        && !is_video_filename_like(s)
+                });
+            format_quote_tagged("[Video]", cap)
+        }
+        "chat.voice" => "[Tin nhắn thoại]".to_string(),
+        "chat.gif" => "[GIF]".to_string(),
+        "chat.recommended" => {
+            let suffix = action_lower
+                .strip_prefix("recommened.")
+                .or_else(|| action_lower.strip_prefix("recommender."));
+            match suffix {
+                Some(
+                    "misscall" | "calling" | "calltime" | "receivecall" | "call" | "groupcall"
+                    | "missgroupcall",
+                ) => format_quote_call_summary(&action_lower, &params_val),
+                Some("user" | "vip" | "oa" | "userinfo") => {
+                    let name = json_pick_str(
+                        &params_val,
+                        obj,
+                        &["dName", "displayName", "zaloName", "name", "oaName", "title"],
+                    )
+                    .filter(|s| !is_bubble_placeholder(s) && s.trim() != "[Danh thiếp]");
+                    format_quote_tagged("[Danh thiếp]", name)
+                }
+                Some("group") => {
+                    let name = json_pick_str(
+                        &params_val,
+                        obj,
+                        &["groupName", "name", "dName", "title"],
+                    )
+                    .filter(|s| !is_bubble_placeholder(s));
+                    format_quote_tagged("[Nhóm]", name)
+                }
+                _ => {
+                    let link = json_pick_str(
+                        &params_val,
+                        obj,
+                        &["mediaTitle", "title", "description", "desc", "href", "url", "link"],
+                    )
+                    .filter(|s| !is_bubble_placeholder(s));
+                    format_quote_tagged("[Liên kết]", link)
+                }
+            }
+        }
+        "chat.link" => {
+            let link = json_pick_str(
+                &params_val,
+                obj,
+                &["mediaTitle", "title", "description", "desc", "href", "url", "link"],
+            )
+            .filter(|s| !is_bubble_placeholder(s));
+            format_quote_tagged("[Liên kết]", link)
+        }
+        "chat.webcontent" | "chat.webcontent.v2" | "webcontent" => {
+            if let Some(custom_title) = params_val
+                .pointer("/customMsg/msg")
+                .or_else(|| attach_val.pointer("/customMsg/msg"))
+                .and_then(|m| {
+                    let hl = params_val
+                        .pointer("/customMsg/highLightsV2")
+                        .or_else(|| attach_val.pointer("/customMsg/highLightsV2"));
+                    expand_highlights_msg(m, hl)
+                })
+            {
+                return custom_title;
+            }
+            if let Some(label) = json_pick_str(
+                &params_val,
+                obj,
+                &["mediaTitle", "title", "description", "desc", "href", "url"],
+            )
+            .filter(|s| !is_bubble_placeholder(s))
+            {
+                return label.to_string();
+            }
+            "[Liên kết]".to_string()
+        }
+        "group.poll" | "chat.poll" => {
+            let question = json_pick_str(&params_val, obj, &["question", "title"])
+                .filter(|s| !is_bubble_placeholder(s) && s.trim() != "[Bình chọn]");
+            format_quote_tagged("[Bình chọn]", question)
+        }
+        "chat.ecard" => {
+            if let Some(preview_txt) = json_pick_str(&params_val, obj, &["previewTxt"])
+                .filter(|s| !is_bubble_placeholder(s))
+            {
+                return preview_txt.to_string();
+            }
+            let label = json_pick_str(
+                &params_val,
+                obj,
+                &[
+                    "dName",
+                    "displayName",
+                    "zaloName",
+                    "title",
+                    "description",
+                    "greeting",
+                ],
+            )
+            .filter(|s| {
+                !is_bubble_placeholder(s) && s.trim() != "[Danh thiếp]" && s.trim() != "[Thiệp]"
+            });
+            format_quote_tagged("[Thiệp]", label)
+        }
+        "chat.doodle" => "[Hình vẽ]".to_string(),
+        "chat.todo" => "[Công việc]".to_string(),
+        "chat.reminder" => "[Nhắc hẹn]".to_string(),
+        "chat.location.new" => {
+            let is_user_loc = match params_val.get("isUserLocation") {
+                Some(serde_json::Value::Bool(b)) => *b,
+                Some(serde_json::Value::Number(n)) => n.as_i64().is_some_and(|v| v != 0),
+                Some(serde_json::Value::String(s)) => {
+                    s.trim() == "1" || s.trim().eq_ignore_ascii_case("true")
+                }
+                _ => false,
+            };
+            let addr = json_pick_str(&params_val, obj, &["address", "locationName", "name"])
+                .or_else(|| {
+                    obj.and_then(|m| json_val_str(m.get("title").or_else(|| m.get("description"))))
+                })
+                .filter(|s| !is_bubble_placeholder(s) && s.trim() != "[Vị trí]");
+            if let Some(a) = addr {
+                format_quote_tagged("[Vị trí]", Some(a))
+            } else if is_user_loc {
+                "[Vị trí] Vị trí hiện tại".to_string()
+            } else {
+                "[Vị trí]".to_string()
+            }
+        }
+        "group.event" | "chat.group.event" => "[Thông báo nhóm]".to_string(),
+        "chat.e2ee" | "group.e2ee" => "[Tin nhắn được mã hóa đầu cuối]".to_string(),
+        "bank" | "chat.bank" | "chat.transfer" => "[Chuyển khoản ngân hàng]".to_string(),
+        "miniapp" | "chat.miniapp" => "[Mini App]".to_string(),
+        "catalog" | "chat.catalog" | "chat.product" => "[Sản phẩm]".to_string(),
+        "chat.list.action" => {
+            if let Some(arr) = attach_val
+                .as_array()
+                .or_else(|| params_val.get("actions").and_then(|v| v.as_array()))
+                && let Some(item) = select_list_action_item(arr)
+            {
+                let item_obj = item.as_object();
+                let item_params = parse_params_value(item_obj);
+                if let Some(title) =
+                    json_pick_str(&item_params, item_obj, &["title", "description", "header"])
+                        .filter(|s| !is_bubble_placeholder(s))
+                {
+                    return title.to_string();
+                }
+            }
+            if let Some(title) = json_pick_str(&params_val, obj, &["title", "description"])
+                .filter(|s| !is_bubble_placeholder(s))
+            {
+                return title.to_string();
+            }
+            "[Thẻ tương tác]".to_string()
+        }
+        "zinstant" | "chat.zinstant" => "[Thẻ tương tác]".to_string(),
+        mt if mt.starts_with("oa.") => "[Tin nhắn Official Account]".to_string(),
+        mt if mt.starts_with("call.")
+            || mt.starts_with("voip.")
+            || matches!(mt, "chat.call" | "group.call") =>
+        {
+            if !action_lower.is_empty()
+                || params_val.get("calltype").is_some()
+                || params_val.get("callType").is_some()
+                || params_val.get("duration").is_some()
+                || params_val.get("durationMs").is_some()
+                || params_val.get("isVideo").is_some()
+            {
+                let eff = if !action_lower.is_empty() {
+                    action_lower.as_str()
+                } else {
+                    mt
+                };
+                format_quote_call_summary(eff, &params_val)
+            } else {
+                "[Cuộc gọi]".to_string()
+            }
+        }
+        _ => "[Tin nhắn]".to_string(),
+    }
+}
+
+pub fn db_msg_key(msg: &DbMessage) -> String {
+    if !msg.cli_msg_id.is_empty() {
+        msg.cli_msg_id.clone()
+    } else {
+        msg.msg_id.clone()
+    }
+}
+
+pub fn message_urgency(msg: &DbMessage) -> i32 {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&msg.extra_json) else {
+        return 0;
+    };
+    json_val_i64(val.get("urgency")).unwrap_or(0) as i32
+}
+
+pub fn message_seen_uids(msg: &DbMessage) -> Vec<String> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&msg.extra_json) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.get("seenUids").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|v| match v {
+            serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            serde_json::Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn format_board_topic_summary(topic: &PinnedTopicItem) -> String {
+    let parsed: serde_json::Value = serde_json::from_str(&topic.params).unwrap_or(serde_json::Value::Null);
+    if let Some(obj) = parsed.as_object() {
+        let title = json_val_str(obj.get("title"))
+            .or_else(|| json_val_str(obj.get("question")))
+            .or_else(|| json_val_str(obj.get("message")))
+            .or_else(|| json_val_str(obj.get("content")))
+            .or_else(|| json_val_str(obj.get("href")))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(t) = title {
+            return t.to_string();
+        }
+        if let Some(msg_type) = json_val_str(obj.get("msgType")) {
+            return match msg_type {
+                "chat.photo" => "[Hình ảnh]".to_string(),
+                "share.file" => "[Tệp đính kèm]".to_string(),
+                "chat.video.msg" => "[Video]".to_string(),
+                "chat.voice" => "[Tin nhắn thoại]".to_string(),
+                "chat.sticker" => "[Sticker]".to_string(),
+                _ => "Tin nhắn đã ghim".to_string(),
+            };
+        }
+    }
+    let raw = topic.params.trim();
+    if !raw.is_empty() && !raw.starts_with('{') {
+        return raw.to_string();
+    }
+    match topic.topic_type {
+        0 => "Ghi chú nhóm".to_string(),
+        1 => "Liên kết đã ghim".to_string(),
+        2 => "Tin nhắn đã ghim".to_string(),
+        3 => "Bình chọn".to_string(),
+        4 => "Nhắc hẹn".to_string(),
+        _ => "Mục đã ghim".to_string(),
+    }
+}
+
+pub fn pinned_topic_jump_ids(topic: &PinnedTopicItem) -> (Option<String>, Option<i64>) {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&topic.params) else {
+        return (None, None);
+    };
+    let msg_id = json_val_id_string(
+        val.get("msgId")
+            .or_else(|| val.get("globalMsgId"))
+            .or_else(|| val.get("msg_id")),
+    )
+    .filter(|s| s != "0");
+    let cli_msg_id = json_val_i64(val.get("cliMsgId").or_else(|| val.get("cli_msg_id")));
+    (msg_id, cli_msg_id)
+}
+
+pub fn best_sticker_detail_url(st: &StickerDetail) -> &str {
+    if st.total_frames > 1 && !st.sticker_sprite_url.is_empty() {
+        return st.sticker_sprite_url.as_str();
+    }
+    if let Some(webp) = st.sticker_webp_url.as_deref()
+        && !webp.is_empty()
+    {
+        return webp;
+    }
+    if !st.sticker_url.is_empty() {
+        return st.sticker_url.as_str();
+    }
+    st.sticker_sprite_url.as_str()
+}
+
+pub fn sticker_animation_meta(st: &StickerDetail) -> Option<(u32, u32)> {
+    if st.total_frames > 1 && !st.sticker_sprite_url.is_empty() {
+        let frames = u32::try_from(st.total_frames).ok()?;
+        let duration = u32::try_from(st.duration.max(80)).ok()?;
+        Some((frames, duration))
+    } else {
+        None
+    }
+}
+
+pub fn aggregate_reactions(reactions: &[DbReaction]) -> Vec<(String, usize)> {
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for r in reactions {
+        let emoji = reaction_display_emoji(&r.icon).to_string();
+        let amount = usize::try_from(r.count.max(1)).unwrap_or(1);
+        if let Some(entry) = counts.iter_mut().find(|(e, _)| *e == emoji) {
+            entry.1 = entry.1.saturating_add(amount);
+        } else {
+            counts.push((emoji, amount));
+        }
+    }
+    counts
+}
+
+pub fn extract_first_url(text: &str) -> Option<String> {
+    for token in text.split_whitespace() {
+        let trimmed = token.trim_matches(|c: char| "()[]<>\"',.;!?".contains(c));
+        if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+pub fn account_setting_value(s: &AccountSettings, key: &str) -> Option<i64> {
+    let v = match key {
+        "show_online_status" => i64::from(s.show_online_status),
+        "view_birthday" => i64::from(s.view_birthday),
+        "display_seen_status" => i64::from(s.display_seen_status),
+        "receive_message" => i64::from(s.receive_message),
+        "accept_stranger_call" => i64::from(s.accept_stranger_call),
+        "add_friend_via_phone" => i64::from(s.add_friend_via_phone),
+        "add_friend_via_qr" => i64::from(s.add_friend_via_qr),
+        "add_friend_via_group" => i64::from(s.add_friend_via_group),
+        "add_friend_via_contact" => i64::from(s.add_friend_via_contact),
+        "display_on_recommend_friend" => i64::from(s.display_on_recommend_friend),
+        "archived_chat_status" => i64::from(s.archived_chat_status),
+        "quick_message_status" => i64::from(s.quick_message_status),
+        _ => return s.extra.get(key).and_then(|val| val.as_i64()),
+    };
+    Some(v)
+}
+
+pub fn apply_account_setting_value(s: &mut AccountSettings, key: &str, value: i64) {
+    let val = value as i32;
+    match key {
+        "show_online_status" => s.show_online_status = val,
+        "view_birthday" => s.view_birthday = val,
+        "display_seen_status" => s.display_seen_status = val,
+        "receive_message" => s.receive_message = val,
+        "accept_stranger_call" => s.accept_stranger_call = val,
+        "add_friend_via_phone" => s.add_friend_via_phone = val,
+        "add_friend_via_qr" => s.add_friend_via_qr = val,
+        "add_friend_via_group" => s.add_friend_via_group = val,
+        "add_friend_via_contact" => s.add_friend_via_contact = val,
+        "display_on_recommend_friend" => s.display_on_recommend_friend = val,
+        "archived_chat_status" => s.archived_chat_status = val,
+        "quick_message_status" => s.quick_message_status = val,
+        other => {
+            s.extra.insert(other.to_string(), serde_json::json!(value));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_roundtrip_and_defaults() {
+        let defaults = AppSettings::default();
+        assert!(defaults.close_to_tray);
+        assert!(defaults.sound_enabled);
+        assert!(defaults.notifications_enabled);
+        assert!(defaults.enter_to_send);
+        assert_eq!(defaults.theme, ThemeMode::Light);
+
+        let dark = AppSettings {
+            theme: ThemeMode::Dark,
+            font_scale: 1.15,
+            close_to_tray: false,
+            ..Default::default()
+        };
+        let raw = serde_json::to_string(&dark).expect("serialize settings");
+        assert!(raw.contains("\"dark\""));
+        let decoded: AppSettings = serde_json::from_str(&raw).expect("deserialize settings");
+        assert_eq!(decoded, dark);
+
+        let partial: AppSettings = serde_json::from_str("{}").expect("partial defaults");
+        assert_eq!(partial, defaults);
+    }
+
+    #[test]
+    fn glass_theme_modes_serde_roundtrip() {
+        for (mode, expected_json) in [
+            (ThemeMode::GlassLight, "\"glass_light\""),
+            (ThemeMode::GlassDark, "\"glass_dark\""),
+        ] {
+            let settings = AppSettings {
+                theme: mode,
+                ..Default::default()
+            };
+            let raw = serde_json::to_string(&settings).expect("serialize glass theme");
+            assert!(raw.contains(expected_json));
+            let decoded: AppSettings = serde_json::from_str(&raw).expect("deserialize glass theme");
+            assert_eq!(decoded.theme, mode);
+        }
+
+        let upper_json = r#"{"theme":"GLASS_DARK"}"#;
+        let decoded_upper: AppSettings =
+            serde_json::from_str(upper_json).expect("deserialize uppercase glass theme");
+        assert_eq!(decoded_upper.theme, ThemeMode::GlassDark);
+    }
+
+    #[test]
+    fn unread_badge_count_excludes_muted_conversations() {
+        let mut state = AppState::new(ThemeMode::Light);
+        state.conversations = vec![
+            DbConversation {
+                thread_id: "1".into(),
+                unread_count: 3,
+                is_muted: false,
+                ..Default::default()
+            },
+            DbConversation {
+                thread_id: "2".into(),
+                unread_count: 9,
+                is_muted: true,
+                ..Default::default()
+            },
+            DbConversation {
+                thread_id: "3".into(),
+                unread_count: 2,
+                is_muted: false,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(state.total_unread(), 14);
+        assert_eq!(state.unread_badge_count(), 5);
+    }
+
+    #[test]
+    fn unread_badge_count_excludes_locked_hidden_conversations() {
+        let mut state = AppState::new(ThemeMode::Light);
+        state.hidden_pin_md5 = Some("d41d8cd98f00b204e9800998ecf8427e".into());
+        state.hidden_unlocked_until_ms = 1_000;
+        state.conversations = vec![
+            DbConversation {
+                thread_id: "1".into(),
+                unread_count: 4,
+                is_muted: false,
+                is_hidden: false,
+                ..Default::default()
+            },
+            DbConversation {
+                thread_id: "2".into(),
+                unread_count: 7,
+                is_muted: false,
+                is_hidden: true,
+                ..Default::default()
+            },
+            DbConversation {
+                thread_id: "3".into(),
+                unread_count: 5,
+                is_muted: true,
+                is_hidden: false,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(state.unread_badge_count_at(2_000), 4);
+        assert_eq!(state.unread_badge_count_at(500), 11);
+        assert_eq!(state.unread_badge_count(), 4);
+    }
+
+    #[test]
+    fn unread_badge_count_excludes_archived_conversations() {
+        let mut state = AppState::new(ThemeMode::Light);
+        state.conversations = vec![
+            DbConversation {
+                thread_id: "1".into(),
+                unread_count: 3,
+                is_muted: false,
+                is_archived: false,
+                ..Default::default()
+            },
+            DbConversation {
+                thread_id: "2".into(),
+                unread_count: 8,
+                is_muted: false,
+                is_archived: true,
+                ..Default::default()
+            },
+            DbConversation {
+                thread_id: "3".into(),
+                unread_count: 4,
+                is_muted: true,
+                is_archived: false,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(state.total_unread(), 15);
+        assert_eq!(state.unread_badge_count_at(1_000), 3);
+        assert_eq!(state.unread_badge_count(), 3);
+        state.settings.archived_chat_status = false;
+        assert_eq!(state.unread_badge_count_at(1_000), 11);
+    }
+
+    #[test]
+    fn crop_rgba_bytes_slices_region_and_rejects_invalid_bounds() {
+        let mut src = Vec::with_capacity(4 * 4 * 4);
+        for y in 0u8..4 {
+            for x in 0u8..4 {
+                src.extend_from_slice(&[x, y, x + y, 255]);
+            }
+        }
+        let cropped = crop_rgba_bytes(&src, 4, 4, 1, 2, 2, 2).expect("valid crop");
+        assert_eq!(
+            cropped,
+            vec![
+                1, 2, 3, 255, 2, 2, 4, 255, // row 2: cols 1..3
+                1, 3, 4, 255, 2, 3, 5, 255, // row 3: cols 1..3
+            ]
+        );
+        assert!(crop_rgba_bytes(&src, 4, 4, 4, 0, 1, 1).is_none());
+        assert!(crop_rgba_bytes(&src, 4, 4, 0, 0, 0, 1).is_none());
+        assert_eq!(reaction_display_emoji(":handclap"), "👏");
+    }
+
+    #[test]
+    fn parse_message_attachment_handles_rich_types() {
+        let voice = DbMessage {
+            msg_type: "chat.voice".into(),
+            content_json: serde_json::json!({
+                "href": "https://cdn/voice.aac",
+                "params": r#"{"duration": 14500}"#
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let pv = parse_message_attachment(&voice);
+        assert_eq!(pv.kind, AttachmentRenderKind::Voice);
+        assert_eq!(pv.duration_ms, 14_500);
+
+        let album_photo = DbMessage {
+            msg_type: "chat.photo".into(),
+            content_json: serde_json::json!({
+                "href": "https://cdn/img.jpg",
+                "params": r#"{"groupLayoutId": 778899, "totalItemInGroup": 4}"#
+            })
+            .to_string(),
+            extra_json: serde_json::json!({
+                "propertyExt": { "groupMediaMsg": { "groupLayoutId": 778899 } }
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let pa = parse_message_attachment(&album_photo);
+        assert_eq!(pa.kind, AttachmentRenderKind::Image);
+        assert_eq!(pa.group_layout_id, 778899);
+        assert_eq!(pa.total_in_group, 4);
+
+        let ecard = DbMessage {
+            msg_type: "chat.ecard".into(),
+            content_json: serde_json::json!({
+                "thumb": "https://cdn/avt.jpg",
+                "params": r#"{"uid":"123456","dName":"Minh Anh","bgImage":"https://cdn/ecard_bg.jpg","description":"Chúc mừng sinh nhật"}"#
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let pe = parse_message_attachment(&ecard);
+        assert_eq!(pe.kind, AttachmentRenderKind::Ecard);
+        assert_eq!(pe.contact_uid, "123456");
+        assert_eq!(pe.contact_avatar, "https://cdn/avt.jpg");
+        assert_eq!(pe.thumb_url, "https://cdn/avt.jpg");
+        assert_eq!(pe.url, "https://cdn/ecard_bg.jpg");
+        assert_eq!(pe.title, "Minh Anh");
+        assert_eq!(pe.description, "Chúc mừng sinh nhật");
+
+        let loc = DbMessage {
+            msg_type: "chat.location.new".into(),
+            content_json: serde_json::json!({
+                "params": r#"{"lat": 10.762622, "lon": 106.660172, "locationName": "Quận 1, TP.HCM"}"#
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let pl = parse_message_attachment(&loc);
+        assert_eq!(pl.kind, AttachmentRenderKind::Location);
+        assert_eq!(pl.lat, Some(10.762622));
+        assert_eq!(pl.lon, Some(106.660172));
+        assert_eq!(pl.address, "Quận 1, TP.HCM");
+
+        let poll = DbMessage {
+            msg_type: "group.poll".into(),
+            content_json: serde_json::json!({
+                "id": 99123,
+                "title": "Ăn trưa ở đâu?"
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let pp = parse_message_attachment(&poll);
+        assert_eq!(pp.kind, AttachmentRenderKind::Poll);
+        assert_eq!(pp.poll_id, 99123);
+        assert_eq!(pp.title, "Ăn trưa ở đâu?");
+
+        let call = DbMessage {
+            msg_type: "call.log".into(),
+            content_text: "Cuộc gọi thoại 02:15".into(),
+            ..Default::default()
+        };
+        assert_eq!(parse_message_attachment(&call).kind, AttachmentRenderKind::CallLog);
+    }
+
+    #[test]
+    fn quote_summary_covers_media_and_rich_types() {
+        for (msg_type, expected) in [
+            ("chat.voice", "[Tin nhắn thoại]"),
+            ("chat.gif", "[GIF]"),
+            ("group.poll", "[Bình chọn]"),
+            ("chat.ecard", "[Thiệp]"),
+            ("chat.location.new", "[Vị trí]"),
+        ] {
+            let q = DbQuote {
+                msg_type: msg_type.into(),
+                ..Default::default()
+            };
+            assert_eq!(quote_summary_line(&q), expected);
+        }
+    }
+
+    #[test]
+    fn decode_animated_gif_preserves_frames_and_bounds() {
+        let mut gif_bytes = Vec::new();
+        {
+            let mut encoder =
+                image::codecs::gif::GifEncoder::new(&mut gif_bytes);
+            let f1 = image::Frame::from_parts(
+                image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255])),
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(10, 1),
+            );
+            let f2 = image::Frame::from_parts(
+                image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 255, 0, 255])),
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(60, 1),
+            );
+            encoder.encode_frames([f1, f2]).expect("encode gif");
+        }
+        let (w, h, frames) = decode_animated_image(&gif_bytes, 64).expect("decode gif");
+        assert_eq!((w, h), (4, 4));
+        assert_eq!(frames.len(), 2);
+        assert!(frames[0].1 >= MIN_FRAME_DELAY_MS);
+        assert!(frames[1].1 >= 50);
+    }
+
+    #[test]
+    fn settings_new_fields_have_sane_defaults() {
+        let s = AppSettings::default();
+        assert!(s.convert_emoticons);
+        assert!(!s.hide_notification_preview);
+        assert!(!s.auto_start_windows);
+    }
+
+    #[test]
+    fn parse_message_attachment_handles_sticker_recommender_and_group_event() {
+        let sticker = DbMessage {
+            msg_type: "chat.sticker".into(),
+            content_json: serde_json::json!({
+                "params": r#"{"stickerId":"456","catId":12}"#
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let ps = parse_message_attachment(&sticker);
+        assert_eq!(ps.kind, AttachmentRenderKind::Sticker);
+        assert_eq!(ps.sticker_id, 456);
+        assert_eq!(ps.sticker_cate_id, 12);
+
+        let rec = DbMessage {
+            msg_type: "chat.recommended".into(),
+            content_json: serde_json::json!({
+                "action": "recommender.user",
+                "thumb": "https://cdn/rec.jpg",
+                "params": r#"{"uid":"777","dName":"Hoàng Nam"}"#
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let pr = parse_message_attachment(&rec);
+        assert_eq!(pr.kind, AttachmentRenderKind::ContactCard);
+        assert_eq!(pr.contact_uid, "777");
+        assert_eq!(pr.title, "Hoàng Nam");
+
+        let evt = DbMessage {
+            msg_type: "group.event".into(),
+            content_text: "Lan đã tham gia nhóm".into(),
+            ..Default::default()
+        };
+        assert_eq!(parse_message_attachment(&evt).kind, AttachmentRenderKind::GroupEvent);
+    }
+
+    #[test]
+    fn helpers_extract_urgency_seen_alias_and_board_summary() {
+        let msg = DbMessage {
+            extra_json: serde_json::json!({
+                "urgency": 2,
+                "seenUids": ["101", 202]
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        assert_eq!(message_urgency(&msg), 2);
+        assert_eq!(message_seen_uids(&msg), vec!["101".to_string(), "202".to_string()]);
+
+        let mut state = AppState::new(ThemeMode::Light);
+        state.users.insert(
+            "u1".into(),
+            DbUser {
+                uid: "u1".into(),
+                display_name: "Nguyễn Văn A".into(),
+                alias: "Anh A".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(state.user_display_label("u1", "fallback"), "Anh A");
+        assert_eq!(state.resolve_sender_real_name("u1", "fallback"), "Nguyễn Văn A");
+
+        let topic = PinnedTopicItem {
+            id: "t1".into(),
+            topic_type: 2,
+            params: serde_json::json!({
+                "title": "Họp 14h chiều nay",
+                "msgId": "9001",
+                "cliMsgId": 77
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        assert_eq!(format_board_topic_summary(&topic), "Họp 14h chiều nay");
+        assert_eq!(pinned_topic_jump_ids(&topic), (Some("9001".into()), Some(77)));
+    }
+
+    #[test]
+    fn parse_message_attachment_handles_recommened_doodle_todo_reminder_and_webp_priority() {
+        let misscall = DbMessage {
+            msg_type: "chat.recommended".into(),
+            content_json: serde_json::json!({
+                "action": "recommened.misscall",
+                "title": "sendBubbleMessage",
+                "description": "sendBubbleMessage",
+                "params": r#"{"isVideo": true}"#
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let pm = parse_message_attachment(&misscall);
+        assert_eq!(pm.kind, AttachmentRenderKind::CallLog);
+        assert_eq!(pm.title, "Cuộc gọi video nhỡ");
+        assert!(!pm.description.contains("sendBubbleMessage"));
+
+        let calltime = DbMessage {
+            msg_type: "chat.recommended".into(),
+            content_json: serde_json::json!({
+                "action": "recommened.calltime",
+                "title": "sendBubbleMessage",
+                "params": r#"{"duration": 125, "callType": 1}"#
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let pc = parse_message_attachment(&calltime);
+        assert_eq!(pc.kind, AttachmentRenderKind::CallLog);
+        assert_eq!(pc.title, "Cuộc gọi video");
+        assert_eq!(pc.duration_ms, 125_000);
+        assert_eq!(pc.description, "Thời lượng 02:05");
+
+        let rec_user = DbMessage {
+            msg_type: "chat.recommended".into(),
+            content_json: serde_json::json!({
+                "action": "recommened.user",
+                "thumb": "https://cdn/rec_u.jpg",
+                "params": r#"{"uid":"888","dName":"Thảo Vy"}"#
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let pu = parse_message_attachment(&rec_user);
+        assert_eq!(pu.kind, AttachmentRenderKind::ContactCard);
+        assert_eq!(pu.contact_uid, "888");
+        assert_eq!(pu.title, "Thảo Vy");
+        assert_eq!(pu.contact_avatar, "https://cdn/rec_u.jpg");
+
+        let rec_group = DbMessage {
+            msg_type: "chat.recommended".into(),
+            content_json: serde_json::json!({
+                "action": "recommened.group",
+                "href": "https://zalo.me/g/abc123",
+                "thumb": "https://cdn/grp.jpg",
+                "params": r#"{"groupName":"Team Rust","totalMember":18}"#
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let pg = parse_message_attachment(&rec_group);
+        assert_eq!(pg.kind, AttachmentRenderKind::GroupInviteCard);
+        assert_eq!(pg.title, "Team Rust");
+        assert_eq!(pg.url, "https://zalo.me/g/abc123");
+        assert_eq!(pg.member_count, 18);
+        assert_eq!(pg.description, "18 thành viên");
+
+        let rec_link = DbMessage {
+            msg_type: "chat.recommended".into(),
+            content_json: serde_json::json!({
+                "action": "recommened.link",
+                "href": "https://example.com/news",
+                "title": "https://example.com/news",
+                "params": r#"{"mediaTitle":"Tin tức công nghệ"}"#
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let pl = parse_message_attachment(&rec_link);
+        assert_eq!(pl.kind, AttachmentRenderKind::Link);
+        assert_eq!(pl.title, "Tin tức công nghệ");
+
+        let doodle = DbMessage {
+            msg_type: "chat.doodle".into(),
+            content_json: serde_json::json!({
+                "href": "https://cdn/doodle.png",
+                "thumb": "https://cdn/doodle_thumb.png"
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let pd = parse_message_attachment(&doodle);
+        assert_eq!(pd.kind, AttachmentRenderKind::Image);
+        assert_eq!(pd.url, "https://cdn/doodle.png");
+
+        let todo = DbMessage {
+            msg_type: "chat.todo".into(),
+            content_json: serde_json::json!({
+                "params": r#"{"id":"td_99","content":"Hoàn thiện báo cáo","dueDate":1760000000,"assignTo":"u42","status":0}"#
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let pt = parse_message_attachment(&todo);
+        assert_eq!(pt.kind, AttachmentRenderKind::TodoCard);
+        assert_eq!(pt.title, "Hoàn thiện báo cáo");
+        assert_eq!(pt.item_id, "td_99");
+        assert_eq!(pt.contact_uid, "u42");
+        assert_eq!(pt.event_time_ms, 1_760_000_000_000);
+        assert_eq!(pt.task_status, Some(0));
+
+        let reminder = DbMessage {
+            msg_type: "chat.reminder".into(),
+            content_json: serde_json::json!({
+                "params": r#"{"eventId":"ev_55","title":"Họp giao ban","startTime":1760003600000}"#
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let prem = parse_message_attachment(&reminder);
+        assert_eq!(prem.kind, AttachmentRenderKind::ReminderCard);
+        assert_eq!(prem.title, "Họp giao ban");
+        assert_eq!(prem.item_id, "ev_55");
+        assert_eq!(prem.event_time_ms, 1_760_003_600_000);
+
+        let sticker_static = StickerDetail {
+            id: 1,
+            cate_id: 2,
+            sticker_url: "https://cdn/st.png".into(),
+            sticker_webp_url: Some("https://cdn/st.webp".into()),
+            sticker_sprite_url: "https://cdn/sprite.png".into(),
+            total_frames: 1,
+            ..Default::default()
+        };
+        assert_eq!(best_sticker_detail_url(&sticker_static), "https://cdn/st.webp");
+
+        let sticker_anim = StickerDetail {
+            total_frames: 8,
+            ..sticker_static
+        };
+        assert_eq!(best_sticker_detail_url(&sticker_anim), "https://cdn/sprite.png");
+    }
+
+    #[test]
+    fn wave2_settings_theme_and_attachment_parsing_work() {
+        let sys_settings = AppSettings {
+            theme: ThemeMode::System,
+            custom_download_dir: Some(r"D:\Downloads\Zalo".into()),
+            start_minimized: true,
+            hidden_auto_lock_mins: 30,
+            ..Default::default()
+        };
+        assert_eq!(AppSettings::default().hidden_auto_lock_mins, 15);
+        let raw = serde_json::to_string(&sys_settings).expect("serialize system settings");
+        assert!(raw.contains("\"system\""));
+        let decoded: AppSettings = serde_json::from_str(&raw).expect("deserialize system settings");
+        assert_eq!(decoded, sys_settings);
+
+        let contact_ecard = DbMessage {
+            msg_type: "chat.ecard".into(),
+            content_json: serde_json::json!({
+                "params": r#"{"uid":"7788","dName":"Tran B","phone":"0909123456","avatar":"https://cdn/a.jpg"}"#
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let p_contact = parse_message_attachment(&contact_ecard);
+        assert_eq!(p_contact.kind, AttachmentRenderKind::ContactCard);
+        assert_eq!(p_contact.contact_uid, "7788");
+        assert_eq!(p_contact.title, "Tran B");
+        assert_eq!(p_contact.description, "0909123456");
+
+        let chat_poll = DbMessage {
+            msg_type: "chat.poll".into(),
+            content_json: serde_json::json!({
+                "params": r#"{"poll_id": 555, "question": "Họp mấy giờ?"}"#
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let p_poll = parse_message_attachment(&chat_poll);
+        assert_eq!(p_poll.kind, AttachmentRenderKind::Poll);
+        assert_eq!(p_poll.poll_id, 555);
+        assert_eq!(p_poll.title, "Họp mấy giờ?");
+
+        let chat_call = DbMessage {
+            msg_type: "chat.call".into(),
+            content_json: serde_json::json!({
+                "action": "recommened.misscall",
+                "params": r#"{"isVideo": true}"#
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let p_call = parse_message_attachment(&chat_call);
+        assert_eq!(p_call.kind, AttachmentRenderKind::CallLog);
+        assert_eq!(p_call.title, "Cuộc gọi video nhỡ");
+
+        let chat_undo = DbMessage {
+            msg_type: "chat.undo".into(),
+            content_json: "{}".into(),
+            ..Default::default()
+        };
+        let p_undo = parse_message_attachment(&chat_undo);
+        assert_eq!(p_undo.kind, AttachmentRenderKind::Text);
+        assert_eq!(p_undo.title, "Tin nhắn đã được thu hồi");
+
+        let link_desc = DbMessage {
+            msg_type: "chat.link".into(),
+            content_json: serde_json::json!({
+                "href": "https://example.org",
+                "title": "Ví dụ",
+                "desc": "Mô tả qua khóa desc"
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let p_link = parse_message_attachment(&link_desc);
+        assert_eq!(p_link.kind, AttachmentRenderKind::Link);
+        assert_eq!(p_link.description, "Mô tả qua khóa desc");
+
+        assert_eq!(
+            quote_summary_line(&DbQuote {
+                msg_type: "chat.poll".into(),
+                ..Default::default()
+            }),
+            "[Bình chọn]"
+        );
+        assert_eq!(
+            quote_summary_line(&DbQuote {
+                msg_type: "chat.call".into(),
+                ..Default::default()
+            }),
+            "[Cuộc gọi]"
+        );
+        assert_eq!(
+            quote_summary_line(&DbQuote {
+                msg_type: "chat.undo".into(),
+                ..Default::default()
+            }),
+            "Tin nhắn đã được thu hồi"
+        );
+
+        let mut st = AppState::new(ThemeMode::Light);
+        let th = ThreadKey::user("u1");
+        let missing = std::env::temp_dir().join(format!(
+            "zalorust_missing_attachment_{}",
+            std::process::id()
+        ));
+        st.add_pending_files_for_thread(&th, vec![missing]);
+        assert!(st.draft_for(&th).is_none());
+
+        let dir = std::env::temp_dir();
+        st.add_pending_files_for_thread(&th, vec![dir]);
+        let draft = st.draft_for(&th).expect("folder attachment added");
+        assert_eq!(draft.attachments.len(), 1);
+        assert!(draft.attachments[0].is_folder);
+        assert!(!draft.attachments[0].is_image);
+    }
+
+    #[test]
+    fn wave2_settings_dnd_reactions_and_bake_annotations() {
+        let defaults = AppSettings::default();
+        assert_eq!(defaults.notification_volume, 0.7);
+        assert_eq!(defaults.dnd_start_hour, 22);
+        assert_eq!(defaults.dnd_end_hour, 7);
+        assert!(defaults.voice_auto_play_next);
+        assert!(defaults.send_photo_hd);
+        assert_eq!(defaults.auto_download_max_mb, 25);
+        assert_eq!(defaults.max_cache_mb, 512);
+        assert_eq!(defaults.accent_preset, AccentPreset::ZaloBlue);
+
+        let dnd_overnight = AppSettings {
+            dnd_enabled: true,
+            dnd_start_hour: 22,
+            dnd_end_hour: 7,
+            ..Default::default()
+        };
+        assert!(dnd_overnight.is_in_dnd_window(23));
+        assert!(dnd_overnight.is_in_dnd_window(0));
+        assert!(dnd_overnight.is_in_dnd_window(6));
+        assert!(!dnd_overnight.is_in_dnd_window(7));
+        assert!(!dnd_overnight.is_in_dnd_window(15));
+
+        let aggregated = aggregate_reactions(&[
+            DbReaction {
+                uid: "u1".into(),
+                icon: "/-heart".into(),
+                r_type: 5,
+                count: 4,
+                ts: 100,
+            },
+            DbReaction {
+                uid: "u2".into(),
+                icon: "/-heart".into(),
+                r_type: 5,
+                count: 2,
+                ts: 101,
+            },
+            DbReaction {
+                uid: "u3".into(),
+                icon: "/-strong".into(),
+                r_type: 3,
+                count: 0,
+                ts: 102,
+            },
+        ]);
+        assert_eq!(aggregated, vec![("❤️".into(), 6), ("👍".into(), 1)]);
+
+        let mut st = AppState::new(ThemeMode::Light);
+        let msg = DbMessage {
+            id: 42,
+            msg_id: "m-42".into(),
+            msg_type: "webchat".into(),
+            content_text: "hello".into(),
+            content_json: serde_json::json!({ "title": "hello" }).to_string(),
+            ..Default::default()
+        };
+        let first = st.cached_parsed_attachment(&msg);
+        let second = st.cached_parsed_attachment(&msg);
+        assert!(Arc::ptr_eq(&first, &second));
+
+        let conv = DbConversation {
+            thread_id: "u9".into(),
+            thread_type: 0,
+            labels_json: r#"["vip","work"]"#.into(),
+            ..Default::default()
+        };
+        assert_eq!(st.cached_conv_label_ids(&conv), &["vip", "work"]);
+
+        let mut rgba = vec![255u8; 40 * 40 * 4];
+        bake_annotations_onto_rgba(
+            &mut rgba,
+            40,
+            40,
+            0,
+            0,
+            &[
+                ScreenshotAnnotation {
+                    tool: ScreenshotTool::Rect,
+                    points: vec![(4.0, 4.0), (20.0, 20.0)],
+                    color: [220, 40, 40, 255],
+                    stroke_width: 2.0,
+                    text: String::new(),
+                },
+                ScreenshotAnnotation {
+                    tool: ScreenshotTool::Text,
+                    points: vec![(22.0, 10.0)],
+                    color: [10, 20, 200, 255],
+                    stroke_width: 2.0,
+                    text: "OK".into(),
+                },
+            ],
+        );
+        let rect_idx = (4 * 40 + 10) * 4;
+        assert_ne!(rgba[rect_idx..rect_idx + 3], [255, 255, 255]);
+
+        st.nav_tab = NavTab::Contacts;
+        st.password_login.method = LoginMethod::PhonePassword;
+        st.password_login.phone = "0912345678".into();
+        st.password_login.password = "Secret123!".into();
+        st.password_login.captcha_text = "ABCD".into();
+        st.password_login.captcha_token = "tok".into();
+        st.password_login.failure_count = 2;
+        st.password_login.selected_answers = vec!["101".into()];
+        st.login_proxy_open = true;
+        st.reset_for_logout();
+        assert_eq!(st.nav_tab, NavTab::Messages);
+        assert_eq!(st.password_login.method, LoginMethod::Qr);
+        assert!(st.password_login.password.is_empty());
+        assert!(st.password_login.captcha_text.is_empty());
+        assert!(st.password_login.captcha_token.is_empty());
+        assert_eq!(st.password_login.failure_count, 0);
+        assert!(st.password_login.selected_answers.is_empty());
+        assert!(!st.login_proxy_open);
+        assert!(!st.password_login.often_countries.is_empty());
+
+        let vp = VideoPlayerState::new_loading("m1".into(), "https://ex/v.mp4".into(), "v".into());
+        assert_eq!(vp.playback_speed, 1.0);
+        assert!(vp.loading);
+
+        let dir = std::env::temp_dir().join(format!("zalorust_state_dir_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let thread = ThreadKey::user("u100");
+        st.add_pending_files_for_thread(&thread, vec![dir.clone()]);
+        let atts = &st.drafts.get(&thread).unwrap().attachments;
+        assert_eq!(atts.len(), 1);
+        assert!(atts[0].is_folder);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let legacy_settings: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy_settings.app_lock_timeout_mins, 0);
+        assert_eq!(legacy_settings.translate_target_lang, "vi");
+        assert!(legacy_settings.spellcheck_enabled);
+        assert!(!legacy_settings.always_on_top);
+        assert!(legacy_settings.send_typing_enabled);
+        assert!(legacy_settings.show_typing_indicator);
+        assert_eq!(legacy_settings.excel_paste_mode, ExcelPasteMode::Ask);
+        assert!(!legacy_settings.use_system_proxy);
+        assert!(!legacy_settings.zalo_uri_registered);
+        assert!(legacy_settings.archived_chat_status);
+        assert!(legacy_settings.quick_message_status);
+        assert_eq!(legacy_settings.voice_playback_speed, 1.0);
+    }
+
+    #[test]
+    fn wave3a_vietnamese_text_baking_renders_crisp_colored_pixels() {
+        let w = 280u32;
+        let h = 80u32;
+        let mut rgba = vec![255u8; (w as usize) * (h as usize) * 4];
+        let text_color = [210, 35, 45, 255];
+        bake_annotations_onto_rgba(
+            &mut rgba,
+            w,
+            h,
+            10,
+            5,
+            &[ScreenshotAnnotation {
+                tool: ScreenshotTool::Text,
+                points: vec![(20.0, 15.0)],
+                color: text_color,
+                stroke_width: 20.0,
+                text: "Tiếng Việt có dấu Ắ Ệ ỳ".into(),
+            }],
+        );
+        let colored_pixels = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] < 245 && px[1] < 245 && px[2] < 245 && px[3] > 0)
+            .count();
+        assert!(
+            colored_pixels > 20,
+            "expected non-empty colored Vietnamese text pixels, found {colored_pixels}"
+        );
+
+        let mut small_rgba = vec![255u8; (w as usize) * (h as usize) * 4];
+        bake_annotations_onto_rgba(
+            &mut small_rgba,
+            w,
+            h,
+            0,
+            0,
+            &[ScreenshotAnnotation {
+                tool: ScreenshotTool::Text,
+                points: vec![(10.0, 10.0)],
+                color: text_color,
+                stroke_width: 2.5,
+                text: "Chào".into(),
+            }],
+        );
+        let mut medium_rgba = vec![255u8; (w as usize) * (h as usize) * 4];
+        bake_annotations_onto_rgba(
+            &mut medium_rgba,
+            w,
+            h,
+            0,
+            0,
+            &[ScreenshotAnnotation {
+                tool: ScreenshotTool::Text,
+                points: vec![(10.0, 10.0)],
+                color: text_color,
+                stroke_width: 7.5,
+                text: "Chào".into(),
+            }],
+        );
+        let count_colored = |buf: &[u8]| {
+            buf.as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[0] < 245 && px[1] < 245 && px[2] < 245 && px[3] > 0)
+                .count()
+        };
+        let small_count = count_colored(&small_rgba);
+        let medium_count = count_colored(&medium_rgba);
+        assert!(small_count > 10 && medium_count > small_count);
+    }
+
+    #[test]
+    fn wave3a_reset_for_logout_clears_caches_and_new_state() {
+        let mut st = AppState::new(ThemeMode::Light);
+        st.custom_stickers.push(CustomStickerItem {
+            id: "s1".into(),
+            name: "test".into(),
+            file_path: PathBuf::from("test.png"),
+            width: 64,
+            height: 64,
+        });
+        st.emoji_statuses.insert(
+            "u1".into(),
+            zalo_proto::EmojiStatusItem {
+                owner_id: "u1".into(),
+                ..Default::default()
+            },
+        );
+        st.emoji_status_configs.insert(
+            "e1".into(),
+            zalo_proto::EmojiStatusConfigItem {
+                id: "e1".into(),
+                ..Default::default()
+            },
+        );
+        st.bank_transfer.banks.push(zalo_proto::BankInfo {
+            bin: "970415".into(),
+            ..Default::default()
+        });
+        st.bank_transfer.cards.push(zalo_proto::BankCardItem {
+            account_id: 1,
+            ..Default::default()
+        });
+        st.transfer_items.insert(
+            "up:1".into(),
+            TransferItem {
+                key: "up:1".into(),
+                filename: "a.pdf".into(),
+                ..Default::default()
+            },
+        );
+        st.active_message_effect = Some(ActiveMessageEffect {
+            id: 9,
+            title: "effect".into(),
+            kind: 1,
+            started_ms: 100,
+            duration_ms: 1000,
+        });
+        st.ocr_state.text = "ocr".into();
+        st.ocr_state.target_thread = Some(ThreadKey::user("u1"));
+        st.doc_preview_state.per_page_scale.insert(0, 1.5);
+        st.doc_preview_state.opened_from_thread = Some(ThreadKey::group("g1"));
+        st.active_picker_viewport = Some(egui::ViewportId::from_hash_of("picker"));
+        let th_scroll = ThreadKey::user("u_scroll");
+        st.selected_thread = Some(th_scroll.clone());
+        st.request_scroll_to_bottom(&th_scroll);
+        assert!(st.scroll_to_bottom_pending);
+        assert!(st.take_scroll_to_bottom(&th_scroll));
+        assert!(!st.take_scroll_to_bottom(&th_scroll));
+        assert!(!st.scroll_to_bottom_pending);
+        st.request_scroll_to_bottom(&th_scroll);
+        st.emoji_reaction_picker_open = true;
+        st.emoji_picker_reaction_target = Some((th_scroll.clone(), "m1".into()));
+        st.bank_transfer.editing_account_id = Some(42);
+        st.reset_transient_modal_state();
+        assert!(!st.emoji_reaction_picker_open);
+        assert!(st.emoji_picker_reaction_target.is_none());
+        assert!(st.bank_transfer.editing_account_id.is_none());
+        assert!(st.doc_preview_state.per_page_scale.is_empty());
+        assert!(st.doc_preview_state.opened_from_thread.is_none());
+        st.doc_preview_state.per_page_scale.insert(1, 2.0);
+        st.doc_preview_state.opened_from_thread = Some(ThreadKey::user("u2"));
+        st.emoji_reaction_picker_open = true;
+        st.incoming_friend_requests
+            .push(zalo_proto::RecommendedFriendItem {
+                user_id: "u2".into(),
+                ..Default::default()
+            });
+        st.windows_recent_files.push(crate::platform::RecentOsFile {
+            name: "doc.pdf".into(),
+            path: PathBuf::from("doc.pdf"),
+            size_bytes: 10,
+            modified_ms: 1,
+        });
+        st.my_documents.items.push(zalo_store::DbMediaStoreItem {
+            item_id: "m1".into(),
+            ..Default::default()
+        });
+        st.app_lock.locked = true;
+        st.app_lock.unlock_input = "1234".into();
+        st.app_lock.unlock_error = Some("err".into());
+        st.app_lock.last_activity_ms = 555;
+
+        st.reset_for_logout();
+
+        assert!(st.textures.is_empty());
+        assert!(st.texture_lru.is_empty());
+        assert!(st.custom_stickers.is_empty());
+        assert!(st.emoji_statuses.is_empty());
+        assert!(st.emoji_status_configs.is_empty());
+        assert!(st.bank_transfer.banks.is_empty());
+        assert!(st.bank_transfer.cards.is_empty());
+        assert!(st.transfer_items.is_empty());
+        assert!(st.active_message_effect.is_none());
+        assert!(st.ocr_state.text.is_empty());
+        assert!(st.ocr_state.target_thread.is_none());
+        assert!(st.doc_preview_state.per_page_scale.is_empty());
+        assert!(st.doc_preview_state.opened_from_thread.is_none());
+        assert!(st.active_picker_viewport.is_none());
+        assert!(st.scroll_to_bottom_threads.is_empty());
+        assert!(!st.scroll_to_bottom_pending);
+        assert!(!st.emoji_reaction_picker_open);
+        assert!(st.incoming_friend_requests.is_empty());
+        assert!(st.windows_recent_files.is_empty());
+        assert!(st.my_documents.items.is_empty());
+        assert!(!st.app_lock.locked);
+        assert!(st.app_lock.unlock_input.is_empty());
+        assert!(st.app_lock.unlock_error.is_none());
+        assert_eq!(st.app_lock.last_activity_ms, 0);
+    }
+
+    #[test]
+    fn wave3a_parse_message_attachment_handles_group_event_and_e2ee() {
+        let chat_group_evt = DbMessage {
+            msg_type: "chat.group.event".into(),
+            content_text: "Minh đã đổi tên nhóm".into(),
+            ..Default::default()
+        };
+        let parsed_evt = parse_message_attachment(&chat_group_evt);
+        assert_eq!(parsed_evt.kind, AttachmentRenderKind::GroupEvent);
+
+        let chat_e2ee = DbMessage {
+            msg_type: "chat.e2ee".into(),
+            content_text: r#"{"cipher":"deadbeef1234","iv":"abcd"}"#.into(),
+            content_json: serde_json::json!({
+                "title": "raw_cipher_payload",
+                "params": r#"{"cipher":"deadbeef1234"}"#
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let parsed_e2ee = parse_message_attachment(&chat_e2ee);
+        assert_eq!(parsed_e2ee.kind, AttachmentRenderKind::SystemOrOther);
+        assert_eq!(parsed_e2ee.title, "Tin nhắn được mã hóa đầu cuối");
+        assert!(!parsed_e2ee.title.contains("deadbeef"));
+
+        let group_e2ee = DbMessage {
+            msg_type: "group.e2ee".into(),
+            content_json: serde_json::json!("raw_ciphertext_string").to_string(),
+            ..Default::default()
+        };
+        let parsed_group_e2ee = parse_message_attachment(&group_e2ee);
+        assert_eq!(parsed_group_e2ee.kind, AttachmentRenderKind::SystemOrOther);
+        assert_eq!(parsed_group_e2ee.title, "Tin nhắn được mã hóa đầu cuối");
+    }
+
+    #[test]
+    fn wave3a_app_settings_backward_compatible_deserialization() {
+        let legacy_json = serde_json::json!({
+            "close_to_tray": false,
+            "font_scale": 1.25,
+            "theme": "dark",
+            "voice_playback_speed": 1.5
+        })
+        .to_string();
+        let decoded: AppSettings =
+            serde_json::from_str(&legacy_json).expect("deserialize legacy AppSettings JSON");
+        assert!(!decoded.close_to_tray);
+        assert_eq!(decoded.font_scale, 1.25);
+        assert_eq!(decoded.theme, ThemeMode::Dark);
+        assert_eq!(decoded.voice_playback_speed, 1.5);
+        assert_eq!(decoded.audio_output_device_id, None);
+        assert_eq!(decoded.ui_language, "vi");
+        assert!(decoded.sticker_suggestions_enabled);
+        assert!(decoded.auto_play_animated_stickers);
+        assert!(decoded.link_preview_enabled);
+        assert!(decoded.double_click_react_enabled);
+        assert_eq!(decoded.toggle_window_hotkey_mods, 0);
+        assert_eq!(decoded.toggle_window_hotkey_vk, 0);
+        assert_eq!(decoded.high_contrast_override, None);
+        assert!(decoded.mic_noise_gate);
+        assert!(decoded.mic_auto_gain);
+        assert!(decoded.ai_translate_suggest_enabled);
+
+        let custom = AppSettings {
+            audio_output_device_id: Some("dev-spk-1".into()),
+            ui_language: "en".into(),
+            sticker_suggestions_enabled: false,
+            auto_play_animated_stickers: false,
+            link_preview_enabled: false,
+            double_click_react_enabled: false,
+            toggle_window_hotkey_mods: 6,
+            toggle_window_hotkey_vk: 0x5A,
+            high_contrast_override: Some(true),
+            mic_noise_gate: false,
+            mic_auto_gain: false,
+            ai_translate_suggest_enabled: false,
+            ..Default::default()
+        };
+        let encoded = serde_json::to_string(&custom).expect("serialize custom AppSettings");
+        let roundtrip: AppSettings =
+            serde_json::from_str(&encoded).expect("roundtrip custom AppSettings");
+        assert_eq!(roundtrip, custom);
+    }
+
+    #[test]
+    fn wave3a_parse_message_attachment_handles_oa_bank_call_miniapp_catalog_and_fallbacks() {
+        let oa_msg = DbMessage {
+            msg_type: "oa.transaction".into(),
+            content_json: serde_json::json!({
+                "href": "https://oa.zalo.me/order/99",
+                "params": r#"{"oaid":"oa_123","title":"Xác nhận đơn hàng","description":"Đơn #99 đã giao","templateId":"tpl_7","thumbUrl":"https://cdn/oa.png"}"#
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let p_oa = parse_message_attachment(&oa_msg);
+        assert_eq!(p_oa.kind, AttachmentRenderKind::OaZinstant);
+        assert_eq!(p_oa.title, "Xác nhận đơn hàng");
+        assert_eq!(p_oa.description, "Đơn #99 đã giao");
+        assert_eq!(p_oa.contact_uid, "oa_123");
+        assert_eq!(p_oa.item_id, "tpl_7");
+        assert_eq!(p_oa.url, "https://oa.zalo.me/order/99");
+        assert_eq!(p_oa.thumb_url, "https://cdn/oa.png");
+
+        let bank_msg = DbMessage {
+            msg_type: "chat.bank".into(),
+            content_json: serde_json::json!({
+                "params": r#"{"bankName":"Vietcombank","binBank":"970436","numAccBank":"0123456789","nameAccBank":"NGUYEN VAN A","amount":250000,"memo":"Tien an trua","qrCodeUrl":"https://cdn/qr.png"}"#
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let p_bank = parse_message_attachment(&bank_msg);
+        assert_eq!(p_bank.kind, AttachmentRenderKind::BankCard);
+        assert_eq!(p_bank.bank_name, "Vietcombank");
+        assert_eq!(p_bank.bank_bin, "970436");
+        assert_eq!(p_bank.bank_account_num, "0123456789");
+        assert_eq!(p_bank.bank_account_name, "NGUYEN VAN A");
+        assert_eq!(p_bank.bank_amount, "250000");
+        assert_eq!(p_bank.description, "Tien an trua");
+        assert_eq!(p_bank.url, "https://cdn/qr.png");
+
+        let call_video = DbMessage {
+            msg_type: "call.video".into(),
+            content_json: serde_json::json!({
+                "params": r#"{"duration":90}"#
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let p_call = parse_message_attachment(&call_video);
+        assert_eq!(p_call.kind, AttachmentRenderKind::CallLog);
+        assert_eq!(p_call.title, "Cuộc gọi video");
+        assert_eq!(p_call.duration_ms, 90_000);
+        assert_eq!(p_call.description, "Thời lượng 01:30");
+
+        let miniapp_msg = DbMessage {
+            msg_type: "miniapp".into(),
+            content_json: serde_json::json!({
+                "href": "https://mini.zalo.me/app/42",
+                "params": r#"{"appId":"app_42","appName":"Đặt xe","description":"Đặt xe nhanh","icon":"https://cdn/mini.png"}"#
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let p_mini = parse_message_attachment(&miniapp_msg);
+        assert_eq!(p_mini.kind, AttachmentRenderKind::MiniApp);
+        assert_eq!(p_mini.title, "Đặt xe");
+        assert_eq!(p_mini.description, "Đặt xe nhanh");
+        assert_eq!(p_mini.item_id, "app_42");
+        assert_eq!(p_mini.thumb_url, "https://cdn/mini.png");
+
+        let catalog_msg = DbMessage {
+            msg_type: "chat.catalog".into(),
+            content_json: serde_json::json!({
+                "params": r#"{"catalogId":"cat_1","productId":"prod_2","productName":"Áo thun","price":"199.000đ","photos":["https://cdn/p1.jpg"]}"#
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let p_cat = parse_message_attachment(&catalog_msg);
+        assert_eq!(p_cat.kind, AttachmentRenderKind::CatalogProduct);
+        assert_eq!(p_cat.catalog_id, "cat_1");
+        assert_eq!(p_cat.product_id, "prod_2");
+        assert_eq!(p_cat.product_price, "199.000đ");
+        assert_eq!(p_cat.title, "Áo thun");
+        assert_eq!(p_cat.thumb_url, "https://cdn/p1.jpg");
+
+        let deleted_msg = DbMessage {
+            msg_type: "chat.delete.everyone".into(),
+            ..Default::default()
+        };
+        let p_del = parse_message_attachment(&deleted_msg);
+        assert_eq!(p_del.kind, AttachmentRenderKind::Deleted);
+        assert!(p_del.is_deleted);
+
+        let ecard_msg = DbMessage {
+            msg_type: "chat.ecard".into(),
+            content_json: serde_json::json!({
+                "params": r#"{"title":"Thiệp chúc mừng","greeting":"Chúc sức khỏe","stickerUrl":"https://cdn/st.png"}"#
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let p_ecard = parse_message_attachment(&ecard_msg);
+        assert_eq!(p_ecard.kind, AttachmentRenderKind::Ecard);
+        assert_eq!(p_ecard.ecard_greeting, "Chúc sức khỏe");
+        assert_eq!(p_ecard.ecard_sticker_url, "https://cdn/st.png");
+
+        let todo_msg = DbMessage {
+            msg_type: "chat.todo".into(),
+            content_json: serde_json::json!({
+                "params": r#"{"id":"td1","content":"Review","assignees":["u1","u2"]}"#
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let p_todo = parse_message_attachment(&todo_msg);
+        assert_eq!(p_todo.kind, AttachmentRenderKind::TodoCard);
+        assert_eq!(p_todo.assignees, vec!["u1".to_string(), "u2".to_string()]);
+        assert_eq!(p_todo.contact_uid, "u1");
+
+        let rem_msg = DbMessage {
+            msg_type: "chat.reminder".into(),
+            content_json: serde_json::json!({
+                "params": r#"{"eventId":"ev1","title":"Họp tuần","startTime":1760000000,"repeat":2,"creatorUid":"u9"}"#
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let p_rem = parse_message_attachment(&rem_msg);
+        assert_eq!(p_rem.kind, AttachmentRenderKind::ReminderCard);
+        assert_eq!(p_rem.repeat, 2);
+        assert_eq!(p_rem.creator_uid, "u9");
+
+        let video_dims = DbMessage {
+            msg_type: "chat.video.msg".into(),
+            content_json: serde_json::json!({
+                "params": r#"{"totalSize":4096,"video_width":1920,"video_height":1080}"#
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let p_vid = parse_message_attachment(&video_dims);
+        assert_eq!(p_vid.kind, AttachmentRenderKind::Video);
+        assert_eq!(p_vid.file_size, 4096);
+        assert_eq!((p_vid.width, p_vid.height), (1920, 1080));
+
+        for (msg_type, expected) in [
+            ("chat.bank", "[Chuyển khoản ngân hàng]"),
+            ("miniapp", "[Mini App]"),
+            ("chat.catalog", "[Sản phẩm]"),
+            ("chat.zinstant", "[Thẻ tương tác]"),
+            ("oa.promotion", "[Tin nhắn Official Account]"),
+            ("call.video", "[Cuộc gọi]"),
+            ("chat.delete", "[Tin nhắn đã bị xóa]"),
+        ] {
+            let q = DbQuote {
+                msg_type: msg_type.into(),
+                ..Default::default()
+            };
+            assert_eq!(quote_summary_line(&q), expected);
+        }
+    }
+
+    #[test]
+    fn wave3a_reset_for_logout_clears_wave3_fields() {
+        let mut st = AppState::new(ThemeMode::Light);
+        let th = ThreadKey::user("u1");
+        st.conv_search = "abc".into();
+        st.contacts_search = "xyz".into();
+        st.friend_suggestion_greeting = "custom".into();
+        st.cache_size_bytes = 999;
+        st.thread_scroll_offsets.insert(th.clone(), 42.0);
+        st.thread_pinned_to_bottom.insert(th.clone());
+        st.thread_has_newer_window.insert(th.clone());
+        st.storage_breakdown.push(ThreadStorageEntry {
+            thread: th.clone(),
+            title: "U1".into(),
+            message_count: 10,
+            estimated_bytes: 2048,
+        });
+        st.storage_breakdown_loading = true;
+        st.selected_label_ids.push("lbl1".into());
+        st.conv_list_banner = Some(ConvListBannerState {
+            banner_id: "b1".into(),
+            title: "Notice".into(),
+            action_url: "https://zalo.me".into(),
+            dismissed: false,
+        });
+        st.offline_queue_count = 3;
+        st.giphy_categories.push(zalo_proto::models::GiphyCategoryItem::default());
+        st.sticker_suggest_keywords.push("haha".into());
+        st.inline_link_previews.insert(
+            "https://example.com".into(),
+            zalo_proto::models::ParsedLinkResponse::default(),
+        );
+        st.inline_link_preview_requested.insert("https://example.com".into());
+        st.pending_drag_out = Some(vec![PathBuf::from("file.txt")]);
+        st.pending_composer_paste_thread = Some(th.clone());
+        st.thread_suppress_append_scroll.insert(th.clone());
+        st.important_messages.push(DbMessage::default());
+        st.important_messages_loading = true;
+        st.important_messages_has_more = true;
+        st.important_messages_last_id = Some("imp1".into());
+        st.community_quota_by_group
+            .insert("g1".into(), serde_json::json!({"quota": 10}));
+        st.ai_compose_translation_suggestion =
+            Some((th.clone(), "hello".into(), "xin chào".into()));
+        st.mic_test_active = true;
+        st.mic_test_level = 0.75;
+        st.mic_test_loopback = true;
+        st.qr_webcam_scanning = true;
+        st.contact_tab_last_read_ts = 1_700_000_000;
+        st.mobile_sync_status = Some("syncing".into());
+        st.catalog_inspected_product_id = Some(("cat1".into(), "prod1".into()));
+        st.password_login.auth_otp_code = "123456".into();
+        st.password_login.auth_otp_sent = true;
+        st.password_login.auth_otp_token = "otp_tok".into();
+        st.password_login.auth_otp_enk = "otp_enk".into();
+        st.password_login.auth_new_password = "NewPass1!".into();
+        st.password_login.auth_confirm_password = "NewPass1!".into();
+        st.password_login.auth_otp_status = Some("sent".into());
+
+        st.reset_for_logout();
+
+        assert!(st.conv_search.is_empty());
+        assert!(st.contacts_search.is_empty());
+        assert_eq!(st.friend_suggestion_greeting, "Xin chào, kết bạn với mình nhé!");
+        assert_eq!(st.cache_size_bytes, 0);
+        assert!(st.thread_scroll_offsets.is_empty());
+        assert!(st.thread_pinned_to_bottom.is_empty());
+        assert!(st.thread_has_newer_window.is_empty());
+        assert!(st.storage_breakdown.is_empty());
+        assert!(!st.storage_breakdown_loading);
+        assert!(st.selected_label_ids.is_empty());
+        assert!(st.conv_list_banner.is_none());
+        assert_eq!(st.offline_queue_count, 0);
+        assert!(st.giphy_categories.is_empty());
+        assert!(st.sticker_suggest_keywords.is_empty());
+        assert!(st.inline_link_previews.is_empty());
+        assert!(st.inline_link_preview_requested.is_empty());
+        assert!(st.pending_drag_out.is_none());
+        assert!(st.pending_composer_paste_thread.is_none());
+        assert!(st.thread_suppress_append_scroll.is_empty());
+        assert!(st.important_messages.is_empty());
+        assert!(!st.important_messages_loading);
+        assert!(!st.important_messages_has_more);
+        assert!(st.important_messages_last_id.is_none());
+        assert!(st.community_quota_by_group.is_empty());
+        assert!(st.ai_compose_translation_suggestion.is_none());
+        assert!(!st.mic_test_active);
+        assert_eq!(st.mic_test_level, 0.0);
+        assert!(!st.mic_test_loopback);
+        assert!(!st.qr_webcam_scanning);
+        assert_eq!(st.contact_tab_last_read_ts, 0);
+        assert!(st.mobile_sync_status.is_none());
+        assert!(st.catalog_inspected_product_id.is_none());
+        assert!(st.password_login.auth_otp_code.is_empty());
+        assert!(!st.password_login.auth_otp_sent);
+        assert!(st.password_login.auth_otp_token.is_empty());
+        assert!(st.password_login.auth_otp_enk.is_empty());
+        assert!(st.password_login.auth_new_password.is_empty());
+        assert!(st.password_login.auth_confirm_password.is_empty());
+        assert!(st.password_login.auth_otp_status.is_none());
+    }
+
+    #[test]
+    fn wave4a_reset_for_logout_clears_voip_e2ee_zcloud_and_sensitive_fields() {
+        let mut st = AppState::new(ThemeMode::Light);
+        let th = ThreadKey::user("u404");
+
+        st.contacts_tab = ContactsSubTab::Requests;
+        st.last_typing_sent_ms = 99_999;
+        st.next_attachment_id = 42;
+        st.show_toast("old notice", true);
+        st.password_login.phone = "0901234567".into();
+        st.password_login.enterprise_email = "user@corp.example".into();
+        st.account_switch.active_uid = Some("u_prev".into());
+        st.account_switch.switching = true;
+
+        st.hidden_pin_md5 = Some("deadbeef".into());
+        st.hidden_unlocked_until_ms = 9_999_999;
+        st.popout_threads.push(th.clone());
+        st.popout_always_on_top.insert(th.clone());
+        st.drafts.entry(th.clone()).or_default().text = "secret draft".into();
+        st.transfer_progress.insert("dl1".into(), (0.5, 50, 100));
+        st.transfer_items.insert(
+            "dl1".into(),
+            TransferItem {
+                key: "dl1".into(),
+                filename: "secret.zip".into(),
+                ..Default::default()
+            },
+        );
+        st.incoming_call = Some(VoipCallDetail {
+            call_id: Some("call_1".into()),
+            caller_id: Some("u2".into()),
+            ..Default::default()
+        });
+        st.modal = ModalKind::IncomingCall(VoipCallDetail {
+            call_id: Some("call_1".into()),
+            ..Default::default()
+        });
+        st.app_lock = AppLockState {
+            enabled: true,
+            locked: true,
+            timeout_mins: 5,
+            unlock_input: "9999".into(),
+            unlock_error: Some("wrong".into()),
+            last_activity_ms: 12345,
+        };
+
+        st.voip = VoipUiState {
+            sidecar_available: true,
+            sidecar_path: Some("ZaloCall.exe".into()),
+            sidecar_active: true,
+            in_call: true,
+            call_id: Some("c1".into()),
+            peer_uid: Some("u2".into()),
+            group_id: Some("g1".into()),
+            peer_name: "Minh".into(),
+            is_video: true,
+            is_group: true,
+            status_text: "Connected".into(),
+        };
+        st.e2ee = E2eeUiState {
+            initialized: true,
+            device_id: 7,
+            registration_id: 42,
+            enabled_thread_uids: HashSet::from(["u2".into()]),
+            waiting_ack_uids: HashSet::from(["u3".into()]),
+            enabled_group_ids: HashSet::from(["g1".into()]),
+            waiting_group_ids: HashSet::from(["g2".into()]),
+            last_error: Some("err".into()),
+        };
+        st.zcloud = ZCloudUiState {
+            active_tab: ZCloudTab::Backup,
+            filter: ZCloudMediaFilter::Videos,
+            sort_by_size: true,
+            loading: true,
+            has_rsa_key: true,
+            rsa_key_version: 3,
+            local_usage_bytes: 1024,
+            local_item_count: 5,
+            items: vec![DbZCloudItem::default()],
+            offset: 50,
+            has_more: true,
+            selected_noise_ids: HashSet::from(["n1".into()]),
+            bulk_progress: Some((1, 5)),
+            key_sync_status: Some("synced".into()),
+            backup_status: Some("restoring".into()),
+            pc2mb_uploading: true,
+            pc2mb_progress: 0.4,
+            pc2mb_status: Some("uploading".into()),
+            error: Some("fail".into()),
+            ..Default::default()
+        };
+        st.media_store_tags.insert("m1".into(), "tag1".into());
+        st.doc_preview_gen = 3;
+
+        st.reset_for_logout();
+
+        assert_eq!(st.contacts_tab, ContactsSubTab::Friends);
+        assert_eq!(st.last_typing_sent_ms, 0);
+        assert_eq!(st.next_attachment_id, 1);
+        assert!(st.toast.is_none());
+        assert!(st.password_login.phone.is_empty());
+        assert!(st.password_login.enterprise_email.is_empty());
+        assert!(st.account_switch.active_uid.is_none());
+        assert!(st.account_switch.switching);
+
+        assert!(st.hidden_pin_md5.is_none());
+        assert_eq!(st.hidden_unlocked_until_ms, 0);
+        assert!(st.popout_threads.is_empty());
+        assert!(st.popout_always_on_top.is_empty());
+        assert!(st.drafts.is_empty());
+        assert!(st.transfer_progress.is_empty());
+        assert!(st.transfer_items.is_empty());
+        assert!(st.incoming_call.is_none());
+        assert!(matches!(st.modal, ModalKind::None));
+
+        assert!(!st.app_lock.enabled);
+        assert!(!st.app_lock.locked);
+        assert_eq!(st.app_lock.timeout_mins, 0);
+        assert!(st.app_lock.unlock_input.is_empty());
+        assert!(st.app_lock.unlock_error.is_none());
+        assert_eq!(st.app_lock.last_activity_ms, 0);
+
+        assert!(!st.voip.sidecar_available);
+        assert!(st.voip.sidecar_path.is_none());
+        assert!(!st.voip.sidecar_active);
+        assert!(!st.voip.in_call);
+        assert!(st.voip.call_id.is_none());
+        assert!(st.voip.peer_uid.is_none());
+        assert!(st.voip.group_id.is_none());
+        assert!(st.voip.peer_name.is_empty());
+        assert!(!st.voip.is_video);
+        assert!(!st.voip.is_group);
+        assert!(st.voip.status_text.is_empty());
+
+        assert!(!st.e2ee.initialized);
+        assert_eq!(st.e2ee.device_id, 0);
+        assert_eq!(st.e2ee.registration_id, 0);
+        assert!(st.e2ee.enabled_thread_uids.is_empty());
+        assert!(st.e2ee.waiting_ack_uids.is_empty());
+        assert!(st.e2ee.enabled_group_ids.is_empty());
+        assert!(st.e2ee.waiting_group_ids.is_empty());
+        assert!(st.e2ee.last_error.is_none());
+
+        assert_eq!(st.zcloud.active_tab, ZCloudTab::Overview);
+        assert_eq!(st.zcloud.filter, ZCloudMediaFilter::All);
+        assert!(!st.zcloud.sort_by_size);
+        assert!(!st.zcloud.loading);
+        assert!(!st.zcloud.has_rsa_key);
+        assert_eq!(st.zcloud.rsa_key_version, 0);
+        assert_eq!(st.zcloud.local_usage_bytes, 0);
+        assert_eq!(st.zcloud.local_item_count, 0);
+        assert!(st.zcloud.items.is_empty());
+        assert_eq!(st.zcloud.offset, 0);
+        assert!(!st.zcloud.has_more);
+        assert!(st.zcloud.selected_noise_ids.is_empty());
+        assert!(st.zcloud.bulk_progress.is_none());
+        assert!(st.zcloud.key_sync_status.is_none());
+        assert!(st.zcloud.backup_status.is_none());
+        assert!(!st.zcloud.pc2mb_uploading);
+        assert_eq!(st.zcloud.pc2mb_progress, 0.0);
+        assert!(st.zcloud.pc2mb_status.is_none());
+        assert!(st.zcloud.error.is_none());
+        assert!(st.media_store_tags.is_empty());
+        assert_eq!(st.doc_preview_gen, 0);
+    }
+
+    #[test]
+    fn wave4a_parse_message_attachment_handles_e2ee_and_wire_alias_keys() {
+        let photo = DbMessage {
+            msg_type: "chat.photo".into(),
+            content_json: serde_json::json!({
+                "normalUrl": "https://cdn/photo_normal.jpg",
+                "hdUrl": "https://cdn/photo_hd.jpg",
+                "thumbUrl": "https://cdn/photo_thumb.jpg"
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let pp = parse_message_attachment(&photo);
+        assert_eq!(pp.kind, AttachmentRenderKind::Image);
+        assert_eq!(pp.url, "https://cdn/photo_normal.jpg");
+        assert_eq!(pp.hd_url, "https://cdn/photo_hd.jpg");
+        assert_eq!(pp.thumb_url, "https://cdn/photo_thumb.jpg");
+
+        let photo_raw_ori = DbMessage {
+            msg_type: "chat.photo".into(),
+            content_json: serde_json::json!({
+                "rawUrl": "https://cdn/raw.jpg",
+                "oriUrl": "https://cdn/ori.jpg"
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let pro = parse_message_attachment(&photo_raw_ori);
+        assert_eq!(pro.url, "https://cdn/raw.jpg");
+        assert_eq!(pro.hd_url, "https://cdn/ori.jpg");
+
+        let file = DbMessage {
+            msg_type: "share.file".into(),
+            content_json: serde_json::json!({
+                "fileUrl": "https://cdn/spec.pdf",
+                "fileName": "spec.pdf",
+                "extension": "pdf",
+                "totalSize": 8192
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let pf = parse_message_attachment(&file);
+        assert_eq!(pf.kind, AttachmentRenderKind::File);
+        assert_eq!(pf.url, "https://cdn/spec.pdf");
+        assert_eq!(pf.title, "spec.pdf");
+        assert_eq!(pf.file_ext, "pdf");
+        assert_eq!(pf.file_size, 8192);
+
+        let video = DbMessage {
+            msg_type: "chat.video.msg".into(),
+            content_json: serde_json::json!({
+                "params": {
+                    "videoUrl": "https://cdn/clip.mp4",
+                    "thumbUrl": "https://cdn/clip_thumb.jpg",
+                    "totalSize": "1048576"
+                }
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let pv = parse_message_attachment(&video);
+        assert_eq!(pv.kind, AttachmentRenderKind::Video);
+        assert_eq!(pv.url, "https://cdn/clip.mp4");
+        assert_eq!(pv.thumb_url, "https://cdn/clip_thumb.jpg");
+        assert_eq!(pv.file_size, 1_048_576);
+
+        let voice = DbMessage {
+            msg_type: "chat.voice".into(),
+            content_json: serde_json::json!({
+                "m4aUrl": "https://cdn/audio.m4a",
+                "params": r#"{"voiceUrl":"https://cdn/audio.aac","duration":3200}"#
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let pvo = parse_message_attachment(&voice);
+        assert_eq!(pvo.kind, AttachmentRenderKind::Voice);
+        assert_eq!(pvo.url, "https://cdn/audio.aac");
+        assert_eq!(pvo.duration_ms, 3200);
+
+        let contact = DbMessage {
+            msg_type: "chat.ecard".into(),
+            content_json: serde_json::json!({
+                "contactId": 998877,
+                "thumbUrl": "https://cdn/avatar_top.jpg",
+                "params": r#"{"dName":"Bao Tran"}"#
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let pc = parse_message_attachment(&contact);
+        assert_eq!(pc.kind, AttachmentRenderKind::ContactCard);
+        assert_eq!(pc.contact_uid, "998877");
+        assert_eq!(pc.thumb_url, "https://cdn/avatar_top.jpg");
+        assert_eq!(pc.contact_avatar, "https://cdn/avatar_top.jpg");
+        assert_eq!(pc.title, "Bao Tran");
+    }
+
+    #[test]
+    fn e2ee_ui_state_thread_helpers_separate_peers_and_groups() {
+        let state = E2eeUiState {
+            enabled_thread_uids: HashSet::from(["u1".into()]),
+            waiting_ack_uids: HashSet::from(["u2".into()]),
+            enabled_group_ids: HashSet::from(["g1".into()]),
+            waiting_group_ids: HashSet::from(["g2".into()]),
+            ..Default::default()
+        };
+
+        assert!(state.is_thread_enabled("u1", false));
+        assert!(!state.is_thread_enabled("u1", true));
+        assert!(state.is_thread_enabled("g1", true));
+        assert!(!state.is_thread_enabled("g1", false));
+
+        assert!(state.is_thread_waiting("u2", false));
+        assert!(!state.is_thread_waiting("u2", true));
+        assert!(state.is_thread_waiting("g2", true));
+        assert!(!state.is_thread_waiting("g2", false));
+    }
+
+    #[test]
+    fn group_poll_attachment_parses_and_formats_zalo_desktop_payloads() {
+        let create_msg = DbMessage {
+            msg_type: "group.poll".into(),
+            sender_name: "Fallback Sender".into(),
+            content_json: serde_json::json!({
+                "action": "CREATE",
+                "params": serde_json::json!({
+                    "poll_id": 88421,
+                    "question": "Cuối tuần đi ăn ở đâu?",
+                    "dName": "Minh",
+                    "isAnonymous": false,
+                    "msg": {
+                        "vi": "%1$s tạo cuộc bình chọn mới: %2$s",
+                        "en": "%1$s created a new poll: %2$s"
+                    }
+                }).to_string()
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let create_att = parse_message_attachment(&create_msg);
+        assert_eq!(create_att.kind, AttachmentRenderKind::Poll);
+        assert_eq!(create_att.poll_id, 88421);
+        assert_eq!(create_att.poll_action, "create");
+        assert_eq!(create_att.poll_actor_name, "Minh");
+        assert!(!create_att.poll_is_anonymous);
+        assert_eq!(create_att.title, "Cuối tuần đi ăn ở đâu?");
+        assert_eq!(
+            create_att.poll_msg_vi,
+            "%1$s tạo cuộc bình chọn mới: %2$s"
+        );
+        assert_eq!(create_att.poll_msg_en, "%1$s created a new poll: %2$s");
+        assert_eq!(
+            format_poll_event_text(&create_msg, &create_att, "vi"),
+            "Minh tạo cuộc bình chọn mới: Cuối tuần đi ăn ở đâu?"
+        );
+        assert_eq!(
+            format_poll_event_text(&create_msg, &create_att, "en"),
+            "Minh created a new poll: Cuối tuần đi ăn ở đâu?"
+        );
+
+        let vote_self_msg = DbMessage {
+            msg_type: "group.poll".into(),
+            is_self: true,
+            sender_name: "Minh".into(),
+            content_json: serde_json::json!({
+                "action": "vote",
+                "params": {
+                    "pollId": 88421,
+                    "question": "Ăn trưa",
+                    "dName": "Minh",
+                    "isAnonymous": 0,
+                    "msg": {
+                        "vi": "%1$s tham gia cuộc bình chọn: %2$s",
+                        "en": "%1$s voted in poll: %2$s"
+                    }
+                }
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let vote_att = parse_message_attachment(&vote_self_msg);
+        assert_eq!(vote_att.poll_action, "vote");
+        assert!(!vote_att.poll_is_anonymous);
+        assert_eq!(
+            format_poll_event_text(&vote_self_msg, &vote_att, "vi"),
+            "Bạn tham gia cuộc bình chọn: Ăn trưa"
+        );
+        assert_eq!(
+            format_poll_event_text(&vote_self_msg, &vote_att, "en"),
+            "You voted in poll: Ăn trưa"
+        );
+
+        let update_anon_msg = DbMessage {
+            msg_type: "group.poll".into(),
+            sender_name: "Secret".into(),
+            content_json: serde_json::json!({
+                "action": "update",
+                "params": {
+                    "poll_id": 88422,
+                    "title": "Bình chọn ẩn danh",
+                    "isAnonymous": 1,
+                    "msg": {
+                        "vi": "  %1$s   đổi lựa chọn trong cuộc bình chọn: %2$s  ",
+                        "en": "%1$s changed vote in poll: %2$s"
+                    }
+                }
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let update_att = parse_message_attachment(&update_anon_msg);
+        assert_eq!(update_att.poll_action, "update");
+        assert!(update_att.poll_is_anonymous);
+        assert_eq!(update_att.poll_actor_name, "Secret");
+        assert_eq!(
+            format_poll_event_text(&update_anon_msg, &update_att, "vi"),
+            "Secret đổi lựa chọn trong cuộc bình chọn: Bình chọn ẩn danh"
+        );
+
+        let anon_no_dname_msg = DbMessage {
+            msg_type: "chat.poll".into(),
+            content_json: serde_json::json!({
+                "action": "update",
+                "params": {
+                    "poll_id": 88423,
+                    "question": "Chọn ngày họp",
+                    "isAnonymous": true,
+                    "msg": {
+                        "vi": "%1$s đổi lựa chọn: %2$s"
+                    }
+                }
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let anon_no_dname_att = parse_message_attachment(&anon_no_dname_msg);
+        assert!(anon_no_dname_att.poll_is_anonymous);
+        assert_eq!(
+            format_poll_event_text(&anon_no_dname_msg, &anon_no_dname_att, "vi"),
+            "Một thành viên đổi lựa chọn: Chọn ngày họp"
+        );
+
+        let long_question = "Đây là câu hỏi bình chọn rất dài vượt quá năm mươi ký tự tiếng Việt";
+        let close_fallback_msg = DbMessage {
+            msg_type: "group.poll".into(),
+            sender_name: "Lan".into(),
+            content_json: serde_json::json!({
+                "action": "close",
+                "params": {
+                    "poll_id": 88424,
+                    "question": long_question,
+                    "dName": "Lan",
+                    "isAnonymous": false
+                }
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let close_att = parse_message_attachment(&close_fallback_msg);
+        assert_eq!(close_att.poll_action, "close");
+        let expected_short: String = long_question.chars().take(50).collect();
+        assert_eq!(
+            format_poll_event_text(&close_fallback_msg, &close_att, "vi"),
+            format!("Lan đã khóa cuộc bình chọn: {}...", expected_short.trim_end())
+        );
+
+        let anon_fallback_msg = DbMessage {
+            msg_type: "group.poll".into(),
+            sender_name: "Hidden".into(),
+            content_json: serde_json::json!({
+                "action": "close",
+                "params": {
+                    "poll_id": 88425,
+                    "question": "Bình chọn",
+                    "dName": "Hidden",
+                    "isAnonymous": true
+                }
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let anon_fallback_att = parse_message_attachment(&anon_fallback_msg);
+        assert_eq!(
+            format_poll_event_text(&anon_fallback_msg, &anon_fallback_att, "vi"),
+            "Một thành viên đã khóa cuộc bình chọn: Bình chọn"
+        );
+    }
+
+    #[test]
+    fn recommended_call_log_parses_video_caller_reasons_and_strips_generic_text() {
+        let calltime_video = DbMessage {
+            msg_type: "chat.recommended".into(),
+            content_text: "sendBubbleMessage".into(),
+            content_json: serde_json::json!({
+                "action": "recommened.calltime",
+                "title": "Cuộc gọi",
+                "description": "Cuộc gọi",
+                "params": r#"{"calltype":1,"duration":45,"isCaller":0}"#
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let p_ct = parse_message_attachment(&calltime_video);
+        assert_eq!(p_ct.kind, AttachmentRenderKind::CallLog);
+        assert_eq!(p_ct.title, "Cuộc gọi video");
+        assert_eq!(p_ct.duration_ms, 45_000);
+        assert_eq!(p_ct.description, "Thời lượng 00:45");
+
+        let caller_cancel = DbMessage {
+            msg_type: "chat.recommended".into(),
+            content_text: "[Attachment]".into(),
+            content_json: serde_json::json!({
+                "action": "recommened.misscall",
+                "description": "Cuộc gọi",
+                "params": r#"{"calltype":1,"isCaller":1,"reason":4}"#
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let p_cancel = parse_message_attachment(&caller_cancel);
+        assert_eq!(p_cancel.kind, AttachmentRenderKind::CallLog);
+        assert_eq!(p_cancel.title, "Cuộc gọi video đi");
+        assert_eq!(p_cancel.description, "Bạn đã hủy");
+
+        let callee_missed = DbMessage {
+            msg_type: "chat.recommended".into(),
+            content_text: "Cuộc gọi".into(),
+            content_json: serde_json::json!({
+                "action": "recommender.misscall",
+                "params": r#"{"calltype":0,"isCaller":0,"reason":2}"#
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let p_missed = parse_message_attachment(&callee_missed);
+        assert_eq!(p_missed.kind, AttachmentRenderKind::CallLog);
+        assert_eq!(p_missed.title, "Cuộc gọi thoại nhỡ");
+        assert_eq!(p_missed.description, "Bạn bị nhỡ");
+
+        let caller_busy = DbMessage {
+            msg_type: "chat.recommended".into(),
+            content_json: serde_json::json!({
+                "action": "recommened.misscall",
+                "params": r#"{"isCaller":"1","reason":1}"#
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let p_busy = parse_message_attachment(&caller_busy);
+        assert_eq!(p_busy.title, "Cuộc gọi thoại đi");
+        assert_eq!(p_busy.description, "Người nhận bận");
+
+        let callee_reject = DbMessage {
+            msg_type: "chat.recommended".into(),
+            content_json: serde_json::json!({
+                "action": "recommened.misscall",
+                "params": r#"{"isCaller":false,"reason":3}"#
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let p_rej = parse_message_attachment(&callee_reject);
+        assert_eq!(p_rej.title, "Cuộc gọi thoại đến");
+        assert_eq!(p_rej.description, "Bạn đã từ chối");
+    }
+
+    #[test]
+    fn parse_message_attachment_handles_list_action_webcontent_ecard_location_and_actionlist() {
+        let raw_list_json = serde_json::json!([
+            {
+                "title": "Nâng cấp ngay",
+                "type": "l.a.child.full",
+                "href": "https://zcloud.vn/upgrade"
+            },
+            {
+                "title": "Bảo toàn ảnh với zCloud",
+                "description": "Lưu trữ an toàn",
+                "thumb": "https://cdn/zcloud.png",
+                "href": "https://zcloud.vn",
+                "type": "l.a.header.only"
+            }
+        ])
+        .to_string();
+        let list_action_msg = DbMessage {
+            msg_type: "chat.list.action".into(),
+            content_text: raw_list_json.clone(),
+            content_json: raw_list_json,
+            ..Default::default()
+        };
+        let p_la = parse_message_attachment(&list_action_msg);
+        assert_eq!(p_la.kind, AttachmentRenderKind::OaZinstant);
+        assert_eq!(p_la.title, "Bảo toàn ảnh với zCloud");
+        assert_eq!(p_la.description, "Lưu trữ an toàn");
+        assert_eq!(p_la.thumb_url, "https://cdn/zcloud.png");
+        assert_eq!(p_la.url, "https://zcloud.vn");
+        assert_eq!(p_la.hd_url, "https://zcloud.vn");
+
+        let webcontent_msg = DbMessage {
+            msg_type: "chat.webcontent".into(),
+            content_text: "[Attachment]".into(),
+            content_json: serde_json::json!({
+                "params": serde_json::json!({
+                    "customMsg": {
+                        "msg": { "vi": "✨ Mừng ngày Văn hóa Việt Nam" },
+                        "highLightsV2": []
+                    },
+                    "pcItem": { "data_url": "https://zalo.me/culture" }
+                })
+                .to_string()
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let p_wc = parse_message_attachment(&webcontent_msg);
+        assert_eq!(p_wc.kind, AttachmentRenderKind::OaZinstant);
+        assert_eq!(p_wc.title, "✨ Mừng ngày Văn hóa Việt Nam");
+        assert_eq!(p_wc.url, "https://zalo.me/culture");
+
+        let webcontent_v2 = DbMessage {
+            msg_type: "chat.webcontent.v2".into(),
+            content_text: "[Attachment]".into(),
+            content_json: serde_json::json!({
+                "params": {
+                    "customMsg": {
+                        "msg": { "vi": "$0 đã gửi quà cho {1}" },
+                        "highLightsV2": [{ "dpn": "Lan" }, { "dpn": "Minh" }]
+                    },
+                    "item": { "data_url": "https://zalo.me/gift" }
+                }
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let p_wc2 = parse_message_attachment(&webcontent_v2);
+        assert_eq!(p_wc2.kind, AttachmentRenderKind::OaZinstant);
+        assert_eq!(p_wc2.title, "Lan đã gửi quà cho Minh");
+        assert_eq!(p_wc2.url, "https://zalo.me/gift");
+
+        let ecard_msg = DbMessage {
+            msg_type: "chat.ecard".into(),
+            content_text: "[Danh thiếp]".into(),
+            content_json: serde_json::json!({
+                "href": "https://cdn/ecard_banner.jpg",
+                "thumb": "https://cdn/avatar_thumb.jpg",
+                "params": serde_json::json!({
+                    "previewTxt": "Hôm nay là sinh nhật của Minh!"
+                })
+                .to_string()
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let p_ec = parse_message_attachment(&ecard_msg);
+        assert_eq!(p_ec.kind, AttachmentRenderKind::Ecard);
+        assert!(p_ec.title.is_empty());
+        assert_eq!(p_ec.description, "Hôm nay là sinh nhật của Minh!");
+        assert_eq!(p_ec.url, "https://cdn/ecard_banner.jpg");
+        assert_eq!(p_ec.hd_url, "https://cdn/ecard_banner.jpg");
+        assert_eq!(p_ec.thumb_url, "https://cdn/avatar_thumb.jpg");
+
+        let loc_msg = DbMessage {
+            msg_type: "chat.location.new".into(),
+            content_text: "[Vị trí]".into(),
+            content_json: serde_json::json!({
+                "title": "[Vị trí]",
+                "description": "1133 QL55, Sơn Mỹ, Lâm Đồng, Việt Nam",
+                "params": r#"{"lat":10.67,"lon":107.61}"#
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let p_loc = parse_message_attachment(&loc_msg);
+        assert_eq!(p_loc.kind, AttachmentRenderKind::Location);
+        assert_eq!(p_loc.address, "1133 QL55, Sơn Mỹ, Lâm Đồng, Việt Nam");
+
+        let actionlist_msg = DbMessage {
+            msg_type: "webchat".into(),
+            content_text: String::new(),
+            content_json: serde_json::json!({
+                "action": "msginfo.actionlist",
+                "params": serde_json::json!({
+                    "msg": { "vi": "%1$s đã bỏ ghim tin nhắn %2$s." },
+                    "highLightsV2": [
+                        { "dpn": "Long Hồ" },
+                        { "dpn": "Thông báo" }
+                    ]
+                })
+                .to_string()
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let p_al = parse_message_attachment(&actionlist_msg);
+        assert_eq!(p_al.kind, AttachmentRenderKind::SystemOrOther);
+        assert_eq!(p_al.title, "Long Hồ đã bỏ ghim tin nhắn Thông báo.");
+    }
+
+    #[test]
+    fn quote_summary_line_filters_placeholders_and_extracts_attach_json() {
+        let q_file = DbQuote {
+            msg_type: "share.file".into(),
+            content_text: "sendBubbleMessage".into(),
+            attach_json: Some(
+                serde_json::json!({ "params": r#"{"fileName":"Bao_cao_Q4.pdf"}"# }).to_string(),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(quote_summary_line(&q_file), "[Tệp] Bao_cao_Q4.pdf");
+
+        let q_photo = DbQuote {
+            msg_type: "chat.photo".into(),
+            content_text: "[Attachment]".into(),
+            attach_json: Some(r#"{"title":"Ảnh đi Đà Lạt"}"#.into()),
+            ..Default::default()
+        };
+        assert_eq!(quote_summary_line(&q_photo), "[Hình ảnh] Ảnh đi Đà Lạt");
+
+        let q_video_file = DbQuote {
+            msg_type: "chat.video.msg".into(),
+            content_text: "[Video]".into(),
+            attach_json: Some(r#"{"title":"clip_test.MP4"}"#.into()),
+            ..Default::default()
+        };
+        assert_eq!(quote_summary_line(&q_video_file), "[Video]");
+
+        let q_video_cap = DbQuote {
+            msg_type: "chat.video.msg".into(),
+            content_text: "[Video]".into(),
+            attach_json: Some(r#"{"title":"Quay màn hình lỗi"}"#.into()),
+            ..Default::default()
+        };
+        assert_eq!(quote_summary_line(&q_video_cap), "[Video] Quay màn hình lỗi");
+
+        let q_poll = DbQuote {
+            msg_type: "group.poll".into(),
+            content_text: "[Bình chọn]".into(),
+            attach_json: Some(r#"{"params":"{\"question\":\"Cuối tuần đi đâu?\"}"}"#.into()),
+            ..Default::default()
+        };
+        assert_eq!(quote_summary_line(&q_poll), "[Bình chọn] Cuối tuần đi đâu?");
+
+        let q_ecard = DbQuote {
+            msg_type: "chat.ecard".into(),
+            content_text: "[Danh thiếp]".into(),
+            attach_json: Some(
+                r#"{"params":"{\"previewTxt\":\"Chúc mừng sinh nhật!\"}"}"#.into(),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(quote_summary_line(&q_ecard), "Chúc mừng sinh nhật!");
+
+        let q_ecard_bare = DbQuote {
+            msg_type: "chat.ecard".into(),
+            ..Default::default()
+        };
+        assert_eq!(quote_summary_line(&q_ecard_bare), "[Thiệp]");
+
+        let raw_list = r#"[{"title":"Nút","type":"l.a.child.full"},{"title":"Thông báo zCloud","type":"l.a.header.only"}]"#;
+        let q_list = DbQuote {
+            msg_type: "chat.list.action".into(),
+            content_text: raw_list.into(),
+            attach_json: Some(raw_list.into()),
+            ..Default::default()
+        };
+        assert_eq!(quote_summary_line(&q_list), "Thông báo zCloud");
+
+        let q_web = DbQuote {
+            msg_type: "chat.webcontent".into(),
+            content_text: "[Attachment]".into(),
+            attach_json: Some(
+                serde_json::json!({
+                    "params": {
+                        "customMsg": {
+                            "msg": { "vi": "✨ Mừng ngày Văn hóa Việt Nam" },
+                            "highLightsV2": []
+                        }
+                    }
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(quote_summary_line(&q_web), "✨ Mừng ngày Văn hóa Việt Nam");
+
+        let q_call = DbQuote {
+            msg_type: "chat.recommended".into(),
+            content_text: "sendBubbleMessage".into(),
+            attach_json: Some(
+                r#"{"action":"recommened.misscall","params":"{\"calltype\":1,\"isCaller\":1,\"reason\":4}"}"#
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(quote_summary_line(&q_call), "Cuộc gọi video đi (Bạn đã hủy)");
+
+        let q_loc = DbQuote {
+            msg_type: "chat.location.new".into(),
+            content_text: "[Vị trí]".into(),
+            attach_json: Some(
+                r#"{"params":"{\"address\":\"1133 QL55, Sơn Mỹ, Lâm Đồng\"}"}"#.into(),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(
+            quote_summary_line(&q_loc),
+            "[Vị trí] 1133 QL55, Sơn Mỹ, Lâm Đồng"
+        );
+
+        let q_undo = DbQuote {
+            msg_type: "chat.undo".into(),
+            ..Default::default()
+        };
+        assert_eq!(quote_summary_line(&q_undo), "Tin nhắn đã được thu hồi");
+    }
+}
