@@ -32,17 +32,17 @@ jobs:
             platform: windows
             arch: x86_64
           - name: Windows ARM64
-            os: windows-latest
+            os: windows-11-arm
             target: aarch64-pc-windows-msvc
             platform: windows
             arch: aarch64
           - name: macOS Apple Silicon
-            os: macos-14
+            os: macos-15
             target: aarch64-apple-darwin
             platform: macos
             arch: arm64
           - name: macOS Intel
-            os: macos-14
+            os: macos-15-intel
             target: x86_64-apple-darwin
             platform: macos
             arch: x86_64
@@ -89,12 +89,6 @@ jobs:
             libasound2-dev \
             dpkg-dev
 
-      - name: Setup MSVC ARM64 toolchain
-        if: matrix.target == 'aarch64-pc-windows-msvc'
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: arm64
-
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -118,11 +112,15 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $tag = $env:TAG
+          $version = $env:VERSION
+          $target = $env:TARGET
+          $arch = $env:ARCH
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $bin = Join-Path (Get-Location) "target\$TARGET\release\ZaloRust.exe"
+          $bin = Join-Path (Get-Location) "target\$target\release\ZaloRust.exe"
           if (-not (Test-Path $bin)) { throw "Missing binary: $bin" }
 
-          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\*\signtool.exe" -ErrorAction SilentlyContinue |
             Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
           $pfxPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
           $hasCert = (-not [string]::IsNullOrWhiteSpace($env:WIN_CERT_B64)) -and (-not [string]::IsNullOrWhiteSpace($signtool))
@@ -133,22 +131,22 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "signtool failed on ZaloRust.exe" }
           }
 
-          $portableDir = Join-Path $env:RUNNER_TEMP "portable-$ARCH"
+          $portableDir = Join-Path $env:RUNNER_TEMP "portable-$arch"
           New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
           Copy-Item -Force $bin (Join-Path $portableDir "ZaloRust.exe")
           Copy-Item -Force README.md (Join-Path $portableDir "README.md")
           Copy-Item -Force LICENSE (Join-Path $portableDir "LICENSE")
-          $zipPath = "dist\ZaloRust-$TAG-windows-$ARCH.zip"
+          $zipPath = "dist\ZaloRust-$tag-windows-$arch.zip"
           Compress-Archive -Path "$portableDir\*" -DestinationPath $zipPath -Force
 
-          if ($ARCH -eq 'x86_64') {
+          if ($arch -eq 'x86_64') {
             $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
             if (-not (Test-Path $iscc)) {
               choco install innosetup -y --no-progress | Out-Null
             }
             if (Test-Path $iscc) {
-              $setupName = "ZaloRust-$TAG-windows-$ARCH-setup"
-              & $iscc "/DAppVersion=$VERSION" "/DOutputBaseFilename=$setupName" "/DBinaryPath=$bin" "packaging\windows\ZaloRust.iss"
+              $setupName = "ZaloRust-$tag-windows-$arch-setup"
+              & $iscc "/DAppVersion=$version" "/DOutputBaseFilename=$setupName" "/DBinaryPath=$bin" "packaging\windows\ZaloRust.iss"
               if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
               $setupExe = "dist\$setupName.exe"
               if ($hasCert -and (Test-Path $setupExe)) {
