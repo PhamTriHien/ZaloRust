@@ -314,11 +314,14 @@ impl WsHandle {
     }
 
     /// Requests message delivery/seen status over WebSocket (`cmd = 575` User / `576` Group, `subCmd = 0`).
+    ///
+    /// For `ThreadType::Group`, `ids` are group member UIDs (`seen`/`deliver` message-ID watermarks
+    /// per member come back in `statusInfos`). For `ThreadType::User`, `ids` may be empty.
     pub async fn request_status_msg(
         &self,
         thread_id: &str,
         thread_type: ThreadType,
-        msg_ids: &[String],
+        ids: &[String],
     ) -> Result<serde_json::Value> {
         let is_group = thread_type == ThreadType::Group;
         let clean_tid = if is_group {
@@ -326,16 +329,18 @@ impl WsHandle {
         } else {
             thread_id.trim()
         };
-        if clean_tid.is_empty() || msg_ids.is_empty() {
+        if clean_tid.is_empty() || (is_group && ids.is_empty()) {
             return Err(ZaloError::InvalidArgument(
-                "thread_id and msg_ids cannot be empty for request_status_msg".into(),
+                "thread_id (and group member ids for groups) cannot be empty for request_status_msg"
+                    .into(),
             ));
         }
         let cmd = if is_group { 576 } else { 575 };
-        let data = serde_json::json!({
-            "tId": clean_tid,
-            "ids": msg_ids,
-        });
+        let data = if is_group {
+            serde_json::json!({ "data": [{ "tId": clean_tid, "ids": ids }] })
+        } else {
+            serde_json::json!({ "data": [{ "tId": clean_tid }] })
+        };
         self.request_and_wait(1, cmd, 0, data).await
     }
 

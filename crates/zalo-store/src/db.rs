@@ -80,7 +80,7 @@ pub mod delivery_state {
     pub const SEEN: i32 = 3;
 }
 
-const USER_COLUMNS: &str = "uid, display_name, zalo_name, avatar, phone, status, gender, dob, is_friend, last_action_time, updated_at, alias, is_blocked, cover, sdob, is_close_friend, account_type, oa_info_json, biz_pkg_json";
+const USER_COLUMNS: &str = "uid, display_name, zalo_name, avatar, phone, status, gender, dob, is_friend, last_action_time, updated_at, alias, is_blocked, cover, sdob, is_close_friend, account_type, oa_info_json, biz_pkg_json, is_active_pc, is_active_web, account_status, user_mode";
 const GROUP_COLUMNS: &str = "group_id, name, avatar, description, creator_id, total_member, admin_ids_json, member_ids_json, members_json, version, updated_at, setting_json, pending_approve_json, invite_link, group_type, created_time";
 const CONVERSATION_COLUMNS: &str = "thread_id, thread_type, title, avatar, last_msg_id, last_msg_preview, last_msg_sender, last_msg_ts, unread_count, is_pinned, is_muted, is_cloud, labels_json, updated_at, is_hidden, is_archived, auto_delete_ttl, unread_mentions, last_msg_sender_uid";
 const MESSAGE_COLUMNS: &str = "id, msg_id, cli_msg_id, thread_id, thread_type, uid_from, sender_name, msg_type, content_text, content_json, quote_json, reactions_json, ts, is_self, is_recalled, is_deleted, delivery_state, raw_cmd, raw_st, raw_at, extra_json, ttl, is_starred";
@@ -97,8 +97,9 @@ const UPSERT_USER_SQL: &str = "
         uid, display_name, zalo_name, avatar, phone, status,
         gender, dob, is_friend, last_action_time, updated_at,
         alias, is_blocked, cover, sdob, is_close_friend,
-        account_type, oa_info_json, biz_pkg_json
-    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+        account_type, oa_info_json, biz_pkg_json,
+        is_active_pc, is_active_web, account_status, user_mode
+    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
     ON CONFLICT(uid) DO UPDATE SET
         display_name = excluded.display_name,
         zalo_name = excluded.zalo_name,
@@ -147,6 +148,16 @@ const UPSERT_USER_SQL: &str = "
         biz_pkg_json = CASE
             WHEN excluded.biz_pkg_json != '' THEN excluded.biz_pkg_json
             ELSE users.biz_pkg_json
+        END,
+        is_active_pc = excluded.is_active_pc,
+        is_active_web = excluded.is_active_web,
+        account_status = CASE
+            WHEN excluded.account_status != 0 THEN excluded.account_status
+            ELSE users.account_status
+        END,
+        user_mode = CASE
+            WHEN excluded.user_mode != 0 THEN excluded.user_mode
+            ELSE users.user_mode
         END
 ";
 
@@ -155,8 +166,9 @@ const UPSERT_USER_LOOKUP_PRESERVE_FRIENDSHIP_SQL: &str = "
         uid, display_name, zalo_name, avatar, phone, status,
         gender, dob, is_friend, last_action_time, updated_at,
         alias, is_blocked, cover, sdob, is_close_friend,
-        account_type, oa_info_json, biz_pkg_json
-    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+        account_type, oa_info_json, biz_pkg_json,
+        is_active_pc, is_active_web, account_status, user_mode
+    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
     ON CONFLICT(uid) DO UPDATE SET
         display_name = CASE
             WHEN excluded.display_name != '' THEN excluded.display_name
@@ -211,6 +223,16 @@ const UPSERT_USER_LOOKUP_PRESERVE_FRIENDSHIP_SQL: &str = "
         biz_pkg_json = CASE
             WHEN excluded.biz_pkg_json != '' THEN excluded.biz_pkg_json
             ELSE users.biz_pkg_json
+        END,
+        is_active_pc = excluded.is_active_pc,
+        is_active_web = excluded.is_active_web,
+        account_status = CASE
+            WHEN excluded.account_status != 0 THEN excluded.account_status
+            ELSE users.account_status
+        END,
+        user_mode = CASE
+            WHEN excluded.user_mode != 0 THEN excluded.user_mode
+            ELSE users.user_mode
         END
 ";
 
@@ -570,6 +592,14 @@ pub struct DbUser {
     pub oa_info_json: String,
     #[serde(default)]
     pub biz_pkg_json: String,
+    #[serde(default)]
+    pub is_active_pc: bool,
+    #[serde(default)]
+    pub is_active_web: bool,
+    #[serde(default)]
+    pub account_status: i32,
+    #[serde(default)]
+    pub user_mode: i32,
 }
 
 /// Group member profile serialized inside `groups.members_json`.
@@ -3313,6 +3343,92 @@ impl ZaloDb {
         Ok(updated_json)
     }
 
+    /// Merges `seen_uids` into `extra_json["seenUids"]` and `deliver_uids` into
+    /// `extra_json["deliverUids"]` for a matched message row. Returns `Ok(true)` if the row
+    /// exists in SQLite (even when no new UIDs were added), or `Ok(false)` if not found or no
+    /// non-empty IDs/UIDs were provided.
+    pub fn merge_message_receipt_uids(
+        &self,
+        thread_id: &str,
+        thread_type: i32,
+        msg_id: &str,
+        cli_msg_id: &str,
+        seen_uids: &[String],
+        deliver_uids: &[String],
+    ) -> Result<bool> {
+        let msg_id = msg_id.trim();
+        let cli_msg_id = cli_msg_id.trim();
+        if msg_id.is_empty() && cli_msg_id.is_empty() {
+            return Ok(false);
+        }
+        let incoming_seen: Vec<&str> = seen_uids
+            .iter()
+            .map(|u| u.trim())
+            .filter(|u| !u.is_empty())
+            .collect();
+        let incoming_deliver: Vec<&str> = deliver_uids
+            .iter()
+            .map(|u| u.trim())
+            .filter(|u| !u.is_empty())
+            .collect();
+        if incoming_seen.is_empty() && incoming_deliver.is_empty() {
+            return Ok(false);
+        }
+
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let found: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT id, extra_json FROM messages \
+                 WHERE thread_id = ?1 AND thread_type = ?2 \
+                   AND ((?3 != '' AND (msg_id = ?3 OR cli_msg_id = ?3)) OR (?4 != '' AND cli_msg_id = ?4)) \
+                 ORDER BY ts DESC, id DESC LIMIT 1",
+                params![thread_id, thread_type, msg_id, cli_msg_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+
+        let Some((row_id, extra_json)) = found else {
+            return Ok(false);
+        };
+
+        let mut map = match serde_json::from_str::<serde_json::Value>(&extra_json) {
+            Ok(serde_json::Value::Object(m)) => m,
+            _ => serde_json::Map::new(),
+        };
+
+        if !incoming_seen.is_empty() {
+            let existing_seen = map.get("seenUids").cloned();
+            merge_uid_json_key(
+                &mut map,
+                "seenUids",
+                existing_seen.as_ref(),
+                None,
+                &incoming_seen,
+            );
+        }
+        if !incoming_deliver.is_empty() {
+            let existing_deliver = map.get("deliverUids").cloned();
+            merge_uid_json_key(
+                &mut map,
+                "deliverUids",
+                existing_deliver.as_ref(),
+                None,
+                &incoming_deliver,
+            );
+        }
+
+        let updated = serde_json::Value::Object(map).to_string();
+        if updated != extra_json {
+            tx.execute(
+                "UPDATE messages SET extra_json = ?1 WHERE id = ?2",
+                params![updated, row_id],
+            )?;
+            tx.commit()?;
+        }
+        Ok(true)
+    }
+
     /// Merges `seen_uids` into `extra_json["seenUids"]` without clobbering other `extra_json` keys.
     pub fn merge_message_seen_uids(
         &self,
@@ -3322,68 +3438,15 @@ impl ZaloDb {
         cli_msg_id: &str,
         seen_uids: &[String],
     ) -> Result<()> {
-        if (msg_id.is_empty() && cli_msg_id.is_empty()) || seen_uids.is_empty() {
-            return Ok(());
-        }
-        let incoming: Vec<&str> = seen_uids
-            .iter()
-            .map(|u| u.trim())
-            .filter(|u| !u.is_empty())
-            .collect();
-        if incoming.is_empty() {
-            return Ok(());
-        }
-
-        let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
-        let found: Option<(i64, String)> = tx
-            .query_row(
-                "SELECT id, extra_json FROM messages \
-                 WHERE thread_id = ?1 AND thread_type = ?2 \
-                   AND ((?3 != '' AND msg_id = ?3) OR (?4 != '' AND cli_msg_id = ?4)) \
-                 ORDER BY ts DESC, id DESC LIMIT 1",
-                params![thread_id, thread_type, msg_id, cli_msg_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-
-        let Some((row_id, extra_json)) = found else {
-            return Ok(());
-        };
-
-        let mut map = match serde_json::from_str::<serde_json::Value>(&extra_json) {
-            Ok(serde_json::Value::Object(m)) => m,
-            _ => serde_json::Map::new(),
-        };
-
-        let mut merged = Vec::<String>::new();
-        let mut seen_set = HashSet::<String>::new();
-        if let Some(serde_json::Value::Array(existing)) = map.get("seenUids") {
-            for val in existing {
-                if let Some(uid) = val.as_str().map(str::trim).filter(|s| !s.is_empty())
-                    && seen_set.insert(uid.to_string())
-                {
-                    merged.push(uid.to_string());
-                }
-            }
-        }
-        for uid in incoming {
-            if seen_set.insert(uid.to_string()) {
-                merged.push(uid.to_string());
-            }
-        }
-
-        map.insert(
-            "seenUids".to_string(),
-            serde_json::Value::Array(merged.into_iter().map(serde_json::Value::String).collect()),
-        );
-        let updated = serde_json::Value::Object(map).to_string();
-        tx.execute(
-            "UPDATE messages SET extra_json = ?1 WHERE id = ?2",
-            params![updated, row_id],
-        )?;
-        tx.commit()?;
-        Ok(())
+        self.merge_message_receipt_uids(
+            thread_id,
+            thread_type,
+            msg_id,
+            cli_msg_id,
+            seen_uids,
+            &[],
+        )
+        .map(|_| ())
     }
 
     /// Marks a message as recalled (`is_recalled = 1`) and refreshes conversation preview when needed.
@@ -6981,7 +7044,11 @@ fn init_schema(conn: &Connection) -> Result<()> {
             is_close_friend INTEGER NOT NULL DEFAULT 0,
             account_type INTEGER NOT NULL DEFAULT 0,
             oa_info_json TEXT NOT NULL DEFAULT '',
-            biz_pkg_json TEXT NOT NULL DEFAULT ''
+            biz_pkg_json TEXT NOT NULL DEFAULT '',
+            is_active_pc INTEGER NOT NULL DEFAULT 0,
+            is_active_web INTEGER NOT NULL DEFAULT 0,
+            account_status INTEGER NOT NULL DEFAULT 0,
+            user_mode INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS groups (
@@ -7278,6 +7345,10 @@ fn init_schema(conn: &Connection) -> Result<()> {
     ensure_column(&tx, "users", "account_type", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column(&tx, "users", "oa_info_json", "TEXT NOT NULL DEFAULT ''")?;
     ensure_column(&tx, "users", "biz_pkg_json", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(&tx, "users", "is_active_pc", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(&tx, "users", "is_active_web", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(&tx, "users", "account_status", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(&tx, "users", "user_mode", "INTEGER NOT NULL DEFAULT 0")?;
 
     ensure_column(&tx, "conversations", "last_msg_sender_uid", "TEXT NOT NULL DEFAULT ''")?;
 
@@ -9368,8 +9439,48 @@ fn summarize_message_preview(msg: &DbMessage) -> String {
     }
 }
 
+fn merge_uid_json_key(
+    target_map: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    existing_val: Option<&serde_json::Value>,
+    incoming_val: Option<&serde_json::Value>,
+    incoming_slice: &[&str],
+) {
+    let mut merged = Vec::<String>::new();
+    let mut seen = HashSet::<String>::new();
+
+    for src in [existing_val, incoming_val].into_iter().flatten() {
+        if let serde_json::Value::Array(arr) = src {
+            for item in arr {
+                if let Some(uid) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                    && seen.insert(uid.to_string())
+                {
+                    merged.push(uid.to_string());
+                }
+            }
+        }
+    }
+    for &raw in incoming_slice {
+        let uid = raw.trim();
+        if !uid.is_empty() && seen.insert(uid.to_string()) {
+            merged.push(uid.to_string());
+        }
+    }
+
+    if !merged.is_empty() {
+        target_map.insert(
+            key.to_string(),
+            serde_json::Value::Array(merged.into_iter().map(serde_json::Value::String).collect()),
+        );
+    }
+}
+
 fn merge_extra_json_formatting(existing_extra: &str, incoming_extra: &str) -> String {
-    if !existing_extra.contains("styles") && !existing_extra.contains("textProperties") {
+    let has_preserved = existing_extra.contains("seenUids")
+        || existing_extra.contains("deliverUids")
+        || existing_extra.contains("styles")
+        || existing_extra.contains("textProperties");
+    if !has_preserved {
         return incoming_extra.to_string();
     }
     let Ok(serde_json::Value::Object(existing_map)) =
@@ -9377,11 +9488,34 @@ fn merge_extra_json_formatting(existing_extra: &str, incoming_extra: &str) -> St
     else {
         return incoming_extra.to_string();
     };
+    if incoming_extra.trim().is_empty() {
+        return existing_extra.to_string();
+    }
     let Ok(serde_json::Value::Object(mut incoming_map)) =
         serde_json::from_str::<serde_json::Value>(incoming_extra)
     else {
-        return incoming_extra.to_string();
+        return existing_extra.to_string();
     };
+
+    let existing_seen = existing_map.get("seenUids");
+    let incoming_seen = incoming_map.get("seenUids").cloned();
+    merge_uid_json_key(
+        &mut incoming_map,
+        "seenUids",
+        existing_seen,
+        incoming_seen.as_ref(),
+        &[],
+    );
+
+    let existing_deliver = existing_map.get("deliverUids");
+    let incoming_deliver = incoming_map.get("deliverUids").cloned();
+    merge_uid_json_key(
+        &mut incoming_map,
+        "deliverUids",
+        existing_deliver,
+        incoming_deliver.as_ref(),
+        &[],
+    );
 
     let incoming_lacks_styles = match incoming_map.get("styles") {
         None | Some(serde_json::Value::Null) => true,
@@ -9430,6 +9564,10 @@ fn execute_user_upsert(stmt: &mut rusqlite::Statement<'_>, user: &DbUser) -> Res
         user.account_type,
         user.oa_info_json,
         user.biz_pkg_json,
+        i32::from(user.is_active_pc),
+        i32::from(user.is_active_web),
+        user.account_status,
+        user.user_mode,
     ])?;
     Ok(())
 }
@@ -10092,6 +10230,10 @@ fn map_user_row(row: &Row<'_>) -> rusqlite::Result<DbUser> {
         account_type: row.get(16)?,
         oa_info_json: row.get(17)?,
         biz_pkg_json: row.get(18)?,
+        is_active_pc: row.get::<_, i32>(19)? != 0,
+        is_active_web: row.get::<_, i32>(20)? != 0,
+        account_status: row.get(21)?,
+        user_mode: row.get(22)?,
     })
 }
 
@@ -18771,5 +18913,215 @@ mod tests {
             .unwrap();
         assert_eq!(phone_hits.len(), 1);
         assert_eq!(phone_hits[0].msg_id, "m_phone");
+    }
+
+    #[test]
+    fn user_roundtrip_preserves_pc_web_account_status_and_user_mode() {
+        let db = ZaloDb::open_in_memory().expect("open memory db");
+
+        let mut u = sample_user("u_status", "Status User", true);
+        u.is_active_pc = true;
+        u.is_active_web = true;
+        u.account_status = 2;
+        u.user_mode = 3;
+        db.upsert_users(&[u]).unwrap();
+
+        let got = db.get_user("u_status").unwrap().unwrap();
+        assert!(got.is_active_pc);
+        assert!(got.is_active_web);
+        assert_eq!(got.account_status, 2);
+        assert_eq!(got.user_mode, 3);
+
+        // Lookup upsert updates PC/Web flags directly and preserves non-zero account_status/user_mode when incoming is 0.
+        let lookup_zero = DbUser {
+            uid: "u_status".to_string(),
+            display_name: "Status User".to_string(),
+            is_active_pc: false,
+            is_active_web: true,
+            account_status: 0,
+            user_mode: 0,
+            updated_at: 2_000,
+            ..Default::default()
+        };
+        db.upsert_user_lookup_preserve_friendship(&lookup_zero)
+            .unwrap();
+
+        let after_lookup = db.get_user("u_status").unwrap().unwrap();
+        assert!(!after_lookup.is_active_pc);
+        assert!(after_lookup.is_active_web);
+        assert_eq!(after_lookup.account_status, 2);
+        assert_eq!(after_lookup.user_mode, 3);
+
+        // Non-zero incoming values update account_status and user_mode.
+        let mut updated = sample_user("u_status", "Status User", true);
+        updated.is_active_pc = true;
+        updated.is_active_web = false;
+        updated.account_status = 5;
+        updated.user_mode = 7;
+        updated.updated_at = 3_000;
+        db.upsert_users(&[updated]).unwrap();
+
+        let after_update = db.get_user("u_status").unwrap().unwrap();
+        assert!(after_update.is_active_pc);
+        assert!(!after_update.is_active_web);
+        assert_eq!(after_update.account_status, 5);
+        assert_eq!(after_update.user_mode, 7);
+    }
+
+    #[test]
+    fn upsert_message_preserves_seen_and_deliver_uids_in_extra_json() {
+        let db = ZaloDb::open_in_memory().expect("open memory db");
+
+        let mut initial = sample_msg("cli-rcpt-1", "msg-rcpt-1", 100, "Receipt test");
+        initial.extra_json = r##"{"seenUids":["u1","u2"],"deliverUids":["u1"],"styles":[{"start":0,"len":7,"st":"b"}],"textProperties":{"color":"#123456"}}"##.to_string();
+        db.upsert_message(&initial).unwrap();
+
+        // Empty extra_json preserves existing extra_json completely.
+        let mut empty_extra = sample_msg("cli-rcpt-1", "msg-rcpt-1", 101, "Receipt test");
+        empty_extra.extra_json = String::new();
+        db.upsert_message(&empty_extra).unwrap();
+
+        let after_empty = db
+            .get_message("u1", thread_type::USER, "msg-rcpt-1", "")
+            .unwrap()
+            .unwrap();
+        let v_empty: serde_json::Value = serde_json::from_str(&after_empty.extra_json).unwrap();
+        assert_eq!(v_empty["seenUids"], serde_json::json!(["u1", "u2"]));
+        assert_eq!(v_empty["deliverUids"], serde_json::json!(["u1"]));
+
+        // "null" extra_json never drops seenUids, deliverUids, styles, or textProperties.
+        let mut null_extra = sample_msg("cli-rcpt-1", "msg-rcpt-1", 102, "Receipt test");
+        null_extra.extra_json = "null".to_string();
+        db.upsert_message(&null_extra).unwrap();
+
+        let after_null = db
+            .get_message("u1", thread_type::USER, "msg-rcpt-1", "")
+            .unwrap()
+            .unwrap();
+        let v_null: serde_json::Value = serde_json::from_str(&after_null.extra_json).unwrap();
+        assert_eq!(v_null["seenUids"], serde_json::json!(["u1", "u2"]));
+        assert_eq!(v_null["deliverUids"], serde_json::json!(["u1"]));
+        assert_eq!(v_null["styles"][0]["st"], "b");
+        assert_eq!(v_null["textProperties"]["color"], "#123456");
+
+        // Incoming JSON object without seenUids/deliverUids/styles preserves them.
+        let mut partial_extra = sample_msg("cli-rcpt-1", "msg-rcpt-1", 103, "Receipt test");
+        partial_extra.extra_json = r#"{"urgency":2}"#.to_string();
+        db.upsert_message(&partial_extra).unwrap();
+
+        let after_partial = db
+            .get_message("u1", thread_type::USER, "msg-rcpt-1", "")
+            .unwrap()
+            .unwrap();
+        let v_partial: serde_json::Value = serde_json::from_str(&after_partial.extra_json).unwrap();
+        assert_eq!(v_partial["urgency"], 2);
+        assert_eq!(v_partial["seenUids"], serde_json::json!(["u1", "u2"]));
+        assert_eq!(v_partial["deliverUids"], serde_json::json!(["u1"]));
+        assert_eq!(v_partial["styles"][0]["st"], "b");
+        assert_eq!(v_partial["textProperties"]["color"], "#123456");
+
+        // Incoming JSON object with styles + overlapping UIDs unions UIDs in order.
+        let mut styled_extra = sample_msg("cli-rcpt-1", "msg-rcpt-1", 104, "Receipt test");
+        styled_extra.extra_json = r#"{"seenUids":["u2"," u3 ",""],"deliverUids":["u4","u1"],"styles":[{"start":0,"len":4,"st":"i"}]}"#.to_string();
+        db.upsert_message(&styled_extra).unwrap();
+
+        let after_styled = db
+            .get_message("u1", thread_type::USER, "msg-rcpt-1", "")
+            .unwrap()
+            .unwrap();
+        let v_styled: serde_json::Value = serde_json::from_str(&after_styled.extra_json).unwrap();
+        assert_eq!(v_styled["seenUids"], serde_json::json!(["u1", "u2", "u3"]));
+        assert_eq!(v_styled["deliverUids"], serde_json::json!(["u1", "u4"]));
+        assert_eq!(v_styled["styles"][0]["st"], "i");
+    }
+
+    #[test]
+    fn merge_message_receipt_uids_matches_msg_and_cli_fallback_and_reports_missing() {
+        let db = ZaloDb::open_in_memory().expect("open memory db");
+
+        // Missing message returns Ok(false).
+        assert!(
+            !db.merge_message_receipt_uids(
+                "u1",
+                thread_type::USER,
+                "missing-msg",
+                "missing-cli",
+                &["u2".to_string()],
+                &["u3".to_string()],
+            )
+            .unwrap()
+        );
+
+        let mut m1 = sample_msg("cli-m1", "srv-m1", 100, "Msg 1");
+        m1.extra_json = r#"{"urgency":1}"#.to_string();
+        let m2 = sample_msg("cli-only-2", "", 200, "Msg 2");
+        db.upsert_messages_batch(&[m1, m2]).unwrap();
+
+        // Match by msg_id.
+        assert!(
+            db.merge_message_receipt_uids(
+                "u1",
+                thread_type::USER,
+                "srv-m1",
+                "",
+                &["u2".to_string(), " u3 ".to_string()],
+                &["u2".to_string()],
+            )
+            .unwrap()
+        );
+
+        // Match by cli_msg_id fallback when msg_id does not match.
+        assert!(
+            db.merge_message_receipt_uids(
+                "u1",
+                thread_type::USER,
+                "unknown-srv",
+                "cli-m1",
+                &["u3".to_string(), "u4".to_string()],
+                &["u5".to_string()],
+            )
+            .unwrap()
+        );
+
+        // Calling again with already-present UIDs still returns Ok(true).
+        assert!(
+            db.merge_message_receipt_uids(
+                "u1",
+                thread_type::USER,
+                "srv-m1",
+                "",
+                &["u2".to_string()],
+                &[],
+            )
+            .unwrap()
+        );
+
+        let got_m1 = db
+            .get_message("u1", thread_type::USER, "srv-m1", "")
+            .unwrap()
+            .unwrap();
+        let extra_m1: serde_json::Value = serde_json::from_str(&got_m1.extra_json).unwrap();
+        assert_eq!(extra_m1["urgency"], 1);
+        assert_eq!(extra_m1["seenUids"], serde_json::json!(["u2", "u3", "u4"]));
+        assert_eq!(extra_m1["deliverUids"], serde_json::json!(["u2", "u5"]));
+
+        // Match when msg_id argument equals stored cli_msg_id.
+        assert!(
+            db.merge_message_receipt_uids(
+                "u1",
+                thread_type::USER,
+                "cli-only-2",
+                "",
+                &[],
+                &["u9".to_string()],
+            )
+            .unwrap()
+        );
+        let got_m2 = db
+            .get_message("u1", thread_type::USER, "", "cli-only-2")
+            .unwrap()
+            .unwrap();
+        let extra_m2: serde_json::Value = serde_json::from_str(&got_m2.extra_json).unwrap();
+        assert_eq!(extra_m2["deliverUids"], serde_json::json!(["u9"]));
     }
 }

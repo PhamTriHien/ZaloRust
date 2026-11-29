@@ -2647,12 +2647,15 @@ impl ZaloClient {
         Ok(serde_json::from_value(val)?)
     }
 
-    /// Queries per-message delivery/read status (`POST /api/message/getStatusMsg` or `/api/group/getStatusMsg`).
+    /// Queries message delivery/read status (`POST /api/message/getStatusMsg` or `/api/group/getStatusMsg`).
+    ///
+    /// For `ThreadType::Group`, `ids` are group member UIDs (`seen`/`deliver` message-ID watermarks
+    /// per member come back in `statusInfos`). For `ThreadType::User`, `ids` may be empty.
     pub async fn get_message_status(
         &self,
         thread_id: &str,
         thread_type: ThreadType,
-        msg_ids: &[String],
+        ids: &[String],
     ) -> Result<Vec<MessageDeliveryStatus>> {
         let is_group = thread_type == ThreadType::Group;
         let clean_tid = if is_group {
@@ -2665,16 +2668,16 @@ impl ZaloClient {
                 "Missing thread_id for get_message_status".into(),
             ));
         }
-        if is_group && msg_ids.is_empty() {
+        if is_group && ids.is_empty() {
             return Err(ZaloError::InvalidArgument(
-                "msg_ids must not be empty for group get_message_status".into(),
+                "ids must not be empty for group get_message_status".into(),
             ));
         }
 
         let mut entry = serde_json::Map::new();
         entry.insert("tId".into(), serde_json::json!(clean_tid));
         if is_group {
-            entry.insert("ids".into(), serde_json::json!(msg_ids));
+            entry.insert("ids".into(), serde_json::json!(ids));
         }
         let param_str = serde_json::json!({
             "data": [serde_json::Value::Object(entry)]
@@ -4095,21 +4098,43 @@ where
     }
 }
 
-fn parse_message_status_response(val: serde_json::Value) -> Result<Vec<MessageDeliveryStatus>> {
-    let parsed = match val {
+fn parse_json_if_str(val: serde_json::Value) -> Result<serde_json::Value> {
+    match val {
         serde_json::Value::String(ref s) if !s.trim().is_empty() => {
-            serde_json::from_str::<serde_json::Value>(s.trim())?
+            Ok(serde_json::from_str::<serde_json::Value>(s.trim())?)
         }
-        other => other,
-    };
+        other => Ok(other),
+    }
+}
+
+fn unwrap_status_infos_entries(val: &serde_json::Value) -> Result<Option<Vec<serde_json::Value>>> {
+    let parsed = parse_json_if_str(val.clone())?;
+    if let Some(arr) = parsed.as_array() {
+        return Ok(Some(arr.clone()));
+    }
+    if let Some(inner_data) = parsed.get("data") {
+        let inner = parse_json_if_str(inner_data.clone())?;
+        if let Some(arr) = inner.as_array() {
+            return Ok(Some(arr.clone()));
+        }
+    }
+    Ok(None)
+}
+
+fn parse_message_status_response(val: serde_json::Value) -> Result<Vec<MessageDeliveryStatus>> {
+    let parsed = parse_json_if_str(val)?;
     let data_val = match parsed.get("data") {
-        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
-            serde_json::from_str::<serde_json::Value>(s.trim())?
-        }
-        Some(v) => v.clone(),
-        None => parsed,
+        Some(v) => parse_json_if_str(v.clone())?,
+        None => parsed.clone(),
     };
-    let Some(entries) = data_val.as_array() else {
+    let entries = if let Some(si) = data_val.get("statusInfos") {
+        unwrap_status_infos_entries(si)?
+    } else if let Some(si) = parsed.get("statusInfos") {
+        unwrap_status_infos_entries(si)?
+    } else {
+        data_val.as_array().cloned()
+    };
+    let Some(entries) = entries else {
         return Ok(Vec::new());
     };
     let mut statuses = Vec::new();
@@ -7090,6 +7115,29 @@ mod tests {
         assert_eq!(statuses[0].deliver_uids(), vec!["20002", "30003"]);
         assert!(statuses[0].is_seen());
         assert!(statuses[0].is_delivered());
+
+        let status_infos_obj = serde_json::json!({
+            "statusInfos": [{
+                "tId": "900",
+                "ids": [
+                    { "id": "u1", "seen": "10050", "deliver": "10055" },
+                    { "id": "u2", "seen": 0, "deliver": 10055 }
+                ]
+            }]
+        });
+        let status_infos_stringified = serde_json::json!({
+            "data": status_infos_obj.to_string()
+        });
+        for payload in [status_infos_obj, status_infos_stringified] {
+            let parsed = parse_message_status_response(payload).unwrap();
+            assert_eq!(parsed.len(), 2);
+            assert_eq!(parsed[0].id, "u1");
+            assert_eq!(parsed[0].seen_msg_id(), 10050);
+            assert_eq!(parsed[0].deliver_msg_id(), 10055);
+            assert_eq!(parsed[1].id, "u2");
+            assert_eq!(parsed[1].seen_msg_id(), 0);
+            assert_eq!(parsed[1].deliver_msg_id(), 10055);
+        }
 
         let imp_payload = serde_json::json!({
             "message": serde_json::json!({

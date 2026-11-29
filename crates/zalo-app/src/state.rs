@@ -30,6 +30,21 @@ use zalo_store::{
 };
 
 pub const DELIVERY_FAILED: i32 = -1;
+/// Time window (in milliseconds) within which a recent activity timestamp counts as online.
+pub const ONLINE_STATUS_WINDOW_MS: i64 = 300_000;
+pub const USER_MODE_AVAILABLE: i32 = 0;
+pub const USER_MODE_AWAY: i32 = 1;
+pub const USER_MODE_BUSY: i32 = 2;
+pub const USER_MODE_INVISIBLE: i32 = 3;
+
+/// Normalizes a Unix timestamp (seconds or milliseconds) into milliseconds.
+pub fn normalize_epoch_ms(ts: i64) -> i64 {
+    if ts > 0 && ts < 10_000_000_000 {
+        ts.saturating_mul(1000)
+    } else {
+        ts
+    }
+}
 
 use crate::audio::{AudioPlaybackSnapshot, NotificationTone};
 use crate::platform::{SpellErrorSpan, WindowGeometry};
@@ -1417,9 +1432,9 @@ pub struct MessageInfoState {
     pub msg_id: String,
     pub ts: i64,
     pub sender_name: String,
-    pub delivered_to: Vec<String>,
-    pub seen_by: Vec<(String, i64)>,
-    pub not_seen: Vec<String>,
+    pub delivered_to: Vec<(String, String)>,
+    pub seen_by: Vec<(String, String, i64)>,
+    pub not_seen: Vec<(String, String)>,
     pub delivery_state: i32,
 }
 
@@ -1654,6 +1669,36 @@ pub struct ReactionDetailEntry {
     pub display_name: String,
 }
 
+/// Resolved presence state for a user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UserPresenceStatus {
+    Online {
+        on_pc: bool,
+        on_web: bool,
+        user_mode: i32,
+    },
+    LastActive(i64),
+    Hidden,
+    Unknown,
+}
+
+/// Semantic visual tone for a user status badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusBadgeTone {
+    Accent,
+    Success,
+    Warning,
+    Danger,
+    Muted,
+}
+
+/// Localized badge metadata for a user row or header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserStatusBadge {
+    pub label: String,
+    pub tone: StatusBadgeTone,
+}
+
 #[derive(Debug, Clone)]
 pub struct ToastNotice {
     pub text: String,
@@ -1694,7 +1739,10 @@ pub struct AppState {
     pub users: HashMap<String, DbUser>,
     pub groups: HashMap<String, DbGroup>,
     pub online_uids: HashSet<String>,
+    pub friend_online_uids_from_poll: HashSet<String>,
+    pub contacts_online_only: bool,
     pub last_online_by_uid: HashMap<String, (bool, i64)>,
+    pub thread_member_receipts: HashMap<ThreadKey, HashMap<String, (i64, i64)>>,
     pub typing_by_thread: HashMap<String, HashMap<String, TypingIndicator>>,
     pub pinned_topics_by_thread: HashMap<String, Vec<PinnedTopicItem>>,
     pub media_store_by_thread: HashMap<String, Vec<DbMediaStoreItem>>,
@@ -1963,7 +2011,10 @@ impl AppState {
             users: HashMap::new(),
             groups: HashMap::new(),
             online_uids: HashSet::new(),
+            friend_online_uids_from_poll: HashSet::new(),
+            contacts_online_only: false,
             last_online_by_uid: HashMap::new(),
+            thread_member_receipts: HashMap::new(),
             typing_by_thread: HashMap::new(),
             pinned_topics_by_thread: HashMap::new(),
             media_store_by_thread: HashMap::new(),
@@ -2425,6 +2476,217 @@ impl AppState {
             .filter(|s| !s.is_empty())
     }
 
+    /// Resolves the live or last-known presence status for `uid` at `now_ms`.
+    pub fn resolve_user_presence(&self, uid: &str, now_ms: i64) -> UserPresenceStatus {
+        if uid.is_empty() {
+            return UserPresenceStatus::Unknown;
+        }
+        let user = self.users.get(uid);
+        let on_pc = user.is_some_and(|u| u.is_active_pc);
+        let on_web = user.is_some_and(|u| u.is_active_web);
+        let user_mode = user.map(|u| u.user_mode).unwrap_or(USER_MODE_AVAILABLE);
+
+        let status_ts = self
+            .user_online_status
+            .get(uid)
+            .copied()
+            .map(normalize_epoch_ms)
+            .filter(|&ts| ts > 0);
+        let last_online_entry = self.last_online_by_uid.get(uid).copied();
+        let last_online_ts = last_online_entry
+            .and_then(|(show, ts)| show.then(|| normalize_epoch_ms(ts)).filter(|&t| t > 0));
+        let action_ts = user
+            .map(|u| normalize_epoch_ms(u.last_action_time))
+            .filter(|&ts| ts > 0);
+
+        let explicit_hidden = matches!(last_online_entry, Some((false, ts)) if ts <= 0)
+            || user_mode == USER_MODE_INVISIBLE;
+        if explicit_hidden {
+            return UserPresenceStatus::Hidden;
+        }
+
+        let is_online = self.online_uids.contains(uid)
+            || status_ts.is_some_and(|ts| now_ms.saturating_sub(ts) <= ONLINE_STATUS_WINDOW_MS)
+            || last_online_ts
+                .is_some_and(|ts| now_ms.saturating_sub(ts) <= ONLINE_STATUS_WINDOW_MS)
+            || action_ts.is_some_and(|ts| now_ms.saturating_sub(ts) <= ONLINE_STATUS_WINDOW_MS);
+        if is_online {
+            return UserPresenceStatus::Online {
+                on_pc,
+                on_web,
+                user_mode,
+            };
+        }
+
+        let best_ts = [
+            last_online_entry.map(|(_, ts)| normalize_epoch_ms(ts)),
+            status_ts,
+            action_ts,
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|&ts| ts > 0)
+        .max();
+
+        match best_ts {
+            Some(ts) => UserPresenceStatus::LastActive(ts),
+            None => UserPresenceStatus::Unknown,
+        }
+    }
+
+    /// Returns `true` when `uid` resolves to an active online presence at `now_ms`.
+    pub fn is_user_online(&self, uid: &str, now_ms: i64) -> bool {
+        matches!(
+            self.resolve_user_presence(uid, now_ms),
+            UserPresenceStatus::Online { .. }
+        )
+    }
+
+    /// Returns `(is_oa, is_verified)` based on `DbUser.account_type` and `oa_info_json`.
+    pub fn user_is_oa(&self, uid: &str) -> (bool, bool) {
+        let Some(u) = self.users.get(uid) else {
+            return (false, false);
+        };
+        let mut is_oa = zalo_proto::is_oa_account_type(u.account_type);
+        let mut is_verified = zalo_proto::is_oa_verified_type(u.account_type);
+        if !u.oa_info_json.trim().is_empty()
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&u.oa_info_json)
+            && !val.is_null()
+            && val.as_object().is_none_or(|o| !o.is_empty())
+        {
+            is_oa = true;
+            let has_truthy = |key: &str| {
+                val.get(key)
+                    .is_some_and(|v| v.as_bool().unwrap_or(false) || v.as_i64().is_some_and(|n| n != 0))
+            };
+            if has_truthy("isVerified")
+                || has_truthy("verified")
+                || has_truthy("is_verified")
+                || val
+                    .get("accountType")
+                    .or_else(|| val.get("account_type"))
+                    .and_then(|v| v.as_i64())
+                    .is_some_and(|t| zalo_proto::is_oa_verified_type(t as i32))
+            {
+                is_verified = true;
+            }
+        }
+        (is_oa, is_verified)
+    }
+
+    /// Returns `true` when `uid` has an active business package in `biz_pkg_json`.
+    pub fn user_is_business(&self, uid: &str) -> bool {
+        let Some(u) = self.users.get(uid) else {
+            return false;
+        };
+        let raw = u.biz_pkg_json.trim();
+        if raw.is_empty() {
+            return false;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return false;
+        };
+        let Some(obj) = val.as_object() else {
+            return false;
+        };
+        let pkg_id_positive = obj
+            .get("pkgId")
+            .or_else(|| obj.get("pkg_id"))
+            .and_then(|v| v.as_i64())
+            .is_some_and(|id| id > 0);
+        let has_label = obj
+            .get("label")
+            .or_else(|| obj.get("pkgName"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_truthy = |key: &str| {
+            obj.get(key)
+                .is_some_and(|v| v.as_bool().unwrap_or(false) || v.as_i64().is_some_and(|n| n != 0))
+        };
+        pkg_id_positive || has_label || has_truthy("isBiz") || has_truthy("active")
+    }
+
+    /// Returns `true` when `uid` represents a non-friend, non-OA external user.
+    pub fn user_is_stranger(&self, uid: &str, is_cloud: bool) -> bool {
+        if is_cloud || uid.is_empty() || uid == self.self_uid || uid == self.send2me_id {
+            return false;
+        }
+        if self.user_is_oa(uid).0 {
+            return false;
+        }
+        self.users
+            .get(uid)
+            .map(|u| !u.is_friend)
+            .unwrap_or_else(|| self.users.values().any(|u| u.is_friend))
+    }
+
+    /// Collects localized account and relationship status badges for `uid`.
+    pub fn collect_user_status_badges(
+        &self,
+        uid: &str,
+        is_cloud: bool,
+        include_friend_badge: bool,
+        lang: &str,
+    ) -> Vec<UserStatusBadge> {
+        if is_cloud || uid.is_empty() {
+            return Vec::new();
+        }
+        let mut badges = Vec::new();
+        let user = self.users.get(uid);
+
+        if user.is_some_and(|u| u.is_blocked) || self.blocked_users.iter().any(|b| b.uid == uid) {
+            badges.push(UserStatusBadge {
+                label: crate::i18n::tr(lang, "Đã chặn").to_string(),
+                tone: StatusBadgeTone::Danger,
+            });
+        }
+        if user.is_some_and(|u| u.account_status != 0) {
+            badges.push(UserStatusBadge {
+                label: crate::i18n::tr(lang, "Tài khoản bị khóa").to_string(),
+                tone: StatusBadgeTone::Danger,
+            });
+        }
+
+        let (is_oa, is_verified) = self.user_is_oa(uid);
+        if is_verified {
+            badges.push(UserStatusBadge {
+                label: crate::i18n::tr(lang, "Đã xác thực").to_string(),
+                tone: StatusBadgeTone::Accent,
+            });
+        } else if is_oa {
+            badges.push(UserStatusBadge {
+                label: crate::i18n::tr(lang, "Official Account").to_string(),
+                tone: StatusBadgeTone::Accent,
+            });
+        }
+
+        if self.user_is_business(uid) {
+            badges.push(UserStatusBadge {
+                label: crate::i18n::tr(lang, "Doanh nghiệp").to_string(),
+                tone: StatusBadgeTone::Accent,
+            });
+        }
+
+        if self.close_friend_uids.contains(uid) || user.is_some_and(|u| u.is_close_friend) {
+            badges.push(UserStatusBadge {
+                label: crate::i18n::tr(lang, "Bạn thân").to_string(),
+                tone: StatusBadgeTone::Warning,
+            });
+        } else if include_friend_badge && user.is_some_and(|u| u.is_friend) {
+            badges.push(UserStatusBadge {
+                label: crate::i18n::tr(lang, "Bạn bè").to_string(),
+                tone: StatusBadgeTone::Success,
+            });
+        } else if self.user_is_stranger(uid, is_cloud) {
+            badges.push(UserStatusBadge {
+                label: crate::i18n::tr(lang, "Người lạ").to_string(),
+                tone: StatusBadgeTone::Muted,
+            });
+        }
+
+        badges
+    }
+
     pub fn reaction_reactor_names(&self, msg: &DbMessage, display_emoji: &str) -> Vec<String> {
         let mut names = Vec::new();
         let mut seen = HashSet::new();
@@ -2764,7 +3026,10 @@ impl AppState {
         self.users.clear();
         self.groups.clear();
         self.online_uids.clear();
+        self.friend_online_uids_from_poll.clear();
+        self.contacts_online_only = false;
         self.last_online_by_uid.clear();
+        self.thread_member_receipts.clear();
         self.typing_by_thread.clear();
         self.pinned_topics_by_thread.clear();
         self.media_store_by_thread.clear();
@@ -4029,6 +4294,7 @@ pub enum UiCommand {
         sort_by_size: bool,
     },
     StartZCloudPc2MbBackup,
+    FetchLastOnline(String),
 }
 
 /// Events sent from runtime coordinator -> UI.
@@ -4061,6 +4327,10 @@ pub enum AppEvent {
         uid: String,
         show_online_status: bool,
         last_online_ms: i64,
+    },
+    ThreadMemberReceiptsUpdated {
+        thread: ThreadKey,
+        receipts: Vec<(String, i64, i64)>,
     },
     WsStatusChanged(WsConnectionStatus),
     ThreadMessagesLoaded {
@@ -5310,25 +5580,76 @@ pub fn format_date_divider(ts_ms: i64) -> String {
     }
 }
 
-pub fn format_last_online(last_online_ms: i64) -> String {
+fn format_last_online_i18n_at(last_online_ms: i64, now_ms: i64, lang: &str) -> String {
     if last_online_ms <= 0 {
         return String::new();
     }
-    let ts_ms = if last_online_ms < 10_000_000_000 {
-        last_online_ms.saturating_mul(1000)
-    } else {
-        last_online_ms
-    };
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    let ts_ms = normalize_epoch_ms(last_online_ms);
     let diff_secs = ((now_ms - ts_ms) / 1000).max(0);
     if diff_secs < 60 {
-        "Truy cập vừa xong".to_string()
+        crate::i18n::tr(lang, "Truy cập vừa xong").to_string()
     } else if diff_secs < 3600 {
-        format!("Truy cập {} phút trước", diff_secs / 60)
+        format!(
+            "{} {} {}",
+            crate::i18n::tr(lang, "Truy cập"),
+            diff_secs / 60,
+            crate::i18n::tr(lang, "phút trước")
+        )
     } else if diff_secs < 86_400 {
-        format!("Truy cập {} giờ trước", diff_secs / 3600)
+        format!(
+            "{} {} {}",
+            crate::i18n::tr(lang, "Truy cập"),
+            diff_secs / 3600,
+            crate::i18n::tr(lang, "giờ trước")
+        )
     } else {
-        format!("Truy cập {} ngày trước", diff_secs / 86_400)
+        format!(
+            "{} {} {}",
+            crate::i18n::tr(lang, "Truy cập"),
+            diff_secs / 86_400,
+            crate::i18n::tr(lang, "ngày trước")
+        )
+    }
+}
+
+/// Formats a relative last-active label in `lang` (`"vi"` or `"en"`).
+pub fn format_last_online_i18n(last_online_ms: i64, lang: &str) -> String {
+    format_last_online_i18n_at(last_online_ms, chrono::Utc::now().timestamp_millis(), lang)
+}
+
+pub fn format_last_online(last_online_ms: i64) -> String {
+    format_last_online_i18n(last_online_ms, "vi")
+}
+
+/// Formats a resolved [`UserPresenceStatus`] into `(label, is_online_color)`.
+pub fn format_user_presence_label(
+    presence: &UserPresenceStatus,
+    lang: &str,
+) -> Option<(String, bool)> {
+    match presence {
+        UserPresenceStatus::Online {
+            on_pc,
+            on_web,
+            user_mode,
+        } => {
+            let label = match *user_mode {
+                USER_MODE_BUSY => crate::i18n::tr(lang, "Đang bận"),
+                USER_MODE_AWAY => crate::i18n::tr(lang, "Tạm vắng"),
+                _ if *on_pc => crate::i18n::tr(lang, "Đang hoạt động trên PC"),
+                _ if *on_web => crate::i18n::tr(lang, "Đang hoạt động trên Web"),
+                _ => crate::i18n::tr(lang, "Đang hoạt động"),
+            };
+            Some((label.to_string(), true))
+        }
+        UserPresenceStatus::LastActive(ts) => {
+            let txt = format_last_online_i18n(*ts, lang);
+            (!txt.is_empty()).then_some((txt, false))
+        }
+        UserPresenceStatus::Hidden => Some((
+            crate::i18n::tr(lang, "Trạng thái truy cập ẩn").to_string(),
+            false,
+        )),
+        UserPresenceStatus::Unknown => None,
     }
 }
 
@@ -7316,11 +7637,11 @@ pub fn message_urgency(msg: &DbMessage) -> i32 {
     json_val_i64(val.get("urgency")).unwrap_or(0) as i32
 }
 
-pub fn message_seen_uids(msg: &DbMessage) -> Vec<String> {
+fn message_extra_uid_list(msg: &DbMessage, field: &str) -> Vec<String> {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&msg.extra_json) else {
         return Vec::new();
     };
-    let Some(arr) = val.get("seenUids").and_then(|v| v.as_array()) else {
+    let Some(arr) = val.get(field).and_then(|v| v.as_array()) else {
         return Vec::new();
     };
     arr.iter()
@@ -7330,6 +7651,20 @@ pub fn message_seen_uids(msg: &DbMessage) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+pub fn message_seen_uids(msg: &DbMessage) -> Vec<String> {
+    message_extra_uid_list(msg, "seenUids")
+}
+
+/// Extracts delivered recipient UIDs from `msg.extra_json["deliverUids"]`.
+pub fn message_deliver_uids(msg: &DbMessage) -> Vec<String> {
+    message_extra_uid_list(msg, "deliverUids")
+}
+
+/// Parses a positive numeric Zalo message ID from `raw`.
+pub fn parse_numeric_msg_id(raw: &str) -> Option<i64> {
+    raw.trim().parse::<i64>().ok().filter(|&n| n > 0)
 }
 
 pub fn format_board_topic_summary(topic: &PinnedTopicItem) -> String {
@@ -9582,5 +9917,420 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(quote_summary_line(&q_undo), "Tin nhắn đã được thu hồi");
+    }
+
+    #[test]
+    fn resolve_user_presence_handles_online_pc_web_window_fallback_and_hidden() {
+        let mut state = AppState::new(ThemeMode::Light);
+        let now_ms: i64 = 1_700_000_000_000;
+
+        assert_eq!(
+            state.resolve_user_presence("", now_ms),
+            UserPresenceStatus::Unknown
+        );
+        assert_eq!(
+            state.resolve_user_presence("missing", now_ms),
+            UserPresenceStatus::Unknown
+        );
+
+        state.users.insert(
+            "u_pc".into(),
+            DbUser {
+                uid: "u_pc".into(),
+                is_active_pc: true,
+                ..Default::default()
+            },
+        );
+        state.online_uids.insert("u_pc".into());
+        assert_eq!(
+            state.resolve_user_presence("u_pc", now_ms),
+            UserPresenceStatus::Online {
+                on_pc: true,
+                on_web: false,
+                user_mode: USER_MODE_AVAILABLE,
+            }
+        );
+        assert!(state.is_user_online("u_pc", now_ms));
+
+        state.users.insert(
+            "u_web".into(),
+            DbUser {
+                uid: "u_web".into(),
+                is_active_web: true,
+                ..Default::default()
+            },
+        );
+        // Seconds timestamp exactly at the 5-minute window boundary -> Online.
+        let boundary_secs = (now_ms - ONLINE_STATUS_WINDOW_MS) / 1000;
+        state
+            .user_online_status
+            .insert("u_web".into(), boundary_secs);
+        assert_eq!(
+            state.resolve_user_presence("u_web", now_ms),
+            UserPresenceStatus::Online {
+                on_pc: false,
+                on_web: true,
+                user_mode: USER_MODE_AVAILABLE,
+            }
+        );
+
+        // 1ms past the 5-minute window -> LastActive picking freshest normalized timestamp.
+        state
+            .user_online_status
+            .insert("u_web".into(), now_ms - ONLINE_STATUS_WINDOW_MS - 1);
+        state
+            .last_online_by_uid
+            .insert("u_web".into(), (true, (now_ms - 600_000) / 1000));
+        state.users.get_mut("u_web").unwrap().last_action_time = now_ms - 900_000;
+        assert_eq!(
+            state.resolve_user_presence("u_web", now_ms),
+            UserPresenceStatus::LastActive(now_ms - ONLINE_STATUS_WINDOW_MS - 1)
+        );
+        assert!(!state.is_user_online("u_web", now_ms));
+
+        // Freshest from last_action_time when newer than user_online_status / last_online_by_uid.
+        state.user_online_status.insert("u_web".into(), now_ms - 700_000);
+        state.users.get_mut("u_web").unwrap().last_action_time = now_ms - 400_000;
+        assert_eq!(
+            state.resolve_user_presence("u_web", now_ms),
+            UserPresenceStatus::LastActive(now_ms - 400_000)
+        );
+
+        // Hidden status when show_online_status is false and ts <= 0.
+        state.users.insert(
+            "u_hidden".into(),
+            DbUser {
+                uid: "u_hidden".into(),
+                last_action_time: now_ms - 86_400_000,
+                ..Default::default()
+            },
+        );
+        state.last_online_by_uid.insert("u_hidden".into(), (false, 0));
+        assert_eq!(
+            state.resolve_user_presence("u_hidden", now_ms),
+            UserPresenceStatus::Hidden
+        );
+
+        // last_action_time inside ONLINE_STATUS_WINDOW_MS resolves Online even when online_uids is empty.
+        state.users.insert(
+            "u_recent_action".into(),
+            DbUser {
+                uid: "u_recent_action".into(),
+                is_active_pc: true,
+                last_action_time: now_ms - ONLINE_STATUS_WINDOW_MS + 1_000,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            state.resolve_user_presence("u_recent_action", now_ms),
+            UserPresenceStatus::Online {
+                on_pc: true,
+                on_web: false,
+                user_mode: USER_MODE_AVAILABLE,
+            }
+        );
+
+        // user_mode Busy / Away when online, and Invisible forces Hidden even if in online_uids.
+        state.users.insert(
+            "u_busy".into(),
+            DbUser {
+                uid: "u_busy".into(),
+                is_active_pc: true,
+                user_mode: USER_MODE_BUSY,
+                ..Default::default()
+            },
+        );
+        state.online_uids.insert("u_busy".into());
+        assert_eq!(
+            state.resolve_user_presence("u_busy", now_ms),
+            UserPresenceStatus::Online {
+                on_pc: true,
+                on_web: false,
+                user_mode: USER_MODE_BUSY,
+            }
+        );
+
+        state.users.insert(
+            "u_away".into(),
+            DbUser {
+                uid: "u_away".into(),
+                is_active_web: true,
+                user_mode: USER_MODE_AWAY,
+                ..Default::default()
+            },
+        );
+        state.online_uids.insert("u_away".into());
+        assert_eq!(
+            state.resolve_user_presence("u_away", now_ms),
+            UserPresenceStatus::Online {
+                on_pc: false,
+                on_web: true,
+                user_mode: USER_MODE_AWAY,
+            }
+        );
+
+        state.users.insert(
+            "u_invisible".into(),
+            DbUser {
+                uid: "u_invisible".into(),
+                is_active_pc: true,
+                last_action_time: now_ms - 1_000,
+                user_mode: USER_MODE_INVISIBLE,
+                ..Default::default()
+            },
+        );
+        state.online_uids.insert("u_invisible".into());
+        assert_eq!(
+            state.resolve_user_presence("u_invisible", now_ms),
+            UserPresenceStatus::Hidden
+        );
+    }
+
+    #[test]
+    fn collect_user_status_badges_covers_all_account_and_relationship_states() {
+        let mut state = AppState::new(ThemeMode::Light);
+        state.self_uid = "me".into();
+
+        assert!(state.collect_user_status_badges("u1", true, true, "vi").is_empty());
+        assert!(state.collect_user_status_badges("", false, true, "vi").is_empty());
+
+        state.users.insert(
+            "u_blocked_locked_oa".into(),
+            DbUser {
+                uid: "u_blocked_locked_oa".into(),
+                is_blocked: true,
+                account_status: 2,
+                account_type: 5,
+                biz_pkg_json: r#"{"pkgId":101,"label":"Pro"}"#.into(),
+                is_close_friend: true,
+                is_friend: true,
+                ..Default::default()
+            },
+        );
+        let badges = state.collect_user_status_badges("u_blocked_locked_oa", false, true, "vi");
+        assert_eq!(
+            badges,
+            vec![
+                UserStatusBadge {
+                    label: "Đã chặn".into(),
+                    tone: StatusBadgeTone::Danger,
+                },
+                UserStatusBadge {
+                    label: "Tài khoản bị khóa".into(),
+                    tone: StatusBadgeTone::Danger,
+                },
+                UserStatusBadge {
+                    label: "Đã xác thực".into(),
+                    tone: StatusBadgeTone::Accent,
+                },
+                UserStatusBadge {
+                    label: "Doanh nghiệp".into(),
+                    tone: StatusBadgeTone::Accent,
+                },
+                UserStatusBadge {
+                    label: "Bạn thân".into(),
+                    tone: StatusBadgeTone::Warning,
+                },
+            ]
+        );
+
+        state.users.insert(
+            "u_oa_unverified".into(),
+            DbUser {
+                uid: "u_oa_unverified".into(),
+                account_type: 1,
+                oa_info_json: r#"{"cateName":"Service"}"#.into(),
+                ..Default::default()
+            },
+        );
+        let oa_badges = state.collect_user_status_badges("u_oa_unverified", false, true, "en");
+        assert_eq!(
+            oa_badges,
+            vec![UserStatusBadge {
+                label: "Official Account".into(),
+                tone: StatusBadgeTone::Accent,
+            }]
+        );
+
+        state.users.insert(
+            "u_friend".into(),
+            DbUser {
+                uid: "u_friend".into(),
+                is_friend: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            state.collect_user_status_badges("u_friend", false, true, "en"),
+            vec![UserStatusBadge {
+                label: "Friends".into(),
+                tone: StatusBadgeTone::Success,
+            }]
+        );
+        assert!(
+            state
+                .collect_user_status_badges("u_friend", false, false, "en")
+                .is_empty()
+        );
+
+        state.users.insert(
+            "u_stranger".into(),
+            DbUser {
+                uid: "u_stranger".into(),
+                is_friend: false,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            state.collect_user_status_badges("u_stranger", false, true, "en"),
+            vec![UserStatusBadge {
+                label: "Strangers".into(),
+                tone: StatusBadgeTone::Muted,
+            }]
+        );
+    }
+
+    #[test]
+    fn format_last_online_i18n_and_presence_label_work_for_vi_and_en() {
+        let now_ms: i64 = 1_700_000_000_000;
+        assert_eq!(format_last_online_i18n_at(0, now_ms, "vi"), "");
+        assert_eq!(
+            format_last_online_i18n_at(now_ms - 25_000, now_ms, "vi"),
+            "Truy cập vừa xong"
+        );
+        assert_eq!(
+            format_last_online_i18n_at(now_ms - 25_000, now_ms, "en"),
+            "Active just now"
+        );
+        assert_eq!(
+            format_last_online_i18n_at((now_ms - 5 * 60_000) / 1000, now_ms, "vi"),
+            "Truy cập 5 phút trước"
+        );
+        assert_eq!(
+            format_last_online_i18n_at(now_ms - 5 * 60_000, now_ms, "en"),
+            "Active 5 min ago"
+        );
+        assert_eq!(
+            format_last_online_i18n_at(now_ms - 3 * 3_600_000, now_ms, "en"),
+            "Active 3 hr ago"
+        );
+        assert_eq!(
+            format_last_online_i18n_at(now_ms - 2 * 86_400_000, now_ms, "en"),
+            "Active 2 days ago"
+        );
+
+        assert_eq!(
+            format_user_presence_label(
+                &UserPresenceStatus::Online {
+                    on_pc: true,
+                    on_web: false,
+                    user_mode: USER_MODE_AVAILABLE,
+                },
+                "en"
+            ),
+            Some(("Active on PC".into(), true))
+        );
+        assert_eq!(
+            format_user_presence_label(
+                &UserPresenceStatus::Online {
+                    on_pc: false,
+                    on_web: true,
+                    user_mode: USER_MODE_AVAILABLE,
+                },
+                "vi"
+            ),
+            Some(("Đang hoạt động trên Web".into(), true))
+        );
+        assert_eq!(
+            format_user_presence_label(
+                &UserPresenceStatus::Online {
+                    on_pc: false,
+                    on_web: false,
+                    user_mode: USER_MODE_AVAILABLE,
+                },
+                "en"
+            ),
+            Some(("Online".into(), true))
+        );
+        assert_eq!(
+            format_user_presence_label(
+                &UserPresenceStatus::Online {
+                    on_pc: true,
+                    on_web: false,
+                    user_mode: USER_MODE_BUSY,
+                },
+                "vi"
+            ),
+            Some(("Đang bận".into(), true))
+        );
+        assert_eq!(
+            format_user_presence_label(
+                &UserPresenceStatus::Online {
+                    on_pc: true,
+                    on_web: false,
+                    user_mode: USER_MODE_BUSY,
+                },
+                "en"
+            ),
+            Some(("Busy".into(), true))
+        );
+        assert_eq!(
+            format_user_presence_label(
+                &UserPresenceStatus::Online {
+                    on_pc: false,
+                    on_web: true,
+                    user_mode: USER_MODE_AWAY,
+                },
+                "vi"
+            ),
+            Some(("Tạm vắng".into(), true))
+        );
+        assert_eq!(
+            format_user_presence_label(
+                &UserPresenceStatus::Online {
+                    on_pc: false,
+                    on_web: true,
+                    user_mode: USER_MODE_AWAY,
+                },
+                "en"
+            ),
+            Some(("Away".into(), true))
+        );
+        assert_eq!(
+            format_user_presence_label(&UserPresenceStatus::Hidden, "en"),
+            Some(("Online status hidden".into(), false))
+        );
+        assert_eq!(
+            format_user_presence_label(&UserPresenceStatus::Unknown, "vi"),
+            None
+        );
+    }
+
+    #[test]
+    fn message_deliver_uids_extracts_strings_and_numbers() {
+        let msg = DbMessage {
+            extra_json: serde_json::json!({
+                "deliverUids": [" 111 ", 222, "", "  "]
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            message_deliver_uids(&msg),
+            vec!["111".to_string(), "222".to_string()]
+        );
+
+        let empty_msg = DbMessage::default();
+        assert!(message_deliver_uids(&empty_msg).is_empty());
+    }
+
+    #[test]
+    fn parse_numeric_msg_id_accepts_positive_integers_only() {
+        assert_eq!(parse_numeric_msg_id("123456"), Some(123456));
+        assert_eq!(parse_numeric_msg_id("  9876543210 \n"), Some(9_876_543_210));
+        assert_eq!(parse_numeric_msg_id("0"), None);
+        assert_eq!(parse_numeric_msg_id("-42"), None);
+        assert_eq!(parse_numeric_msg_id("local_1"), None);
+        assert_eq!(parse_numeric_msg_id(""), None);
     }
 }

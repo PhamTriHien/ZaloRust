@@ -16,9 +16,10 @@ use crate::i18n::tr;
 use crate::runtime::RuntimeHandle;
 use crate::state::{
     AppState, AttachmentRenderKind, ConfirmAction, GroupMgmtTab, LightboxGalleryItem, ModalKind,
-    NavTab, ParsedMessageAttachment, RightDrawerMediaTab, ThreadKey, UiCommand, VideoPlayerState,
-    extract_first_url, format_board_topic_summary, format_file_size, format_last_online,
-    format_short_time, parse_message_attachment, pinned_topic_jump_ids,
+    NavTab, ParsedMessageAttachment, RightDrawerMediaTab, StatusBadgeTone, ThreadKey, UiCommand,
+    UserPresenceStatus, VideoPlayerState, extract_first_url, format_board_topic_summary,
+    format_file_size, format_last_online_i18n, format_short_time, format_user_presence_label,
+    parse_message_attachment, pinned_topic_jump_ids,
 };
 use crate::theme::{self, ZaloPalette};
 use crate::ui::avatar;
@@ -585,6 +586,105 @@ fn draw_drawer_header(
     }
 }
 
+fn status_badge_tone_color(pal: &ZaloPalette, tone: StatusBadgeTone) -> Color32 {
+    match tone {
+        StatusBadgeTone::Accent => pal.accent_blue,
+        StatusBadgeTone::Success => pal.online_text,
+        StatusBadgeTone::Warning => pal.pin_amber,
+        StatusBadgeTone::Danger => pal.danger_red,
+        StatusBadgeTone::Muted => pal.text_muted,
+    }
+}
+
+fn draw_status_badge_pill(ui: &mut egui::Ui, label: &str, accent: Color32) {
+    Frame::new()
+        .fill(accent.gamma_multiply(0.14))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.add(Label::new(theme::semibold(label, 10.5, accent)).selectable(false));
+        });
+}
+
+fn resolve_active_emoji_status(
+    state: &AppState,
+    uid: &str,
+    now_ms: i64,
+) -> Option<(String, Option<String>)> {
+    let st = state.emoji_statuses.get(uid)?;
+    if st.duration > 0 && st.created_time > 0 {
+        let now_s = now_ms / 1000;
+        let created_s = if st.created_time > 10_000_000_000 {
+            st.created_time / 1000
+        } else {
+            st.created_time
+        };
+        if now_s > created_s + st.duration {
+            return None;
+        }
+    }
+    let cfg = state.emoji_status_configs.get(&st.emoji_id);
+    let thumb_url = cfg
+        .map(|c| {
+            let t = c.thumb.trim();
+            if !t.is_empty() { t } else { c.full.trim() }
+        })
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let cap = st.caption.trim();
+    if !cap.is_empty() {
+        return Some((cap.to_string(), thumb_url));
+    }
+    if let Some(cfg) = cfg {
+        let c = if !cfg.caption_vi.trim().is_empty() {
+            cfg.caption_vi.trim()
+        } else {
+            cfg.caption_en.trim()
+        };
+        if !c.is_empty() {
+            return Some((c.to_string(), thumb_url));
+        }
+    }
+    thumb_url
+        .is_some()
+        .then(|| (tr(&state.settings.ui_language, "Trạng thái").to_string(), thumb_url))
+}
+
+fn draw_emoji_status_chip(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    runtime: &RuntimeHandle,
+    pal: &ZaloPalette,
+    caption: &str,
+    thumb_url: Option<&str>,
+) {
+    Frame::new()
+        .fill(pal.selected_bg)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(7, 2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if let Some(url) = thumb_url
+                    && let Some(tex_id) = avatar::ensure_image_texture(
+                        state,
+                        runtime,
+                        &avatar::image_key_for_url("emoji_status", url),
+                        url,
+                    )
+                {
+                    let (ic_rect, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+                    egui::Image::new((tex_id, Vec2::splat(13.0))).paint_at(ui, ic_rect);
+                }
+                ui.add(
+                    Label::new(theme::regular(caption, 11.5, pal.accent_blue))
+                        .selectable(false)
+                        .truncate(),
+                );
+            });
+        });
+}
+
 fn draw_profile_summary(
     ui: &mut egui::Ui,
     state: &mut AppState,
@@ -594,33 +694,61 @@ fn draw_profile_summary(
     meta: &ThreadMeta,
 ) {
     let lang = state.settings.ui_language.clone();
+    let now_ms = Utc::now().timestamp_millis();
+    let presence = state.resolve_user_presence(&thread.thread_id, now_ms);
     let online = thread.thread_type == ThreadType::User
         && !meta.is_cloud
-        && state.online_uids.contains(&thread.thread_id);
+        && matches!(presence, UserPresenceStatus::Online { .. });
 
     let (subtitle, subtitle_color) = if meta.is_cloud {
         (tr(&lang, "Lưu trữ dữ liệu cá nhân").to_string(), pal.text_muted)
     } else if thread.thread_type == ThreadType::Group {
-        let count = state
+        let (count, online_count) = state
             .groups
             .get(&thread.thread_id)
-            .map(group_member_count)
-            .unwrap_or(0);
-        (
-            format!("{} • {count} {}", tr(&lang, "Nhóm"), tr(&lang, "thành viên")),
-            pal.text_muted,
-        )
-    } else if online {
-        (tr(&lang, "Đang hoạt động").to_string(), pal.online_text)
-    } else if let Some(&(show_status, last_ms)) = state.last_online_by_uid.get(&thread.thread_id)
-        && show_status
-    {
-        let formatted = format_last_online(last_ms);
-        if formatted.is_empty() {
-            (tr(&lang, "Trò chuyện cá nhân").to_string(), pal.text_muted)
+            .map(|g| {
+                let total = group_member_count(g);
+                let mut seen = HashSet::new();
+                let mut online_n = 0usize;
+                for m in &g.members {
+                    if !m.uid.is_empty()
+                        && seen.insert(m.uid.as_str())
+                        && state.is_user_online(&m.uid, now_ms)
+                    {
+                        online_n += 1;
+                    }
+                }
+                for uid in &g.member_ids {
+                    if !uid.is_empty()
+                        && seen.insert(uid.as_str())
+                        && state.is_user_online(uid, now_ms)
+                    {
+                        online_n += 1;
+                    }
+                }
+                (total, online_n)
+            })
+            .unwrap_or((0, 0));
+        let text = if online_count > 0 {
+            format!(
+                "{} • {count} {} • {online_count} {}",
+                tr(&lang, "Nhóm"),
+                tr(&lang, "thành viên"),
+                tr(&lang, "đang hoạt động")
+            )
         } else {
-            (formatted, pal.text_muted)
-        }
+            format!("{} • {count} {}", tr(&lang, "Nhóm"), tr(&lang, "thành viên"))
+        };
+        (text, pal.text_muted)
+    } else if let Some((label, is_on)) = format_user_presence_label(&presence, &lang) {
+        (
+            label,
+            if is_on {
+                pal.online_text
+            } else {
+                pal.text_muted
+            },
+        )
     } else {
         (tr(&lang, "Trò chuyện cá nhân").to_string(), pal.text_muted)
     };
@@ -723,7 +851,62 @@ fn draw_profile_summary(
 
                 ui.add_space(2.0);
                 ui.label(RichText::new(&subtitle).size(theme::scaled_size(12.5)).color(subtitle_color));
-                if thread.thread_type == ThreadType::Group
+                if thread.thread_type == ThreadType::User && !meta.is_cloud {
+                    let badges = state.collect_user_status_badges(&thread.thread_id, false, true, &lang);
+                    let emoji_status = resolve_active_emoji_status(state, &thread.thread_id, now_ms);
+                    if !badges.is_empty() {
+                        ui.add_space(6.0);
+                        ui.with_layout(
+                            Layout::left_to_right(Align::Center)
+                                .with_main_align(Align::Center)
+                                .with_main_wrap(true),
+                            |ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                                for badge in &badges {
+                                    draw_status_badge_pill(
+                                        ui,
+                                        &badge.label,
+                                        status_badge_tone_color(pal, badge.tone),
+                                    );
+                                }
+                            },
+                        );
+                    }
+                    if let Some((es_cap, es_thumb)) = &emoji_status {
+                        ui.add_space(5.0);
+                        ui.with_layout(
+                            Layout::left_to_right(Align::Center).with_main_align(Align::Center),
+                            |ui| {
+                                draw_emoji_status_chip(
+                                    ui,
+                                    state,
+                                    runtime,
+                                    pal,
+                                    es_cap,
+                                    es_thumb.as_deref(),
+                                );
+                            },
+                        );
+                    }
+                    if !state.user_is_oa(&thread.thread_id).0
+                        && let Some(bio) = state
+                            .users
+                            .get(&thread.thread_id)
+                            .map(|u| u.status.trim())
+                            .filter(|s| !s.is_empty())
+                    {
+                        ui.add_space(5.0);
+                        ui.add(
+                            Label::new(
+                                RichText::new(bio)
+                                    .size(theme::scaled_size(12.0))
+                                    .color(pal.text_secondary),
+                            )
+                            .selectable(false)
+                            .wrap(),
+                        );
+                    }
+                } else if thread.thread_type == ThreadType::Group
                     && let Some(desc) = state
                         .groups
                         .get(&thread.thread_id)
@@ -3744,6 +3927,9 @@ fn draw_group_section(
             if filtered_members.is_empty() {
                 draw_empty_media_label(ui, pal, tr(&lang, "Không tìm thấy thành viên phù hợp"));
             } else {
+                let now_ms = Utc::now().timestamp_millis();
+                let row_h = (44.0 * theme::current_font_scale().max(1.0)).round();
+                let text_h = (row_h - 8.0).max(34.0);
                 ScrollArea::vertical()
                     .id_salt("drawer_group_members")
                     .max_height(220.0)
@@ -3751,12 +3937,13 @@ fn draw_group_section(
                     .show(ui, |ui| {
                         for (uid, name, avt, is_admin) in &filtered_members {
                         ui.push_id(uid, |ui| {
-                            let online = state.online_uids.contains(uid);
+                            let presence = state.resolve_user_presence(uid, now_ms);
+                            let online = matches!(presence, UserPresenceStatus::Online { .. });
                             let avail_w = ui.available_width();
                             let popup_id = ui.make_persistent_id(("member_menu", &group.group_id, uid));
                             let popup_open = Popup::is_id_open(ui.ctx(), popup_id);
                             let (row_rect, row_resp) =
-                                ui.allocate_exact_size(Vec2::new(avail_w, 42.0), Sense::click());
+                                ui.allocate_exact_size(Vec2::new(avail_w, row_h), Sense::click());
 
                             if ui.is_rect_visible(row_rect) {
                                 let hovered = row_resp.hovered()
@@ -3790,6 +3977,38 @@ fn draw_group_section(
                                 );
                                 row_ui.add_space(6.0);
 
+                                let role_seg: Option<(&str, Color32)> = if *uid == group.creator_id {
+                                    Some((tr(&lang, "Trưởng nhóm"), pal.pin_amber))
+                                } else if *is_admin || group.admin_ids.contains(uid) {
+                                    Some((tr(&lang, "Phó nhóm"), pal.accent_blue))
+                                } else {
+                                    None
+                                };
+                                let presence_seg: Option<(String, Color32)> = match &presence {
+                                    UserPresenceStatus::Online { .. } => {
+                                        Some((tr(&lang, "Đang hoạt động").to_string(), pal.online_text))
+                                    }
+                                    UserPresenceStatus::LastActive(ts) => {
+                                        let txt = format_last_online_i18n(*ts, &lang);
+                                        (!txt.is_empty()).then_some((txt, pal.text_muted))
+                                    }
+                                    UserPresenceStatus::Hidden | UserPresenceStatus::Unknown => None,
+                                };
+                                let relation_seg: Option<(String, Color32)> = if uid != &state.self_uid {
+                                    state
+                                        .collect_user_status_badges(uid, false, false, &lang)
+                                        .into_iter()
+                                        .find(|b| {
+                                            b.label == tr(&lang, "Đã chặn")
+                                                || b.label == tr(&lang, "Người lạ")
+                                                || b.label == tr(&lang, "Bạn thân")
+                                                || b.label == tr(&lang, "Doanh nghiệp")
+                                        })
+                                        .map(|b| (b.label, status_badge_tone_color(pal, b.tone)))
+                                } else {
+                                    None
+                                };
+
                                 row_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if hovered {
                                         let (more_r, _) =
@@ -3805,7 +4024,7 @@ fn draw_group_section(
 
                                     let rem_w = ui.available_width().max(60.0);
                                     ui.allocate_ui_with_layout(
-                                        Vec2::new(rem_w, 34.0),
+                                        Vec2::new(rem_w, text_h),
                                         Layout::top_down(Align::LEFT),
                                         |ui| {
                                             ui.spacing_mut().item_spacing.y = 0.0;
@@ -3823,18 +4042,44 @@ fn draw_group_section(
                                                 .selectable(false)
                                                 .truncate(),
                                             );
-                                            if *uid == group.creator_id {
-                                                ui.label(
-                                                    RichText::new(tr(&lang, "Trưởng nhóm"))
-                                                        .size(theme::scaled_size(11.0))
-                                                        .color(pal.pin_amber),
-                                                );
-                                            } else if *is_admin || group.admin_ids.contains(uid) {
-                                                ui.label(
-                                                    RichText::new(tr(&lang, "Phó nhóm"))
-                                                        .size(theme::scaled_size(11.0))
-                                                        .color(pal.accent_blue),
-                                                );
+                                            let mut segs: Vec<(String, Color32)> = Vec::new();
+                                            if let Some((r_lbl, r_col)) = role_seg {
+                                                segs.push((r_lbl.to_string(), r_col));
+                                            }
+                                            if let Some(p) = presence_seg {
+                                                segs.push(p);
+                                            }
+                                            if let Some(rel) = relation_seg {
+                                                segs.push(rel);
+                                            }
+                                            if !segs.is_empty() {
+                                                let last_idx = segs.len() - 1;
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                                    for (idx, (txt, col)) in segs.into_iter().enumerate() {
+                                                        if idx > 0 {
+                                                            ui.add(
+                                                                Label::new(
+                                                                    RichText::new(" • ")
+                                                                        .size(theme::scaled_size(11.0))
+                                                                        .color(pal.text_muted),
+                                                                )
+                                                                .selectable(false),
+                                                            );
+                                                        }
+                                                        let lbl = Label::new(
+                                                            RichText::new(txt)
+                                                                .size(theme::scaled_size(11.0))
+                                                                .color(col),
+                                                        )
+                                                        .selectable(false);
+                                                        if idx == last_idx {
+                                                            ui.add(lbl.truncate());
+                                                        } else {
+                                                            ui.add(lbl);
+                                                        }
+                                                    }
+                                                });
                                             }
                                         },
                                     );

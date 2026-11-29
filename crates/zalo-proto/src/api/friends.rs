@@ -163,11 +163,20 @@ impl ZaloClient {
 
     /// Fetches the last-seen online timestamp for `uid`.
     pub async fn last_online(&self, uid: &str) -> Result<LastOnlineResponse> {
+        self.last_online_with_conv_type(uid, 1).await
+    }
+
+    /// Fetches the last-seen online timestamp for `uid` with explicit `conv_type` (`0` stranger, `1` friend, `2` OA).
+    pub async fn last_online_with_conv_type(
+        &self,
+        uid: &str,
+        conv_type: i32,
+    ) -> Result<LastOnlineResponse> {
         let base = ZpwServiceMap::pick(&self.service_map().profile, "profile")?;
         let url_str = format!("{base}/api/social/profile/lastOnline");
         let params = serde_json::json!({
             "uid": uid,
-            "conv_type": 1,
+            "conv_type": conv_type,
             "imei": self.imei(),
         });
         let val = self.get_encrypted_value(&url_str, &params, &[]).await?;

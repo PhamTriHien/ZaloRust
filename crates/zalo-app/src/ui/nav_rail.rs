@@ -119,7 +119,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, runtime: &RuntimeHandle) {
                     &self_avatar,
                     &self_name,
                     44.0,
-                    false,
+                    matches!(state.ws_status, WsConnectionStatus::Connected),
                     false,
                     pal.nav_rail_bg,
                 );

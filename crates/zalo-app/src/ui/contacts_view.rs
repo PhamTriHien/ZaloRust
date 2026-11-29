@@ -3,9 +3,9 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{Datelike, Duration, Local, NaiveDate, NaiveTime, TimeZone, Utc};
 use egui::{
-    Align, Align2, Button, Color32, CornerRadius, CursorIcon, FontId, Frame, Key, Label, Layout,
-    Margin, OpenUrl, Popup, PopupCloseBehavior, Pos2, Rect, RichText, ScrollArea, Sense, Shape,
-    Stroke, StrokeKind, TextEdit, UiBuilder, Vec2,
+    Align, Align2, Button, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Key,
+    Label, Layout, Margin, OpenUrl, Popup, PopupCloseBehavior, Pos2, Rect, RichText, ScrollArea,
+    Sense, Shape, Stroke, StrokeKind, TextEdit, TextFormat, UiBuilder, Vec2, text::LayoutJob,
 };
 use zalo_proto::models::{
     CreateTodoInput, GroupInvitationItem, SentFriendRequestItem, ThreadType, TodoItem,
@@ -17,11 +17,15 @@ use crate::runtime::RuntimeHandle;
 use crate::state::{
     AppState, AttachmentRenderKind, CloudMediaFilter, ConfirmAction, ContactsSubTab,
     IncomingFriendRequest, LightboxGalleryItem, ModalKind, NavTab, RightDrawerMediaTab, ThreadKey,
-    TodoFilterTab, UiCommand, VideoPlayerState, format_file_size, format_short_time,
+    TodoFilterTab, UiCommand, UserPresenceStatus, UserStatusBadge, VideoPlayerState,
+    format_file_size, format_short_time, format_user_presence_label,
 };
 use crate::theme::{self, ZaloPalette};
 use crate::ui::avatar;
-use crate::ui::conversation_list::{label_display_text, parse_hex_color};
+use crate::ui::conversation_list::{
+    label_display_text, paint_compact_status_pills, parse_hex_color, prepare_compact_status_pills,
+    resolve_conv_emoji_status,
+};
 use crate::ui::icons::{self, IconKind};
 use crate::ui::right_drawer;
 
@@ -990,20 +994,40 @@ fn draw_friends_tab(
         state.contacts_label_filter = None;
     }
     let lang = state.settings.ui_language.clone();
+    let now_ms = Utc::now().timestamp_millis();
     let close_only_id = egui::Id::unique("contacts_close_friends_only");
     let mut close_only = ui
         .ctx()
         .data(|d| d.get_temp::<bool>(close_only_id).unwrap_or(false));
+    let online_cnt = state
+        .users
+        .values()
+        .filter(|u| u.is_friend && u.uid != state.self_uid && state.is_user_online(&u.uid, now_ms))
+        .count();
 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-        let all_selected = state.contacts_label_filter.is_none() && !close_only;
+        let all_selected =
+            state.contacts_label_filter.is_none() && !close_only && !state.contacts_online_only;
         if filter_chip(ui, pal, tr(&lang, "Tất cả"), None, all_selected).clicked() {
             state.contacts_label_filter = None;
             close_only = false;
+            state.contacts_online_only = false;
         }
         if filter_chip(ui, pal, tr(&lang, "Bạn thân"), Some(pal.pin_amber), close_only).clicked() {
             close_only = !close_only;
+        }
+        let online_label = format!("{} ({online_cnt})", tr(&lang, "Đang hoạt động"));
+        if filter_chip(
+            ui,
+            pal,
+            &online_label,
+            Some(pal.online_green),
+            state.contacts_online_only,
+        )
+        .clicked()
+        {
+            state.contacts_online_only = !state.contacts_online_only;
         }
         if !state.labels.is_empty() {
             let labels = state.labels.clone();
@@ -1056,6 +1080,7 @@ fn draw_friends_tab(
                 && user_matches_query(u, &query)
                 && friend_matches_selected_label(state, &u.uid)
                 && (!close_only || state.close_friend_uids.contains(&u.uid))
+                && (!state.contacts_online_only || state.is_user_online(&u.uid, now_ms))
         })
         .cloned()
         .collect();
@@ -1093,7 +1118,11 @@ fn draw_friends_tab(
         empty_state(
             ui,
             pal,
-            if query.is_empty() && state.contacts_label_filter.is_none() && !close_only {
+            if query.is_empty()
+                && state.contacts_label_filter.is_none()
+                && !close_only
+                && !state.contacts_online_only
+            {
                 tr(&lang, "Chưa có bạn bè nào")
             } else {
                 tr(&lang, "Không tìm thấy bạn bè phù hợp")
@@ -1128,45 +1157,7 @@ fn draw_friends_tab(
         }
 
         ui.push_id(&friend.uid, |ui| {
-            let is_online = state.online_uids.contains(&friend.uid);
-            let real_name = state.resolve_sender_real_name(&friend.uid, &friend.display_name);
-            let alias_note = if !friend.alias.trim().is_empty() && friend.alias.trim() != real_name {
-                Some(format!("{}: {real_name}", tr(&lang, "Tên Zalo")))
-            } else {
-                None
-            };
-            let (subtitle, sub_online) = if let Some(note) = alias_note {
-                if !friend.phone.is_empty() {
-                    (format!("{note} · {}", friend.phone), false)
-                } else {
-                    (note, false)
-                }
-            } else {
-                match (!friend.phone.is_empty(), !friend.status.is_empty()) {
-                    (true, true) => (format!("{} · {}", friend.phone, friend.status), false),
-                    (true, false) => (friend.phone.clone(), false),
-                    (false, true) => (friend.status.clone(), false),
-                    (false, false) => {
-                        if is_online {
-                            (tr(&lang, "Đang hoạt động").to_string(), true)
-                        } else {
-                            (String::new(), false)
-                        }
-                    }
-                }
-            };
-
-            draw_friend_card(
-                ui,
-                state,
-                runtime,
-                pal,
-                friend,
-                &label,
-                &subtitle,
-                is_online,
-                sub_online,
-            );
+            draw_friend_card(ui, state, runtime, pal, friend, &label, now_ms);
             ui.add_space(6.0);
         });
     }
@@ -1240,7 +1231,6 @@ fn filter_chip(
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_friend_card(
     ui: &mut egui::Ui,
     state: &mut AppState,
@@ -1248,11 +1238,51 @@ fn draw_friend_card(
     pal: &ZaloPalette,
     friend: &DbUser,
     name: &str,
-    subtitle: &str,
-    is_online: bool,
-    subtitle_is_online: bool,
+    now_ms: i64,
 ) {
     let lang = state.settings.ui_language.clone();
+    let presence = state.resolve_user_presence(&friend.uid, now_ms);
+    let is_online = matches!(presence, UserPresenceStatus::Online { .. });
+    let presence_info = format_user_presence_label(&presence, &lang);
+    let is_close_friend =
+        state.close_friend_uids.contains(&friend.uid) || friend.is_close_friend;
+    let close_lbl = tr(&lang, "Bạn thân");
+    let status_badges: Vec<UserStatusBadge> = state
+        .collect_user_status_badges(&friend.uid, false, false, &lang)
+        .into_iter()
+        .filter(|b| b.label != close_lbl)
+        .collect();
+    let emoji_status = resolve_conv_emoji_status(state, &friend.uid);
+    let emoji_status_tex = emoji_status
+        .as_ref()
+        .and_then(|(_, url_opt)| url_opt.as_deref())
+        .and_then(|url| {
+            let key = avatar::image_key_for_url("emoji_status", url);
+            avatar::ensure_image_texture(state, runtime, &key, url)
+        });
+
+    let real_name = state.resolve_sender_real_name(&friend.uid, &friend.display_name);
+    let alias_note = if !friend.alias.trim().is_empty() && friend.alias.trim() != real_name {
+        Some(format!("{}: {real_name}", tr(&lang, "Tên Zalo")))
+    } else {
+        None
+    };
+    let mut extra_parts: Vec<String> = Vec::new();
+    if let Some(note) = alias_note {
+        extra_parts.push(note);
+        if !friend.phone.trim().is_empty() {
+            extra_parts.push(friend.phone.trim().to_string());
+        }
+    } else {
+        if !friend.phone.trim().is_empty() {
+            extra_parts.push(friend.phone.trim().to_string());
+        }
+        if !friend.status.trim().is_empty() {
+            extra_parts.push(friend.status.trim().to_string());
+        }
+    }
+    let has_subtitle = presence_info.is_some() || !extra_parts.is_empty();
+
     let avail_w = ui.available_width();
     let (row_rect, row_resp) = ui.allocate_exact_size(Vec2::new(avail_w, 64.0), Sense::click());
     row_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
@@ -1350,39 +1380,107 @@ fn draw_friend_card(
                 Layout::top_down(Align::LEFT),
                 |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    if subtitle.is_empty() {
+                    if !has_subtitle {
                         ui.add_space(10.0);
                     } else {
                         ui.add_space(1.0);
                     }
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
-                        if state.close_friend_uids.contains(&friend.uid) {
+                        let star_reserve = if is_close_friend { 19.0 } else { 0.0 };
+                        let es_reserve = if emoji_status.is_some() { 19.0 } else { 0.0 };
+                        let pill_budget = (text_w - star_reserve - es_reserve - 72.0).max(0.0);
+                        let (status_pills, badge_reserve) =
+                            prepare_compact_status_pills(ui, &status_badges, pill_budget, 5.0, pal);
+                        let name_max_w =
+                            (text_w - star_reserve - es_reserve - badge_reserve).max(40.0);
+                        if is_close_friend {
                             let (star_r, star_resp) =
                                 ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
                             paint_star_badge(ui.painter(), star_r.center(), 6.0, pal.pin_amber);
                             star_resp.on_hover_text(tr(&lang, "Bạn thân"));
                         }
-                        ui.add(
-                            Label::new(theme::semibold(name, 14.5, pal.text_primary))
-                                .selectable(false)
-                                .truncate(),
+                        let mut name_job = LayoutJob::single_section(
+                            name.to_string(),
+                            TextFormat {
+                                font_id: FontId::new(
+                                    theme::scaled_size(14.5),
+                                    FontFamily::Name(theme::FONT_SEMIBOLD.into()),
+                                ),
+                                color: pal.text_primary,
+                                ..Default::default()
+                            },
                         );
+                        name_job.wrap = egui::text::TextWrapping {
+                            max_width: name_max_w,
+                            max_rows: 1,
+                            break_anywhere: true,
+                            overflow_character: Some('…'),
+                        };
+                        ui.add(Label::new(name_job).selectable(false));
+                        if !status_pills.is_empty() {
+                            paint_compact_status_pills(ui, status_pills);
+                        }
+                        if let Some((es_cap, _)) = emoji_status.as_ref() {
+                            let side = if emoji_status_tex.is_some() { 14.0 } else { 10.0 };
+                            let (es_rect, es_resp) =
+                                ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
+                            if let Some(tex_id) = emoji_status_tex {
+                                egui::Image::new((tex_id, Vec2::splat(side)))
+                                    .paint_at(ui, es_rect);
+                            } else {
+                                ui.painter()
+                                    .circle_filled(es_rect.center(), 4.0, pal.accent_blue);
+                            }
+                            es_resp.on_hover_text(es_cap);
+                        }
                     });
-                    if !subtitle.is_empty() {
-                        ui.add(
-                            Label::new(
-                                RichText::new(subtitle)
-                                    .size(theme::scaled_size(12.5))
-                                    .color(if subtitle_is_online {
+                    if has_subtitle {
+                        let sub_size = theme::scaled_size(12.5);
+                        let mut sub_job = LayoutJob::default();
+                        if let Some((p_label, p_is_online)) = presence_info {
+                            sub_job.append(
+                                &p_label,
+                                0.0,
+                                TextFormat {
+                                    font_id: FontId::proportional(sub_size),
+                                    color: if p_is_online {
                                         pal.online_text
                                     } else {
                                         pal.text_secondary
-                                    }),
-                            )
-                            .selectable(false)
-                            .truncate(),
-                        );
+                                    },
+                                    ..Default::default()
+                                },
+                            );
+                            if !extra_parts.is_empty() {
+                                sub_job.append(
+                                    &format!(" · {}", extra_parts.join(" · ")),
+                                    0.0,
+                                    TextFormat {
+                                        font_id: FontId::proportional(sub_size),
+                                        color: pal.text_secondary,
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                        } else {
+                            sub_job.append(
+                                &extra_parts.join(" · "),
+                                0.0,
+                                TextFormat {
+                                    font_id: FontId::proportional(sub_size),
+                                    color: pal.text_secondary,
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                        sub_job.wrap = egui::text::TextWrapping {
+                            max_width: text_w,
+                            max_rows: 1,
+                            break_anywhere: true,
+                            overflow_character: Some('…'),
+                        };
+                        ui.add(Label::new(sub_job).selectable(false));
                     }
                 },
             );

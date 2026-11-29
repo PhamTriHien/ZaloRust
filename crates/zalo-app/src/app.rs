@@ -779,20 +779,81 @@ impl ZaloApp {
                     }
                 }
                 AppEvent::FriendOnlinesUpdated(items) => {
-                    self.state.online_uids = items
+                    let now_ms = Utc::now().timestamp_millis();
+                    let polled: HashSet<String> = items
                         .into_iter()
-                        .filter(|i| !i.status.eq_ignore_ascii_case("offline") && !i.user_id.is_empty())
+                        .filter(|i| {
+                            !i.status.eq_ignore_ascii_case("offline") && !i.user_id.is_empty()
+                        })
                         .map(|i| i.user_id)
                         .collect();
+                    let prev_poll = &self.state.friend_online_uids_from_poll;
+                    let user_online_status = &self.state.user_online_status;
+                    self.state.online_uids.retain(|uid| {
+                        polled.contains(uid)
+                            || (!prev_poll.contains(uid)
+                                && user_online_status
+                                    .get(uid)
+                                    .copied()
+                                    .map(crate::state::normalize_epoch_ms)
+                                    .is_some_and(|ts| {
+                                        ts > 0
+                                            && now_ms.saturating_sub(ts)
+                                                <= crate::state::ONLINE_STATUS_WINDOW_MS
+                                    }))
+                    });
+                    self.state.online_uids.extend(polled.iter().cloned());
+                    for uid in &polled {
+                        self.state.user_online_status.insert(uid.clone(), now_ms);
+                    }
+                    self.state.friend_online_uids_from_poll = polled;
                 }
                 AppEvent::LastOnlineUpdated {
                     uid,
                     show_online_status,
                     last_online_ms,
                 } => {
+                    let ts_ms = crate::state::normalize_epoch_ms(last_online_ms);
+                    let now_ms = Utc::now().timestamp_millis();
                     self.state
                         .last_online_by_uid
-                        .insert(uid, (show_online_status, last_online_ms));
+                        .insert(uid.clone(), (show_online_status, ts_ms));
+                    if ts_ms > 0 {
+                        self.state.user_online_status.insert(uid.clone(), ts_ms);
+                        if show_online_status
+                            && now_ms.saturating_sub(ts_ms)
+                                <= crate::state::ONLINE_STATUS_WINDOW_MS
+                        {
+                            self.state.online_uids.insert(uid);
+                        } else if !self.state.friend_online_uids_from_poll.contains(&uid) {
+                            self.state.online_uids.remove(&uid);
+                        }
+                    } else if !show_online_status
+                        && !self.state.friend_online_uids_from_poll.contains(&uid)
+                    {
+                        self.state.online_uids.remove(&uid);
+                    }
+                }
+                AppEvent::ThreadMemberReceiptsUpdated { thread, receipts } => {
+                    let map = self
+                        .state
+                        .thread_member_receipts
+                        .entry(thread.clone())
+                        .or_default();
+                    for (uid, seen_mid, deliver_mid) in receipts {
+                        if uid.trim().is_empty() {
+                            continue;
+                        }
+                        let entry = map.entry(uid).or_insert((0, 0));
+                        entry.0 = entry.0.max(seen_mid);
+                        entry.1 = entry.1.max(deliver_mid);
+                    }
+                    if matches!(self.state.modal, ModalKind::MessageInfo)
+                        && self.state.message_info.as_ref().is_some_and(|i| i.thread == thread)
+                    {
+                        crate::ui::chat_view::refresh_open_message_info(&mut self.state, &thread);
+                    }
+                    ctx.request_repaint();
                 }
                 AppEvent::WsStatusChanged(status) => {
                     self.state.ws_status = status;
@@ -828,25 +889,30 @@ impl ZaloApp {
                                 }
                             }
                         }
-                        continue;
-                    }
-                    self.state.sync_failed_send_ids_for_thread(&messages);
-                    self.state.invalidate_thread_attachment_cache(&thread.thread_id);
-                    self.state.messages_by_thread.insert(key.clone(), messages);
-                    self.state.thread_has_more.insert(key, has_more);
-                    if !is_loading_older {
-                        self.state.thread_has_newer_window.remove(&thread);
-                        self.state.thread_viewing_history.remove(&thread);
-                    }
-                    self.state.loading_history_thread = None;
-                    let has_unread_anchor = unread_anchor.is_some();
-                    if let Some(anchor) = unread_anchor {
-                        self.state.thread_unread_anchor.insert(thread.clone(), anchor);
                     } else {
-                        self.state.thread_unread_anchor.remove(&thread);
+                        self.state.sync_failed_send_ids_for_thread(&messages);
+                        self.state.invalidate_thread_attachment_cache(&thread.thread_id);
+                        self.state.messages_by_thread.insert(key.clone(), messages);
+                        self.state.thread_has_more.insert(key, has_more);
+                        if !is_loading_older {
+                            self.state.thread_has_newer_window.remove(&thread);
+                            self.state.thread_viewing_history.remove(&thread);
+                        }
+                        self.state.loading_history_thread = None;
+                        let has_unread_anchor = unread_anchor.is_some();
+                        if let Some(anchor) = unread_anchor {
+                            self.state.thread_unread_anchor.insert(thread.clone(), anchor);
+                        } else {
+                            self.state.thread_unread_anchor.remove(&thread);
+                        }
+                        if scroll_to_bottom && !has_unread_anchor {
+                            self.state.request_scroll_to_bottom(&thread);
+                        }
                     }
-                    if scroll_to_bottom && !has_unread_anchor {
-                        self.state.request_scroll_to_bottom(&thread);
+                    if matches!(self.state.modal, ModalKind::MessageInfo)
+                        && self.state.message_info.as_ref().is_some_and(|i| i.thread == thread)
+                    {
+                        crate::ui::chat_view::refresh_open_message_info(&mut self.state, &thread);
                     }
                 }
                 AppEvent::ConversationsUpdated(convs) => {
@@ -1812,29 +1878,26 @@ impl ZaloApp {
                     uid,
                     last_online_ms,
                 } => {
-                    let ts_ms = if last_online_ms > 0 && last_online_ms < 10_000_000_000 {
-                        last_online_ms.saturating_mul(1000)
-                    } else {
-                        last_online_ms
-                    };
+                    let ts_ms = crate::state::normalize_epoch_ms(last_online_ms);
                     let now_ms = Utc::now().timestamp_millis();
-                    let is_online = ts_ms > 0 && now_ms.saturating_sub(ts_ms) <= 300_000;
+                    let is_online = ts_ms > 0
+                        && now_ms.saturating_sub(ts_ms) <= crate::state::ONLINE_STATUS_WINDOW_MS;
                     if is_online {
                         self.state.online_uids.insert(uid.clone());
                     } else {
                         self.state.online_uids.remove(&uid);
                     }
-                    self.state
-                        .user_online_status
-                        .insert(uid.clone(), last_online_ms);
-                    self.state
-                        .last_online_by_uid
-                        .entry(uid)
-                        .and_modify(|e| {
-                            e.0 = true;
-                            e.1 = last_online_ms;
-                        })
-                        .or_insert((true, last_online_ms));
+                    self.state.user_online_status.insert(uid.clone(), ts_ms);
+                    if ts_ms > 0 {
+                        self.state
+                            .last_online_by_uid
+                            .entry(uid)
+                            .and_modify(|e| {
+                                e.0 = true;
+                                e.1 = ts_ms;
+                            })
+                            .or_insert((true, ts_ms));
+                    }
                 }
                 AppEvent::SelfStatusUpdated { status } => {
                     if let Some(me) = &mut self.state.self_user {
@@ -3563,7 +3626,12 @@ impl ZaloApp {
                 AppEvent::MobileSyncStatusUpdated(msg) => {
                     self.state.mobile_sync_status = msg;
                 }
-                AppEvent::MessageStatusRefreshed { thread: _ } => {
+                AppEvent::MessageStatusRefreshed { thread } => {
+                    if matches!(self.state.modal, ModalKind::MessageInfo)
+                        && self.state.message_info.as_ref().is_some_and(|i| i.thread == thread)
+                    {
+                        crate::ui::chat_view::refresh_open_message_info(&mut self.state, &thread);
+                    }
                     ctx.request_repaint();
                 }
                 AppEvent::VoipAvailability { available, exe_path } => {

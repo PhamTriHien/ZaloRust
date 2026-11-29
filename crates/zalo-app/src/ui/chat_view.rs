@@ -23,11 +23,12 @@ use crate::state::{
     AppState, AttachmentRenderKind, ComposerTab, ConfirmAction, DELIVERY_FAILED,
     LightboxGalleryItem, MessageInfoState, ModalKind, NavTab, OcrResultState,
     ParsedMessageAttachment, ReactionDetailEntry, SearchDateFilter, SearchTypeFilter, SettingsTab,
-    TextFileEditorState, ThreadKey, TypingIndicator, UiCommand, VideoPlayerState,
-    WsConnectionStatus, aggregate_reactions, color_image_from_rgba, db_msg_key,
-    decode_rgba_image, extract_first_url, format_board_topic_summary, format_clock_time,
-    format_date_divider, format_file_size, format_last_online, format_short_time,
-    message_seen_uids, message_urgency, parse_message_attachment, pinned_topic_jump_ids,
+    StatusBadgeTone, TextFileEditorState, ThreadKey, TypingIndicator, UiCommand,
+    UserPresenceStatus, VideoPlayerState, WsConnectionStatus, aggregate_reactions,
+    color_image_from_rgba, db_msg_key, decode_rgba_image, extract_first_url,
+    format_board_topic_summary, format_clock_time, format_date_divider, format_file_size,
+    format_short_time, format_user_presence_label, message_deliver_uids, message_seen_uids,
+    message_urgency, parse_message_attachment, parse_numeric_msg_id, pinned_topic_jump_ids,
     quote_summary_line, same_local_day,
 };
 use crate::theme::{self, ThemeMode, ZaloPalette};
@@ -1008,6 +1009,7 @@ fn compute_latest_seen_rows(
     messages: &[DbMessage],
     self_uid: &str,
     thread: &ThreadKey,
+    member_receipts: Option<&HashMap<String, (i64, i64)>>,
 ) -> Vec<Vec<String>> {
     let mut rows = vec![Vec::new(); messages.len()];
     if messages.is_empty() {
@@ -1016,12 +1018,46 @@ fn compute_latest_seen_rows(
 
     let mut latest_idx_for_uid: HashMap<String, usize> = HashMap::new();
     for (idx, msg) in messages.iter().enumerate() {
-        if !msg.extra_json.contains("seenUids") {
+        if msg.is_recalled
+            || msg.is_deleted
+            || msg.msg_type == "chat.undo"
+            || !msg.extra_json.contains("seenUids")
+        {
             continue;
         }
         for uid in message_seen_uids(msg) {
-            if !uid.is_empty() && uid != self_uid {
+            if !uid.is_empty() && uid != self_uid && uid != msg.uid_from {
                 latest_idx_for_uid.insert(uid, idx);
+            }
+        }
+    }
+
+    if let Some(receipts) = member_receipts {
+        let msg_nums: Vec<(usize, i64, &str)> = messages
+            .iter()
+            .enumerate()
+            .filter(|(_, msg)| !msg.is_recalled && !msg.is_deleted && msg.msg_type != "chat.undo")
+            .filter_map(|(idx, msg)| {
+                parse_numeric_msg_id(&msg.msg_id).map(|num_id| (idx, num_id, msg.uid_from.as_str()))
+            })
+            .collect();
+        for (uid, &(seen_mid, _)) in receipts {
+            if seen_mid <= 0 || uid.is_empty() || uid == self_uid {
+                continue;
+            }
+            if let Some(&(idx, _, _)) = msg_nums
+                .iter()
+                .rev()
+                .find(|(_, num_id, uid_from)| *uid_from != uid.as_str() && *num_id <= seen_mid)
+            {
+                latest_idx_for_uid
+                    .entry(uid.clone())
+                    .and_modify(|prev| {
+                        if idx > *prev {
+                            *prev = idx;
+                        }
+                    })
+                    .or_insert(idx);
             }
         }
     }
@@ -1031,7 +1067,7 @@ fn compute_latest_seen_rows(
         && thread.thread_id != self_uid
         && let Some(last_self_idx) = messages
             .iter()
-            .rposition(|m| m.is_self && !m.is_recalled && m.msg_type != "chat.undo")
+            .rposition(|m| m.is_self && !m.is_recalled && !m.is_deleted && m.msg_type != "chat.undo")
         && messages[last_self_idx].delivery_state >= delivery_state::SEEN
         && latest_idx_for_uid
             .get(&thread.thread_id)
@@ -1782,9 +1818,11 @@ fn draw_header(
     is_popout: bool,
 ) {
     let (title, avatar_url, is_cloud) = resolve_thread_header_info(state, thread);
+    let now_ms = Utc::now().timestamp_millis();
+    let presence = state.resolve_user_presence(&thread.thread_id, now_ms);
     let online = thread.thread_type == ThreadType::User
         && !is_cloud
-        && state.online_uids.contains(&thread.thread_id);
+        && matches!(presence, UserPresenceStatus::Online { .. });
 
     let lang = state.settings.ui_language.clone();
     let (subtitle, sub_color) = match thread.thread_type {
@@ -1794,21 +1832,8 @@ fn draw_header(
                     crate::i18n::tr(&lang, "Lưu trữ dữ liệu cá nhân").to_string(),
                     pal.text_muted,
                 )
-            } else if online {
-                (
-                    crate::i18n::tr(&lang, "Đang hoạt động").to_string(),
-                    pal.online_text,
-                )
-            } else if let Some(&(true, ts)) = state.last_online_by_uid.get(&thread.thread_id) {
-                let formatted = format_last_online(ts);
-                if formatted.is_empty() {
-                    (
-                        crate::i18n::tr(&lang, "Trò chuyện cá nhân").to_string(),
-                        pal.text_muted,
-                    )
-                } else {
-                    (formatted, pal.text_muted)
-                }
+            } else if let Some((lbl, is_on)) = format_user_presence_label(&presence, &lang) {
+                (lbl, if is_on { pal.online_text } else { pal.text_muted })
             } else {
                 (
                     crate::i18n::tr(&lang, "Trò chuyện cá nhân").to_string(),
@@ -1817,23 +1842,52 @@ fn draw_header(
             }
         }
         ThreadType::Group => {
-            let total_member = state
+            let (total_member, online_count) = state
                 .groups
                 .get(&thread.thread_id)
                 .map(|g| {
-                    g.total_member
+                    let total = g
+                        .total_member
                         .max(g.member_ids.len() as i32)
-                        .max(g.members.len() as i32)
+                        .max(g.members.len() as i32);
+                    let mut seen_uids = HashSet::new();
+                    let mut on_cnt = 0usize;
+                    for m in &g.members {
+                        let uid = m.uid.as_str();
+                        if !uid.is_empty()
+                            && uid != state.self_uid
+                            && seen_uids.insert(uid)
+                            && state.is_user_online(uid, now_ms)
+                        {
+                            on_cnt += 1;
+                        }
+                    }
+                    for uid in &g.member_ids {
+                        let uid = uid.as_str();
+                        if !uid.is_empty()
+                            && uid != state.self_uid
+                            && seen_uids.insert(uid)
+                            && state.is_user_online(uid, now_ms)
+                        {
+                            on_cnt += 1;
+                        }
+                    }
+                    (total, on_cnt)
                 })
-                .unwrap_or(0);
-            (
-                format!("{total_member} {}", crate::i18n::tr(&lang, "thành viên")),
-                pal.text_muted,
-            )
+                .unwrap_or((0, 0));
+            let text = if online_count > 0 {
+                format!(
+                    "{total_member} {} • {online_count} {}",
+                    crate::i18n::tr(&lang, "thành viên"),
+                    crate::i18n::tr(&lang, "đang hoạt động"),
+                )
+            } else {
+                format!("{total_member} {}", crate::i18n::tr(&lang, "thành viên"))
+            };
+            (text, pal.text_muted)
         }
     };
 
-    let now_ms = Utc::now().timestamp_millis();
     let active_typers = if state.settings.show_typing_indicator {
         collect_sorted_active_typers(state, thread_map_key, now_ms)
     } else {
@@ -1844,10 +1898,28 @@ fn draw_header(
         thread.thread_type == ThreadType::Group,
         true,
     );
-    let (hdr_oa_verified, hdr_zalo_bot) = if thread.thread_type == ThreadType::User && !is_cloud {
+    let (mut hdr_oa_verified, hdr_zalo_bot) = if thread.thread_type == ThreadType::User && !is_cloud {
         detect_uid_account_badges(state, &thread.thread_id)
     } else {
         (false, false)
+    };
+    if thread.thread_type == ThreadType::User && !is_cloud {
+        let (_state_oa, state_oa_verified) = state.user_is_oa(&thread.thread_id);
+        hdr_oa_verified |= state_oa_verified;
+    }
+    let user_status_badges = if thread.thread_type == ThreadType::User {
+        state.collect_user_status_badges(&thread.thread_id, is_cloud, false, &lang)
+    } else {
+        Vec::new()
+    };
+    let user_bio = if thread.thread_type == ThreadType::User && !is_cloud {
+        state
+            .users
+            .get(&thread.thread_id)
+            .map(|u| u.status.trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
     };
     let header_emoji_status = if thread.thread_type == ThreadType::User && !is_cloud {
         resolve_header_emoji_status(state, &thread.thread_id, now_ms)
@@ -1921,12 +1993,15 @@ fn draw_header(
         false
     };
 
-    let current_ttl = state
+    let conv_entry = state
         .conversations
         .iter()
-        .find(|c| c.thread_id == thread.thread_id && c.thread_type == thread.db_type())
-        .map(|c| c.auto_delete_ttl)
-        .unwrap_or(0);
+        .find(|c| c.thread_id == thread.thread_id && c.thread_type == thread.db_type());
+    let current_ttl = conv_entry.map(|c| c.auto_delete_ttl).unwrap_or(0);
+    let is_muted = conv_entry.is_some_and(|c| c.is_muted);
+    let assigned_label_ids: Vec<String> = conv_entry
+        .map(AppState::conversation_label_ids)
+        .unwrap_or_default();
     let perms = resolve_group_permissions(state, thread);
     let show_auto_delete = !is_cloud;
     let show_quick_group = match thread.thread_type {
@@ -1954,19 +2029,13 @@ fn draw_header(
         }
         + 10.0;
     let title_block_w = (hdr_ui.available_width() - reserved_right_w).max(80.0);
-    let lang = state.settings.ui_language.clone();
 
-    let assigned_label_ids: Vec<String> = state
-        .conversations
-        .iter()
-        .find(|c| c.thread_id == thread.thread_id && c.thread_type == thread.db_type())
-        .map(AppState::conversation_label_ids)
-        .unwrap_or_default();
     let assigned_labels: Vec<zalo_proto::models::ConversationLabel> = assigned_label_ids
         .iter()
         .filter_map(|lid| state.labels.iter().find(|l| &l.id == lid).cloned())
         .collect();
 
+    let verified_label = crate::i18n::tr(&lang, "Đã xác thực");
     let title_block_resp = hdr_ui.allocate_ui_with_layout(
         Vec2::new(title_block_w, (hdr_h - 12.0).max(44.0)),
         Layout::top_down(Align::LEFT),
@@ -1976,7 +2045,7 @@ fn draw_header(
             let title_resp = ui
                 .horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    let resp = ui.add(
+                    let mut resp = ui.add(
                         Label::new(theme::semibold(&title, 15.5, pal.text_primary))
                             .selectable(false)
                             .truncate()
@@ -1986,6 +2055,9 @@ fn draw_header(
                                 Sense::hover()
                             }),
                     );
+                    if let Some(bio) = user_bio.as_deref() {
+                        resp = resp.on_hover_text(bio);
+                    }
                     if profile_clickable {
                         resp.widget_info(|| {
                             egui::WidgetInfo::labeled(
@@ -2000,15 +2072,35 @@ fn draw_header(
                         });
                     }
                     if hdr_oa_verified {
-                        draw_account_badge_pill(
-                            ui,
-                            pal,
-                            crate::i18n::tr(&lang, "Đã xác thực"),
-                            pal.accent_blue,
-                        );
+                        draw_account_badge_pill(ui, pal, verified_label, pal.accent_blue);
                     }
                     if hdr_zalo_bot {
                         draw_account_badge_pill(ui, pal, "Bot", pal.pin_amber);
+                    }
+                    for badge in &user_status_badges {
+                        if hdr_oa_verified && badge.label == verified_label {
+                            continue;
+                        }
+                        let accent = match badge.tone {
+                            StatusBadgeTone::Accent => pal.accent_blue,
+                            StatusBadgeTone::Success => pal.online_text,
+                            StatusBadgeTone::Warning => pal.pin_amber,
+                            StatusBadgeTone::Danger => pal.danger_btn_bg,
+                            StatusBadgeTone::Muted => pal.text_muted,
+                        };
+                        draw_account_badge_pill(ui, pal, &badge.label, accent);
+                    }
+                    if is_muted {
+                        let (mute_rect, mute_resp) =
+                            ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+                        icons::paint_icon(
+                            ui.painter(),
+                            mute_rect.center(),
+                            13.0,
+                            IconKind::BellOff,
+                            pal.text_muted,
+                        );
+                        mute_resp.on_hover_text(crate::i18n::tr(&lang, "Tắt thông báo"));
                     }
                     for lbl in assigned_labels.iter().take(2) {
                         let c = parse_label_hex_color(&lbl.color, pal.accent_blue);
@@ -2118,11 +2210,14 @@ fn draw_header(
                 .inner;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                ui.add(
+                let sub_resp = ui.add(
                     Label::new(theme::regular(&subtitle, 12.5, sub_color))
                         .selectable(false)
                         .truncate(),
                 );
+                if let Some(bio) = user_bio.as_deref() {
+                    sub_resp.on_hover_text(bio);
+                }
                 if is_e2ee_thread_waiting(state, thread) {
                     ui.add_space(6.0);
                     let (lock_rect, lock_resp) =
@@ -5036,7 +5131,12 @@ fn draw_messages(
         .rposition(|m| m.is_self && !m.is_recalled && m.msg_type != "chat.undo");
     let now_ms = Utc::now().timestamp_millis();
     let viewing_history = state.thread_viewing_history.contains(thread);
-    let seen_rows = compute_latest_seen_rows(&messages, &state.self_uid, thread);
+    let seen_rows = compute_latest_seen_rows(
+        &messages,
+        &state.self_uid,
+        thread,
+        state.thread_member_receipts.get(thread),
+    );
     let scroll_target_at_start = state.scroll_to_msg_id.clone();
     let jumping_to_msg = scroll_target_at_start.is_some();
     let unread_anchor = match state.thread_unread_anchor.get(thread).cloned() {
@@ -9383,10 +9483,25 @@ fn draw_seen_avatars_row(
     if seen_uids.is_empty()
         || msg.delivery_state == DELIVERY_FAILED
         || msg.is_recalled
+        || msg.is_deleted
         || msg.msg_type == "chat.undo"
     {
         return;
     }
+
+    let lang = state.settings.ui_language.clone();
+    let label_text = if thread.thread_type == ThreadType::Group && seen_uids.len() > 1 {
+        format!("{} · {}", crate::i18n::tr(&lang, "Đã xem"), seen_uids.len())
+    } else {
+        crate::i18n::tr(&lang, "Đã xem").to_string()
+    };
+    let label_color = pal.text_muted;
+    let label_galley = ui.painter().layout_no_wrap(
+        label_text,
+        FontId::proportional(theme::scaled_size(10.5)),
+        label_color,
+    );
+    let label_w = label_galley.size().x;
 
     let visible = seen_uids.len().min(5);
     let extra = seen_uids.len().saturating_sub(5);
@@ -9394,7 +9509,7 @@ fn draw_seen_avatars_row(
     let stride = 12.0;
     let avatars_w = size + (visible.saturating_sub(1) as f32) * stride;
     let extra_w = if extra > 0 { 22.0 } else { 0.0 };
-    let total_w = avatars_w + extra_w;
+    let total_w = label_w + 6.0 + avatars_w + extra_w;
 
     ui.add_space(2.0);
     let mut clicked = false;
@@ -9404,90 +9519,99 @@ fn draw_seen_avatars_row(
         |ui| {
             let (row_rect, row_resp) =
                 ui.allocate_exact_size(Vec2::new(total_w, size + 2.0), Sense::click());
-        let mut names = Vec::with_capacity(seen_uids.len());
-        for uid in seen_uids {
-            names.push(state.user_display_label(uid, ""));
-        }
 
-        for (idx, uid) in seen_uids.iter().take(5).enumerate() {
-            let slot_rect = Rect::from_min_size(
-                pos2(
-                    row_rect.left() + idx as f32 * stride,
-                    row_rect.center().y - size * 0.5,
-                ),
-                Vec2::splat(size),
-            );
-            let display = state.user_display_label(uid, "");
-            let av_url = state.resolve_avatar_url(uid).unwrap_or("").to_string();
-            let mut slot_ui = ui.new_child(
-                UiBuilder::new()
-                    .max_rect(slot_rect)
-                    .layout(Layout::left_to_right(Align::Center)),
-            );
-            avatar::draw_avatar_on(
-                &mut slot_ui,
-                state,
-                runtime,
-                pal,
-                &av_url,
-                &display,
-                size,
-                false,
-                false,
-                pal.chat_bg,
-            );
-        }
-
-        if extra > 0 {
-            let badge_rect = Rect::from_min_size(
-                pos2(row_rect.left() + avatars_w + 2.0, row_rect.center().y - 7.5),
-                Vec2::new(20.0, 15.0),
-            );
-            ui.painter()
-                .rect_filled(badge_rect, CornerRadius::same(7), pal.timestamp_pill_bg);
-            let g = ui.painter().layout_no_wrap(
-                format!("+{extra}"),
-                FontId::proportional(theme::scaled_size(9.5)),
-                Color32::WHITE,
-            );
             ui.painter().galley(
                 pos2(
-                    badge_rect.center().x - g.size().x * 0.5,
-                    badge_rect.center().y - g.size().y * 0.5,
+                    row_rect.left(),
+                    row_rect.center().y - label_galley.size().y * 0.5,
                 ),
-                g,
-                Color32::WHITE,
+                label_galley,
+                label_color,
             );
-        }
 
-        let lang = state.settings.ui_language.clone();
-        if row_resp
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(format!("{}: {}", crate::i18n::tr(&lang, "Đã xem"), names.join(", ")))
-            .clicked()
-        {
-            clicked = true;
-        }
-    });
+            let avatars_left = row_rect.left() + label_w + 6.0;
+            for (idx, uid) in seen_uids.iter().take(5).enumerate() {
+                let slot_rect = Rect::from_min_size(
+                    pos2(
+                        avatars_left + idx as f32 * stride,
+                        row_rect.center().y - size * 0.5,
+                    ),
+                    Vec2::splat(size),
+                );
+                let display = state.user_display_label(uid, "");
+                let av_url = state.resolve_avatar_url(uid).unwrap_or("").to_string();
+                let mut slot_ui = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(slot_rect)
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                avatar::draw_avatar_static_on(
+                    &mut slot_ui,
+                    state,
+                    runtime,
+                    pal,
+                    &av_url,
+                    &display,
+                    size,
+                    false,
+                    false,
+                    pal.chat_bg,
+                );
+            }
+
+            if extra > 0 {
+                let badge_rect = Rect::from_min_size(
+                    pos2(avatars_left + avatars_w + 2.0, row_rect.center().y - 7.5),
+                    Vec2::new(20.0, 15.0),
+                );
+                ui.painter()
+                    .rect_filled(badge_rect, CornerRadius::same(7), pal.timestamp_pill_bg);
+                let g = ui.painter().layout_no_wrap(
+                    format!("+{extra}"),
+                    FontId::proportional(theme::scaled_size(9.5)),
+                    Color32::WHITE,
+                );
+                ui.painter().galley(
+                    pos2(
+                        badge_rect.center().x - g.size().x * 0.5,
+                        badge_rect.center().y - g.size().y * 0.5,
+                    ),
+                    g,
+                    Color32::WHITE,
+                );
+            }
+
+            let preview_limit = 12usize;
+            let mut names_preview: Vec<String> = seen_uids
+                .iter()
+                .take(preview_limit)
+                .map(|uid| state.user_display_label(uid, ""))
+                .collect();
+            if seen_uids.len() > preview_limit {
+                names_preview.push(format!(
+                    "+{} {}",
+                    seen_uids.len() - preview_limit,
+                    crate::i18n::tr(&lang, "khác")
+                ));
+            }
+            let tip = format!(
+                "{} ({}): {}",
+                crate::i18n::tr(&lang, "Đã xem"),
+                seen_uids.len(),
+                names_preview.join(", ")
+            );
+            if row_resp
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(tip)
+                .clicked()
+            {
+                clicked = true;
+            }
+        },
+    );
 
     if clicked {
-        let lang = state.settings.ui_language.clone();
-        let entries = seen_uids
-            .iter()
-            .map(|uid| ReactionDetailEntry {
-                emoji: crate::i18n::tr(&lang, "Đã xem").to_string(),
-                wire_icon: String::new(),
-                uid: uid.clone(),
-                display_name: state.user_display_label(uid, ""),
-            })
-            .collect();
-        state.modal = ModalKind::ReactionDetails {
-            title: crate::i18n::tr(&lang, "Đã xem bởi").to_string(),
-            thread: thread.clone(),
-            msg_id: msg.msg_id.clone(),
-            cli_msg_id: msg.cli_msg_id.clone(),
-            entries,
-        };
+        open_message_info_modal(state, runtime, thread, msg);
     }
 }
 
@@ -26618,29 +26742,11 @@ fn extract_forward_location_info(
     }
 }
 
-fn open_message_info_modal(
-    state: &mut AppState,
-    runtime: &RuntimeHandle,
+pub fn rebuild_message_info(
+    state: &AppState,
     thread: &ThreadKey,
     msg: &DbMessage,
-) {
-    let status_id = best_msg_jump_id(msg);
-    if !status_id.is_empty() {
-        runtime.send(UiCommand::RequestMessageStatus {
-            thread: thread.clone(),
-            msg_ids: vec![status_id],
-        });
-    }
-    if thread.thread_type == ThreadType::Group {
-        let needs_group_info = state.groups.get(&thread.thread_id).is_none_or(|g| {
-            (g.members.is_empty() && g.member_ids.is_empty())
-                || (g.total_member > 0 && g.members.len() < g.total_member as usize)
-        });
-        if needs_group_info {
-            runtime.send(UiCommand::RefreshGroupInfo(thread.thread_id.clone()));
-        }
-    }
-
+) -> MessageInfoState {
     let mut seen_uids = message_seen_uids(msg);
     if thread.thread_type == ThreadType::User
         && msg.is_self
@@ -26650,17 +26756,77 @@ fn open_message_info_modal(
     {
         seen_uids.push(thread.thread_id.clone());
     }
-    seen_uids.retain(|u| !u.is_empty() && u != &state.self_uid);
+    let msg_num_opt = parse_numeric_msg_id(&msg.msg_id);
+    let thread_receipts = state.thread_member_receipts.get(thread);
+    if let (Some(msg_num), Some(receipts)) = (msg_num_opt, thread_receipts) {
+        for (uid, &(seen_mid, _)) in receipts {
+            if !uid.is_empty()
+                && uid != &state.self_uid
+                && uid != &msg.uid_from
+                && seen_mid >= msg_num
+                && !seen_uids.contains(uid)
+            {
+                seen_uids.push(uid.clone());
+            }
+        }
+    }
+    let mut seen_dedup = HashSet::new();
+    seen_uids.retain(|u| {
+        !u.is_empty() && u != &state.self_uid && u != &msg.uid_from && seen_dedup.insert(u.clone())
+    });
 
+    let group_opt = (thread.thread_type == ThreadType::Group)
+        .then(|| state.groups.get(&thread.thread_id))
+        .flatten();
     let seen_set: HashSet<String> = seen_uids.iter().cloned().collect();
-    let seen_by: Vec<(String, i64)> = seen_uids
+    let seen_by: Vec<(String, String, i64)> = seen_uids
         .iter()
-        .map(|uid| (state.user_display_label(uid, ""), 0))
+        .map(|uid| {
+            let fallback = group_opt
+                .and_then(|g| g.members.iter().find(|m| &m.uid == uid))
+                .map(|m| m.display_name.as_str())
+                .unwrap_or("");
+            (uid.clone(), state.user_display_label(uid, fallback), 0)
+        })
         .collect();
+
+    let mut deliver_set: HashSet<String> = message_deliver_uids(msg)
+        .into_iter()
+        .filter(|u| !u.is_empty() && u != &state.self_uid && u != &msg.uid_from)
+        .collect();
+    if let (Some(msg_num), Some(receipts)) = (msg_num_opt, thread_receipts) {
+        for (uid, &(_, deliver_mid)) in receipts {
+            if !uid.is_empty()
+                && uid != &state.self_uid
+                && uid != &msg.uid_from
+                && deliver_mid >= msg_num
+            {
+                deliver_set.insert(uid.clone());
+            }
+        }
+    }
+    let has_explicit_deliver = !deliver_set.is_empty();
 
     let perms = resolve_group_permissions(state, thread);
     let mut not_seen = Vec::new();
     let mut delivered_to = Vec::new();
+    let mut push_recipient = |uid: String, fallback_name: &str| {
+        let label = state.user_display_label(&uid, fallback_name);
+        let is_seen = seen_set.contains(&uid);
+        let is_delivered = is_seen
+            || if has_explicit_deliver {
+                deliver_set.contains(&uid)
+            } else {
+                msg.delivery_state >= delivery_state::DELIVERED
+            };
+        if is_delivered {
+            delivered_to.push((uid.clone(), label.clone()));
+        }
+        if !is_seen {
+            not_seen.push((uid, label));
+        }
+    };
+
     if thread.thread_type == ThreadType::Group {
         if perms.can_view_member
             && let Some(group) = state.groups.get(&thread.thread_id)
@@ -26674,15 +26840,7 @@ fn open_message_info_modal(
                 {
                     continue;
                 }
-                let label = state.user_display_label(&m.uid, &m.display_name);
-                if seen_set.contains(&m.uid) {
-                    delivered_to.push(label);
-                } else {
-                    not_seen.push(label.clone());
-                    if msg.delivery_state >= delivery_state::DELIVERED {
-                        delivered_to.push(label);
-                    }
-                }
+                push_recipient(m.uid.clone(), &m.display_name);
             }
             for uid in &group.member_ids {
                 if uid.is_empty()
@@ -26692,27 +26850,15 @@ fn open_message_info_modal(
                 {
                     continue;
                 }
-                let label = state.user_display_label(uid, "");
-                if seen_set.contains(uid) {
-                    delivered_to.push(label);
-                } else {
-                    not_seen.push(label.clone());
-                    if msg.delivery_state >= delivery_state::DELIVERED {
-                        delivered_to.push(label);
-                    }
-                }
+                push_recipient(uid.clone(), "");
             }
         }
-    } else if msg.is_self && !thread.thread_id.is_empty() && thread.thread_id != state.self_uid {
-        let peer_label = state.user_display_label(&thread.thread_id, "");
-        if seen_set.contains(&thread.thread_id) {
-            delivered_to.push(peer_label);
-        } else {
-            not_seen.push(peer_label.clone());
-            if msg.delivery_state >= delivery_state::DELIVERED {
-                delivered_to.push(peer_label);
-            }
-        }
+    } else if msg.is_self
+        && !thread.thread_id.is_empty()
+        && thread.thread_id != state.self_uid
+        && thread.thread_id != msg.uid_from
+    {
+        push_recipient(thread.thread_id.clone(), "");
     }
 
     let sender_uid = if !msg.uid_from.trim().is_empty() {
@@ -26750,7 +26896,7 @@ fn open_message_info_modal(
         "Người gửi".to_string()
     };
 
-    state.message_info = Some(MessageInfoState {
+    MessageInfoState {
         thread: thread.clone(),
         msg_key: db_msg_key(msg),
         msg_id: best_msg_jump_id(msg),
@@ -26760,7 +26906,52 @@ fn open_message_info_modal(
         seen_by,
         not_seen,
         delivery_state: msg.delivery_state,
-    });
+    }
+}
+
+pub fn refresh_open_message_info(state: &mut AppState, thread: &ThreadKey) {
+    let Some(existing) = state.message_info.as_ref() else {
+        return;
+    };
+    if &existing.thread != thread {
+        return;
+    }
+    let tkey = AppState::thread_map_key(&thread.thread_id, thread.thread_type);
+    let Some(msg) = state.messages_by_thread.get(&tkey).and_then(|msgs| {
+        msgs.iter().find(|m| {
+            db_msg_key(m) == existing.msg_key
+                || (!existing.msg_id.is_empty() && best_msg_jump_id(m) == existing.msg_id)
+        })
+    }) else {
+        return;
+    };
+    state.message_info = Some(rebuild_message_info(state, thread, msg));
+}
+
+fn open_message_info_modal(
+    state: &mut AppState,
+    runtime: &RuntimeHandle,
+    thread: &ThreadKey,
+    msg: &DbMessage,
+) {
+    let status_id = best_msg_jump_id(msg);
+    if !status_id.is_empty() {
+        runtime.send(UiCommand::RequestMessageStatus {
+            thread: thread.clone(),
+            msg_ids: vec![status_id],
+        });
+    }
+    if thread.thread_type == ThreadType::Group {
+        let needs_group_info = state.groups.get(&thread.thread_id).is_none_or(|g| {
+            (g.members.is_empty() && g.member_ids.is_empty())
+                || (g.total_member > 0 && g.members.len() < g.total_member as usize)
+        });
+        if needs_group_info {
+            runtime.send(UiCommand::RefreshGroupInfo(thread.thread_id.clone()));
+        }
+    }
+
+    state.message_info = Some(rebuild_message_info(state, thread, msg));
     state.modal = ModalKind::MessageInfo;
 }
 
@@ -27277,7 +27468,7 @@ mod tests {
             extra_json: serde_json::json!({ "seenUids": ["u3"] }).to_string(),
             ..Default::default()
         };
-        let rows = compute_latest_seen_rows(&[m1, m2], "self", &ThreadKey::group("g1"));
+        let rows = compute_latest_seen_rows(&[m1, m2], "self", &ThreadKey::group("g1"), None);
         assert_eq!(rows[0], vec!["u2".to_string()]);
         assert_eq!(rows[1], vec!["u3".to_string()]);
     }
@@ -28121,5 +28312,217 @@ mod tests {
         let owner_minh = collect_group_mention_candidates(&state, "g_locked", "Minh");
         assert_eq!(owner_minh.len(), 1);
         assert_eq!(owner_minh[0].uid, "u_other");
+    }
+
+    #[test]
+    fn compute_latest_seen_rows_skips_recalled_and_excludes_sender() {
+        let m1 = DbMessage {
+            msg_id: "101".into(),
+            uid_from: "u_sender".into(),
+            extra_json: serde_json::json!({ "seenUids": ["u_sender", "u2", "u3"] }).to_string(),
+            ..Default::default()
+        };
+        let m2_recalled = DbMessage {
+            msg_id: "102".into(),
+            uid_from: "u_sender".into(),
+            is_recalled: true,
+            extra_json: serde_json::json!({ "seenUids": ["u2", "u3"] }).to_string(),
+            ..Default::default()
+        };
+        let m3_deleted = DbMessage {
+            msg_id: "103".into(),
+            uid_from: "u_sender".into(),
+            is_deleted: true,
+            extra_json: serde_json::json!({ "seenUids": ["u2"] }).to_string(),
+            ..Default::default()
+        };
+        let m4_undo = DbMessage {
+            msg_id: "104".into(),
+            uid_from: "u_sender".into(),
+            msg_type: "chat.undo".into(),
+            extra_json: serde_json::json!({ "seenUids": ["u3"] }).to_string(),
+            ..Default::default()
+        };
+        let rows = compute_latest_seen_rows(
+            &[m1, m2_recalled, m3_deleted, m4_undo],
+            "self",
+            &ThreadKey::group("g1"),
+            None,
+        );
+        assert_eq!(rows[0], vec!["u2".to_string(), "u3".to_string()]);
+        assert!(rows[1].is_empty());
+        assert!(rows[2].is_empty());
+        assert!(rows[3].is_empty());
+    }
+
+    #[test]
+    fn rebuild_and_refresh_open_message_info_tracks_seen_deliver_and_not_seen() {
+        let mut state = AppState::new(ThemeMode::Light);
+        state.self_uid = "self".to_string();
+        let thread = ThreadKey::group("g1");
+        state.groups.insert(
+            "g1".to_string(),
+            zalo_store::DbGroup {
+                group_id: "g1".to_string(),
+                members: vec![
+                    zalo_store::DbGroupMember {
+                        uid: "u1".to_string(),
+                        display_name: "An".to_string(),
+                        ..Default::default()
+                    },
+                    zalo_store::DbGroupMember {
+                        uid: "u2".to_string(),
+                        display_name: "Bình".to_string(),
+                        ..Default::default()
+                    },
+                    zalo_store::DbGroupMember {
+                        uid: "u3".to_string(),
+                        display_name: "Chi".to_string(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        let initial_msg = DbMessage {
+            msg_id: "m1".to_string(),
+            cli_msg_id: "c1".to_string(),
+            uid_from: "self".to_string(),
+            is_self: true,
+            delivery_state: delivery_state::SENT,
+            extra_json: serde_json::json!({
+                "seenUids": ["self", "u1"],
+                "deliverUids": ["u2"]
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let tkey = AppState::thread_map_key(&thread.thread_id, thread.thread_type);
+        state
+            .messages_by_thread
+            .insert(tkey.clone(), vec![initial_msg.clone()]);
+
+        let info = rebuild_message_info(&state, &thread, &initial_msg);
+        assert_eq!(info.seen_by, vec![("u1".into(), "An".into(), 0)]);
+        assert_eq!(
+            info.delivered_to,
+            vec![("u1".into(), "An".into()), ("u2".into(), "Bình".into())]
+        );
+        assert_eq!(
+            info.not_seen,
+            vec![("u2".into(), "Bình".into()), ("u3".into(), "Chi".into())]
+        );
+
+        state.message_info = Some(info);
+        state.messages_by_thread.get_mut(&tkey).unwrap()[0].extra_json = serde_json::json!({
+            "seenUids": ["u1", "u2"],
+            "deliverUids": ["u3"]
+        })
+        .to_string();
+
+        refresh_open_message_info(&mut state, &thread);
+        let updated = state.message_info.as_ref().expect("updated message info");
+        assert_eq!(
+            updated.seen_by,
+            vec![("u1".into(), "An".into(), 0), ("u2".into(), "Bình".into(), 0)]
+        );
+        assert_eq!(
+            updated.delivered_to,
+            vec![
+                ("u1".into(), "An".into()),
+                ("u2".into(), "Bình".into()),
+                ("u3".into(), "Chi".into()),
+            ]
+        );
+        assert_eq!(updated.not_seen, vec![("u3".into(), "Chi".into())]);
+    }
+
+    #[test]
+    fn compute_latest_seen_rows_and_message_info_apply_member_watermarks() {
+        let mut state = AppState::new(ThemeMode::Light);
+        state.self_uid = "self".to_string();
+        let thread = ThreadKey::group("g_wm");
+        state.groups.insert(
+            "g_wm".to_string(),
+            zalo_store::DbGroup {
+                group_id: "g_wm".to_string(),
+                members: vec![
+                    zalo_store::DbGroupMember {
+                        uid: "u1".to_string(),
+                        display_name: "An".to_string(),
+                        ..Default::default()
+                    },
+                    zalo_store::DbGroupMember {
+                        uid: "u2".to_string(),
+                        display_name: "Bình".to_string(),
+                        ..Default::default()
+                    },
+                    zalo_store::DbGroupMember {
+                        uid: "u3".to_string(),
+                        display_name: "Chi".to_string(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+
+        let mut receipts = HashMap::new();
+        receipts.insert("u1".to_string(), (1005, 1005));
+        receipts.insert("u2".to_string(), (1003, 1003));
+        state.thread_member_receipts.insert(thread.clone(), receipts.clone());
+
+        let m1001 = DbMessage {
+            msg_id: "1001".into(),
+            uid_from: "self".into(),
+            is_self: true,
+            ..Default::default()
+        };
+        let m1003 = DbMessage {
+            msg_id: "1003".into(),
+            uid_from: "self".into(),
+            is_self: true,
+            ..Default::default()
+        };
+        let m1005 = DbMessage {
+            msg_id: "1005".into(),
+            uid_from: "self".into(),
+            is_self: true,
+            ..Default::default()
+        };
+
+        let rows = compute_latest_seen_rows(
+            &[m1001.clone(), m1003.clone(), m1005.clone()],
+            "self",
+            &thread,
+            Some(&receipts),
+        );
+        assert!(rows[0].is_empty());
+        assert_eq!(rows[1], vec!["u2".to_string()]);
+        assert_eq!(rows[2], vec!["u1".to_string()]);
+
+        let info = rebuild_message_info(&state, &thread, &m1003);
+        let seen_uids: HashSet<&str> = info.seen_by.iter().map(|(u, _, _)| u.as_str()).collect();
+        assert_eq!(seen_uids, HashSet::from(["u1", "u2"]));
+        let delivered_uids: HashSet<&str> =
+            info.delivered_to.iter().map(|(u, _)| u.as_str()).collect();
+        assert_eq!(delivered_uids, HashSet::from(["u1", "u2"]));
+        assert_eq!(info.not_seen, vec![("u3".into(), "Chi".into())]);
+
+        let m1003_from_u2 = DbMessage {
+            msg_id: "1003".into(),
+            uid_from: "u2".into(),
+            is_self: false,
+            ..Default::default()
+        };
+        let fallback_rows = compute_latest_seen_rows(
+            &[m1001, m1003_from_u2, m1005],
+            "self",
+            &thread,
+            Some(&receipts),
+        );
+        assert_eq!(fallback_rows[0], vec!["u2".to_string()]);
+        assert!(fallback_rows[1].is_empty());
+        assert_eq!(fallback_rows[2], vec!["u1".to_string()]);
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -4092,6 +4092,10 @@ struct VoipActiveCallMeta {
 }
 
 type AutoTranslateBatchMap = HashMap<String, (ThreadKey, String, HashMap<String, String>)>;
+type PendingSeenMap =
+    Arc<std::sync::Mutex<HashMap<(String, i32, String), (Vec<String>, Vec<String>)>>>;
+
+const MAX_PENDING_SEEN_ENTRIES: usize = 500;
 
 struct ActiveSession {
     account_gen: u64,
@@ -4137,6 +4141,7 @@ struct ActiveSession {
     v2t_pending: Arc<std::sync::Mutex<HashMap<String, String>>>,
     pending_suggest_translates: Arc<std::sync::Mutex<HashMap<String, (ThreadKey, String)>>>,
     pending_auto_translates: Arc<std::sync::Mutex<AutoTranslateBatchMap>>,
+    pending_seen_by_msg: PendingSeenMap,
     mobile_sync_state: Arc<Mutex<Option<(String, String)>>>,
     todo_scroll_id: Arc<Mutex<String>>,
     todo_offset: Arc<AtomicU32>,
@@ -4154,6 +4159,7 @@ struct ActiveSession {
     voip_last_incoming_raw: Arc<std::sync::Mutex<Option<(i64, serde_json::Value)>>>,
     selected_webcam_device_name: Arc<std::sync::Mutex<Option<String>>>,
     app_lock_locked: Arc<AtomicBool>,
+    friend_onlines_404: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -4194,10 +4200,28 @@ fn zcloud_filter_type_prefix(filter: ZCloudMediaFilter) -> Option<&'static str> 
     }
 }
 
+fn resolve_peer_conv_type(db: &ZaloDb, uid: &str) -> i32 {
+    match db.get_user(uid).ok().flatten() {
+        Some(u) if is_oa_account_type(u.account_type) || !u.oa_info_json.trim().is_empty() => 2,
+        Some(u) if u.is_friend => 1,
+        _ => 0,
+    }
+}
+
+fn is_http_404_error(err: &ZaloError) -> bool {
+    matches!(err, ZaloError::Api { code: Some(404), .. }) || err.to_string().contains("404")
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_session_keepalive_task(
     account_gen: u64,
     client: ZaloClient,
+    db: ZaloDb,
+    active_thread: Arc<Mutex<Option<ThreadKey>>>,
+    friend_onlines_404: Arc<AtomicBool>,
     internal_tx: mpsc::UnboundedSender<InternalEvent>,
+    event_tx: mpsc::UnboundedSender<AppEvent>,
+    egui_ctx: egui::Context,
 ) -> Arc<AtomicBool> {
     let keepalive_stop = Arc::new(AtomicBool::new(false));
     let ka_stop = Arc::clone(&keepalive_stop);
@@ -4213,6 +4237,7 @@ fn spawn_session_keepalive_task(
         let mut online_interval = tokio::time::interval(Duration::from_secs(60));
         online_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut consecutive_ka_failures: u32 = 0;
+        let mut online_tick_count: u64 = 0;
         ka_interval.tick().await;
         online_interval.tick().await;
         loop {
@@ -4250,15 +4275,104 @@ fn spawn_session_keepalive_task(
                     if ka_stop.load(Ordering::Acquire) {
                         break;
                     }
-                    let res = client.get_friend_onlines().await;
+                    online_tick_count = online_tick_count.saturating_add(1);
+                    if !friend_onlines_404.load(Ordering::Acquire) {
+                        let res = client.get_friend_onlines().await;
+                        if ka_stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match res {
+                            Ok(onlines) => {
+                                let _ = internal_tx.send(InternalEvent::OnlinesRefreshed(
+                                    account_gen,
+                                    onlines.onlines,
+                                ));
+                            }
+                            Err(err) => {
+                                if is_http_404_error(&err) {
+                                    if !friend_onlines_404.swap(true, Ordering::AcqRel) {
+                                        tracing::info!(
+                                            "friend/onlines returned 404; using get_all_friends lastActionTime and lastOnline fallback"
+                                        );
+                                    }
+                                } else {
+                                    tracing::warn!(error = %err, "get_friend_onlines failed");
+                                }
+                            }
+                        }
+                    }
+                    if friend_onlines_404.load(Ordering::Acquire) && online_tick_count.is_multiple_of(2) {
+                        let mut all_friends = Vec::new();
+                        for page in 1u32..=20 {
+                            match client.get_all_friends(500, page, AvatarSize::default()).await {
+                                Ok(batch) => {
+                                    let batch_len = batch.len();
+                                    all_friends.extend(batch);
+                                    if batch_len < 500 || ka_stop.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::debug!(
+                                        page,
+                                        error = %err,
+                                        "fallback get_all_friends failed"
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                        if ka_stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if !all_friends.is_empty() {
+                            let now = Utc::now().timestamp_millis();
+                            let db_users: Vec<DbUser> = all_friends
+                                .iter()
+                                .map(|u| proto_user_to_db(u, true, now))
+                                .collect();
+                            log_db_err(
+                                db.upsert_users(&db_users),
+                                "fallback get_all_friends upsert_users",
+                            );
+                            if let Ok(users) = db.list_all_users() {
+                                let _ = event_tx.send(AppEvent::UsersUpdated(users));
+                                egui_ctx.request_repaint();
+                            }
+                        }
+                    }
                     if ka_stop.load(Ordering::Acquire) {
                         break;
                     }
-                    if let Ok(onlines) = res {
-                        let _ = internal_tx.send(InternalEvent::OnlinesRefreshed(
-                            account_gen,
-                            onlines.onlines,
-                        ));
+                    let active_now = active_thread.lock().await.clone();
+                    if let Some(ref tk) = active_now
+                        && tk.thread_type == ThreadType::User
+                        && !tk.thread_id.is_empty()
+                        && tk.thread_id != client.uid()
+                        && !is_cloud_thread(&client, tk)
+                    {
+                        let conv_type = resolve_peer_conv_type(&db, &tk.thread_id);
+                        match client.last_online_with_conv_type(&tk.thread_id, conv_type).await {
+                            Ok(lo) => {
+                                if ka_stop.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                let _ = event_tx.send(AppEvent::LastOnlineUpdated {
+                                    uid: tk.thread_id.clone(),
+                                    show_online_status: lo.settings.show_online_status,
+                                    last_online_ms: lo.last_online,
+                                });
+                                egui_ctx.request_repaint();
+                            }
+                            Err(err) => {
+                                tracing::debug!(
+                                    uid = %tk.thread_id,
+                                    conv_type,
+                                    error = %err,
+                                    "periodic last_online failed"
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -4354,12 +4468,21 @@ fn replace_session_client_and_restart_ws(
     db: &ZaloDb,
     internal_tx: &mpsc::UnboundedSender<InternalEvent>,
     emit: &(dyn Fn(AppEvent) + Send + Sync),
+    egui_ctx: &egui::Context,
     err_toast_prefix: Option<&str>,
 ) {
     sess.keepalive_stop.store(true, Ordering::Release);
     sess.client = new_client;
-    sess.keepalive_stop =
-        spawn_session_keepalive_task(sess.account_gen, sess.client.clone(), internal_tx.clone());
+    sess.keepalive_stop = spawn_session_keepalive_task(
+        sess.account_gen,
+        sess.client.clone(),
+        db.clone(),
+        Arc::clone(&sess.active_thread),
+        Arc::clone(&sess.friend_onlines_404),
+        internal_tx.clone(),
+        sess.session_event_tx.clone(),
+        egui_ctx.clone(),
+    );
     sess.ws_intentional_stop.store(true, Ordering::Relaxed);
     sess.ws_connected.store(false, Ordering::Release);
     sess.lp_active.store(false, Ordering::Release);
@@ -5097,6 +5220,7 @@ async fn run_coordinator(
                                                         &db,
                                                         &internal_tx,
                                                         &emit,
+                                                        &egui_ctx,
                                                         None,
                                                     );
                                                     None
@@ -5263,6 +5387,7 @@ async fn run_coordinator(
                                         &db,
                                         &internal_tx,
                                         &emit,
+                                        &egui_ctx,
                                         Some("Không kết nối lại được sau khi đổi proxy"),
                                     );
                                 }
@@ -10116,6 +10241,7 @@ async fn run_coordinator(
                                         &db,
                                         &internal_tx,
                                         &emit,
+                                        &egui_ctx,
                                         None,
                                     );
                                 }
@@ -10193,6 +10319,7 @@ async fn run_coordinator(
                                         &db,
                                         &internal_tx,
                                         &emit,
+                                        &egui_ctx,
                                         None,
                                     );
                                 }
@@ -10435,6 +10562,9 @@ async fn teardown_active_session(
         });
         if let Ok(mut popouts) = sess.open_popout_threads.lock() {
             popouts.clear();
+        }
+        if let Ok(mut pending_seen) = sess.pending_seen_by_msg.lock() {
+            pending_seen.clear();
         }
         sess.ws_intentional_stop.store(true, Ordering::Relaxed);
         sess.lp_active.store(false, Ordering::Release);
@@ -11368,6 +11498,1151 @@ fn extract_last_seen_msg_id(entry: &serde_json::Value) -> Option<String> {
     None
 }
 
+fn push_unique_uid(out: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() && trimmed != "0" && !out.iter().any(|existing| existing == trimmed) {
+        out.push(trimmed.to_string());
+    }
+}
+
+fn extract_receipt_uids_and_truthy(
+    val: Option<&serde_json::Value>,
+    allow_scalar_uid: bool,
+) -> (Vec<String>, bool) {
+    let Some(v) = val else {
+        return (Vec::new(), false);
+    };
+    match v {
+        serde_json::Value::Null => (Vec::new(), false),
+        serde_json::Value::Bool(b) => (Vec::new(), *b),
+        serde_json::Value::Number(n) => {
+            if allow_scalar_uid {
+                let s = n.to_string();
+                if s != "0" {
+                    (vec![s], true)
+                } else {
+                    (Vec::new(), false)
+                }
+            } else {
+                (Vec::new(), n.as_i64().unwrap_or(0) > 0)
+            }
+        }
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
+                return (Vec::new(), false);
+            }
+            if trimmed.eq_ignore_ascii_case("true") || (!allow_scalar_uid && trimmed == "1") {
+                return (Vec::new(), true);
+            }
+            if trimmed.contains(',') {
+                let mut out = Vec::new();
+                for part in trimmed.split(',') {
+                    let p = part.trim();
+                    if !p.eq_ignore_ascii_case("true") && !p.eq_ignore_ascii_case("false") {
+                        push_unique_uid(&mut out, p);
+                    }
+                }
+                let truthy = !out.is_empty();
+                return (out, truthy);
+            }
+            (vec![trimmed.to_string()], true)
+        }
+        serde_json::Value::Array(arr) => {
+            let mut out = Vec::new();
+            for item in arr {
+                match item {
+                    serde_json::Value::String(s) => {
+                        if s.contains(',') {
+                            for part in s.split(',') {
+                                push_unique_uid(&mut out, part);
+                            }
+                        } else {
+                            push_unique_uid(&mut out, s);
+                        }
+                    }
+                    serde_json::Value::Number(n) => {
+                        push_unique_uid(&mut out, &n.to_string());
+                    }
+                    serde_json::Value::Object(obj) => {
+                        if let Some(uid) = ["uid", "userId", "user_id", "id"]
+                            .iter()
+                            .find_map(|k| json_last_seen_id_str(obj.get(*k)))
+                        {
+                            push_unique_uid(&mut out, &uid);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (out, !arr.is_empty())
+        }
+        serde_json::Value::Object(obj) => {
+            if let Some(uid) = ["uid", "userId", "user_id", "id"]
+                .iter()
+                .find_map(|k| json_last_seen_id_str(obj.get(*k)))
+            {
+                return (vec![uid], true);
+            }
+            (Vec::new(), !obj.is_empty())
+        }
+    }
+}
+
+const THREAD_RECEIPTS_KV_PREFIX: &str = "thread_receipts:";
+
+fn thread_receipts_kv_key(thread: &ThreadKey) -> String {
+    format!("{THREAD_RECEIPTS_KV_PREFIX}{}:{}", thread.db_type(), thread.thread_id)
+}
+
+fn load_cached_thread_receipts_map(db: &ZaloDb, thread: &ThreadKey) -> BTreeMap<String, [i64; 2]> {
+    let key = thread_receipts_kv_key(thread);
+    let Ok(Some(raw)) = db.get_kv(&key) else {
+        return BTreeMap::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<BTreeMap<String, [i64; 2]>>(&raw) else {
+        return BTreeMap::new();
+    };
+    parsed
+        .into_iter()
+        .filter_map(|(uid, [seen_mid, deliver_mid])| {
+            let clean = uid.trim();
+            let s = seen_mid.max(0);
+            let d = deliver_mid.max(0);
+            (!clean.is_empty() && clean != "0" && (s > 0 || d > 0))
+                .then(|| (clean.to_string(), [s, d]))
+        })
+        .collect()
+}
+
+fn load_cached_thread_receipts(db: &ZaloDb, thread: &ThreadKey) -> Vec<(String, i64, i64)> {
+    load_cached_thread_receipts_map(db, thread)
+        .into_iter()
+        .map(|(uid, [seen_mid, deliver_mid])| (uid, seen_mid, deliver_mid))
+        .collect()
+}
+
+fn merge_and_save_cached_thread_receipts(
+    db: &ZaloDb,
+    thread: &ThreadKey,
+    updates: &[(String, i64, i64)],
+) -> bool {
+    if updates.is_empty() || thread.thread_id.trim().is_empty() {
+        return false;
+    }
+    let mut map = load_cached_thread_receipts_map(db, thread);
+    let mut changed = false;
+    for (uid, seen_mid, deliver_mid) in updates {
+        let clean = uid.trim();
+        let s = (*seen_mid).max(0);
+        let d = (*deliver_mid).max(0);
+        if clean.is_empty() || clean == "0" || (s == 0 && d == 0) {
+            continue;
+        }
+        let entry = map.entry(clean.to_string()).or_insert([0, 0]);
+        let next_s = entry[0].max(s);
+        let next_d = entry[1].max(d);
+        if next_s != entry[0] || next_d != entry[1] {
+            entry[0] = next_s;
+            entry[1] = next_d;
+            changed = true;
+        }
+    }
+    if changed && let Ok(json) = serde_json::to_string(&map) {
+        log_db_err(
+            db.set_kv(&thread_receipts_kv_key(thread), &json),
+            "save cached thread_receipts",
+        );
+    }
+    changed
+}
+
+async fn collect_group_member_uids_for_status(
+    client: &ZaloClient,
+    db: &ZaloDb,
+    group_id: &str,
+) -> Vec<String> {
+    let self_uid = client.uid();
+    let collect_from_group = |grp: &DbGroup| -> Vec<String> {
+        let mut uids = Vec::new();
+        let mut seen = HashSet::new();
+        for raw in grp
+            .members
+            .iter()
+            .map(|m| m.uid.as_str())
+            .chain(grp.member_ids.iter().map(String::as_str))
+        {
+            let clean = raw.trim();
+            if !clean.is_empty()
+                && clean != "0"
+                && clean != self_uid
+                && seen.insert(clean.to_string())
+            {
+                uids.push(clean.to_string());
+            }
+        }
+        uids
+    };
+
+    if let Ok(Some(grp)) = db.get_group(group_id) {
+        let uids = collect_from_group(&grp);
+        if !uids.is_empty() {
+            return uids;
+        }
+    }
+
+    let Ok(info) = client.get_group_info(&[group_id]).await else {
+        return Vec::new();
+    };
+    let now = Utc::now().timestamp_millis();
+    let mut updated = Vec::new();
+    for (_, grp) in info.grid_info_map {
+        let dbg = proto_group_to_db(&grp, db, now);
+        ensure_group_conversation(db, &dbg, now);
+        updated.push(dbg);
+    }
+    if updated.is_empty() {
+        return Vec::new();
+    }
+    log_db_err(
+        db.upsert_groups(&updated),
+        "collect_group_member_uids_for_status upsert",
+    );
+    let target = group_id.trim().trim_start_matches('g');
+    updated
+        .iter()
+        .find(|g| g.group_id.trim().trim_start_matches('g') == target)
+        .or_else(|| updated.first())
+        .map(collect_from_group)
+        .unwrap_or_default()
+}
+
+fn decode_status_json_if_str(v: &serde_json::Value) -> std::borrow::Cow<'_, serde_json::Value> {
+    if let serde_json::Value::String(s) = v {
+        let trimmed = s.trim();
+        if !trimmed.is_empty()
+            && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed)
+        {
+            return std::borrow::Cow::Owned(parsed);
+        }
+    }
+    std::borrow::Cow::Borrowed(v)
+}
+
+fn collect_status_items_from_node(node: &serde_json::Value, out: &mut Vec<serde_json::Value>) {
+    let decoded = decode_status_json_if_str(node);
+    match decoded.as_ref() {
+        serde_json::Value::Object(map) => {
+            if let Some(ids_val) = map.get("ids") {
+                let ids_decoded = decode_status_json_if_str(ids_val);
+                if let Some(ids) = ids_decoded.as_array() {
+                    out.extend(ids.iter().cloned());
+                }
+            } else if ["id", "uid", "userId", "user_id", "msgId", "msg_id", "gmi", "globalMsgId"]
+                .iter()
+                .any(|k| map.contains_key(*k))
+            {
+                out.push(decoded.as_ref().clone());
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for entry in arr {
+                let entry_decoded = decode_status_json_if_str(entry);
+                if let Some(ids_val) = entry_decoded.get("ids") {
+                    let ids_decoded = decode_status_json_if_str(ids_val);
+                    if let Some(ids) = ids_decoded.as_array() {
+                        out.extend(ids.iter().cloned());
+                        continue;
+                    }
+                }
+                out.push(entry_decoded.into_owned());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_all_status_payload_items(val: &serde_json::Value) -> Vec<serde_json::Value> {
+    let root = decode_status_json_if_str(val);
+    let data_owned = root.get("data").map(decode_status_json_if_str);
+    let primary = data_owned.as_deref().unwrap_or(root.as_ref());
+
+    let mut items = Vec::new();
+    if let Some(si) = primary
+        .get("statusInfos")
+        .or_else(|| root.get("statusInfos"))
+    {
+        let si_decoded = decode_status_json_if_str(si);
+        if let Some(inner_data) = si_decoded.get("data") {
+            collect_status_items_from_node(inner_data, &mut items);
+        } else {
+            collect_status_items_from_node(si_decoded.as_ref(), &mut items);
+        }
+    }
+    if items.is_empty() {
+        collect_status_items_from_node(primary, &mut items);
+    }
+    if items.is_empty() && data_owned.is_some() {
+        collect_status_items_from_node(root.as_ref(), &mut items);
+    }
+    items
+}
+
+fn parse_status_watermark_id(v: Option<&serde_json::Value>) -> i64 {
+    match v {
+        Some(serde_json::Value::Number(n)) => n.as_i64().filter(|&x| x > 0).unwrap_or(0),
+        Some(serde_json::Value::String(s)) => crate::state::parse_numeric_msg_id(s).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn merge_receipt_list(items: Vec<(String, i64, i64)>) -> Vec<(String, i64, i64)> {
+    let mut map: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+    for (uid, seen_mid, deliver_mid) in items {
+        let clean = uid.trim();
+        let s = seen_mid.max(0);
+        let d = deliver_mid.max(0);
+        if clean.is_empty() || clean == "0" || (s == 0 && d == 0) {
+            continue;
+        }
+        let entry = map.entry(clean.to_string()).or_insert((0, 0));
+        entry.0 = entry.0.max(s);
+        entry.1 = entry.1.max(d);
+    }
+    map.into_iter().map(|(u, (s, d))| (u, s, d)).collect()
+}
+
+/// Parses WS `cmd 575`/`576` and HTTP `getStatusMsg` `statusInfos` payloads into
+/// `(member_uid, seen_msg_id, deliver_msg_id)` watermark tuples.
+fn parse_member_status_infos(val: &serde_json::Value) -> Vec<(String, i64, i64)> {
+    let items = collect_all_status_payload_items(val);
+    let mut raw_out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(uid) = ["id", "uid", "userId", "user_id"]
+            .iter()
+            .find_map(|k| json_last_seen_id_str(obj.get(*k)))
+        else {
+            continue;
+        };
+        let seen_mid = parse_status_watermark_id(obj.get("seen"));
+        let deliver_mid =
+            parse_status_watermark_id(obj.get("deliver").or_else(|| obj.get("delivered")));
+        if seen_mid > 0 || deliver_mid > 0 {
+            raw_out.push((uid, seen_mid, deliver_mid));
+        }
+    }
+    merge_receipt_list(raw_out)
+}
+
+fn parse_member_status_infos_for_thread(
+    val: &serde_json::Value,
+    thread: &ThreadKey,
+) -> Vec<(String, i64, i64)> {
+    if thread.thread_type == ThreadType::Group {
+        return parse_member_status_infos(val);
+    }
+    let items = collect_all_status_payload_items(val);
+    let mut raw_out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let seen_mid = parse_status_watermark_id(obj.get("seen"));
+        let deliver_mid =
+            parse_status_watermark_id(obj.get("deliver").or_else(|| obj.get("delivered")));
+        if seen_mid == 0 && deliver_mid == 0 {
+            continue;
+        }
+        let raw_uid = ["id", "uid", "userId", "user_id"]
+            .iter()
+            .find_map(|k| json_last_seen_id_str(obj.get(*k)))
+            .unwrap_or_default();
+        let uid = if raw_uid.is_empty()
+            || (raw_uid != thread.thread_id
+                && (raw_uid == seen_mid.to_string() || raw_uid == deliver_mid.to_string()))
+        {
+            thread.thread_id.clone()
+        } else {
+            raw_uid
+        };
+        raw_out.push((uid, seen_mid, deliver_mid));
+    }
+    merge_receipt_list(raw_out)
+}
+
+type ParsedStatusMsgRecord = (String, Vec<String>, Vec<String>, bool, bool);
+
+/// Parses legacy WS `cmd 575`/`576` and HTTP `getStatusMsg` JSON payloads into
+/// `(msg_id, seen_uids, deliver_uids, is_seen, is_delivered)` tuples.
+fn parse_status_msg_value(val: &serde_json::Value) -> Vec<ParsedStatusMsgRecord> {
+    let items = collect_all_status_payload_items(val);
+    let mut parsed = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(msg_id) = ["id", "msgId", "msg_id", "gmi", "globalMsgId"]
+            .iter()
+            .find_map(|k| json_last_seen_id_str(obj.get(*k)))
+        else {
+            continue;
+        };
+
+        let (seen_uids_arr, seen_uids_flag) = extract_receipt_uids_and_truthy(
+            obj.get("seenUids").or_else(|| obj.get("seen_uids")),
+            true,
+        );
+        let (seen_field_uids, seen_field_flag) =
+            extract_receipt_uids_and_truthy(obj.get("seen"), false);
+        let mut seen_uids = Vec::new();
+        for u in seen_uids_arr.into_iter().chain(seen_field_uids) {
+            push_unique_uid(&mut seen_uids, &u);
+        }
+
+        let (deliver_uids_arr, deliver_uids_flag) = extract_receipt_uids_and_truthy(
+            obj.get("deliveredUids")
+                .or_else(|| obj.get("deliverUids"))
+                .or_else(|| obj.get("delivered_uids")),
+            true,
+        );
+        let (deliver_field_uids, deliver_field_flag) = extract_receipt_uids_and_truthy(
+            obj.get("deliver").or_else(|| obj.get("delivered")),
+            false,
+        );
+        let mut deliver_uids = Vec::new();
+        for u in deliver_uids_arr.into_iter().chain(deliver_field_uids) {
+            push_unique_uid(&mut deliver_uids, &u);
+        }
+
+        let is_seen = !seen_uids.is_empty() || seen_uids_flag || seen_field_flag;
+        let is_delivered = !deliver_uids.is_empty() || deliver_uids_flag || deliver_field_flag;
+        parsed.push((msg_id, seen_uids, deliver_uids, is_seen, is_delivered));
+    }
+    parsed
+}
+
+struct StatusFetchCtx<'a> {
+    client: &'a ZaloClient,
+    ws: &'a WsHandle,
+    db: &'a ZaloDb,
+    active_thread: &'a Arc<Mutex<Option<ThreadKey>>>,
+    open_popout_threads: &'a Arc<std::sync::Mutex<HashSet<ThreadKey>>>,
+    cloud_cursors: &'a Arc<Mutex<HashMap<String, CloudCursor>>>,
+    user_page_limits: &'a Arc<Mutex<HashMap<String, usize>>>,
+    event_tx: &'a mpsc::UnboundedSender<AppEvent>,
+    egui_ctx: &'a egui::Context,
+}
+
+fn apply_message_status_record(
+    db: &ZaloDb,
+    thread: &ThreadKey,
+    msg_id: &str,
+    seen_uids: &[String],
+    deliver_uids: &[String],
+    is_seen: bool,
+    is_delivered: bool,
+) -> bool {
+    let clean_id = msg_id.trim();
+    if clean_id.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    if !seen_uids.is_empty() || !deliver_uids.is_empty() {
+        match db.merge_message_receipt_uids(
+            &thread.thread_id,
+            thread.db_type(),
+            clean_id,
+            "",
+            seen_uids,
+            deliver_uids,
+        ) {
+            Ok(true) => changed = true,
+            Ok(false) => {}
+            Err(err) => log_db_err(Err::<(), _>(err), "status merge_message_receipt_uids"),
+        }
+    }
+    let target_state = if is_seen || !seen_uids.is_empty() {
+        Some(delivery_state::SEEN)
+    } else if is_delivered || !deliver_uids.is_empty() {
+        Some(delivery_state::DELIVERED)
+    } else {
+        None
+    };
+    if let Some(ds) = target_state
+        && db
+            .mark_delivered_or_seen(&thread.thread_id, thread.db_type(), clean_id, ds)
+            .unwrap_or(0)
+            > 0
+    {
+        changed = true;
+    }
+    changed
+}
+
+fn apply_watermark_receipts_to_db(
+    db: &ZaloDb,
+    thread: &ThreadKey,
+    self_uid: &str,
+    receipts: &[(String, i64, i64)],
+) -> bool {
+    let mut changed = false;
+    for (uid, seen_mid, deliver_mid) in receipts {
+        let clean_uid = uid.trim();
+        if clean_uid.is_empty() || clean_uid == "0" {
+            continue;
+        }
+        let uid_slice = [clean_uid.to_string()];
+        if *seen_mid > 0 && *seen_mid == *deliver_mid {
+            let mid_str = seen_mid.to_string();
+            match db.merge_message_receipt_uids(
+                &thread.thread_id,
+                thread.db_type(),
+                &mid_str,
+                "",
+                &uid_slice,
+                &uid_slice,
+            ) {
+                Ok(true) => changed = true,
+                Ok(false) => {}
+                Err(err) => log_db_err(Err::<(), _>(err), "watermark merge_message_receipt_uids"),
+            }
+            if clean_uid != self_uid
+                && db
+                    .mark_delivered_or_seen(
+                        &thread.thread_id,
+                        thread.db_type(),
+                        &mid_str,
+                        delivery_state::SEEN,
+                    )
+                    .unwrap_or(0)
+                    > 0
+            {
+                changed = true;
+            }
+            continue;
+        }
+        if *seen_mid > 0 {
+            let seen_str = seen_mid.to_string();
+            match db.merge_message_receipt_uids(
+                &thread.thread_id,
+                thread.db_type(),
+                &seen_str,
+                "",
+                &uid_slice,
+                &[],
+            ) {
+                Ok(true) => changed = true,
+                Ok(false) => {}
+                Err(err) => {
+                    log_db_err(Err::<(), _>(err), "watermark seen merge_message_receipt_uids");
+                }
+            }
+            if clean_uid != self_uid
+                && db
+                    .mark_delivered_or_seen(
+                        &thread.thread_id,
+                        thread.db_type(),
+                        &seen_str,
+                        delivery_state::SEEN,
+                    )
+                    .unwrap_or(0)
+                    > 0
+            {
+                changed = true;
+            }
+        }
+        if *deliver_mid > 0 {
+            let deliver_str = deliver_mid.to_string();
+            match db.merge_message_receipt_uids(
+                &thread.thread_id,
+                thread.db_type(),
+                &deliver_str,
+                "",
+                &[],
+                &uid_slice,
+            ) {
+                Ok(true) => changed = true,
+                Ok(false) => {}
+                Err(err) => log_db_err(
+                    Err::<(), _>(err),
+                    "watermark deliver merge_message_receipt_uids",
+                ),
+            }
+            if clean_uid != self_uid
+                && db
+                    .mark_delivered_or_seen(
+                        &thread.thread_id,
+                        thread.db_type(),
+                        &deliver_str,
+                        delivery_state::DELIVERED,
+                    )
+                    .unwrap_or(0)
+                    > 0
+            {
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn build_ws_watermark_receipts(
+    mid: i64,
+    self_uid: &str,
+    seen_uids: &[String],
+    delivered_uids: &[String],
+) -> Vec<(String, i64, i64)> {
+    if mid <= 0 {
+        return Vec::new();
+    }
+    let mut map: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+    for uid in delivered_uids {
+        let clean = uid.trim();
+        if !clean.is_empty() && clean != "0" && clean != self_uid {
+            let entry = map.entry(clean.to_string()).or_insert((0, 0));
+            entry.1 = entry.1.max(mid);
+        }
+    }
+    for uid in seen_uids {
+        let clean = uid.trim();
+        if !clean.is_empty() && clean != "0" && clean != self_uid {
+            let entry = map.entry(clean.to_string()).or_insert((0, 0));
+            entry.0 = entry.0.max(mid);
+            entry.1 = entry.1.max(mid);
+        }
+    }
+    map.into_iter().map(|(u, (s, d))| (u, s, d)).collect()
+}
+
+/// Fetches WS (`cmd 575`/`576`) and HTTP `getStatusMsg` receipts (`statusInfos` watermarks
+/// or legacy per-message UID arrays), persists receipts to `kv_meta` and SQLite, and
+/// notifies the UI.
+async fn fetch_and_apply_thread_message_statuses(
+    ctx: &StatusFetchCtx<'_>,
+    thread: &ThreadKey,
+    _msg_ids: &[String],
+    emit_always: bool,
+) {
+    let mut collected_receipts: Vec<(String, i64, i64)> = Vec::new();
+    let mut any_changed = false;
+
+    if thread.thread_type == ThreadType::Group {
+        let member_uids =
+            collect_group_member_uids_for_status(ctx.client, ctx.db, &thread.thread_id).await;
+        if member_uids.is_empty() {
+            return;
+        }
+        for chunk in member_uids.chunks(100) {
+            let mut chunk_receipts = Vec::new();
+            let mut ws_failed = false;
+            match ctx
+                .ws
+                .request_status_msg(&thread.thread_id, ThreadType::Group, chunk)
+                .await
+            {
+                Ok(val) => {
+                    chunk_receipts = parse_member_status_infos(&val);
+                    if chunk_receipts.is_empty() {
+                        for (mid, seen_uids, deliver_uids, is_seen, is_delivered) in
+                            parse_status_msg_value(&val)
+                        {
+                            if !seen_uids.is_empty() || !deliver_uids.is_empty() {
+                                any_changed |= apply_message_status_record(
+                                    ctx.db,
+                                    thread,
+                                    &mid,
+                                    &seen_uids,
+                                    &deliver_uids,
+                                    is_seen,
+                                    is_delivered,
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    ws_failed = true;
+                    tracing::debug!(
+                        thread_id = %thread.thread_id,
+                        error = %err,
+                        "ws request_status_msg failed"
+                    );
+                }
+            }
+
+            if ws_failed || chunk_receipts.is_empty() {
+                match ctx
+                    .client
+                    .get_message_status(&thread.thread_id, ThreadType::Group, chunk)
+                    .await
+                {
+                    Ok(statuses) => {
+                        for st in statuses {
+                            let seen_mid = st.seen_msg_id();
+                            let deliver_mid = st.deliver_msg_id();
+                            let clean_id = st.id.trim();
+                            if !clean_id.is_empty() && (seen_mid > 0 || deliver_mid > 0) {
+                                chunk_receipts.push((clean_id.to_string(), seen_mid, deliver_mid));
+                            } else if seen_mid == 0 && deliver_mid == 0 {
+                                let seen_uids = st.seen_uids();
+                                let deliver_uids = st.deliver_uids();
+                                if !seen_uids.is_empty()
+                                    || !deliver_uids.is_empty()
+                                    || st.is_seen()
+                                    || st.is_delivered()
+                                {
+                                    any_changed |= apply_message_status_record(
+                                        ctx.db,
+                                        thread,
+                                        clean_id,
+                                        &seen_uids,
+                                        &deliver_uids,
+                                        st.is_seen(),
+                                        st.is_delivered(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            thread_id = %thread.thread_id,
+                            error = %err,
+                            "http get_message_status failed"
+                        );
+                    }
+                }
+            }
+            collected_receipts.extend(chunk_receipts);
+        }
+    } else {
+        let mut ws_failed = false;
+        let mut ws_receipts = Vec::new();
+        match ctx
+            .ws
+            .request_status_msg(&thread.thread_id, ThreadType::User, &[])
+            .await
+        {
+            Ok(val) => {
+                ws_receipts = parse_member_status_infos_for_thread(&val, thread);
+                for (mid, seen_uids, deliver_uids, is_seen, is_delivered) in
+                    parse_status_msg_value(&val)
+                {
+                    if !seen_uids.is_empty()
+                        || !deliver_uids.is_empty()
+                        || (ws_receipts.is_empty() && (is_seen || is_delivered))
+                    {
+                        any_changed |= apply_message_status_record(
+                            ctx.db,
+                            thread,
+                            &mid,
+                            &seen_uids,
+                            &deliver_uids,
+                            is_seen,
+                            is_delivered,
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                ws_failed = true;
+                tracing::debug!(
+                    thread_id = %thread.thread_id,
+                    error = %err,
+                    "ws request_status_msg failed"
+                );
+            }
+        }
+        collected_receipts.extend(ws_receipts);
+
+        if ws_failed || collected_receipts.is_empty() {
+            match ctx
+                .client
+                .get_message_status(&thread.thread_id, ThreadType::User, &[])
+                .await
+            {
+                Ok(statuses) => {
+                    for st in statuses {
+                        let seen_mid = st.seen_msg_id();
+                        let deliver_mid = st.deliver_msg_id();
+                        let raw_id = st.id.trim();
+                        if seen_mid > 0 || deliver_mid > 0 {
+                            let uid = if raw_id.is_empty()
+                                || (raw_id != thread.thread_id
+                                    && (raw_id == seen_mid.to_string()
+                                        || raw_id == deliver_mid.to_string()))
+                            {
+                                thread.thread_id.clone()
+                            } else {
+                                raw_id.to_string()
+                            };
+                            collected_receipts.push((uid, seen_mid, deliver_mid));
+                        }
+                        let seen_uids = st.seen_uids();
+                        let deliver_uids = st.deliver_uids();
+                        if !seen_uids.is_empty()
+                            || !deliver_uids.is_empty()
+                            || (seen_mid == 0
+                                && deliver_mid == 0
+                                && (st.is_seen() || st.is_delivered()))
+                        {
+                            any_changed |= apply_message_status_record(
+                                ctx.db,
+                                thread,
+                                raw_id,
+                                &seen_uids,
+                                &deliver_uids,
+                                st.is_seen(),
+                                st.is_delivered(),
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        thread_id = %thread.thread_id,
+                        error = %err,
+                        "http get_message_status failed"
+                    );
+                }
+            }
+        }
+    }
+
+    let merged_receipts = merge_receipt_list(collected_receipts);
+    if !merged_receipts.is_empty() {
+        any_changed |= merge_and_save_cached_thread_receipts(ctx.db, thread, &merged_receipts);
+        any_changed |=
+            apply_watermark_receipts_to_db(ctx.db, thread, ctx.client.uid(), &merged_receipts);
+        let _ = ctx.event_tx.send(AppEvent::ThreadMemberReceiptsUpdated {
+            thread: thread.clone(),
+            receipts: merged_receipts,
+        });
+        ctx.egui_ctx.request_repaint();
+    }
+
+    if any_changed || emit_always {
+        let active_now = ctx.active_thread.lock().await.clone();
+        let watched = collect_watched_threads_with_active(active_now, ctx.open_popout_threads);
+        if watched.contains(thread) {
+            refresh_thread_and_convs(
+                &ThreadRefreshCtx {
+                    db: ctx.db,
+                    client: ctx.client,
+                    cloud_cursors: ctx.cloud_cursors,
+                    user_page_limits: ctx.user_page_limits,
+                    event_tx: ctx.event_tx,
+                    egui_ctx: ctx.egui_ctx,
+                },
+                thread,
+                false,
+            )
+            .await;
+        }
+        let _ = ctx.event_tx.send(AppEvent::MessageStatusRefreshed {
+            thread: thread.clone(),
+        });
+        ctx.egui_ctx.request_repaint();
+    }
+}
+
+struct ReceiptTarget<'a> {
+    thread_id: &'a str,
+    thread_type: i32,
+    msg_id: &'a str,
+    real_msg_id: &'a str,
+}
+
+/// Merges receipt UIDs into SQLite immediately or buffers them (bounded to 500 entries)
+/// when an out-of-order WS receipt arrives before the target message row exists.
+fn merge_or_buffer_receipt(
+    db: &ZaloDb,
+    pending: &PendingSeenMap,
+    target: &ReceiptTarget<'_>,
+    seen_uids: &[String],
+    deliver_uids: &[String],
+) -> bool {
+    if seen_uids.is_empty() && deliver_uids.is_empty() {
+        return false;
+    }
+    let thread_id = target.thread_id;
+    let ttype = target.thread_type;
+    let mut matched = false;
+    let clean_msg_id = target.msg_id.trim();
+    let clean_real_id = target.real_msg_id.trim();
+    if !clean_msg_id.is_empty() {
+        match db.merge_message_receipt_uids(
+            thread_id,
+            ttype,
+            clean_msg_id,
+            "",
+            seen_uids,
+            deliver_uids,
+        ) {
+            Ok(found) => matched |= found,
+            Err(err) => log_db_err(Err::<(), _>(err), "ws merge_message_receipt_uids"),
+        }
+    }
+    if !clean_real_id.is_empty() && clean_real_id != clean_msg_id {
+        match db.merge_message_receipt_uids(
+            thread_id,
+            ttype,
+            clean_real_id,
+            "",
+            seen_uids,
+            deliver_uids,
+        ) {
+            Ok(found) => matched |= found,
+            Err(err) => log_db_err(Err::<(), _>(err), "ws merge_message_receipt_uids real"),
+        }
+    }
+    if !matched {
+        let buffer_id = if !clean_msg_id.is_empty() {
+            clean_msg_id
+        } else {
+            clean_real_id
+        };
+        if !buffer_id.is_empty()
+            && !thread_id.trim().is_empty()
+            && let Ok(mut guard) = pending.lock()
+        {
+            let key = (thread_id.to_string(), ttype, buffer_id.to_string());
+            if !guard.contains_key(&key)
+                && guard.len() >= MAX_PENDING_SEEN_ENTRIES
+                && let Some(evict_key) = guard.keys().next().cloned()
+            {
+                guard.remove(&evict_key);
+            }
+            let entry = guard.entry(key).or_default();
+            for u in seen_uids {
+                push_unique_uid(&mut entry.0, u);
+            }
+            for u in deliver_uids {
+                push_unique_uid(&mut entry.1, u);
+            }
+        }
+    }
+    matched
+}
+
+/// Applies and drains any buffered WS delivery/seen receipts matching newly persisted `msgs`.
+fn flush_pending_seen_for_messages(
+    db: &ZaloDb,
+    pending: &PendingSeenMap,
+    self_uid: &str,
+    msgs: &[DbMessage],
+) {
+    if msgs.is_empty() {
+        return;
+    }
+    let Ok(mut guard) = pending.lock() else {
+        return;
+    };
+    if guard.is_empty() {
+        return;
+    }
+    let mut to_apply: Vec<(&DbMessage, Vec<String>, Vec<String>)> = Vec::new();
+    for m in msgs {
+        let mut seen_acc = Vec::new();
+        let mut deliver_acc = Vec::new();
+        for candidate_id in [m.msg_id.trim(), m.cli_msg_id.trim()] {
+            if candidate_id.is_empty() {
+                continue;
+            }
+            let k = (m.thread_id.clone(), m.thread_type, candidate_id.to_string());
+            if let Some((s, d)) = guard.remove(&k) {
+                for u in s {
+                    push_unique_uid(&mut seen_acc, &u);
+                }
+                for u in d {
+                    push_unique_uid(&mut deliver_acc, &u);
+                }
+            }
+        }
+        if !seen_acc.is_empty() || !deliver_acc.is_empty() {
+            to_apply.push((m, seen_acc, deliver_acc));
+        }
+    }
+    drop(guard);
+
+    for (m, seen_uids, deliver_uids) in to_apply {
+        log_db_err(
+            db.merge_message_receipt_uids(
+                &m.thread_id,
+                m.thread_type,
+                &m.msg_id,
+                &m.cli_msg_id,
+                &seen_uids,
+                &deliver_uids,
+            ),
+            "flush pending receipt uids",
+        );
+        let has_non_self_seen = if m.thread_type == thread_type::GROUP {
+            seen_uids.iter().any(|u| !u.is_empty() && u != self_uid)
+        } else {
+            !seen_uids.is_empty()
+        };
+        let target_state = if has_non_self_seen {
+            Some(delivery_state::SEEN)
+        } else if !deliver_uids.is_empty() {
+            Some(delivery_state::DELIVERED)
+        } else {
+            None
+        };
+        if let Some(ds) = target_state {
+            let target_id = if !m.msg_id.is_empty() {
+                &m.msg_id
+            } else {
+                &m.cli_msg_id
+            };
+            let _ = db.mark_delivered_or_seen(&m.thread_id, m.thread_type, target_id, ds);
+        }
+    }
+}
+
+fn is_last_seen_metadata_key(key: &str) -> bool {
+    matches!(
+        key,
+        "lastSeenMsgId"
+            | "lastMsgId"
+            | "msgId"
+            | "globalMsgId"
+            | "seenUids"
+            | "seen_uids"
+            | "seens"
+            | "users"
+            | "members"
+            | "seenUsers"
+            | "memberSeens"
+            | "id"
+            | "idTo"
+            | "threadId"
+            | "grid"
+            | "uid"
+            | "toId"
+            | "isGroup"
+            | "ts"
+            | "time"
+    )
+}
+
+fn apply_last_seen_entry(
+    db: &ZaloDb,
+    tid: &str,
+    ttype: i32,
+    entry: &serde_json::Value,
+    changed_threads: &mut HashSet<ThreadKey>,
+) {
+    let entry_msg_id = extract_last_seen_msg_id(entry);
+    if let Some(ref msg_id) = entry_msg_id {
+        match db.mark_delivered_or_seen(tid, ttype, msg_id, delivery_state::SEEN) {
+            Ok(changed) if changed > 0 => {
+                changed_threads.insert(ThreadKey::from_db(tid, ttype));
+            }
+            Ok(_) => {}
+            Err(err) => log_db_err(Err::<(), _>(err), "bootstrap get_last_seen_batch"),
+        }
+    }
+
+    let Some(obj) = entry.as_object() else {
+        return;
+    };
+
+    let mut uids_by_msg: HashMap<String, Vec<String>> = HashMap::new();
+    if let Some(ref mid) = entry_msg_id {
+        let (top_uids, _) = extract_receipt_uids_and_truthy(
+            obj.get("seenUids").or_else(|| obj.get("seen_uids")),
+            true,
+        );
+        if !top_uids.is_empty() {
+            let bucket = uids_by_msg.entry(mid.clone()).or_default();
+            for u in top_uids {
+                push_unique_uid(bucket, &u);
+            }
+        }
+    }
+
+    for sub_key in ["seens", "users", "members", "seenUsers", "memberSeens"] {
+        let Some(sub) = obj.get(sub_key) else {
+            continue;
+        };
+        match sub {
+            serde_json::Value::Array(items) => {
+                for member in items {
+                    if let Some(m_obj) = member.as_object() {
+                        let member_uid = ["uid", "userId", "user_id", "id"]
+                            .iter()
+                            .find_map(|k| json_last_seen_id_str(m_obj.get(*k)));
+                        let member_mid =
+                            extract_last_seen_msg_id(member).or_else(|| entry_msg_id.clone());
+                        if let (Some(uid), Some(mid)) = (member_uid, member_mid) {
+                            let bucket = uids_by_msg.entry(mid).or_default();
+                            push_unique_uid(bucket, &uid);
+                        }
+                    } else if let Some(ref mid) = entry_msg_id
+                        && let Some(uid) = json_last_seen_id_str(Some(member))
+                    {
+                        let bucket = uids_by_msg.entry(mid.clone()).or_default();
+                        push_unique_uid(bucket, &uid);
+                    }
+                }
+            }
+            serde_json::Value::Object(sub_map) => {
+                for (raw_uid, raw_val) in sub_map {
+                    let clean_uid = raw_uid.trim();
+                    if clean_uid.is_empty() || clean_uid == "0" {
+                        continue;
+                    }
+                    if let Some(mid) =
+                        extract_last_seen_msg_id(raw_val).or_else(|| entry_msg_id.clone())
+                    {
+                        let bucket = uids_by_msg.entry(mid).or_default();
+                        push_unique_uid(bucket, clean_uid);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if ttype == thread_type::GROUP && entry_msg_id.is_none() {
+        for (raw_uid, raw_val) in obj {
+            let clean_uid = raw_uid.trim();
+            if is_last_seen_metadata_key(clean_uid) || clean_uid.is_empty() || clean_uid == "0" {
+                continue;
+            }
+            if let Some(mid) = extract_last_seen_msg_id(raw_val) {
+                let bucket = uids_by_msg.entry(mid).or_default();
+                push_unique_uid(bucket, clean_uid);
+            }
+        }
+    }
+
+    for (mid, uids) in uids_by_msg {
+        if uids.is_empty() {
+            continue;
+        }
+        match db.merge_message_receipt_uids(tid, ttype, &mid, "", &uids, &[]) {
+            Ok(true) => {
+                changed_threads.insert(ThreadKey::from_db(tid, ttype));
+            }
+            Ok(false) => {}
+            Err(err) => log_db_err(Err::<(), _>(err), "last_seen merge_message_receipt_uids"),
+        }
+        if entry_msg_id.is_none()
+            && db
+                .mark_delivered_or_seen(tid, ttype, &mid, delivery_state::SEEN)
+                .unwrap_or(0)
+                > 0
+        {
+            changed_threads.insert(ThreadKey::from_db(tid, ttype));
+        }
+    }
+}
+
 fn apply_last_seen_bucket(
     db: &ZaloDb,
     bucket: &serde_json::Value,
@@ -11377,26 +12652,25 @@ fn apply_last_seen_bucket(
     match bucket {
         serde_json::Value::Object(map) => {
             for (raw_tid, entry) in map {
-                let tid = raw_tid.strip_prefix('g').or_else(|| raw_tid.strip_prefix('u')).unwrap_or(raw_tid).trim();
+                let raw_trimmed = raw_tid.trim();
+                let (tid, explicit_ttype) = if let Some(rest) = raw_trimmed.strip_prefix('g')
+                    && !rest.is_empty()
+                    && rest.bytes().all(|b| b.is_ascii_digit())
+                {
+                    (rest, Some(thread_type::GROUP))
+                } else if let Some(rest) = raw_trimmed.strip_prefix('u')
+                    && !rest.is_empty()
+                    && rest.bytes().all(|b| b.is_ascii_digit())
+                {
+                    (rest, Some(thread_type::USER))
+                } else {
+                    (raw_trimmed, None)
+                };
                 if tid.is_empty() {
                     continue;
                 }
-                if let Some(msg_id) = extract_last_seen_msg_id(entry) {
-                    let ttype = if raw_tid.starts_with('g') {
-                        thread_type::GROUP
-                    } else if raw_tid.starts_with('u') {
-                        thread_type::USER
-                    } else {
-                        default_ttype
-                    };
-                    match db.mark_delivered_or_seen(tid, ttype, &msg_id, delivery_state::SEEN) {
-                        Ok(changed) if changed > 0 => {
-                            changed_threads.insert(ThreadKey::from_db(tid, ttype));
-                        }
-                        Ok(_) => {}
-                        Err(err) => log_db_err(Err::<(), _>(err), "bootstrap get_last_seen_batch"),
-                    }
-                }
+                let ttype = explicit_ttype.unwrap_or(default_ttype);
+                apply_last_seen_entry(db, tid, ttype, entry, changed_threads);
             }
         }
         serde_json::Value::Array(arr) => {
@@ -11410,7 +12684,10 @@ fn apply_last_seen_bucket(
                 else {
                     continue;
                 };
-                let ttype = if obj.get("isGroup").and_then(|v| v.as_i64()).is_some_and(|n| n > 0)
+                let ttype = if obj
+                    .get("isGroup")
+                    .and_then(|v| v.as_i64())
+                    .is_some_and(|n| n > 0)
                     || obj.get("isGroup").and_then(|v| v.as_bool()).unwrap_or(false)
                     || obj.contains_key("grid")
                 {
@@ -11418,15 +12695,7 @@ fn apply_last_seen_bucket(
                 } else {
                     default_ttype
                 };
-                if let Some(msg_id) = extract_last_seen_msg_id(item) {
-                    match db.mark_delivered_or_seen(&tid, ttype, &msg_id, delivery_state::SEEN) {
-                        Ok(changed) if changed > 0 => {
-                            changed_threads.insert(ThreadKey::from_db(&tid, ttype));
-                        }
-                        Ok(_) => {}
-                        Err(err) => log_db_err(Err::<(), _>(err), "bootstrap get_last_seen_batch"),
-                    }
-                }
+                apply_last_seen_entry(db, &tid, ttype, item, changed_threads);
             }
         }
         _ => {}
@@ -11512,13 +12781,22 @@ async fn activate_client(
     let ws_generation = 1u64;
     let ws_generation_atomic = Arc::new(AtomicU64::new(ws_generation));
     let ws = start_ws_bridge(&client, internal_tx, ws_generation)?;
-    let keepalive_stop =
-        spawn_session_keepalive_task(account_gen, client.clone(), internal_tx.clone());
+    let active_thread = Arc::new(Mutex::new(None));
+    let friend_onlines_404 = Arc::new(AtomicBool::new(false));
+    let keepalive_stop = spawn_session_keepalive_task(
+        account_gen,
+        client.clone(),
+        db.clone(),
+        Arc::clone(&active_thread),
+        Arc::clone(&friend_onlines_404),
+        internal_tx.clone(),
+        session_event_tx.clone(),
+        egui_ctx.clone(),
+    );
     let ws_intentional_stop = Arc::new(AtomicBool::new(false));
     let ws_connected = Arc::new(AtomicBool::new(false));
     let needs_reconnect_catchup = Arc::new(AtomicBool::new(false));
     let lp_active = Arc::new(AtomicBool::new(false));
-    let active_thread = Arc::new(Mutex::new(None));
     let mut initial_cursors = HashMap::new();
     if let Ok(rows) = db.load_all_cloud_cursors() {
         for (tid, ttype, last_msg_id, has_more) in rows {
@@ -11835,9 +13113,26 @@ async fn activate_client(
 
     let onl_client = client.clone();
     let onl_tx = internal_tx.clone();
+    let onl_404 = Arc::clone(&friend_onlines_404);
     tokio::spawn(async move {
-        if let Ok(resp) = onl_client.get_friend_onlines().await {
-            let _ = onl_tx.send(InternalEvent::OnlinesRefreshed(account_gen, resp.onlines));
+        if onl_404.load(Ordering::Acquire) {
+            return;
+        }
+        match onl_client.get_friend_onlines().await {
+            Ok(resp) => {
+                let _ = onl_tx.send(InternalEvent::OnlinesRefreshed(account_gen, resp.onlines));
+            }
+            Err(err) => {
+                if is_http_404_error(&err) {
+                    if !onl_404.swap(true, Ordering::AcqRel) {
+                        tracing::info!(
+                            "friend/onlines returned 404; using get_all_friends lastActionTime and lastOnline fallback"
+                        );
+                    }
+                } else {
+                    tracing::warn!(error = %err, "get_friend_onlines failed");
+                }
+            }
         }
     });
 
@@ -11996,6 +13291,7 @@ async fn activate_client(
         v2t_pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
         pending_suggest_translates: Arc::new(std::sync::Mutex::new(HashMap::new())),
         pending_auto_translates: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        pending_seen_by_msg: Arc::new(std::sync::Mutex::new(HashMap::new())),
         mobile_sync_state: Arc::new(Mutex::new(None)),
         todo_scroll_id: Arc::new(Mutex::new(String::new())),
         todo_offset: Arc::new(AtomicU32::new(0)),
@@ -12013,6 +13309,7 @@ async fn activate_client(
         voip_active_call,
         voip_last_incoming_raw,
         selected_webcam_device_name: Arc::new(std::sync::Mutex::new(None)),
+        friend_onlines_404,
     })
 }
 
@@ -12319,6 +13616,7 @@ async fn sync_account_and_bootstrap(
                     &cloud_key,
                     true,
                     &mut resp.messages,
+                    None,
                 )
                 .await;
                 set_cloud_cursor(
@@ -12385,6 +13683,7 @@ async fn sync_account_and_bootstrap(
                                 &key,
                                 false,
                                 &mut msgs,
+                                None,
                             )
                             .await;
                         }
@@ -12440,6 +13739,7 @@ async fn sync_account_and_bootstrap(
                                 &key,
                                 false,
                                 &mut resp.messages,
+                                None,
                             )
                             .await;
                             set_cloud_cursor(
@@ -12867,7 +14167,7 @@ async fn hydrate_missing_group_members_bg(
                             },
                             zalo_name: p.zalo_name,
                             avatar: p.avatar,
-                            last_action_time: p.last_update_time,
+                            last_action_time: 0,
                             updated_at: now,
                             ..Default::default()
                         }
@@ -14543,6 +15843,7 @@ async fn handle_ws_event(
             let cursors_bg = Arc::clone(&sess.cloud_cursors);
             let limits_bg = Arc::clone(&sess.user_page_limits);
             let transfers_bg = Arc::clone(&sess.active_transfers);
+            let pending_seen_bg = Arc::clone(&sess.pending_seen_by_msg);
             let ws_bg = sess.ws.clone();
             tokio::spawn(async move {
                 if need_catchup {
@@ -14636,6 +15937,7 @@ async fn handle_ws_event(
                                         &key,
                                         is_cloud,
                                         &mut cloud_resp.messages,
+                                        Some(&pending_seen_bg),
                                     )
                                     .await;
                                 }
@@ -15096,6 +16398,12 @@ async fn handle_ws_event(
                 );
             }
             log_db_err(db.upsert_message(&db_msg), "ws upsert_message");
+            flush_pending_seen_for_messages(
+                db,
+                &sess.pending_seen_by_msg,
+                sess.client.uid(),
+                std::slice::from_ref(&db_msg),
+            );
             if let Ok(Some(merged)) = db.get_message(
                 &msg.thread_id,
                 msg.thread_type.as_i32(),
@@ -15737,6 +17045,12 @@ async fn handle_ws_event(
                 }
 
                 log_db_err(db.upsert_messages_batch(&db_msgs), "ws OldMessagesPage upsert batch");
+                flush_pending_seen_for_messages(
+                    db,
+                    &sess.pending_seen_by_msg,
+                    sess.client.uid(),
+                    &db_msgs,
+                );
                 if !poll_ids.is_empty() {
                     let client_bg = sess.client.clone();
                     let ev_tx_bg = event_tx.clone();
@@ -16094,12 +17408,7 @@ async fn handle_ws_event(
         } => {
             if !uid.is_empty() {
                 emit(AppEvent::UserOnlineStatusUpdated {
-                    uid: uid.clone(),
-                    last_online_ms,
-                });
-                emit(AppEvent::LastOnlineUpdated {
                     uid,
-                    show_online_status: true,
                     last_online_ms,
                 });
             }
@@ -16107,44 +17416,69 @@ async fn handle_ws_event(
         WsEvent::DeliveredMessages(items) => {
             let mut touched_keys: HashSet<ThreadKey> = HashSet::new();
             let active_now = sess.active_thread.lock().await.clone();
+            let self_uid = sess.client.uid();
             for item in items {
                 let key = ThreadKey {
                     thread_id: item.thread_id.clone(),
                     thread_type: item.thread_type,
                 };
-                if !item.seen_uids.is_empty() {
-                    let target_id = if !item.msg_id.is_empty() {
-                        &item.msg_id
-                    } else {
-                        &item.real_msg_id
-                    };
-                    log_db_err(
-                        db.merge_message_seen_uids(
-                            &item.thread_id,
-                            item.thread_type.as_i32(),
-                            target_id,
-                            "",
-                            &item.seen_uids,
-                        ),
-                        "ws delivered merge_message_seen_uids",
+                if (!item.seen_uids.is_empty() || !item.delivered_uids.is_empty())
+                    && let Some(mid) = crate::state::parse_numeric_msg_id(&item.msg_id)
+                        .or_else(|| crate::state::parse_numeric_msg_id(&item.real_msg_id))
+                {
+                    let ws_receipts = build_ws_watermark_receipts(
+                        mid,
+                        self_uid,
+                        &item.seen_uids,
+                        &item.delivered_uids,
                     );
-                    if should_emit_thread_refresh(sess, active_now.as_ref(), &key) {
-                        touched_keys.insert(key.clone());
+                    if !ws_receipts.is_empty() {
+                        merge_and_save_cached_thread_receipts(db, &key, &ws_receipts);
+                        emit(AppEvent::ThreadMemberReceiptsUpdated {
+                            thread: key.clone(),
+                            receipts: ws_receipts,
+                        });
                     }
+                }
+                let merged = merge_or_buffer_receipt(
+                    db,
+                    &sess.pending_seen_by_msg,
+                    &ReceiptTarget {
+                        thread_id: &item.thread_id,
+                        thread_type: item.thread_type.as_i32(),
+                        msg_id: &item.msg_id,
+                        real_msg_id: &item.real_msg_id,
+                    },
+                    &item.seen_uids,
+                    &item.delivered_uids,
+                );
+                if merged && should_emit_thread_refresh(sess, active_now.as_ref(), &key) {
+                    touched_keys.insert(key.clone());
                 }
                 let target_state = if item.seen > 0 || !item.seen_uids.is_empty() {
                     delivery_state::SEEN
                 } else {
                     delivery_state::DELIVERED
                 };
-                if let Ok(changed) = db.mark_delivered_or_seen(
-                    &item.thread_id,
-                    item.thread_type.as_i32(),
-                    &item.msg_id,
-                    target_state,
-                ) && changed > 0
-                    && should_emit_thread_refresh(sess, active_now.as_ref(), &key)
-                {
+                let mut changed = db
+                    .mark_delivered_or_seen(
+                        &item.thread_id,
+                        item.thread_type.as_i32(),
+                        &item.msg_id,
+                        target_state,
+                    )
+                    .unwrap_or(0);
+                if changed == 0 && !item.real_msg_id.is_empty() && item.real_msg_id != item.msg_id {
+                    changed = db
+                        .mark_delivered_or_seen(
+                            &item.thread_id,
+                            item.thread_type.as_i32(),
+                            &item.real_msg_id,
+                            target_state,
+                        )
+                        .unwrap_or(0);
+                }
+                if changed > 0 && should_emit_thread_refresh(sess, active_now.as_ref(), &key) {
                     touched_keys.insert(key);
                 }
             }
@@ -16170,6 +17504,7 @@ async fn handle_ws_event(
             let mut touched_keys: HashSet<ThreadKey> = HashSet::new();
             let mut cleared_any_unread = false;
             let active_now = sess.active_thread.lock().await.clone();
+            let self_uid = sess.client.uid();
             for item in items {
                 let key = ThreadKey {
                     thread_id: item.thread_id.clone(),
@@ -16194,46 +17529,65 @@ async fn handle_ws_event(
                         cleared_any_unread = true;
                     }
                 }
-                if !item.seen_uids.is_empty() {
-                    if !item.msg_id.is_empty() {
-                        log_db_err(
-                            db.merge_message_seen_uids(
-                                &item.thread_id,
-                                item.thread_type.as_i32(),
-                                &item.msg_id,
-                                "",
-                                &item.seen_uids,
-                            ),
-                            "ws seen merge_message_seen_uids",
-                        );
+                if !item.seen_uids.is_empty()
+                    && let Some(mid) = crate::state::parse_numeric_msg_id(&item.msg_id)
+                        .or_else(|| crate::state::parse_numeric_msg_id(&item.real_msg_id))
+                {
+                    let ws_receipts =
+                        build_ws_watermark_receipts(mid, self_uid, &item.seen_uids, &[]);
+                    if !ws_receipts.is_empty() {
+                        merge_and_save_cached_thread_receipts(db, &key, &ws_receipts);
+                        emit(AppEvent::ThreadMemberReceiptsUpdated {
+                            thread: key.clone(),
+                            receipts: ws_receipts,
+                        });
                     }
-                    if !item.real_msg_id.is_empty() && item.real_msg_id != item.msg_id {
-                        log_db_err(
-                            db.merge_message_seen_uids(
+                }
+                let merged = merge_or_buffer_receipt(
+                    db,
+                    &sess.pending_seen_by_msg,
+                    &ReceiptTarget {
+                        thread_id: &item.thread_id,
+                        thread_type: item.thread_type.as_i32(),
+                        msg_id: &item.msg_id,
+                        real_msg_id: &item.real_msg_id,
+                    },
+                    &item.seen_uids,
+                    &[],
+                );
+                if merged && should_emit_thread_refresh(sess, active_now.as_ref(), &key) {
+                    touched_keys.insert(key.clone());
+                }
+                let has_non_self_reader = if item.thread_type == ThreadType::Group {
+                    item.seen_uids.iter().any(|u| !u.is_empty() && u != self_uid)
+                } else {
+                    !item.is_self
+                };
+                if has_non_self_reader {
+                    let mut changed = db
+                        .mark_delivered_or_seen(
+                            &item.thread_id,
+                            item.thread_type.as_i32(),
+                            &item.msg_id,
+                            delivery_state::SEEN,
+                        )
+                        .unwrap_or(0);
+                    if changed == 0
+                        && !item.real_msg_id.is_empty()
+                        && item.real_msg_id != item.msg_id
+                    {
+                        changed = db
+                            .mark_delivered_or_seen(
                                 &item.thread_id,
                                 item.thread_type.as_i32(),
                                 &item.real_msg_id,
-                                "",
-                                &item.seen_uids,
-                            ),
-                            "ws seen merge real_msg_id",
-                        );
+                                delivery_state::SEEN,
+                            )
+                            .unwrap_or(0);
                     }
-                    if should_emit_thread_refresh(sess, active_now.as_ref(), &key) {
-                        touched_keys.insert(key.clone());
+                    if changed > 0 && should_emit_thread_refresh(sess, active_now.as_ref(), &key) {
+                        touched_keys.insert(key);
                     }
-                }
-                if !item.is_self
-                    && let Ok(changed) = db.mark_delivered_or_seen(
-                        &item.thread_id,
-                        item.thread_type.as_i32(),
-                        &item.msg_id,
-                        delivery_state::SEEN,
-                    )
-                    && changed > 0
-                    && should_emit_thread_refresh(sess, active_now.as_ref(), &key)
-                {
-                    touched_keys.insert(key);
                 }
             }
             for key in touched_keys {
@@ -18459,6 +19813,7 @@ async fn handle_ws_event(
                 let manual_unread_bg = Arc::clone(&sess.manual_unread_threads);
                 let app_lock_locked_bg = Arc::clone(&sess.app_lock_locked);
                 let hidden_unlocked_bg = Arc::clone(&sess.hidden_unlocked_until_ms);
+                let pending_seen_bg = Arc::clone(&sess.pending_seen_by_msg);
                 let ev_tx_bg = event_tx.clone();
                 let ctx_bg = egui_ctx.clone();
                 tokio::spawn(async move {
@@ -18523,6 +19878,12 @@ async fn handle_ws_event(
                             );
                         } else {
                             log_db_err(db_bg.upsert_message(&msg), "e2ee incoming upsert");
+                            flush_pending_seen_for_messages(
+                                &db_bg,
+                                &pending_seen_bg,
+                                self_uid,
+                                std::slice::from_ref(&msg),
+                            );
                             let preview_id = if msg.msg_id.is_empty() {
                                 msg.cli_msg_id.clone()
                             } else {
@@ -19503,13 +20864,27 @@ fn spawn_hydrate_thread_metadata(
     egui_ctx: &egui::Context,
 ) {
     let client = sess.client.clone();
+    let ws = sess.ws.clone();
     let db_clone = db.clone();
     let board_versions = Arc::clone(&sess.board_versions);
+    let active_arc = Arc::clone(&sess.active_thread);
+    let open_popouts = Arc::clone(&sess.open_popout_threads);
+    let cloud_cursors = Arc::clone(&sess.cloud_cursors);
+    let user_page_limits = Arc::clone(&sess.user_page_limits);
     let tx_clone = event_tx.clone();
     let ctx_clone = egui_ctx.clone();
     let key_clone = key.clone();
     let is_cloud = is_cloud_thread(&sess.client, key);
     tokio::spawn(async move {
+        if key_clone.thread_type == ThreadType::Group {
+            let cached_receipts = load_cached_thread_receipts(&db_clone, &key_clone);
+            if !cached_receipts.is_empty() {
+                let _ = tx_clone.send(AppEvent::ThreadMemberReceiptsUpdated {
+                    thread: key_clone.clone(),
+                    receipts: cached_receipts,
+                });
+            }
+        }
         if key_clone.thread_type == ThreadType::Group
             && db_clone
                 .get_group(&key_clone.thread_id)
@@ -19614,13 +20989,36 @@ fn spawn_hydrate_thread_metadata(
                     reminders,
                 });
             }
-            if let Ok(lo) = client.last_online(&key_clone.thread_id).await {
+            let conv_type = resolve_peer_conv_type(&db_clone, &key_clone.thread_id);
+            if let Ok(lo) = client
+                .last_online_with_conv_type(&key_clone.thread_id, conv_type)
+                .await
+            {
                 let _ = tx_clone.send(AppEvent::LastOnlineUpdated {
                     uid: key_clone.thread_id.clone(),
                     show_online_status: lo.settings.show_online_status,
                     last_online_ms: lo.last_online,
                 });
             }
+        }
+        if key_clone.thread_type == ThreadType::Group {
+            fetch_and_apply_thread_message_statuses(
+                &StatusFetchCtx {
+                    client: &client,
+                    ws: &ws,
+                    db: &db_clone,
+                    active_thread: &active_arc,
+                    open_popout_threads: &open_popouts,
+                    cloud_cursors: &cloud_cursors,
+                    user_page_limits: &user_page_limits,
+                    event_tx: &tx_clone,
+                    egui_ctx: &ctx_clone,
+                },
+                &key_clone,
+                &[],
+                false,
+            )
+            .await;
         }
         ctx_clone.request_repaint();
     });
@@ -19765,16 +21163,29 @@ async fn handle_authenticated_cmd(
                     items: voice_items,
                 });
             }
+            if key.thread_type == ThreadType::Group {
+                let cached_receipts = load_cached_thread_receipts(db, &key);
+                if !cached_receipts.is_empty() {
+                    emit(AppEvent::ThreadMemberReceiptsUpdated {
+                        thread: key.clone(),
+                        receipts: cached_receipts,
+                    });
+                }
+            }
 
             let client = sess.client.clone();
+            let ws = sess.ws.clone();
             let e2ee_svc = sess.e2ee.clone();
             let db_clone = db.clone();
             let cache_clone = media_cache.clone();
             let sticker_meta_clone = Arc::clone(sticker_meta);
             let waveform_clone = Arc::clone(waveform_requested);
+            let active_arc = Arc::clone(&sess.active_thread);
+            let open_popouts = Arc::clone(&sess.open_popout_threads);
             let cloud_cursors = Arc::clone(&sess.cloud_cursors);
             let user_page_limits = Arc::clone(&sess.user_page_limits);
             let board_versions_select = Arc::clone(&sess.board_versions);
+            let pending_seen_bg = Arc::clone(&sess.pending_seen_by_msg);
             let tx_clone = event_tx.clone();
             let ctx_clone = egui_ctx.clone();
             let key_clone = key.clone();
@@ -19934,6 +21345,7 @@ async fn handle_authenticated_cmd(
                                 &key_clone,
                                 is_cloud,
                                 &mut resp.messages,
+                                Some(&pending_seen_bg),
                             )
                             .await;
                             let (msgs, exact_more) = load_thread_page_accurate(
@@ -19983,7 +21395,7 @@ async fn handle_authenticated_cmd(
                             }
                             let merged = merge_thread_media_items(&db_clone, &key_clone);
                             let _ = tx_clone.send(AppEvent::MediaStoreLoaded {
-                                thread: key_clone,
+                                thread: key_clone.clone(),
                                 items: merged,
                                 has_more: media_has_more,
                             });
@@ -20010,7 +21422,11 @@ async fn handle_authenticated_cmd(
                             reminders,
                         });
                     }
-                    match client.last_online(&key_clone.thread_id).await {
+                    let conv_type = resolve_peer_conv_type(&db_clone, &key_clone.thread_id);
+                    match client
+                        .last_online_with_conv_type(&key_clone.thread_id, conv_type)
+                        .await
+                    {
                         Ok(lo) => {
                             let _ = tx_clone.send(AppEvent::LastOnlineUpdated {
                                 uid: key_clone.thread_id.clone(),
@@ -20022,11 +21438,31 @@ async fn handle_authenticated_cmd(
                         Err(err) => {
                             tracing::warn!(
                                 uid = %key_clone.thread_id,
+                                conv_type,
                                 error = %err,
                                 "last_online failed"
                             );
                         }
                     }
+                }
+                if key_clone.thread_type == ThreadType::Group {
+                    fetch_and_apply_thread_message_statuses(
+                        &StatusFetchCtx {
+                            client: &client,
+                            ws: &ws,
+                            db: &db_clone,
+                            active_thread: &active_arc,
+                            open_popout_threads: &open_popouts,
+                            cloud_cursors: &cloud_cursors,
+                            user_page_limits: &user_page_limits,
+                            event_tx: &tx_clone,
+                            egui_ctx: &ctx_clone,
+                        },
+                        &key_clone,
+                        &[],
+                        false,
+                    )
+                    .await;
                 }
             });
         }
@@ -20075,6 +21511,7 @@ async fn handle_authenticated_cmd(
             let cloud_cursors = Arc::clone(&sess.cloud_cursors);
             let user_page_limits = Arc::clone(&sess.user_page_limits);
             let history_tails = Arc::clone(&sess.history_tail_cursors);
+            let pending_seen_bg = Arc::clone(&sess.pending_seen_by_msg);
             let tx_clone = event_tx.clone();
             let ctx_clone = egui_ctx.clone();
             let is_cloud = is_cloud_thread(&client, &key);
@@ -20179,6 +21616,7 @@ async fn handle_authenticated_cmd(
                                     &key,
                                     is_cloud,
                                     &mut resp.messages,
+                                    Some(&pending_seen_bg),
                                 )
                                 .await;
                             }
@@ -21893,6 +23331,7 @@ async fn handle_authenticated_cmd(
                 let cloud_cursors = Arc::clone(&sess.cloud_cursors);
                 let user_page_limits = Arc::clone(&sess.user_page_limits);
                 let history_tails = Arc::clone(&sess.history_tail_cursors);
+                let pending_seen_bg = Arc::clone(&sess.pending_seen_by_msg);
                 let tx_clone = event_tx.clone();
                 let ctx_clone = egui_ctx.clone();
                 tokio::spawn(async move {
@@ -21909,6 +23348,7 @@ async fn handle_authenticated_cmd(
                             &thread,
                             is_cloud,
                             &mut resp.messages,
+                            Some(&pending_seen_bg),
                         )
                         .await;
                         let mut window = db_clone
@@ -27266,6 +28706,7 @@ async fn handle_authenticated_cmd(
                     .await
                 {
                     Ok(info) => {
+                        let mut updated_user = false;
                         if let Some(u) = info.find_profile(&clean_uid) {
                             let existing = db_clone.get_user(&clean_uid).ok().flatten();
                             let was_friend = existing.as_ref().is_some_and(|e| e.is_friend);
@@ -27273,19 +28714,86 @@ async fn handle_authenticated_cmd(
                                 proto_user_to_db(u, was_friend, Utc::now().timestamp_millis());
                             if let Some(prev) = existing {
                                 du.alias = prev.alias;
-                                du.is_blocked = prev.is_blocked;
+                                du.is_blocked = u.is_blocked != 0 || prev.is_blocked;
                             }
                             log_db_err(db_clone.upsert_users(&[du]), "fetch user profile upsert");
-                            if let Ok(users) = db_clone.list_all_users() {
-                                let _ = tx_clone.send(AppEvent::UsersUpdated(users));
+                            updated_user = true;
+                        } else if let Some(up) = info
+                            .unchanged_profiles
+                            .get(&clean_uid)
+                            .or_else(|| info.unchanged_profiles.get(&format!("{clean_uid}_0")))
+                            && let Some(mut du) = db_clone.get_user(&clean_uid).ok().flatten()
+                        {
+                            if up.last_action_time > 0 {
+                                du.last_action_time = up.last_action_time;
                             }
+                            du.is_friend |= up.is_fr != 0;
+                            du.is_blocked |= up.is_blocked;
+                            du.updated_at = Utc::now().timestamp_millis();
+                            log_db_err(
+                                db_clone.upsert_users(&[du]),
+                                "fetch user profile unchanged upsert",
+                            );
+                            updated_user = true;
+                        }
+                        if updated_user && let Ok(users) = db_clone.list_all_users() {
+                            let _ = tx_clone.send(AppEvent::UsersUpdated(users));
                         }
                     }
                     Err(err) => {
                         tracing::warn!(uid = %clean_uid, error = %err, "FetchUserProfile failed");
                     }
                 }
+                let conv_type = resolve_peer_conv_type(&db_clone, &clean_uid);
+                match client.last_online_with_conv_type(&clean_uid, conv_type).await {
+                    Ok(lo) => {
+                        let _ = tx_clone.send(AppEvent::LastOnlineUpdated {
+                            uid: clean_uid,
+                            show_online_status: lo.settings.show_online_status,
+                            last_online_ms: lo.last_online,
+                        });
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            uid = %clean_uid,
+                            conv_type,
+                            error = %err,
+                            "FetchUserProfile last_online failed"
+                        );
+                    }
+                }
                 ctx_clone.request_repaint();
+            });
+        }
+        UiCommand::FetchLastOnline(uid) => {
+            let clean_uid = uid.trim().to_string();
+            if clean_uid.is_empty() {
+                return;
+            }
+            let client = sess.client.clone();
+            let db_clone = db.clone();
+            let tx_clone = event_tx.clone();
+            let ctx_clone = egui_ctx.clone();
+            tokio::spawn(async move {
+                let conv_type = resolve_peer_conv_type(&db_clone, &clean_uid);
+                match client.last_online_with_conv_type(&clean_uid, conv_type).await {
+                    Ok(lo) => {
+                        let _ = tx_clone.send(AppEvent::LastOnlineUpdated {
+                            uid: clean_uid,
+                            show_online_status: lo.settings.show_online_status,
+                            last_online_ms: lo.last_online,
+                        });
+                        ctx_clone.request_repaint();
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            uid = %clean_uid,
+                            conv_type,
+                            error = %err,
+                            "FetchLastOnline failed"
+                        );
+                    }
+                }
             });
         }
         UiCommand::FetchUserQrCode(uid) => {
@@ -31830,6 +33338,7 @@ async fn handle_authenticated_cmd(
                     let sticker_meta_clone = Arc::clone(sticker_meta);
                     let waveform_clone = Arc::clone(waveform_requested);
                     let history_tails = Arc::clone(&sess.history_tail_cursors);
+                    let pending_seen_bg = Arc::clone(&sess.pending_seen_by_msg);
                     let tx_clone = event_tx.clone();
                     let ctx_clone = egui_ctx.clone();
                     tokio::spawn(async move {
@@ -31876,6 +33385,7 @@ async fn handle_authenticated_cmd(
                                     &thread,
                                     is_cloud,
                                     &mut resp.messages,
+                                    Some(&pending_seen_bg),
                                 )
                                 .await;
                             }
@@ -31918,6 +33428,7 @@ async fn handle_authenticated_cmd(
                                     &thread,
                                     is_cloud,
                                     &mut resp.messages,
+                                    Some(&pending_seen_bg),
                                 )
                                 .await;
                             } else if thread.thread_type == ThreadType::Group
@@ -31938,6 +33449,7 @@ async fn handle_authenticated_cmd(
                                     &thread,
                                     false,
                                     &mut hist.messages,
+                                    Some(&pending_seen_bg),
                                 )
                                 .await;
                             }
@@ -33093,17 +34605,11 @@ async fn handle_authenticated_cmd(
             });
         }
         UiCommand::RequestMessageStatus { thread, msg_ids } => {
-            if msg_ids.is_empty() {
+            if thread.thread_id.trim().is_empty() || is_cloud_thread(&sess.client, &thread) {
                 return;
             }
-            if let Err(err) = sess
-                .ws
-                .request_status_msg(&thread.thread_id, thread.thread_type, &msg_ids)
-                .await
-            {
-                tracing::debug!(error = %err, "ws request_status_msg failed");
-            }
             let client = sess.client.clone();
+            let ws = sess.ws.clone();
             let db_clone = db.clone();
             let active_arc = Arc::clone(&sess.active_thread);
             let open_popouts = Arc::clone(&sess.open_popout_threads);
@@ -33112,64 +34618,23 @@ async fn handle_authenticated_cmd(
             let tx_clone = event_tx.clone();
             let ctx_clone = egui_ctx.clone();
             tokio::spawn(async move {
-                if let Ok(statuses) = client
-                    .get_message_status(&thread.thread_id, thread.thread_type, &msg_ids)
-                    .await
-                {
-                    for st in statuses {
-                        if st.id.trim().is_empty() {
-                            continue;
-                        }
-                        let seen_uids = st.seen_uids();
-                        if !seen_uids.is_empty() {
-                            log_db_err(
-                                db_clone.merge_message_seen_uids(
-                                    &thread.thread_id,
-                                    thread.db_type(),
-                                    &st.id,
-                                    "",
-                                    &seen_uids,
-                                ),
-                                "request_message_status merge seen",
-                            );
-                        }
-                        let target_state = if st.is_seen() {
-                            Some(delivery_state::SEEN)
-                        } else if st.is_delivered() {
-                            Some(delivery_state::DELIVERED)
-                        } else {
-                            None
-                        };
-                        if let Some(ds) = target_state {
-                            let _ = db_clone.mark_delivered_or_seen(
-                                &thread.thread_id,
-                                thread.db_type(),
-                                &st.id,
-                                ds,
-                            );
-                        }
-                    }
-                    let active_now = active_arc.lock().await.clone();
-                    let watched =
-                        collect_watched_threads_with_active(active_now, &open_popouts);
-                    if watched.contains(&thread) {
-                        refresh_thread_and_convs(
-                            &ThreadRefreshCtx {
-                                db: &db_clone,
-                                client: &client,
-                                cloud_cursors: &cursors_bg,
-                                user_page_limits: &limits_bg,
-                                event_tx: &tx_clone,
-                                egui_ctx: &ctx_clone,
-                            },
-                            &thread,
-                            false,
-                        )
-                        .await;
-                    }
-                    let _ = tx_clone.send(AppEvent::MessageStatusRefreshed { thread });
-                    ctx_clone.request_repaint();
-                }
+                fetch_and_apply_thread_message_statuses(
+                    &StatusFetchCtx {
+                        client: &client,
+                        ws: &ws,
+                        db: &db_clone,
+                        active_thread: &active_arc,
+                        open_popout_threads: &open_popouts,
+                        cloud_cursors: &cursors_bg,
+                        user_page_limits: &limits_bg,
+                        event_tx: &tx_clone,
+                        egui_ctx: &ctx_clone,
+                    },
+                    &thread,
+                    &msg_ids,
+                    true,
+                )
+                .await;
             });
         }
         UiCommand::RequestComposeTranslateSuggest {
@@ -38174,6 +39639,7 @@ async fn persist_thread_messages_and_preview(
     key: &ThreadKey,
     is_cloud: bool,
     msgs: &mut [zalo_proto::models::ZaloMessage],
+    pending_seen: Option<&PendingSeenMap>,
 ) {
     if msgs.is_empty() {
         return;
@@ -38241,6 +39707,9 @@ async fn persist_thread_messages_and_preview(
     }
     if !batch.is_empty() {
         log_db_err(db.upsert_messages_batch(&batch), "persist_thread_messages_batch");
+        if let Some(ps) = pending_seen {
+            flush_pending_seen_for_messages(db, ps, client.uid(), &batch);
+        }
     }
     if let Some((newest_msg, sender_name)) = newest
         && !skipped_encrypted
@@ -38493,9 +39962,14 @@ fn proto_user_to_db(u: &User, is_friend: bool, now: i64) -> DbUser {
         dob: u.dob,
         sdob: u.sdob.clone(),
         is_friend: is_friend || u.is_fr != 0,
+        is_blocked: u.is_blocked != 0,
         last_action_time: u.last_action_time,
         updated_at: now,
         account_type: u.user_type,
+        is_active_pc: u.is_active_pc != 0,
+        is_active_web: u.is_active_web != 0,
+        account_status: u.account_status,
+        user_mode: u.user_mode,
         oa_info_json: u
             .oa_info
             .as_ref()
@@ -38523,8 +39997,13 @@ fn db_user_to_proto(u: DbUser) -> User {
         dob: u.dob,
         sdob: u.sdob,
         is_fr: i32::from(u.is_friend),
+        is_blocked: i32::from(u.is_blocked),
         last_action_time: u.last_action_time,
         user_type: u.account_type,
+        is_active_pc: i32::from(u.is_active_pc),
+        is_active_web: i32::from(u.is_active_web),
+        account_status: u.account_status,
+        user_mode: u.user_mode,
         oa_info: (!u.oa_info_json.trim().is_empty())
             .then(|| serde_json::from_str(&u.oa_info_json).ok())
             .flatten(),
@@ -42692,5 +44171,343 @@ mod tests {
             created_time: 0,
         };
         assert!(!is_group_send_locked_for_user(Some(&unlocked), "member_3"));
+    }
+
+    #[test]
+    fn proto_user_to_db_preserves_pc_web_account_status_and_user_mode() {
+        let user = User {
+            user_id: "u_42".into(),
+            display_name: "Minh".into(),
+            zalo_name: "Minh Z".into(),
+            is_fr: 1,
+            is_blocked: 1,
+            is_active_pc: 1,
+            is_active_web: 0,
+            account_status: 2,
+            user_mode: 3,
+            ..Default::default()
+        };
+        let db_user = proto_user_to_db(&user, false, 1_700_000_000_000);
+        assert!(db_user.is_friend);
+        assert!(db_user.is_blocked);
+        assert!(db_user.is_active_pc);
+        assert!(!db_user.is_active_web);
+        assert_eq!(db_user.account_status, 2);
+        assert_eq!(db_user.user_mode, 3);
+
+        let roundtrip = db_user_to_proto(db_user);
+        assert_eq!(roundtrip.is_fr, 1);
+        assert_eq!(roundtrip.is_blocked, 1);
+        assert_eq!(roundtrip.is_active_pc, 1);
+        assert_eq!(roundtrip.is_active_web, 0);
+        assert_eq!(roundtrip.account_status, 2);
+        assert_eq!(roundtrip.user_mode, 3);
+    }
+
+    #[test]
+    fn parse_status_msg_value_extracts_ws_and_http_shapes() {
+        let ws_group = serde_json::json!({
+            "data": {
+                "ids": [
+                    {
+                        "id": "1001",
+                        "seen": ["u1", "u2"],
+                        "deliver": ["u1", "u2", "u3"]
+                    },
+                    {
+                        "msgId": 1002,
+                        "seenUids": "u4,u5",
+                        "delivered": true
+                    }
+                ]
+            }
+        });
+        let parsed_ws = parse_status_msg_value(&ws_group);
+        assert_eq!(parsed_ws.len(), 2);
+        assert_eq!(parsed_ws[0].0, "1001");
+        assert_eq!(parsed_ws[0].1, vec!["u1".to_string(), "u2".to_string()]);
+        assert_eq!(
+            parsed_ws[0].2,
+            vec!["u1".to_string(), "u2".to_string(), "u3".to_string()]
+        );
+        assert!(parsed_ws[0].3);
+        assert!(parsed_ws[0].4);
+        assert_eq!(parsed_ws[1].0, "1002");
+        assert_eq!(parsed_ws[1].1, vec!["u4".to_string(), "u5".to_string()]);
+        assert!(parsed_ws[1].3);
+        assert!(parsed_ws[1].4);
+
+        let http_payload = serde_json::json!({
+            "data": [
+                {
+                    "tId": "900",
+                    "ids": [
+                        {
+                            "gmi": "2001",
+                            "seen": 1,
+                            "deliver": 1
+                        }
+                    ]
+                }
+            ]
+        });
+        let parsed_http = parse_status_msg_value(&http_payload);
+        assert_eq!(parsed_http.len(), 1);
+        assert_eq!(parsed_http[0].0, "2001");
+        assert!(parsed_http[0].1.is_empty());
+        assert!(parsed_http[0].2.is_empty());
+        assert!(parsed_http[0].3);
+        assert!(parsed_http[0].4);
+
+        let top_level_ids = serde_json::json!({
+            "ids": [
+                {
+                    "id": "3001",
+                    "seen": 0,
+                    "deliver": "u9"
+                }
+            ]
+        });
+        let parsed_top = parse_status_msg_value(&top_level_ids);
+        assert_eq!(parsed_top.len(), 1);
+        assert_eq!(parsed_top[0].0, "3001");
+        assert!(parsed_top[0].1.is_empty());
+        assert_eq!(parsed_top[0].2, vec!["u9".to_string()]);
+        assert!(!parsed_top[0].3);
+        assert!(parsed_top[0].4);
+    }
+
+    #[test]
+    fn apply_last_seen_bucket_merges_group_member_seen_uids() {
+        let db = ZaloDb::open_in_memory().expect("in-memory db");
+        db.upsert_conversation(&DbConversation {
+            thread_id: "g_seen".into(),
+            thread_type: thread_type::GROUP,
+            title: "Seen Group".into(),
+            updated_at: 1000,
+            ..Default::default()
+        })
+        .expect("upsert conv");
+        db.upsert_message(&DbMessage {
+            msg_id: "m_100".into(),
+            cli_msg_id: "c_100".into(),
+            thread_id: "g_seen".into(),
+            thread_type: thread_type::GROUP,
+            uid_from: "self_1".into(),
+            msg_type: "webchat".into(),
+            content_text: "ping".into(),
+            ts: 100,
+            is_self: true,
+            delivery_state: delivery_state::SENT,
+            ..Default::default()
+        })
+        .expect("upsert m_100");
+        db.upsert_message(&DbMessage {
+            msg_id: "m_101".into(),
+            cli_msg_id: "c_101".into(),
+            thread_id: "g_seen".into(),
+            thread_type: thread_type::GROUP,
+            uid_from: "self_1".into(),
+            msg_type: "webchat".into(),
+            content_text: "ping 2".into(),
+            ts: 200,
+            is_self: true,
+            delivery_state: delivery_state::SENT,
+            ..Default::default()
+        })
+        .expect("upsert m_101");
+
+        let bucket = serde_json::json!({
+            "g_seen": {
+                "lastSeenMsgId": "m_101",
+                "seenUids": ["u_a"],
+                "seens": [
+                    { "uid": "u_b", "lastSeenMsgId": "m_100" },
+                    { "userId": "u_c", "msgId": "m_101" }
+                ]
+            }
+        });
+        let mut changed = HashSet::new();
+        apply_last_seen_bucket(&db, &bucket, thread_type::GROUP, &mut changed);
+        assert!(changed.contains(&ThreadKey::group("g_seen")));
+
+        let m100 = db
+            .get_message("g_seen", thread_type::GROUP, "m_100", "")
+            .unwrap()
+            .unwrap();
+        let extra100: serde_json::Value = serde_json::from_str(&m100.extra_json).unwrap();
+        assert_eq!(extra100["seenUids"], serde_json::json!(["u_b"]));
+
+        let m101 = db
+            .get_message("g_seen", thread_type::GROUP, "m_101", "")
+            .unwrap()
+            .unwrap();
+        assert_eq!(m101.delivery_state, delivery_state::SEEN);
+        let extra101: serde_json::Value = serde_json::from_str(&m101.extra_json).unwrap();
+        let seen101 = extra101["seenUids"].as_array().unwrap();
+        assert!(seen101.contains(&serde_json::json!("u_a")));
+        assert!(seen101.contains(&serde_json::json!("u_c")));
+    }
+
+    #[test]
+    fn parse_member_status_infos_extracts_official_status_infos() {
+        let status_infos_payload = serde_json::json!({
+            "data": {
+                "statusInfos": [
+                    {
+                        "tId": "900",
+                        "ids": [
+                            { "id": "u1", "seen": "10050", "deliver": "10055" },
+                            { "id": "u2", "seen": 0, "deliver": 10055 },
+                            { "id": "0", "seen": "10099", "deliver": "10099" }
+                        ]
+                    }
+                ]
+            }
+        });
+        assert_eq!(
+            parse_member_status_infos(&status_infos_payload),
+            vec![
+                ("u1".to_string(), 10050, 10055),
+                ("u2".to_string(), 0, 10055),
+            ]
+        );
+
+        let stringified_payload = serde_json::json!({
+            "data": serde_json::json!({
+                "statusInfos": serde_json::json!([
+                    {
+                        "tId": "900",
+                        "ids": [
+                            { "id": "u3", "seen": "20010", "deliver": "20020" }
+                        ]
+                    }
+                ]).to_string()
+            }).to_string()
+        });
+        assert_eq!(
+            parse_member_status_infos(&stringified_payload),
+            vec![("u3".to_string(), 20010, 20020)]
+        );
+
+        let data_array_payload = serde_json::json!({
+            "data": [
+                {
+                    "tId": "900",
+                    "ids": [
+                        { "id": "u4", "seen": 30010, "deliver": "30020" }
+                    ]
+                }
+            ]
+        });
+        assert_eq!(
+            parse_member_status_infos(&data_array_payload),
+            vec![("u4".to_string(), 30010, 30020)]
+        );
+
+        let legacy_arrays_payload = serde_json::json!({
+            "data": {
+                "ids": [
+                    { "id": "1001", "seen": ["u1", "u2"], "deliver": ["u1", "u2", "u3"] },
+                    { "id": "3001", "seen": 0, "deliver": "u9" },
+                    { "gmi": "2001", "seen": 1, "deliver": 1 }
+                ]
+            }
+        });
+        assert!(parse_member_status_infos(&legacy_arrays_payload).is_empty());
+    }
+
+    #[test]
+    fn cached_thread_receipts_roundtrips_monotonically() {
+        let db = ZaloDb::open_in_memory().expect("in-memory db");
+        let thread = ThreadKey::group("g_receipts");
+        assert!(load_cached_thread_receipts(&db, &thread).is_empty());
+
+        assert!(merge_and_save_cached_thread_receipts(
+            &db,
+            &thread,
+            &[
+                ("u1".to_string(), 100, 105),
+                ("u2".to_string(), 0, 105),
+                ("".to_string(), 999, 999),
+            ],
+        ));
+        assert_eq!(
+            load_cached_thread_receipts(&db, &thread),
+            vec![
+                ("u1".to_string(), 100, 105),
+                ("u2".to_string(), 0, 105),
+            ]
+        );
+
+        assert!(!merge_and_save_cached_thread_receipts(
+            &db,
+            &thread,
+            &[
+                ("u1".to_string(), 90, 102),
+                ("u2".to_string(), 0, 100),
+            ],
+        ));
+        assert_eq!(
+            load_cached_thread_receipts(&db, &thread),
+            vec![
+                ("u1".to_string(), 100, 105),
+                ("u2".to_string(), 0, 105),
+            ]
+        );
+
+        assert!(merge_and_save_cached_thread_receipts(
+            &db,
+            &thread,
+            &[
+                ("u1".to_string(), 100, 110),
+                ("u2".to_string(), 108, 108),
+                ("u3".to_string(), 105, 110),
+            ],
+        ));
+        assert_eq!(
+            load_cached_thread_receipts(&db, &thread),
+            vec![
+                ("u1".to_string(), 100, 110),
+                ("u2".to_string(), 108, 108),
+                ("u3".to_string(), 105, 110),
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_peer_conv_type_classifies_stranger_friend_and_oa() {
+        let db = ZaloDb::open_in_memory().expect("in-memory db");
+        assert_eq!(resolve_peer_conv_type(&db, "unknown_uid"), 0);
+
+        db.upsert_users(&[
+            DbUser {
+                uid: "stranger".into(),
+                is_friend: false,
+                ..Default::default()
+            },
+            DbUser {
+                uid: "friend".into(),
+                is_friend: true,
+                ..Default::default()
+            },
+            DbUser {
+                uid: "oa_type".into(),
+                account_type: 1,
+                is_friend: true,
+                ..Default::default()
+            },
+            DbUser {
+                uid: "oa_json".into(),
+                oa_info_json: r#"{"id":"oa_json"}"#.into(),
+                ..Default::default()
+            },
+        ])
+        .expect("upsert users");
+
+        assert_eq!(resolve_peer_conv_type(&db, "stranger"), 0);
+        assert_eq!(resolve_peer_conv_type(&db, "friend"), 1);
+        assert_eq!(resolve_peer_conv_type(&db, "oa_type"), 2);
+        assert_eq!(resolve_peer_conv_type(&db, "oa_json"), 2);
     }
 }

@@ -6432,6 +6432,31 @@ impl MessageDeliveryStatus {
     pub fn is_delivered(&self) -> bool {
         value_is_truthy_or_nonempty(&self.deliver)
     }
+
+    /// Parses a scalar `seen` message-ID watermark (`statusInfos` format), returning `0` otherwise.
+    pub fn seen_msg_id(&self) -> i64 {
+        scalar_to_positive_msg_id(&self.seen)
+    }
+
+    /// Parses a scalar `deliver` message-ID watermark (`statusInfos` format), returning `0` otherwise.
+    pub fn deliver_msg_id(&self) -> i64 {
+        scalar_to_positive_msg_id(&self.deliver)
+    }
+}
+
+fn scalar_to_positive_msg_id(val: &serde_json::Value) -> i64 {
+    match val {
+        serde_json::Value::Number(n) => n.as_i64().filter(|&v| v > 0).unwrap_or(0),
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                trimmed.parse::<i64>().ok().filter(|&v| v > 0).unwrap_or(0)
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
 }
 
 fn value_is_truthy_or_nonempty(val: &serde_json::Value) -> bool {

@@ -5189,18 +5189,34 @@ impl E2eeService {
                 } else {
                     delivery_state::DELIVERED
                 };
-                let target_id = json_str(item, "rGmi")
-                    .or_else(|| json_str(item, "gmi"))
-                    .or_else(|| json_str(item, "msgId"))
-                    .or_else(|| json_str(item, "cmi"))
-                    .unwrap_or_default();
-                if !group_id.is_empty() && !target_id.is_empty() {
+                let target_id =
+                    first_non_empty_json_id(item, &["rGmi", "gmi", "msgId", "cmi"]);
+                let cli_id =
+                    first_non_empty_json_id(item, &["cmi", "cliMsgId", "clientId"]);
+                let lookup_id = if !target_id.is_empty() {
+                    target_id.as_str()
+                } else {
+                    cli_id.as_str()
+                };
+                if !group_id.is_empty() && !lookup_id.is_empty() {
                     let _ = self.inner.db.mark_delivered_or_seen(
                         &group_id,
                         thread_type::GROUP,
-                        &target_id,
+                        lookup_id,
                         target_state,
                     );
+                    if is_seen {
+                        let reader_uids = extract_group_ack_reader_uids(item, &my_uid, true);
+                        if !reader_uids.is_empty() {
+                            let _ = self.inner.db.merge_message_seen_uids(
+                                &group_id,
+                                thread_type::GROUP,
+                                &target_id,
+                                &cli_id,
+                                &reader_uids,
+                            );
+                        }
+                    }
                 }
                 continue;
             }
@@ -7520,6 +7536,56 @@ fn extract_uid_entry(val: &serde_json::Value) -> Option<String> {
             .or_else(|| json_str(val, "id")),
         _ => None,
     }
+}
+
+fn first_non_empty_json_id(obj: &serde_json::Value, keys: &[&str]) -> String {
+    keys.iter()
+        .find_map(|key| {
+            json_str(obj, key)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && s != "0")
+        })
+        .unwrap_or_default()
+}
+
+fn extract_group_ack_reader_uids(
+    item: &serde_json::Value,
+    my_uid: &str,
+    include_seen_uids: bool,
+) -> Vec<String> {
+    let mut uids = Vec::new();
+    let mut seen = HashSet::new();
+    let my_uid = my_uid.trim();
+
+    let mut push_uid = |raw: &str| {
+        let uid = raw.trim();
+        if !uid.is_empty() && uid != "0" && uid != my_uid && seen.insert(uid.to_string()) {
+            uids.push(uid.to_string());
+        }
+    };
+
+    let array_keys: &[&str] = if include_seen_uids {
+        &["seenUids", "deliveredUids"]
+    } else {
+        &["deliveredUids"]
+    };
+    for key in array_keys {
+        if let Some(arr) = item.get(*key).and_then(|v| v.as_array()) {
+            for entry in arr {
+                if let Some(uid) = extract_uid_entry(entry) {
+                    push_uid(&uid);
+                }
+            }
+        }
+    }
+
+    for key in ["si", "uid", "fromUid", "uidFrom"] {
+        if let Some(uid) = json_str(item, key) {
+            push_uid(&uid);
+        }
+    }
+
+    uids
 }
 
 fn resolve_control_peer_uid(my_uid: &str, item: &E2eeSessionControlItem) -> String {
@@ -11706,5 +11772,147 @@ mod tests {
 
         ws.stop();
         let _ = ws_srv.await;
+    }
+
+    #[tokio::test]
+    async fn group_delivery_acks_records_seen_uids_in_db() {
+        let db = ZaloDb::open_in_memory().unwrap();
+        let client = test_group_client_for_uid("111111", "http://127.0.0.1:1", DESKTOP_WIN_API_TYPE);
+        let ws = test_ws_handle(&client);
+        let svc = E2eeService::new(db.clone(), client, ws.clone());
+
+        db.upsert_message(&DbMessage {
+            msg_id: "gm-seen-1".to_string(),
+            cli_msg_id: "cm-seen-1".to_string(),
+            thread_id: "9001".to_string(),
+            thread_type: thread_type::GROUP,
+            uid_from: "111111".to_string(),
+            sender_name: "Bạn".to_string(),
+            msg_type: "webchat".to_string(),
+            content_text: "hello group".to_string(),
+            content_json: "\"hello group\"".to_string(),
+            ts: 1000,
+            is_self: true,
+            delivery_state: delivery_state::SENT,
+            extra_json: r#"{"existing":true}"#.to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        db.upsert_message(&DbMessage {
+            msg_id: "gm-seen-2".to_string(),
+            cli_msg_id: "cm-seen-2".to_string(),
+            thread_id: "9001".to_string(),
+            thread_type: thread_type::GROUP,
+            uid_from: "111111".to_string(),
+            sender_name: "Bạn".to_string(),
+            msg_type: "webchat".to_string(),
+            content_text: "second msg".to_string(),
+            content_json: "\"second msg\"".to_string(),
+            ts: 2000,
+            is_self: true,
+            delivery_state: delivery_state::SENT,
+            extra_json: "{}".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Non-seen delivered ack must advance to DELIVERED without recording seenUids.
+        svc.handle_group_delivery_acks(
+            554,
+            &[serde_json::json!({
+                "groupId": "g9001",
+                "rGmi": "gm-seen-1",
+                "seen": 0,
+                "seenUids": ["222222"],
+                "deliveredUids": ["333333"],
+                "err": 0
+            })],
+        )
+        .await
+        .unwrap();
+        let after_delivered = db
+            .get_message("9001", thread_type::GROUP, "gm-seen-1", "cm-seen-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_delivered.delivery_state, delivery_state::DELIVERED);
+        let delivered_extra: serde_json::Value =
+            serde_json::from_str(&after_delivered.extra_json).unwrap();
+        assert_eq!(delivered_extra["existing"], true);
+        assert!(delivered_extra.get("seenUids").is_none());
+
+        // Seen ack with empty rGmi falls back to gmi, filters my_uid/"0", trims, and merges seenUids.
+        svc.handle_group_delivery_acks(
+            554,
+            &[serde_json::json!({
+                "groupId": "9001",
+                "rGmi": "",
+                "gmi": "gm-seen-1",
+                "seen": 1,
+                "si": " 222222 ",
+                "seenUids": ["111111", "0", "333333", " "],
+                "err": 0,
+                "errC": 0
+            })],
+        )
+        .await
+        .unwrap();
+        let after_seen = db
+            .get_message("9001", thread_type::GROUP, "gm-seen-1", "cm-seen-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_seen.delivery_state, delivery_state::SEEN);
+        let seen_extra: serde_json::Value = serde_json::from_str(&after_seen.extra_json).unwrap();
+        assert_eq!(seen_extra["existing"], true);
+        assert_eq!(seen_extra["seenUids"], serde_json::json!(["333333", "222222"]));
+
+        // Subsequent seen ack on cmd 558 using cmi fallback merges new reader without duplicates.
+        svc.handle_delivery_acks(
+            558,
+            false,
+            &[serde_json::json!({
+                "grid": "9001",
+                "cmi": "cm-seen-1",
+                "seen": 1,
+                "uidFrom": "444444",
+                "seenUids": ["222222"],
+                "err": 0
+            })],
+        )
+        .await
+        .unwrap();
+        let after_second_seen = db
+            .get_message("9001", thread_type::GROUP, "gm-seen-1", "cm-seen-1")
+            .unwrap()
+            .unwrap();
+        let second_extra: serde_json::Value =
+            serde_json::from_str(&after_second_seen.extra_json).unwrap();
+        assert_eq!(
+            second_extra["seenUids"],
+            serde_json::json!(["333333", "222222", "444444"])
+        );
+
+        // msgId fallback with scalar si only also advances to SEEN and records seenUids.
+        svc.handle_group_delivery_acks(
+            554,
+            &[serde_json::json!({
+                "di": "9001",
+                "msgId": "gm-seen-2",
+                "seen": true,
+                "si": "555555",
+                "err": 0
+            })],
+        )
+        .await
+        .unwrap();
+        let msg2 = db
+            .get_message("9001", thread_type::GROUP, "gm-seen-2", "cm-seen-2")
+            .unwrap()
+            .unwrap();
+        assert_eq!(msg2.delivery_state, delivery_state::SEEN);
+        let msg2_extra: serde_json::Value = serde_json::from_str(&msg2.extra_json).unwrap();
+        assert_eq!(msg2_extra["seenUids"], serde_json::json!(["555555"]));
+
+        ws.stop();
     }
 }

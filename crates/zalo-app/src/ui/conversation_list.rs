@@ -20,8 +20,9 @@ use crate::i18n::tr;
 use crate::runtime::RuntimeHandle;
 use crate::state::{
     AppState, AttachmentRenderKind, AuthPhase, ConfirmAction, ConvFilter, GroupMgmtTab, ModalKind,
-    NavTab, SearchDateFilter, SearchTypeFilter, ThreadKey, UiCommand, WsConnectionStatus,
-    format_file_size, format_short_time, parse_message_attachment,
+    NavTab, SearchDateFilter, SearchTypeFilter, StatusBadgeTone, ThreadKey, UiCommand,
+    UserPresenceStatus, UserStatusBadge, WsConnectionStatus, format_file_size, format_short_time,
+    format_user_presence_label, parse_message_attachment,
 };
 use crate::theme::{self, FONT_BOLD, FONT_SEMIBOLD, ZaloPalette};
 use crate::ui::avatar;
@@ -33,7 +34,6 @@ const SEARCH_GROUPS_INITIAL: usize = 15;
 const SEARCH_MSGS_INITIAL: usize = 25;
 const SEARCH_FILES_INITIAL: usize = 10;
 const SEARCH_LINKS_INITIAL: usize = 10;
-const ONLINE_STATUS_WINDOW_MS: i64 = 300_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum SearchCategoryFilter {
@@ -383,24 +383,7 @@ fn save_recent_search(runtime: &RuntimeHandle, raw_query: &str) {
 }
 
 fn is_user_online_at(state: &AppState, uid: &str, now_ms: i64) -> bool {
-    if uid.is_empty() || uid == state.self_uid {
-        return false;
-    }
-    if state.online_uids.contains(uid) {
-        return true;
-    }
-    let Some(&raw_ts) = state.user_online_status.get(uid) else {
-        return false;
-    };
-    if raw_ts <= 0 {
-        return false;
-    }
-    let ts_ms = if raw_ts < 10_000_000_000 {
-        raw_ts.saturating_mul(1000)
-    } else {
-        raw_ts
-    };
-    now_ms.saturating_sub(ts_ms) <= ONLINE_STATUS_WINDOW_MS
+    uid != state.self_uid && state.is_user_online(uid, now_ms)
 }
 
 pub(crate) fn conv_matches_filter(
@@ -4971,7 +4954,97 @@ fn conv_is_oa_verified(state: &AppState, uid: &str) -> bool {
         })
 }
 
-fn resolve_conv_emoji_status(state: &AppState, uid: &str) -> Option<(String, Option<String>)> {
+pub(crate) struct PreparedStatusPill {
+    pub(crate) label: String,
+    pub(crate) color: Color32,
+    pub(crate) galley: std::sync::Arc<egui::Galley>,
+    pub(crate) width: f32,
+}
+
+pub(crate) fn status_badge_color(tone: StatusBadgeTone, pal: &ZaloPalette) -> Color32 {
+    match tone {
+        StatusBadgeTone::Danger => pal.danger_red,
+        StatusBadgeTone::Accent => pal.accent_blue,
+        StatusBadgeTone::Warning => pal.pin_amber,
+        StatusBadgeTone::Success => pal.online_text,
+        StatusBadgeTone::Muted => pal.text_muted,
+    }
+}
+
+pub(crate) fn prepare_compact_status_pills(
+    ui: &egui::Ui,
+    badges: &[UserStatusBadge],
+    max_total_w: f32,
+    item_spacing: f32,
+    pal: &ZaloPalette,
+) -> (Vec<PreparedStatusPill>, f32) {
+    let mut pills = Vec::new();
+    let mut used_w = 0.0_f32;
+    let mut budget = max_total_w.max(0.0);
+    for badge in badges {
+        let color = status_badge_color(badge.tone, pal);
+        let mut job = LayoutJob::single_section(
+            badge.label.clone(),
+            TextFormat {
+                font_id: FontId::new(
+                    theme::scaled_size(9.5),
+                    FontFamily::Name(FONT_SEMIBOLD.into()),
+                ),
+                color,
+                ..Default::default()
+            },
+        );
+        job.wrap = egui::text::TextWrapping {
+            max_width: 82.0,
+            max_rows: 1,
+            break_anywhere: true,
+            overflow_character: Some('…'),
+        };
+        let galley = ui.fonts_mut(|f| f.layout_job(job));
+        let pill_w = (galley.size().x + 8.0).clamp(20.0, 90.0);
+        let needed = pill_w + item_spacing;
+        if needed > budget {
+            continue;
+        }
+        budget -= needed;
+        used_w += needed;
+        pills.push(PreparedStatusPill {
+            label: badge.label.clone(),
+            color,
+            galley,
+            width: pill_w,
+        });
+    }
+    (pills, used_w)
+}
+
+pub(crate) fn paint_compact_status_pills(ui: &mut egui::Ui, pills: Vec<PreparedStatusPill>) {
+    for pill in pills {
+        let (pill_rect, pill_resp) =
+            ui.allocate_exact_size(Vec2::new(pill.width, 15.0), Sense::hover());
+        ui.painter().rect(
+            pill_rect,
+            CornerRadius::same(4),
+            pill.color.gamma_multiply(0.14),
+            Stroke::new(0.8, pill.color.gamma_multiply(0.42)),
+            StrokeKind::Inside,
+        );
+        ui.painter().galley(
+            Pos2::new(
+                pill_rect.left() + 4.0,
+                pill_rect.center().y - pill.galley.size().y * 0.5,
+            ),
+            pill.galley,
+            pill.color,
+        );
+        pill_resp.on_hover_text(pill.label);
+    }
+}
+
+pub(crate) fn resolve_conv_emoji_status(
+    state: &AppState,
+    uid: &str,
+) -> Option<(String, Option<String>)> {
     let st = state.emoji_statuses.get(uid)?;
     if st.duration > 0 && st.created_time > 0 {
         let now_s = Utc::now().timestamp();
@@ -5163,22 +5236,45 @@ fn draw_conversation_row_inner(
         );
 
         let now_ms = Utc::now().timestamp_millis();
-        let is_online = conv.thread_type == thread_type::USER
-            && !conv.is_cloud
-            && is_user_online_at(state, &conv.thread_id, now_ms);
-        let is_close_friend = conv.thread_type == thread_type::USER
-            && !conv.is_cloud
-            && state.close_friend_uids.contains(&conv.thread_id);
-        let is_oa_verified = conv.thread_type == thread_type::USER
-            && !conv.is_cloud
-            && conv_is_oa_verified(state, &conv.thread_id);
+        let is_direct_user = conv.thread_type == thread_type::USER && !conv.is_cloud;
+        let presence = if is_direct_user {
+            state.resolve_user_presence(&conv.thread_id, now_ms)
+        } else {
+            UserPresenceStatus::Unknown
+        };
+        let is_online = is_direct_user
+            && conv.thread_id != state.self_uid
+            && matches!(presence, UserPresenceStatus::Online { .. });
+        let is_close_friend = is_direct_user
+            && (state.close_friend_uids.contains(&conv.thread_id)
+                || state
+                    .users
+                    .get(&conv.thread_id)
+                    .is_some_and(|u| u.is_close_friend));
+        let is_oa_verified = is_direct_user && conv_is_oa_verified(state, &conv.thread_id);
+        let status_badges: Vec<UserStatusBadge> = if is_direct_user {
+            let verified_lbl = tr(&lang, "Đã xác thực");
+            let oa_lbl = tr(&lang, "Official Account");
+            let close_lbl = tr(&lang, "Bạn thân");
+            state
+                .collect_user_status_badges(&conv.thread_id, conv.is_cloud, false, &lang)
+                .into_iter()
+                .filter(|b| {
+                    b.label != verified_lbl
+                        && b.label != close_lbl
+                        && !(is_oa_verified && b.label == oa_lbl)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let is_e2ee_enabled = !conv.is_cloud
             && matches!(conv.thread_type, thread_type::USER | thread_type::GROUP)
             && state.e2ee.is_thread_enabled(
                 &conv.thread_id,
                 conv.thread_type == thread_type::GROUP,
             );
-        let emoji_status = if conv.thread_type == thread_type::USER && !conv.is_cloud {
+        let emoji_status = if is_direct_user {
             resolve_conv_emoji_status(state, &conv.thread_id)
         } else {
             None
@@ -5218,6 +5314,12 @@ fn draw_conversation_row_inner(
                 conv.is_cloud,
                 row_bg,
             )
+        };
+        let av_resp = if let Some((presence_label, _)) = format_user_presence_label(&presence, &lang)
+        {
+            av_resp.on_hover_text(presence_label)
+        } else {
+            av_resp
         };
         resp |= av_resp;
 
@@ -5377,9 +5479,22 @@ fn draw_conversation_row_inner(
                         let star_reserve = if is_close_friend { 17.0 } else { 0.0 };
                         let oa_reserve = if is_oa_verified { 20.0 } else { 0.0 };
                         let es_reserve = if emoji_status.is_some() { 18.0 } else { 0.0 };
-                        let title_max_w =
-                            (rem_w - e2ee_reserve - star_reserve - oa_reserve - es_reserve)
-                                .max(20.0);
+                        let pill_budget = (rem_w
+                            - e2ee_reserve
+                            - star_reserve
+                            - oa_reserve
+                            - es_reserve
+                            - 64.0)
+                            .max(0.0);
+                        let (status_pills, badge_reserve) =
+                            prepare_compact_status_pills(ui, &status_badges, pill_budget, 4.0, pal);
+                        let title_max_w = (rem_w
+                            - e2ee_reserve
+                            - star_reserve
+                            - oa_reserve
+                            - es_reserve
+                            - badge_reserve)
+                            .max(20.0);
                         let base_family = if conv.unread_count > 0 {
                             FontFamily::Name(FONT_BOLD.into())
                         } else {
@@ -5434,6 +5549,9 @@ fn draw_conversation_row_inner(
                                 pal.online_text,
                             );
                             lock_resp.on_hover_text(tr(&lang, "Mã hóa đầu cuối"));
+                        }
+                        if !status_pills.is_empty() {
+                            paint_compact_status_pills(ui, status_pills);
                         }
                         if let Some((es_cap, _)) = emoji_status.as_ref() {
                             let side = if emoji_status_tex.is_some() { 14.0 } else { 10.0 };

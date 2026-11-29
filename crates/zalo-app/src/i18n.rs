@@ -1939,6 +1939,25 @@ pub fn tr<'a>(lang: &str, vi: &'a str) -> &'a str {
         "Ảnh chụp màn hình" => "Screenshot",
         "Ảnh đã chọn" => "Selected image",
 
+        // User Presence & Account Status Badges
+        "Truy cập vừa xong" => "Active just now",
+        "Truy cập" => "Active",
+        "phút trước" => "min ago",
+        "giờ trước" => "hr ago",
+        "ngày trước" => "days ago",
+        "Trạng thái truy cập ẩn" => "Online status hidden",
+        "Đang hoạt động trên PC" => "Active on PC",
+        "Đang hoạt động trên Web" => "Active on Web",
+        "Đang bận" => "Busy",
+        "Tạm vắng" => "Away",
+        "Đang ẩn trạng thái truy cập" => "Online status hidden",
+        "đang hoạt động" => "online",
+        "Tài khoản bị khóa" => "Account restricted",
+        "Trạng thái hoạt động" => "Activity status",
+        "Trạng thái tài khoản" => "Account status",
+        "Đã xem bởi tất cả" => "Seen by everyone",
+        "Không hiển thị trạng thái truy cập" => "Online status hidden",
+
         _ => vi,
     }
 }
