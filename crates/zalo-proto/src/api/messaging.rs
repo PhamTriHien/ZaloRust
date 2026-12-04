@@ -21,15 +21,15 @@ use crate::models::{
     DeleteMessageTarget, DestType, ForwardLocationInfo, ForwardMessageFail, ForwardMessageInput,
     ForwardMessagePayload, ForwardMessageResponse, ForwardMessageSuccess, GetCloudMessageOptions,
     GetCloudMessageResponse, ImportantMessagesPage, MessageDeliveryStatus, MessageEffectInfo,
-    OutgoingMention, OutgoingMessage, OutgoingStyle, ParsedLink, ParsedLinkResponse, QuickMessageUploadedPhoto,
-    ReactionBatchEntry, ReactionKind, ReactionTarget, ReceiptMessageParam, SeasonalEffectInfo,
-    SendLinkOptions, SendLinkResponse, SendMessageQuote, SendMessageResponse, SendMessageResult,
-    StatusResponse, SyncMediaActionItem, ThreadType, TranslateAutoMsgInput,
-    TranslateSuggestMsgInput, UndoEvent, UndoTarget, UploadAttachmentResult, UploadDoneData,
-    UploadedAttachmentResult, UploadedFile, UploadedImage, UploadedVideoResult,
-    UploadedVoiceResult, Urgency, ZaloMessage, ZpwServiceMap, de_i32_from_any, de_i64_from_any,
-    de_opt_string_from_any, de_string_from_any, forward_msg_type, get_client_message_type,
-    split_raw_messages,
+    OutgoingMention, OutgoingMessage, OutgoingStyle, ParsedLink, ParsedLinkResponse,
+    PhotoStickerSendOptions, QuickMessageUploadedPhoto, ReactionBatchEntry, ReactionKind,
+    ReactionTarget, ReceiptMessageParam, SeasonalEffectInfo, SendLinkOptions, SendLinkResponse,
+    SendMessageQuote, SendMessageResponse, SendMessageResult, StatusResponse, SyncMediaActionItem,
+    ThreadType, TranslateAutoMsgInput, TranslateSuggestMsgInput, UndoEvent, UndoTarget,
+    UploadAttachmentResult, UploadDoneData, UploadedAttachmentResult, UploadedFile,
+    UploadedImage, UploadedVideoResult, UploadedVoiceResult, Urgency, ZaloMessage, ZpwServiceMap,
+    build_no_border_sticker_properties, de_i32_from_any, de_i64_from_any, de_opt_string_from_any,
+    de_string_from_any, forward_msg_type, get_client_message_type, split_raw_messages,
 };
 pub use crate::models::{
     QuoteInput, SUPPORTED_TRANSLATE_LANGS, TranslateSetting, UploadCancelFlag,
@@ -503,6 +503,30 @@ impl ZaloClient {
             thread_type,
             false,
             None,
+            false,
+            progress,
+            cancel,
+        )
+        .await
+    }
+
+    /// Uploads files verbatim via `asyncfile/upload` without server-side image transcoding,
+    /// preserving alpha transparency and animation frames for `.webp`/`.png` stickers.
+    pub async fn upload_raw_file_with_progress_cancel(
+        &self,
+        sources: &[AttachmentInput],
+        thread_id: &str,
+        thread_type: ThreadType,
+        progress: Option<UploadProgressCallback>,
+        cancel: Option<UploadCancelFlag>,
+    ) -> Result<Vec<UploadAttachmentResult>> {
+        self.upload_attachment_inner(
+            sources,
+            thread_id,
+            thread_type,
+            false,
+            None,
+            true,
             progress,
             cancel,
         )
@@ -528,6 +552,7 @@ impl ZaloClient {
             thread_type,
             true,
             ee_type,
+            false,
             progress,
             cancel,
         )
@@ -542,6 +567,7 @@ impl ZaloClient {
         thread_type: ThreadType,
         is_e2ee: bool,
         ee_type: Option<&str>,
+        force_raw_file: bool,
         progress: Option<UploadProgressCallback>,
         cancel: Option<UploadCancelFlag>,
     ) -> Result<Vec<UploadAttachmentResult>> {
@@ -621,15 +647,16 @@ impl ZaloClient {
             }
 
             let is_image = matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp" | "bmp");
-            let is_video = is_video_extension(&ext);
-            let endpoint_suffix = if is_image {
+            let use_photo_endpoint = is_image && !force_raw_file;
+            let is_video = !force_raw_file && is_video_extension(&ext);
+            let endpoint_suffix = if use_photo_endpoint {
                 "photo_original/upload"
             } else {
                 "asyncfile/upload"
             };
             let upload_url = format!("{file_base}/api/{scope}/{endpoint_suffix}");
 
-            let (width, height) = if is_image {
+            let (width, height) = if use_photo_endpoint {
                 if is_e2ee {
                     (opt_w.unwrap_or(0), opt_h.unwrap_or(0))
                 } else {
@@ -664,6 +691,8 @@ impl ZaloClient {
                 photo_id: Option<serde_json::Value>,
                 #[serde(rename = "normalUrl", default, deserialize_with = "de_opt_string_from_any")]
                 normal_url: Option<String>,
+                #[serde(rename = "oriUrl", default, deserialize_with = "de_opt_string_from_any")]
+                ori_url: Option<String>,
                 #[serde(rename = "hdUrl", default, deserialize_with = "de_opt_string_from_any")]
                 hd_url: Option<String>,
                 #[serde(rename = "thumbUrl", default, deserialize_with = "de_opt_string_from_any")]
@@ -675,7 +704,7 @@ impl ZaloClient {
                 AttachmentInput::Path { path, .. } => Some(tokio::fs::File::open(path).await?),
                 AttachmentInput::Bytes { .. } => None,
             };
-            let mut md5_hasher = (!is_image).then(Md5::new);
+            let mut md5_hasher = (!use_photo_endpoint).then(Md5::new);
 
             for chunk_idx in 0..total_chunks {
                 check_upload_cancelled(cancel.as_ref())?;
@@ -732,14 +761,27 @@ impl ZaloClient {
                 let file_id_str = value_opt_to_string(res_data.file_id.as_ref());
                 let photo_id_str = value_opt_to_string(res_data.photo_id.as_ref());
 
-                if is_image {
+                if use_photo_endpoint {
                     if let Some(pid) = photo_id_str
                         && pid != "-1"
                     {
+                        let normal_url = res_data
+                            .normal_url
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| res_data.ori_url.filter(|s| !s.is_empty()))
+                            .unwrap_or_default();
+                        let hd_url = res_data
+                            .hd_url
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| normal_url.clone());
+                        let thumb_url = res_data
+                            .thumb_url
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| normal_url.clone());
                         final_item = Some(UploadAttachmentResult::Image(UploadedImage {
-                            normal_url: res_data.normal_url.unwrap_or_default(),
-                            hd_url: res_data.hd_url.unwrap_or_default(),
-                            thumb_url: res_data.thumb_url.unwrap_or_default(),
+                            normal_url,
+                            hd_url,
+                            thumb_url,
                             photo_id: pid,
                             client_file_id: res_data.client_file_id,
                             chunk_id: res_data.chunk_id,
@@ -984,6 +1026,29 @@ impl ZaloClient {
             group_layout_id: layout_id_num,
             total_item_in_group: total_items_opt,
         })
+    }
+
+    /// Sends a borderless photo-sticker image by CDN URL (`/api/message/photo_url` or `/api/group/photo_url`).
+    pub async fn send_photo_by_url(
+        &self,
+        opts: &PhotoStickerSendOptions,
+        thread_id: &str,
+        thread_type: ThreadType,
+    ) -> Result<SendMessageResult> {
+        let cid = opts
+            .client_id
+            .unwrap_or_else(|| Utc::now().timestamp_millis());
+        let params =
+            build_send_photo_by_url_params(opts, thread_id, thread_type, cid, self.imei())?;
+        let file_base = ZpwServiceMap::pick(&self.service_map().file, "file")?;
+        let scope = if thread_type == ThreadType::Group {
+            "group"
+        } else {
+            "message"
+        };
+        let url_str = format!("{file_base}/api/{scope}/photo_url");
+        self.post_encrypted_json(&url_str, &params, &[("nretry", "0")])
+            .await
     }
 
     /// Sends a previously uploaded video or general file (`asyncfile/msg`).
@@ -2386,49 +2451,60 @@ impl ZaloClient {
         client_id: Option<i64>,
         ttl: Option<i64>,
     ) -> Result<serde_json::Value> {
+        self.send_contact_card_with_qr(
+            thread_id,
+            thread_type,
+            contact_uid,
+            None,
+            client_id,
+            ttl,
+        )
+        .await
+    }
+
+    /// Sends a Zalo contact card (`contact_uid`) with an optional QR code URL to a user or group thread.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_contact_card_with_qr(
+        &self,
+        thread_id: &str,
+        thread_type: ThreadType,
+        contact_uid: &str,
+        qr_code_url: Option<&str>,
+        client_id: Option<i64>,
+        ttl: Option<i64>,
+    ) -> Result<serde_json::Value> {
         let clean_tid = match thread_type {
             ThreadType::Group => thread_id.strip_prefix('g').unwrap_or(thread_id).trim(),
             ThreadType::User => thread_id.trim(),
         };
-        if clean_tid.is_empty() || contact_uid.trim().is_empty() {
+        let clean_contact_uid = contact_uid.trim();
+        if clean_tid.is_empty() || clean_contact_uid.is_empty() {
             return Err(ZaloError::InvalidArgument(
                 "Missing thread_id or contact_uid".into(),
             ));
         }
         let cid = client_id.unwrap_or_else(|| Utc::now().timestamp_millis());
         let ttl_val = ttl.unwrap_or(0);
-        let (url_str, params) = match thread_type {
+        let qr_url = qr_code_url.map_or("", str::trim);
+        let url_str = match thread_type {
             ThreadType::User => {
                 let base = ZpwServiceMap::pick(&self.service_map().chat, "chat")?;
-                (
-                    format!("{base}/api/message/contact"),
-                    serde_json::json!({
-                        "toId": clean_tid,
-                        "clientId": cid,
-                        "contactId": contact_uid,
-                        "qrCodeUrl": "",
-                        "oaShortLink": "",
-                        "ttl": ttl_val,
-                        "imei": self.imei(),
-                    }),
-                )
+                format!("{base}/api/message/contact")
             }
             ThreadType::Group => {
                 let base = ZpwServiceMap::pick(&self.service_map().group, "group")?;
-                (
-                    format!("{base}/api/group/contact"),
-                    serde_json::json!({
-                        "grid": clean_tid,
-                        "visibility": 0,
-                        "clientId": cid,
-                        "contactId": contact_uid,
-                        "qrCodeUrl": "",
-                        "oaShortLink": "",
-                        "ttl": ttl_val,
-                    }),
-                )
+                format!("{base}/api/group/contact")
             }
         };
+        let params = build_contact_card_params(
+            clean_tid,
+            thread_type,
+            clean_contact_uid,
+            qr_url,
+            cid,
+            ttl_val,
+            self.imei(),
+        );
         self.post_encrypted_value(&url_str, &params, &[("nretry", "0")])
             .await
     }
@@ -4040,6 +4116,101 @@ fn build_send_link_params(
     Ok(serde_json::Value::Object(params))
 }
 
+fn build_send_photo_by_url_params(
+    opts: &PhotoStickerSendOptions,
+    thread_id: &str,
+    thread_type: ThreadType,
+    client_id: i64,
+    imei: &str,
+) -> Result<serde_json::Value> {
+    let clean_tid = thread_id.strip_prefix('g').unwrap_or(thread_id).trim();
+    if clean_tid.is_empty() || opts.ori_url.trim().is_empty() {
+        return Err(ZaloError::InvalidArgument(
+            "send_photo_by_url requires non-empty thread_id and ori_url".into(),
+        ));
+    }
+
+    let is_group = thread_type == ThreadType::Group;
+    let thumb_url = if opts.thumb_url.is_empty() {
+        &opts.ori_url
+    } else {
+        &opts.thumb_url
+    };
+    let hd_url = if opts.hd_url.is_empty() {
+        &opts.ori_url
+    } else {
+        &opts.hd_url
+    };
+    let properties = serde_json::to_string(&build_no_border_sticker_properties(
+        opts.src_str.as_deref(),
+        opts.src_type,
+    ))?;
+
+    let mut params = serde_json::Map::new();
+    params.insert("clientId".into(), serde_json::json!(client_id));
+    params.insert("title".into(), serde_json::json!(""));
+    params.insert("oriUrl".into(), serde_json::json!(opts.ori_url));
+    params.insert("thumbUrl".into(), serde_json::json!(thumb_url));
+    params.insert("hdUrl".into(), serde_json::json!(hd_url));
+    params.insert("width".into(), serde_json::json!(opts.width));
+    params.insert("height".into(), serde_json::json!(opts.height));
+    params.insert(
+        "thumb_width".into(),
+        serde_json::json!(opts.thumb_width.unwrap_or(opts.width)),
+    );
+    params.insert(
+        "thumb_height".into(),
+        serde_json::json!(opts.thumb_height.unwrap_or(opts.height)),
+    );
+    params.insert("properties".into(), serde_json::Value::String(properties));
+
+    if let Some(ref content_id) = opts.content_id
+        && !content_id.is_empty()
+    {
+        params.insert("contentId".into(), serde_json::json!(content_id));
+    }
+    if let Some(ref wurl) = opts.webp_url
+        && !wurl.is_empty()
+    {
+        params.insert(
+            "webp".into(),
+            serde_json::Value::String(
+                serde_json::json!({
+                    "width": opts.width,
+                    "height": opts.height,
+                    "url": wurl,
+                    "thumb": "",
+                })
+                .to_string(),
+            ),
+        );
+    }
+    if let Some(pst) = opts.p_sticker_type {
+        params.insert(
+            "jcp".into(),
+            serde_json::Value::String(serde_json::json!({ "pStickerType": pst }).to_string()),
+        );
+    }
+
+    params.insert("zsource".into(), serde_json::json!(-1));
+    params.insert("ttl".into(), serde_json::json!(opts.ttl));
+
+    if is_group {
+        params.insert("grid".into(), serde_json::json!(clean_tid));
+        params.insert("visibility".into(), serde_json::json!(0));
+    } else {
+        params.insert("toId".into(), serde_json::json!(clean_tid));
+        params.insert("imei".into(), serde_json::json!(imei));
+    }
+
+    if let Some(ref q) = opts.quote {
+        apply_quote(&mut params, q, is_group)?;
+    }
+    apply_urgency(&mut params, opts.urgency);
+
+    Ok(serde_json::Value::Object(params))
+}
+
 fn receipt_item_json(self_uid: &str, msg: &ReceiptMessageParam, is_group: bool) -> serde_json::Value {
     let di = if is_group {
         msg.id_to.trim_start_matches('g')
@@ -5415,6 +5586,38 @@ fn build_call_end_params(peer_id: &str, call_id: &str, imei: &str) -> serde_json
         "status": 3,
         "imei": imei,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_contact_card_params(
+    clean_tid: &str,
+    thread_type: ThreadType,
+    contact_uid: &str,
+    qr_code_url: &str,
+    client_id: i64,
+    ttl: i64,
+    imei: &str,
+) -> serde_json::Value {
+    match thread_type {
+        ThreadType::User => serde_json::json!({
+            "toId": clean_tid,
+            "clientId": client_id,
+            "contactId": contact_uid,
+            "qrCodeUrl": qr_code_url,
+            "oaShortLink": "",
+            "ttl": ttl,
+            "imei": imei,
+        }),
+        ThreadType::Group => serde_json::json!({
+            "grid": clean_tid,
+            "visibility": 0,
+            "clientId": client_id,
+            "contactId": contact_uid,
+            "qrCodeUrl": qr_code_url,
+            "oaShortLink": "",
+            "ttl": ttl,
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -7984,5 +8187,739 @@ mod tests {
         assert_eq!(video_chunks[2].1["totalSize"], 2500);
 
         srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn send_contact_card_and_with_qr_roundtrip_over_http() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let user_params = build_contact_card_params(
+            "20002",
+            ThreadType::User,
+            "30003",
+            "https://qr.zalo.me/30003",
+            11,
+            0,
+            "imei-cc",
+        );
+        assert_eq!(user_params["toId"], "20002");
+        assert_eq!(user_params["contactId"], "30003");
+        assert_eq!(user_params["qrCodeUrl"], "https://qr.zalo.me/30003");
+        assert_eq!(user_params["imei"], "imei-cc");
+
+        let group_params = build_contact_card_params(
+            "90001",
+            ThreadType::Group,
+            "30003",
+            "",
+            12,
+            60_000,
+            "imei-cc",
+        );
+        assert_eq!(group_params["grid"], "90001");
+        assert_eq!(group_params["visibility"], 0);
+        assert_eq!(group_params["qrCodeUrl"], "");
+        assert_eq!(group_params["ttl"], 60_000);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let key_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [0x55u8; 16]);
+        let key_srv = key_b64.clone();
+        let captured: Arc<Mutex<Vec<(String, serde_json::Value)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let cap_srv = Arc::clone(&captured);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    assert!(n > 0);
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr_str = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr_str.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let raw_req = String::from_utf8_lossy(&buf).to_string();
+                let first_line = raw_req.lines().next().unwrap_or("");
+                let pq = first_line.split_whitespace().nth(1).unwrap_or("");
+                let path = url::Url::parse(&format!("http://localhost{pq}"))
+                    .unwrap()
+                    .path()
+                    .to_string();
+                let raw_body = header_end
+                    .and_then(|e| buf.get(e..))
+                    .map(|b| String::from_utf8_lossy(b).to_string())
+                    .unwrap_or_default();
+                let enc = url::form_urlencoded::parse(raw_body.as_bytes())
+                    .find_map(|(k, v)| (k == "params").then(|| v.into_owned()))
+                    .unwrap();
+                let plain = crypto::decode_aes(&key_srv, &enc).unwrap();
+                let decoded_params: serde_json::Value = serde_json::from_str(&plain).unwrap();
+                cap_srv.lock().unwrap().push((path, decoded_params));
+
+                let inner = serde_json::json!({
+                    "error_code": 0,
+                    "error_message": "",
+                    "data": { "msgId": "88001" }
+                });
+                let outer = serde_json::json!({
+                    "error_code": 0,
+                    "error_message": "",
+                    "data": crypto::encode_aes(&key_srv, &inner.to_string()).unwrap()
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    outer.len(),
+                    outer
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                sock.flush().await.unwrap();
+            }
+        });
+
+        let mut session = crate::auth::ZaloSession {
+            uid: "10001".into(),
+            imei: "imei-cc".into(),
+            secret_key: key_b64,
+            language: "vi".into(),
+            user_agent: "ua".into(),
+            api_version: crate::version::ApiVersionInfo::default(),
+            computer_name: String::new(),
+            cookies: Vec::new(),
+            login_info: crate::models::LoginInfo::default(),
+            server_info: crate::models::ServerInfo::default(),
+            zpw_chts_new: Vec::new(),
+            zpw_ctrs_new: Vec::new(),
+        };
+        session.login_info.zpw_service_map_v3.chat = vec![base_url.clone()];
+        session.login_info.zpw_service_map_v3.group = vec![base_url];
+        let client = ZaloClient::from_session(session).unwrap();
+
+        assert!(
+            client
+                .send_contact_card_with_qr("", ThreadType::User, "30003", None, None, None)
+                .await
+                .is_err()
+        );
+
+        let r1 = client
+            .send_contact_card("20002", ThreadType::User, "30003", Some(101), Some(60_000))
+            .await
+            .unwrap();
+        assert_eq!(r1["msgId"], "88001");
+
+        let r2 = client
+            .send_contact_card_with_qr(
+                "20002",
+                ThreadType::User,
+                "30003",
+                Some("https://qr.zalo.me/30003"),
+                Some(102),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2["msgId"], "88001");
+
+        let r3 = client
+            .send_contact_card_with_qr(
+                "g90001",
+                ThreadType::Group,
+                "30003",
+                Some("https://qr.zalo.me/30003"),
+                Some(103),
+                Some(30_000),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3["msgId"], "88001");
+
+        {
+            let reqs = captured.lock().unwrap();
+            assert_eq!(reqs.len(), 3);
+            assert_eq!(reqs[0].0, "/api/message/contact");
+            assert_eq!(reqs[0].1["qrCodeUrl"], "");
+            assert_eq!(reqs[0].1["clientId"], 101);
+            assert_eq!(reqs[0].1["ttl"], 60_000);
+
+            assert_eq!(reqs[1].0, "/api/message/contact");
+            assert_eq!(reqs[1].1["qrCodeUrl"], "https://qr.zalo.me/30003");
+            assert_eq!(reqs[1].1["clientId"], 102);
+            assert_eq!(reqs[1].1["ttl"], 0);
+
+            assert_eq!(reqs[2].0, "/api/group/contact");
+            assert_eq!(reqs[2].1["grid"], "90001");
+            assert_eq!(reqs[2].1["qrCodeUrl"], "https://qr.zalo.me/30003");
+            assert_eq!(reqs[2].1["clientId"], 103);
+            assert_eq!(reqs[2].1["ttl"], 30_000);
+        }
+
+        let _ = srv.await;
+    }
+
+    #[test]
+    fn build_send_photo_by_url_params_for_user_and_group() {
+        let mut invalid = PhotoStickerSendOptions {
+            ori_url: "   ".into(),
+            width: 240,
+            height: 240,
+            ..Default::default()
+        };
+        assert!(matches!(
+            build_send_photo_by_url_params(&invalid, "20002", ThreadType::User, 1, "imei-1"),
+            Err(ZaloError::InvalidArgument(_))
+        ));
+
+        invalid.ori_url = "https://cdn/sticker.png".into();
+        assert!(matches!(
+            build_send_photo_by_url_params(&invalid, "  ", ThreadType::User, 1, "imei-1"),
+            Err(ZaloError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            build_send_photo_by_url_params(&invalid, "g  ", ThreadType::Group, 1, "imei-1"),
+            Err(ZaloError::InvalidArgument(_))
+        ));
+
+        let user_opts = PhotoStickerSendOptions {
+            ori_url: "https://cdn/ori.png".into(),
+            hd_url: String::new(),
+            thumb_url: String::new(),
+            webp_url: Some("https://cdn/stk.webp".into()),
+            width: 320,
+            height: 320,
+            thumb_width: None,
+            thumb_height: None,
+            content_id: Some("cid_1".into()),
+            p_sticker_type: Some(1),
+            src_str: Some("@STICKER".into()),
+            src_type: Some(0),
+            ttl: 60_000,
+            client_id: Some(42),
+            quote: Some(QuoteInput {
+                content: serde_json::Value::String("hi".into()),
+                msg_type: "webchat".into(),
+                property_ext: None,
+                uid_from: "20002".into(),
+                msg_id: "501".into(),
+                cli_msg_id: "500".into(),
+                ts: 1_700_000_000,
+                ttl: 0,
+            }),
+            urgency: Some(Urgency::Important),
+        };
+        let user_params =
+            build_send_photo_by_url_params(&user_opts, "20002", ThreadType::User, 42, "imei-u")
+                .unwrap();
+        assert_eq!(user_params["clientId"], 42);
+        assert_eq!(user_params["title"], "");
+        assert_eq!(user_params["oriUrl"], "https://cdn/ori.png");
+        assert_eq!(user_params["hdUrl"], "https://cdn/ori.png");
+        assert_eq!(user_params["thumbUrl"], "https://cdn/ori.png");
+        assert_eq!(user_params["width"], 320);
+        assert_eq!(user_params["height"], 320);
+        assert_eq!(user_params["thumb_width"], 320);
+        assert_eq!(user_params["thumb_height"], 320);
+        assert_eq!(user_params["contentId"], "cid_1");
+        assert_eq!(user_params["zsource"], -1);
+        assert_eq!(user_params["ttl"], 60_000);
+        assert_eq!(user_params["toId"], "20002");
+        assert_eq!(user_params["imei"], "imei-u");
+        assert!(user_params.get("grid").is_none());
+        assert_eq!(user_params["qmsgId"], "501");
+        assert_eq!(user_params["metaData"]["urgency"], 1);
+
+        let user_props: serde_json::Value =
+            serde_json::from_str(user_params["properties"].as_str().unwrap()).unwrap();
+        assert_eq!(user_props["type"], 3);
+        let user_ext: serde_json::Value =
+            serde_json::from_str(user_props["ext"].as_str().unwrap()).unwrap();
+        assert_eq!(user_ext["sSrcStr"], "@STICKER");
+        assert_eq!(user_ext["sSrcType"], 0);
+
+        let webp_val: serde_json::Value =
+            serde_json::from_str(user_params["webp"].as_str().unwrap()).unwrap();
+        assert_eq!(webp_val["width"], 320);
+        assert_eq!(webp_val["height"], 320);
+        assert_eq!(webp_val["url"], "https://cdn/stk.webp");
+        assert_eq!(webp_val["thumb"], "");
+
+        let jcp_val: serde_json::Value =
+            serde_json::from_str(user_params["jcp"].as_str().unwrap()).unwrap();
+        assert_eq!(jcp_val["pStickerType"], 1);
+
+        let group_opts = PhotoStickerSendOptions {
+            ori_url: "https://cdn/g_ori.png".into(),
+            hd_url: "https://cdn/g_hd.png".into(),
+            thumb_url: "https://cdn/g_thumb.png".into(),
+            width: 512,
+            height: 512,
+            thumb_width: Some(128),
+            thumb_height: Some(128),
+            ttl: 0,
+            ..Default::default()
+        };
+        let group_params =
+            build_send_photo_by_url_params(&group_opts, "g90001", ThreadType::Group, 99, "imei-g")
+                .unwrap();
+        assert_eq!(group_params["grid"], "90001");
+        assert_eq!(group_params["visibility"], 0);
+        assert!(group_params.get("toId").is_none());
+        assert!(group_params.get("imei").is_none());
+        assert!(group_params.get("contentId").is_none());
+        assert!(group_params.get("webp").is_none());
+        assert!(group_params.get("jcp").is_none());
+        assert_eq!(group_params["hdUrl"], "https://cdn/g_hd.png");
+        assert_eq!(group_params["thumbUrl"], "https://cdn/g_thumb.png");
+        assert_eq!(group_params["thumb_width"], 128);
+        assert_eq!(group_params["thumb_height"], 128);
+        assert_eq!(group_params["zsource"], -1);
+    }
+
+    #[tokio::test]
+    async fn send_photo_by_url_roundtrip_over_http_and_ori_url_fallback() {
+        use std::sync::Mutex;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let key_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [0x44u8; 16]);
+        let key_srv = key_b64.clone();
+        let captured: Arc<Mutex<Vec<(String, serde_json::Value)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let cap_srv = Arc::clone(&captured);
+
+        let srv = tokio::spawn(async move {
+            for idx in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    assert!(n > 0);
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr_str = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr_str.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let raw_req = String::from_utf8_lossy(&buf).to_string();
+                let first_line = raw_req.lines().next().unwrap_or("");
+                let pq = first_line.split_whitespace().nth(1).unwrap_or("");
+                let parsed_url = url::Url::parse(&format!("http://localhost{pq}")).unwrap();
+                let path = parsed_url.path().to_string();
+                let raw_body = header_end
+                    .and_then(|e| buf.get(e..))
+                    .map(|b| String::from_utf8_lossy(b).to_string())
+                    .unwrap_or_default();
+
+                let enc = parsed_url
+                    .query_pairs()
+                    .find_map(|(k, v)| (k == "params").then(|| v.into_owned()))
+                    .or_else(|| {
+                        url::form_urlencoded::parse(raw_body.as_bytes())
+                            .find_map(|(k, v)| (k == "params").then(|| v.into_owned()))
+                    })
+                    .unwrap();
+                let plain = crypto::decode_aes(&key_srv, &enc).unwrap();
+                let decoded_params: serde_json::Value = serde_json::from_str(&plain).unwrap();
+                cap_srv.lock().unwrap().push((path.clone(), decoded_params));
+
+                let inner = if path == "/api/message/photo_original/upload" {
+                    serde_json::json!({
+                        "error_code": 0,
+                        "error_message": "",
+                        "data": {
+                            "finished": 1,
+                            "clientFileId": 55,
+                            "chunkId": 1,
+                            "photoId": "p_ori_only",
+                            "oriUrl": "https://cdn/ori_only.png"
+                        }
+                    })
+                } else {
+                    serde_json::json!({
+                        "error_code": 0,
+                        "error_message": "",
+                        "data": { "msgId": (77000 + idx).to_string() }
+                    })
+                };
+                let outer = serde_json::json!({
+                    "error_code": 0,
+                    "error_message": "",
+                    "data": crypto::encode_aes(&key_srv, &inner.to_string()).unwrap()
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    outer.len(),
+                    outer
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                sock.flush().await.unwrap();
+            }
+        });
+
+        let mut session = crate::auth::ZaloSession {
+            uid: "10001".into(),
+            imei: "imei-ps".into(),
+            secret_key: key_b64,
+            language: "vi".into(),
+            user_agent: "ua".into(),
+            api_version: crate::version::ApiVersionInfo::default(),
+            computer_name: String::new(),
+            cookies: Vec::new(),
+            login_info: crate::models::LoginInfo::default(),
+            server_info: crate::models::ServerInfo::default(),
+            zpw_chts_new: Vec::new(),
+            zpw_ctrs_new: Vec::new(),
+        };
+        session.login_info.zpw_service_map_v3.file = vec![base_url];
+        session.server_info.settings.features.sharefile.chunk_size_file = 4096;
+        let client = ZaloClient::from_session(session).unwrap();
+
+        let uploaded = client
+            .upload_attachment(
+                &[AttachmentInput::Bytes {
+                    data: vec![0x89, b'P', b'N', b'G'],
+                    filename: "stk.png".into(),
+                    width: Some(180),
+                    height: Some(180),
+                }],
+                "20002",
+                ThreadType::User,
+            )
+            .await
+            .unwrap();
+        match &uploaded[0] {
+            UploadAttachmentResult::Image(img) => {
+                assert_eq!(img.normal_url, "https://cdn/ori_only.png");
+                assert_eq!(img.hd_url, "https://cdn/ori_only.png");
+                assert_eq!(img.thumb_url, "https://cdn/ori_only.png");
+            }
+            other => panic!("expected image upload result, got {other:?}"),
+        }
+
+        let opts = PhotoStickerSendOptions {
+            ori_url: "https://cdn/ori_only.png".into(),
+            hd_url: String::new(),
+            thumb_url: String::new(),
+            webp_url: Some("https://cdn/stk.webp".into()),
+            width: 180,
+            height: 180,
+            thumb_width: None,
+            thumb_height: None,
+            content_id: Some("stk_cid".into()),
+            p_sticker_type: Some(1),
+            src_str: Some("@STICKER".into()),
+            src_type: Some(0),
+            ttl: 0,
+            client_id: Some(901),
+            quote: None,
+            urgency: None,
+        };
+
+        let user_res = client
+            .send_photo_by_url(&opts, "20002", ThreadType::User)
+            .await
+            .unwrap();
+        assert_eq!(user_res.msg_id, 77001);
+
+        let group_res = client
+            .send_photo_by_url(&opts, "g90001", ThreadType::Group)
+            .await
+            .unwrap();
+        assert_eq!(group_res.msg_id, 77002);
+
+        {
+            let reqs = captured.lock().unwrap();
+            assert_eq!(reqs.len(), 3);
+
+            assert_eq!(reqs[1].0, "/api/message/photo_url");
+            assert_eq!(reqs[1].1["toId"], "20002");
+            assert_eq!(reqs[1].1["zsource"], -1);
+            let props_u: serde_json::Value =
+                serde_json::from_str(reqs[1].1["properties"].as_str().unwrap()).unwrap();
+            assert_eq!(props_u["type"], 3);
+            let webp_u: serde_json::Value =
+                serde_json::from_str(reqs[1].1["webp"].as_str().unwrap()).unwrap();
+            assert_eq!(webp_u["url"], "https://cdn/stk.webp");
+
+            assert_eq!(reqs[2].0, "/api/group/photo_url");
+            assert_eq!(reqs[2].1["grid"], "90001");
+            assert_eq!(reqs[2].1["visibility"], 0);
+            assert_eq!(reqs[2].1["zsource"], -1);
+            let props_g: serde_json::Value =
+                serde_json::from_str(reqs[2].1["properties"].as_str().unwrap()).unwrap();
+            assert_eq!(props_g["type"], 3);
+        }
+
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn upload_raw_file_routes_webp_to_asyncfile_for_user_and_group() {
+        use std::sync::Mutex;
+        use std::time::Instant;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let key_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [0x44u8; 16]);
+        let key_srv = key_b64.clone();
+        let captured: Arc<Mutex<Vec<(String, serde_json::Value)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let cap_srv = Arc::clone(&captured);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    assert!(n > 0);
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr_str = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr_str.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let raw_req = String::from_utf8_lossy(&buf).to_string();
+                let first_line = raw_req.lines().next().unwrap_or("");
+                let pq = first_line.split_whitespace().nth(1).unwrap_or("");
+                let parsed_url = url::Url::parse(&format!("http://localhost{pq}")).unwrap();
+                let path = parsed_url.path().to_string();
+                let raw_body = header_end
+                    .and_then(|e| buf.get(e..))
+                    .map(|b| String::from_utf8_lossy(b).to_string())
+                    .unwrap_or_default();
+
+                let enc = parsed_url
+                    .query_pairs()
+                    .find_map(|(k, v)| (k == "params").then(|| v.into_owned()))
+                    .or_else(|| {
+                        url::form_urlencoded::parse(raw_body.as_bytes())
+                            .find_map(|(k, v)| (k == "params").then(|| v.into_owned()))
+                    })
+                    .unwrap();
+                let plain = crypto::decode_aes(&key_srv, &enc).unwrap();
+                let decoded_params: serde_json::Value = serde_json::from_str(&plain).unwrap();
+                cap_srv.lock().unwrap().push((path.clone(), decoded_params));
+
+                let inner = if path == "/api/message/asyncfile/upload" {
+                    serde_json::json!({
+                        "error_code": 0,
+                        "error_message": "",
+                        "data": {
+                            "fileId": "fid_webp_u",
+                            "clientFileId": 1,
+                            "chunkId": 1,
+                            "finished": 1
+                        }
+                    })
+                } else {
+                    serde_json::json!({
+                        "error_code": 0,
+                        "error_message": "",
+                        "data": {
+                            "fileId": "fid_webp_g",
+                            "clientFileId": 2,
+                            "chunkId": 1,
+                            "finished": 1
+                        }
+                    })
+                };
+                let outer = serde_json::json!({
+                    "error_code": 0,
+                    "error_message": "",
+                    "data": crypto::encode_aes(&key_srv, &inner.to_string()).unwrap()
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    outer.len(),
+                    outer
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                sock.flush().await.unwrap();
+            }
+        });
+
+        let mut session = crate::auth::ZaloSession {
+            uid: "10001".into(),
+            imei: "imei-raw-webp".into(),
+            secret_key: key_b64,
+            language: "vi".into(),
+            user_agent: "ua".into(),
+            api_version: crate::version::ApiVersionInfo::default(),
+            computer_name: String::new(),
+            cookies: Vec::new(),
+            login_info: crate::models::LoginInfo::default(),
+            server_info: crate::models::ServerInfo::default(),
+            zpw_chts_new: Vec::new(),
+            zpw_ctrs_new: Vec::new(),
+        };
+        session.login_info.zpw_service_map_v3.file = vec![base_url];
+        session.server_info.settings.features.sharefile.chunk_size_file = 4096;
+        let client = ZaloClient::from_session(session).unwrap();
+
+        {
+            let mut completed = client
+                .completed_uploads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            completed.insert(
+                "fid_webp_u".into(),
+                (
+                    Instant::now(),
+                    UploadDoneData {
+                        file_id: "fid_webp_u".into(),
+                        file_url: "https://f41-zfcloud.zdn.vn/test/sticker.webp".into(),
+                    },
+                ),
+            );
+            completed.insert(
+                "fid_webp_g".into(),
+                (
+                    Instant::now(),
+                    UploadDoneData {
+                        file_id: "fid_webp_g".into(),
+                        file_url: "https://fg41.dlfl.vn/test/sticker.webp".into(),
+                    },
+                ),
+            );
+        }
+
+        let webp_bytes = b"RIFF\x18\x00\x00\x00WEBPVP8L\x0c\x00\x00\x00\x2f\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let expected_md5 = hex::encode(Md5::digest(&webp_bytes));
+
+        let user_uploaded = client
+            .upload_raw_file_with_progress_cancel(
+                &[AttachmentInput::Bytes {
+                    data: webp_bytes.clone(),
+                    filename: "sticker.webp".into(),
+                    width: Some(256),
+                    height: Some(256),
+                }],
+                "20002",
+                ThreadType::User,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(user_uploaded.len(), 1);
+        match &user_uploaded[0] {
+            UploadAttachmentResult::Others(file) => {
+                assert_eq!(file.file_url, "https://f41-zfcloud.zdn.vn/test/sticker.webp");
+                assert_eq!(file.file_id, "fid_webp_u");
+                assert!(!file.checksum.is_empty());
+                assert_eq!(file.checksum, expected_md5);
+                assert!(!file.is_video);
+            }
+            other => panic!("expected UploadAttachmentResult::Others, got {other:?}"),
+        }
+
+        let group_uploaded = client
+            .upload_raw_file_with_progress_cancel(
+                &[AttachmentInput::Bytes {
+                    data: webp_bytes,
+                    filename: "sticker.webp".into(),
+                    width: None,
+                    height: None,
+                }],
+                "g90001",
+                ThreadType::Group,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(group_uploaded.len(), 1);
+        match &group_uploaded[0] {
+            UploadAttachmentResult::Others(file) => {
+                assert_eq!(file.file_url, "https://fg41.dlfl.vn/test/sticker.webp");
+                assert_eq!(file.file_id, "fid_webp_g");
+                assert!(!file.checksum.is_empty());
+                assert_eq!(file.checksum, expected_md5);
+                assert!(!file.is_video);
+            }
+            other => panic!("expected UploadAttachmentResult::Others, got {other:?}"),
+        }
+
+        {
+            let reqs = captured.lock().unwrap();
+            assert_eq!(reqs.len(), 2);
+            assert_eq!(reqs[0].0, "/api/message/asyncfile/upload");
+            assert!(!reqs[0].0.contains("photo_original/upload"));
+            assert_eq!(reqs[0].1["toid"], "20002");
+
+            assert_eq!(reqs[1].0, "/api/group/asyncfile/upload");
+            assert!(!reqs[1].0.contains("photo_original/upload"));
+            assert_eq!(reqs[1].1["grid"], "g90001");
+        }
+
+        assert!(client.completed_uploads.lock().unwrap().is_empty());
+        srv.await.unwrap();
     }
 }

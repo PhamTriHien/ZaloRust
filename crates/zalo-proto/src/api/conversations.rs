@@ -1774,19 +1774,88 @@ impl ZaloClient {
                 "pc_name and public_key cannot be empty for pull_mobile_msg".into(),
             ));
         }
+        let effective_from_seq_id = if from_seq_id > 0 {
+            from_seq_id.saturating_add(1)
+        } else {
+            from_seq_id
+        };
+        let is_retry_int = i32::from(is_retry);
         let base = ZpwServiceMap::pick(&self.service_map().file, "file")?;
         let url_str = format!("{base}/api/message/pull_mobile_msg");
         let params = serde_json::json!({
             "pc_name": clean_pc,
             "public_key": clean_pk,
-            "from_seq_id": from_seq_id,
-            "is_retry": is_retry,
+            "from_seq_id": effective_from_seq_id,
+            "is_retry": is_retry_int,
             "min_seq_id": min_seq_id,
             "temp_key": temp_key,
             "imei": self.imei(),
         });
         let val = self.get_encrypted_value(&url_str, &params, &[]).await?;
         parse_status_response(val)
+    }
+
+    /// Requests Sync v2 conversation or message history over HTTP fallback (`/api/transfer-sync-v2/request-sync`).
+    pub async fn request_sync_v2_http(
+        &self,
+        req_id: &str,
+        payload: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let clean_req_id = req_id.trim();
+        if clean_req_id.is_empty() {
+            return Err(ZaloError::InvalidArgument(
+                "req_id cannot be empty for request_sync_v2_http".into(),
+            ));
+        }
+        let base = ZpwServiceMap::pick(&self.service_map().file, "file")?;
+        let url_str = format!("{base}/api/transfer-sync-v2/request-sync");
+        let data_json = serde_json::to_string(payload)?;
+        let params = serde_json::json!({
+            "reqId": clean_req_id,
+            "data": data_json,
+        });
+        self.get_encrypted_value(&url_str, &params, &[]).await
+    }
+
+    /// Downloads a Sync v2 encrypted batch payload from `batch_url`, enforcing `max_bytes`.
+    pub async fn download_sync2_batch_bytes(
+        &self,
+        batch_url: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        let parsed = url::Url::parse(batch_url.trim())
+            .map_err(|e| ZaloError::InvalidArgument(format!("invalid sync2 batch URL: {e}")))?;
+        if !matches!(parsed.scheme(), "https" | "http") {
+            return Err(ZaloError::InvalidArgument(format!(
+                "unsupported sync2 batch URL scheme: {}",
+                parsed.scheme()
+            )));
+        }
+        let resp = self
+            .http()
+            .get_with_timeout(parsed, None, std::time::Duration::from_secs(60))
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(ZaloError::Crypto(format!(
+                "sync2 batch download failed with HTTP {status}"
+            )));
+        }
+        if let Some(len) = resp.content_length()
+            && len > max_bytes as u64
+        {
+            return Err(ZaloError::Crypto(format!(
+                "sync2 batch size {len} exceeds limit {max_bytes}"
+            )));
+        }
+        let bytes = resp.bytes().await?;
+        if bytes.len() > max_bytes {
+            return Err(ZaloError::Crypto(format!(
+                "sync2 batch payload {} exceeds limit {max_bytes}",
+                bytes.len()
+            )));
+        }
+        Ok(bytes.to_vec())
     }
 
     /// Cancels an active mobile message pull session (`/api/message/cancel_pull_mobile_msg`).
@@ -3938,7 +4007,7 @@ mod tests {
         let key_srv = key_b64.clone();
 
         let srv = tokio::spawn(async move {
-            for _ in 0..2 {
+            for _ in 0..4 {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let mut buf = [0u8; 4096];
                 let n = sock.read(&mut buf).await.unwrap();
@@ -4003,28 +4072,61 @@ mod tests {
             .unwrap();
         assert_eq!(res1.status, 0);
 
+        let res1_zero = client
+            .pull_mobile_msg("DEV-PC", "pk_123", 0, 0, false, "")
+            .await
+            .unwrap();
+        assert_eq!(res1_zero.status, 0);
+
         let res2 = client
             .cancel_pull_mobile_msg("DEV-PC", "pk_123")
             .await
             .unwrap();
         assert_eq!(res2.status, 0);
 
+        assert!(
+            client
+                .request_sync_v2_http("  ", &serde_json::json!({"syncId": "s1"}))
+                .await
+                .is_err()
+        );
+        let sync2_payload = serde_json::json!({
+            "syncId": "sync_v2_1",
+            "syncType": 0,
+            "ver": 1
+        });
+        let res3 = client
+            .request_sync_v2_http("req_12888", &sync2_payload)
+            .await
+            .unwrap();
+        assert_eq!(res3["status"], 0);
+
         {
             let log = captured.lock().unwrap();
-            assert_eq!(log.len(), 2);
+            assert_eq!(log.len(), 4);
             assert_eq!(log[0].0, "/api/message/pull_mobile_msg");
             assert_eq!(log[0].1["pc_name"], "DEV-PC");
             assert_eq!(log[0].1["public_key"], "pk_123");
-            assert_eq!(log[0].1["from_seq_id"], 100);
+            assert_eq!(log[0].1["from_seq_id"], 101);
             assert_eq!(log[0].1["min_seq_id"], 10);
-            assert_eq!(log[0].1["is_retry"], true);
+            assert_eq!(log[0].1["is_retry"], 1);
             assert_eq!(log[0].1["temp_key"], "tmp_456");
             assert_eq!(log[0].1["imei"], "imei-pull");
 
-            assert_eq!(log[1].0, "/api/message/cancel_pull_mobile_msg");
-            assert_eq!(log[1].1["pc_name"], "DEV-PC");
-            assert_eq!(log[1].1["public_key"], "pk_123");
-            assert_eq!(log[1].1["imei"], "imei-pull");
+            assert_eq!(log[1].0, "/api/message/pull_mobile_msg");
+            assert_eq!(log[1].1["from_seq_id"], 0);
+            assert_eq!(log[1].1["is_retry"], 0);
+
+            assert_eq!(log[2].0, "/api/message/cancel_pull_mobile_msg");
+            assert_eq!(log[2].1["pc_name"], "DEV-PC");
+            assert_eq!(log[2].1["public_key"], "pk_123");
+            assert_eq!(log[2].1["imei"], "imei-pull");
+
+            assert_eq!(log[3].0, "/api/transfer-sync-v2/request-sync");
+            assert_eq!(log[3].1["reqId"], "req_12888");
+            let parsed_data: serde_json::Value =
+                serde_json::from_str(log[3].1["data"].as_str().unwrap()).unwrap();
+            assert_eq!(parsed_data, sync2_payload);
         }
 
         let _ = srv.await;

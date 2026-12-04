@@ -1,7 +1,8 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, hash_map::DefaultHasher};
+use std::hash::{Hash, Hasher};
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
@@ -19,10 +20,17 @@ use zalo_store::{CacheCategory, DbMessage, DbReaction, DbUser, DbZCloudItem, fol
 use crate::audio::NotificationTone;
 use crate::i18n::tr;
 use crate::runtime::RuntimeHandle;
+use crate::sticker_maker::{
+    AiModelDownloadStatus, CachedAiMatte, STICKER_PREVIEW_MAX_DIM, StickerBuildOptions,
+    StickerCutoutMode, StickerTextPosition, ai_model_status, build_sticker_rgba_with_matte,
+    image_has_transparent_border, infer_ai_background_matte, is_animated_webp_file,
+    is_rmbg_model_ready, release_ai_segmentation_resources,
+};
 use crate::state::{
     AppState, AttachmentRenderKind, CallSignalingAction, ConfirmAction, DocumentPreviewMeta,
-    GroupMgmtTab, LightboxGalleryItem, ModalKind, NavTab, OcrResultState, RightDrawerMediaTab,
-    SettingsTab, StatusBadgeTone, ThreadKey, TodoFilterTab, UiCommand, UserPresenceStatus,
+    GroupMgmtTab, LightboxGalleryItem, MobileSyncPhase, ModalKind, NavTab, OcrResultState,
+    RightDrawerMediaTab, SettingsTab, StatusBadgeTone, ThreadKey, TodoFilterTab, UiCommand,
+    USER_MODE_AVAILABLE, USER_MODE_AWAY, USER_MODE_BUSY, USER_MODE_INVISIBLE, UserPresenceStatus,
     UserStatusBadge, VideoPlayerState, WsConnectionStatus, ZCloudMediaFilter, ZCloudTab,
     format_file_size, format_last_online_i18n, format_short_time, format_user_presence_label,
     parse_message_attachment,
@@ -333,20 +341,6 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, runtime: &RuntimeHandle) {
         state.excel_paste_prompt = None;
     }
 
-    if !matches!(state.modal, ModalKind::EditSelfProfile { .. }) {
-        let pending_status_id = egui::Id::unique("edit_self_pending_status");
-        if let Some(pending_status) = ui
-            .ctx()
-            .data_mut(|d| d.get_temp::<Option<String>>(pending_status_id).flatten())
-        {
-            ui.ctx()
-                .data_mut(|d| d.remove::<Option<String>>(pending_status_id));
-            runtime.send(UiCommand::UpdateSelfStatus {
-                status: pending_status,
-            });
-        }
-    }
-
     if matches!(state.modal, ModalKind::None) {
         state.hotkey_recording_active = false;
         clear_all_modal_sessions(ui.ctx());
@@ -409,7 +403,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, runtime: &RuntimeHandle) {
             draw_hidden_unlock_modal(ui, state, runtime, &pal, &mut modal)
         }
         ModalKind::AliasEdit { .. } => {
-            draw_alias_edit_modal(ui, runtime, &pal, &mut modal, &state.settings.ui_language)
+            draw_alias_edit_modal(ui, state, runtime, &pal, &mut modal)
         }
         ModalKind::ReactionDetails { .. } => {
             draw_reaction_details_modal(ui, state, runtime, &pal, &mut modal)
@@ -427,7 +421,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, runtime: &RuntimeHandle) {
         ModalKind::PendingImageEdit { .. } => {
             draw_pending_image_edit_modal(ui, state, runtime, &pal, &modal)
         }
-        ModalKind::AvatarHistory => draw_avatar_history_modal(ui, state, runtime, &pal),
+        ModalKind::AvatarHistory { .. } => {
+            draw_avatar_history_modal(ui, state, runtime, &pal, &mut modal)
+        }
         ModalKind::ReportAbuse { .. } => draw_report_abuse_modal(ui, state, runtime, &pal, &modal),
         ModalKind::TodoDetail { .. } => draw_todo_detail_modal(ui, state, runtime, &pal, &modal),
         ModalKind::AutoReplyManager => draw_auto_reply_manager_modal(ui, state, runtime, &pal),
@@ -554,7 +550,7 @@ fn draw_pending_block_member_dialog(
     }
 }
 
-fn modal_once_ids() -> [egui::Id; 22] {
+fn modal_once_ids() -> [egui::Id; 23] {
     [
         egui::Id::unique("modal_once_profile_qr"),
         egui::Id::unique("modal_once_user_profile"),
@@ -573,6 +569,7 @@ fn modal_once_ids() -> [egui::Id; 22] {
         egui::Id::unique("modal_once_calendar"),
         egui::Id::unique("modal_once_webcam"),
         egui::Id::unique("modal_once_qr_scanner"),
+        egui::Id::unique("modal_once_sticker_ai_model"),
         egui::Id::unique("modal_once_account_switcher"),
         egui::Id::unique("modal_once_change_pw"),
         egui::Id::unique("modal_once_bank_transfer"),
@@ -586,9 +583,13 @@ fn clear_all_modal_sessions(ctx: &egui::Context) {
         for id in modal_once_ids() {
             d.remove::<String>(id);
         }
-        d.remove::<Option<(String, String)>>(egui::Id::unique("edit_self_status_draft"));
-        d.remove::<Option<String>>(egui::Id::unique("edit_self_pending_status"));
-        d.remove::<Option<(Option<i64>, String)>>(egui::Id::unique("edit_self_status_pending_err"));
+        d.remove::<Option<String>>(egui::Id::unique("edit_self_profile_err"));
+        d.remove::<Option<(i64, Option<i64>, i64)>>(egui::Id::unique(
+            "profile_self_refreshing_since",
+        ));
+        d.remove::<Option<(String, String)>>(egui::Id::unique("user_profile_friend_greeting"));
+        d.remove::<Option<(String, bool)>>(egui::Id::unique("user_profile_groups_expanded"));
+        d.remove::<Option<(String, String)>>(egui::Id::unique("profile_share_contact_search"));
         d.remove::<(String, String)>(egui::Id::unique("settings_proxy_url_draft"));
         d.remove::<Option<(bool, i64, Option<i64>)>>(egui::Id::unique("app_lock_setup_pending"));
         d.remove::<Option<String>>(egui::Id::unique("grp_mgmt_quota_owner_gid"));
@@ -661,6 +662,8 @@ fn clear_all_modal_sessions(ctx: &egui::Context) {
         d.remove::<bool>(egui::Id::unique("starred_modal_important_requested"));
         d.remove::<HashSet<String>>(egui::Id::unique("catalog_selected_products"));
         d.remove::<Option<(ThreadKey, String)>>(egui::Id::unique("calendar_inspected_reminder"));
+        d.remove::<CachedStickerSourceImage>(custom_sticker_src_cache_id());
+        d.remove::<CachedStickerPreview>(custom_sticker_preview_cache_id());
     });
 }
 
@@ -755,42 +758,101 @@ fn aspect_cover_uv(tex_size: Vec2, box_size: Vec2) -> Rect {
     }
 }
 
+fn resolve_best_avatar_url<'a>(
+    state: &'a AppState,
+    uid: &str,
+    fallback_avatar: &'a str,
+) -> &'a str {
+    if let Some(info) = state.full_avatar_by_uid.get(uid) {
+        let full = info.full_avatar.trim();
+        if !full.is_empty() {
+            return full;
+        }
+        let bk = info.bk_full_avatar.trim();
+        if !bk.is_empty() {
+            return bk;
+        }
+    }
+    fallback_avatar.trim()
+}
+
+fn open_profile_image_lightbox(
+    state: &mut AppState,
+    title: &str,
+    url: &str,
+    image_key: Option<String>,
+    gallery_items: Vec<LightboxGalleryItem>,
+) {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    state.modal = ModalKind::ImageLightbox {
+        title: title.to_string(),
+        url: trimmed.to_string(),
+        image_key: image_key.unwrap_or_else(|| avatar::image_key_for_url("msg_hd", trimmed)),
+        thread: None,
+        msg_id: None,
+        zoom: 1.0,
+        rotation_quarter_turns: 0,
+        fullscreen: false,
+        gallery_items,
+    };
+}
+
 fn draw_profile_cover_banner(
     ui: &mut egui::Ui,
     state: &mut AppState,
     runtime: &RuntimeHandle,
     pal: &ZaloPalette,
     cover_url: &str,
-) {
+    lightbox_title: &str,
+) -> bool {
     let trimmed = cover_url.trim();
     if trimmed.is_empty() {
-        return;
+        return false;
     }
     let key = avatar::image_key_for_url("cov", trimmed);
     if state.failed_image_timestamps.contains_key(&key) {
-        return;
+        return false;
     }
+    let lang = state.settings.ui_language.clone();
     let _ = avatar::ensure_image_texture(state, runtime, &key, trimmed);
     let width = ui.available_width().max(180.0);
     let height = theme::scaled_size(104.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-    if let Some(tex) = state.textures.get(&key) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    if let Some(tex) = state.get_texture_touch(&key) {
         let uv = aspect_cover_uv(tex.size_vec2(), rect.size());
-        egui::Image::new(tex)
+        egui::Image::new(&tex)
             .uv(uv)
             .fit_to_exact_size(rect.size())
             .corner_radius(CornerRadius::same(10))
             .paint_at(ui, rect);
+        let stroke_col = if resp.hovered() {
+            pal.accent_blue.gamma_multiply(0.8)
+        } else {
+            pal.border.gamma_multiply(0.5)
+        };
         ui.painter().rect_stroke(
             rect,
             CornerRadius::same(10),
-            Stroke::new(1.0, pal.border.gamma_multiply(0.5)),
+            Stroke::new(if resp.hovered() { 1.5 } else { 1.0 }, stroke_col),
             StrokeKind::Inside,
         );
     } else {
-        ui.painter().rect_filled(rect, CornerRadius::same(10), pal.hover_bg);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(10), pal.hover_bg);
     }
     ui.add_space(theme::scaled_size(8.0));
+    if resp
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tr(&lang, "Xem ảnh bìa"))
+        .clicked()
+    {
+        open_profile_image_lightbox(state, lightbox_title, trimmed, Some(key), Vec::new());
+        return true;
+    }
+    false
 }
 
 fn render_qr_png_bytes(data: &str, target_px: u32) -> Option<Vec<u8>> {
@@ -1011,17 +1073,17 @@ fn draw_local_avatar_preview(
                 color_img,
                 egui::TextureOptions::LINEAR,
             );
-            state.textures.insert(preview_key.clone(), tex);
+            state.insert_texture(preview_key.clone(), tex);
         } else {
             ui.ctx().data_mut(|d| d.insert_temp(fail_id, true));
         }
     }
-    if let Some(tex) = state.textures.get(&preview_key) {
+    if let Some(tex) = state.get_texture_touch(&preview_key) {
         let side = theme::scaled_size(size_px);
         let (av_rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
         let uv = avatar::square_center_uv(tex.size_vec2());
         let radius = ((side * 0.5).round().clamp(1.0, 255.0)) as u8;
-        egui::Image::new(tex)
+        egui::Image::new(&tex)
             .uv(uv)
             .fit_to_exact_size(Vec2::splat(side))
             .corner_radius(CornerRadius::same(radius))
@@ -1116,6 +1178,245 @@ fn draw_modal_header(ui: &mut egui::Ui, pal: &ZaloPalette, lang: &str, title: &s
     closed
 }
 
+fn draw_modal_header_with_refresh(
+    ui: &mut egui::Ui,
+    pal: &ZaloPalette,
+    lang: &str,
+    title: &str,
+    refreshing: bool,
+) -> (bool, bool) {
+    let mut closed = false;
+    let mut refresh_clicked = false;
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if icons::icon_button(
+                ui,
+                Vec2::splat(28.0),
+                15.0,
+                IconKind::Close,
+                pal.text_secondary,
+                Color32::TRANSPARENT,
+                pal.hover_bg,
+                pal.selected_bg,
+                false,
+                6.0,
+                tr(lang, "Đóng"),
+            )
+            .clicked()
+            {
+                closed = true;
+            }
+            let refresh_lbl = tr(lang, "Làm mới");
+            let refresh_resp = theme::action_button(
+                ui,
+                !refreshing,
+                Button::new(
+                    RichText::new(refresh_lbl)
+                        .size(theme::scaled_size(12.0))
+                        .color(if refreshing {
+                            pal.text_muted
+                        } else {
+                            pal.accent_blue
+                        }),
+                )
+                .fill(pal.input_bg)
+                .stroke(Stroke::new(1.0, pal.border))
+                .corner_radius(CornerRadius::same(6))
+                .min_size(Vec2::new(64.0, 26.0)),
+            );
+            refresh_resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, !refreshing, refresh_lbl)
+            });
+            if refresh_resp.clicked() {
+                refresh_clicked = true;
+            }
+            if refreshing {
+                ui.spinner();
+            }
+            let title_w = ui.available_width().max(60.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(title_w, 28.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.add(
+                        Label::new(theme::semibold(title, 17.0, pal.text_primary))
+                            .selectable(false)
+                            .truncate(),
+                    );
+                },
+            );
+        });
+    });
+    (closed, refresh_clicked)
+}
+
+fn draw_copy_info_row(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    pal: &ZaloPalette,
+    lang: &str,
+    label: &str,
+    value: &str,
+    copied_msg: &str,
+) {
+    let scale = theme::current_font_scale().max(1.0);
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new((132.0 * scale).round(), (20.0 * scale).round()),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.label(
+                    RichText::new(label)
+                        .size(theme::scaled_size(13.0))
+                        .color(pal.text_muted),
+                );
+            },
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if icons::icon_button(
+                ui,
+                Vec2::splat(22.0),
+                12.5,
+                IconKind::Copy,
+                pal.text_secondary,
+                Color32::TRANSPARENT,
+                pal.hover_bg,
+                pal.selected_bg,
+                false,
+                5.0,
+                tr(lang, "Sao chép"),
+            )
+            .clicked()
+            {
+                right_drawer::copy_text_to_clipboard(
+                    state,
+                    value,
+                    copied_msg,
+                    tr(lang, "Không thể sao chép"),
+                );
+            }
+            let val_w = ui.available_width().max(40.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(val_w, (20.0 * scale).round()),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.add(
+                        Label::new(
+                            RichText::new(value)
+                                .size(theme::scaled_size(13.0))
+                                .color(pal.text_primary),
+                        )
+                        .wrap(),
+                    );
+                },
+            );
+        });
+    });
+}
+
+fn draw_share_contact_card_button(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    runtime: &RuntimeHandle,
+    pal: &ZaloPalette,
+    lang: &str,
+    contact_uid: &str,
+) {
+    if contact_uid.trim().is_empty() {
+        return;
+    }
+    let now_ms = Utc::now().timestamp_millis();
+    let hidden_unlocked = state.is_hidden_unlocked(now_ms);
+    let mut share_targets: Vec<(ThreadKey, String)> = state
+        .conversations
+        .iter()
+        .filter(|conv| conv.thread_id != contact_uid && (!conv.is_hidden || hidden_unlocked))
+        .map(|conv| {
+            let cname = if conv.is_cloud {
+                tr(lang, "Cloud của tôi").to_string()
+            } else if conv.thread_type == thread_type::USER {
+                state.user_display_label(&conv.thread_id, &conv.title)
+            } else if !conv.title.is_empty() {
+                conv.title.clone()
+            } else if let Some(g) = state.groups.get(&conv.thread_id)
+                && !g.name.trim().is_empty()
+            {
+                g.name.clone()
+            } else {
+                conv.thread_id.clone()
+            };
+            (ThreadKey::from_db(&conv.thread_id, conv.thread_type), cname)
+        })
+        .collect();
+    if share_targets.is_empty() {
+        for u in state.users.values() {
+            if u.is_friend && u.uid != contact_uid && u.uid != state.self_uid {
+                let cname = state.user_display_label(&u.uid, &best_db_user_name(u));
+                share_targets.push((ThreadKey::user(&u.uid), cname));
+            }
+        }
+    }
+    let share_search_id = egui::Id::unique("profile_share_contact_search");
+    let mut share_search = ui.ctx().data(|d| {
+        d.get_temp::<Option<(String, String)>>(share_search_id)
+            .flatten()
+            .filter(|(cached_uid, _)| cached_uid == contact_uid)
+            .map(|(_, q)| q)
+            .unwrap_or_default()
+    });
+    let share_lbl = tr(lang, "Chia sẻ danh thiếp");
+    let share_btn = ui
+        .button(share_lbl)
+        .on_hover_cursor(CursorIcon::PointingHand);
+    share_btn.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, share_lbl));
+    Popup::menu(&share_btn)
+        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+        .width(250.0)
+        .show(|ui| {
+            ui.add(
+                TextEdit::singleline(&mut share_search)
+                    .hint_text(tr(lang, "Tìm hội thoại để chia sẻ..."))
+                    .desired_width(ui.available_width()),
+            );
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    share_search_id,
+                    Some((contact_uid.to_string(), share_search.clone())),
+                );
+            });
+            ui.add_space(6.0);
+            let q_folded = fold_vietnamese(share_search.trim());
+            let filtered: Vec<&(ThreadKey, String)> = share_targets
+                .iter()
+                .filter(|(_, cname)| q_folded.is_empty() || fold_vietnamese(cname).contains(&q_folded))
+                .collect();
+            ScrollArea::vertical()
+                .id_salt(("profile_share_contact_scroll", contact_uid))
+                .max_height(220.0)
+                .show(ui, |ui| {
+                    if filtered.is_empty() {
+                        ui.label(
+                            RichText::new(tr(lang, "Không tìm thấy hội thoại phù hợp"))
+                                .size(theme::scaled_size(12.5))
+                                .color(pal.text_muted),
+                        );
+                    }
+                    for (idx, (target_key, cname)) in filtered.into_iter().enumerate() {
+                        ui.push_id(("share_tgt", idx, &target_key.thread_id), |ui| {
+                            if ui.button(cname).clicked() {
+                                runtime.send(UiCommand::SendContactCard {
+                                    thread: target_key.clone(),
+                                    contact_uid: contact_uid.to_string(),
+                                });
+                                state.show_toast(tr(lang, "Đã gửi danh thiếp"), false);
+                                ui.close();
+                            }
+                        });
+                    }
+                });
+        });
+}
+
 fn draw_profile_modal(
     ui: &mut egui::Ui,
     state: &mut AppState,
@@ -1124,7 +1425,9 @@ fn draw_profile_modal(
 ) -> bool {
     let lang = state.settings.ui_language.clone();
     let mut keep_open = true;
-    let (display_name, avatar_url, cover_url, phone, status, gender, dob_text) =
+    let now_ms = Utc::now().timestamp_millis();
+    let db_self = state.users.get(&state.self_uid).cloned();
+    let (display_name, username, avatar_url, cover_url, phone, status, gender, dob_text, user_mode) =
         if let Some(me) = &state.self_user {
             let name = if !me.display_name.is_empty() {
                 me.display_name.clone()
@@ -1133,24 +1436,36 @@ fn draw_profile_modal(
             } else {
                 state.self_uid.clone()
             };
+            let uname = if !me.username.trim().is_empty() {
+                me.username.clone()
+            } else {
+                db_self
+                    .as_ref()
+                    .map(|u| u.username.clone())
+                    .unwrap_or_default()
+            };
             (
                 name,
+                uname,
                 me.avatar.clone(),
                 me.cover.clone(),
                 me.phone_number.clone(),
                 me.status.clone(),
                 me.gender,
                 format_sdob_or_dob(&me.sdob, me.dob),
+                me.user_mode,
             )
-        } else if let Some(u) = state.users.get(&state.self_uid) {
+        } else if let Some(u) = &db_self {
             (
-                u.display_name.clone(),
+                best_db_user_name(u),
+                u.username.clone(),
                 u.avatar.clone(),
                 u.cover.clone(),
                 u.phone.clone(),
                 u.status.clone(),
                 u.gender,
                 format_sdob_or_dob(&u.sdob, u.dob),
+                u.user_mode,
             )
         } else {
             (
@@ -1159,8 +1474,10 @@ fn draw_profile_modal(
                 String::new(),
                 String::new(),
                 String::new(),
+                String::new(),
                 -1,
                 String::new(),
+                USER_MODE_AVAILABLE,
             )
         };
 
@@ -1170,19 +1487,66 @@ fn draw_profile_modal(
             egui::Id::unique("modal_once_profile_qr"),
             &state.self_uid,
         )
-        && !state.user_qr_codes.contains_key(&state.self_uid)
     {
-        runtime.send(UiCommand::FetchUserQrCode(state.self_uid.clone()));
+        if !state.user_qr_codes.contains_key(&state.self_uid) {
+            runtime.send(UiCommand::FetchUserQrCodeSilent(state.self_uid.clone()));
+        }
+        if !state.full_avatar_by_uid.contains_key(&state.self_uid) {
+            runtime.send(UiCommand::FetchFullAvatar(state.self_uid.clone()));
+        }
     }
     let own_qr = state.user_qr_codes.get(&state.self_uid).cloned();
 
+    let refresh_slot_id = egui::Id::unique("profile_self_refreshing_since");
+    let current_updated_at = db_self.as_ref().map(|u| u.updated_at).unwrap_or(0);
+    let current_toast_exp = state.toast.as_ref().map(|t| t.expires_at_ms);
+    let mut refresh_pending = ui
+        .ctx()
+        .data(|d| d.get_temp::<Option<(i64, Option<i64>, i64)>>(refresh_slot_id).flatten());
+    if let Some((started_ms, prev_toast_exp, prev_updated_at)) = refresh_pending
+        && (now_ms.saturating_sub(started_ms) >= 8_000
+            || current_updated_at != prev_updated_at
+            || current_toast_exp != prev_toast_exp)
+    {
+        refresh_pending = None;
+        ui.ctx()
+            .data_mut(|d| d.remove::<Option<(i64, Option<i64>, i64)>>(refresh_slot_id));
+    }
+    let refreshing = (!state.self_uid.is_empty()
+        && state.profile_loading_uids.contains(&state.self_uid))
+        || refresh_pending.is_some();
+
     let resp = show_themed_modal(ui.ctx(), egui::Id::unique("modal_profile"), pal, |ui| {
-        let (max_w, max_body_h) = modal_bounds(ui.ctx(), 420.0);
-        ui.set_min_width(320.0_f32.min(max_w));
+        let (max_w, max_body_h) = modal_bounds(ui.ctx(), 450.0);
+        ui.set_min_width(360.0_f32.min(max_w));
         ui.set_max_width(max_w);
 
-        if draw_modal_header(ui, pal, &lang, tr(&lang, "Thông tin tài khoản")) {
+        let (closed, refresh_clicked) = draw_modal_header_with_refresh(
+            ui,
+            pal,
+            &lang,
+            tr(&lang, "Thông tin tài khoản"),
+            refreshing,
+        );
+        if closed {
             keep_open = false;
+        }
+        if refresh_clicked {
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    refresh_slot_id,
+                    Some((now_ms, current_toast_exp, current_updated_at)),
+                );
+            });
+            runtime.send(UiCommand::RefreshSelfProfile);
+            if !state.self_uid.is_empty() {
+                if !state.user_qr_codes.contains_key(&state.self_uid) {
+                    runtime.send(UiCommand::FetchUserQrCodeSilent(state.self_uid.clone()));
+                }
+                if !state.full_avatar_by_uid.contains_key(&state.self_uid) {
+                    runtime.send(UiCommand::FetchFullAvatar(state.self_uid.clone()));
+                }
+            }
         }
         ui.add_space(10.0);
 
@@ -1191,39 +1555,72 @@ fn draw_profile_modal(
             .max_height(max_body_h)
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                draw_profile_cover_banner(ui, state, runtime, pal, &cover_url);
+                let cover_title = format!("{} — {}", tr(&lang, "Ảnh bìa"), display_name);
+                if draw_profile_cover_banner(ui, state, runtime, pal, &cover_url, &cover_title) {
+                    keep_open = false;
+                }
 
                 ui.vertical_centered(|ui| {
-                    let now_ms = Utc::now().timestamp_millis();
                     let self_online = matches!(state.ws_status, WsConnectionStatus::Connected);
-                    avatar::draw_avatar_on(
+                    let avt_resp = avatar::draw_avatar_on(
                         ui,
                         state,
                         runtime,
                         pal,
                         &avatar_url,
                         &display_name,
-                        64.0,
-                        self_online,
+                        68.0,
+                        self_online && user_mode != USER_MODE_INVISIBLE,
                         false,
                         pal.card_bg,
                     );
+                    let best_avt =
+                        resolve_best_avatar_url(state, &state.self_uid, &avatar_url).to_string();
+                    if !best_avt.is_empty()
+                        && avt_resp
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(tr(&lang, "Xem ảnh đại diện"))
+                            .clicked()
+                    {
+                        let key = (best_avt == avatar_url.trim())
+                            .then(|| format!("avt:{best_avt}"));
+                        open_profile_image_lightbox(
+                            state,
+                            &display_name,
+                            &best_avt,
+                            key,
+                            Vec::new(),
+                        );
+                        keep_open = false;
+                    }
                     ui.add_space(8.0);
-                    ui.label(theme::semibold(&display_name, 16.0, pal.text_primary));
-                    if self_online {
-                        let (status_txt, status_col) = if state.account_settings_loaded
-                            && state.account_settings.show_online_status == 0
-                        {
-                            (tr(&lang, "Đang ẩn trạng thái truy cập"), pal.text_muted)
-                        } else {
-                            (tr(&lang, "Đang hoạt động"), pal.online_text)
-                        };
+                    ui.label(theme::semibold(&display_name, 16.5, pal.text_primary));
+                    if !username.trim().is_empty() {
                         ui.label(
-                            RichText::new(status_txt)
+                            RichText::new(format!("@{}", username.trim().trim_start_matches('@')))
                                 .size(theme::scaled_size(12.5))
-                                .color(status_col),
+                                .color(pal.accent_blue),
                         );
                     }
+                    let (status_txt, status_col) = if !self_online {
+                        (tr(&lang, "Ngoại tuyến"), pal.text_muted)
+                    } else if user_mode == USER_MODE_INVISIBLE
+                        || (state.account_settings_loaded
+                            && state.account_settings.show_online_status == 0)
+                    {
+                        (tr(&lang, "Đang ẩn trạng thái truy cập"), pal.text_muted)
+                    } else if user_mode == USER_MODE_AWAY {
+                        (tr(&lang, "Tạm vắng"), pal.pin_amber)
+                    } else if user_mode == USER_MODE_BUSY {
+                        (tr(&lang, "Đang bận"), pal.danger_red)
+                    } else {
+                        (tr(&lang, "Đang hoạt động"), pal.online_text)
+                    };
+                    ui.label(
+                        RichText::new(status_txt)
+                            .size(theme::scaled_size(12.5))
+                            .color(status_col),
+                    );
                     let self_badges =
                         state.collect_user_status_badges(&state.self_uid, false, false, &lang);
                     if !self_badges.is_empty() {
@@ -1243,49 +1640,138 @@ fn draw_profile_modal(
                             es_thumb.as_deref(),
                         );
                     }
-                    if !phone.is_empty() {
-                        ui.label(
-                            RichText::new(format!("{}: {phone}", tr(&lang, "Số điện thoại")))
-                                .size(theme::scaled_size(13.0))
-                                .color(pal.text_secondary),
-                        );
-                    }
-                    let gender_text = tr(&lang, format_zalo_gender(gender));
-                    let dob_shown = if dob_text.is_empty() {
-                        tr(&lang, "Chưa cập nhật")
-                    } else {
-                        dob_text.as_str()
-                    };
-                    ui.label(
-                        RichText::new(format!(
-                            "{}: {gender_text} · {}: {dob_shown}",
-                            tr(&lang, "Giới tính"),
-                            tr(&lang, "Ngày sinh")
-                        ))
-                        .size(theme::scaled_size(12.5))
-                        .color(pal.text_secondary),
-                    );
-                    if !status.is_empty() {
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(&status)
-                                .size(theme::scaled_size(13.0))
-                                .color(pal.text_muted),
-                        );
-                    }
-                    if let Some(qr_url) = own_qr.as_deref() {
-                        ui.add_space(12.0);
-                        let stem = format!("zalo_qr_{}", state.self_uid);
-                        draw_qr_code_card(
-                            ui,
-                            state,
-                            pal,
-                            tr(&lang, "Mã QR của tôi"),
-                            qr_url,
-                            &stem,
-                        );
+                });
+
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new(tr(&lang, "Trạng thái truy cập"))
+                        .size(theme::scaled_size(12.0))
+                        .color(pal.text_muted),
+                );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    for (mode, label) in [
+                        (USER_MODE_AVAILABLE, tr(&lang, "Đang hoạt động")),
+                        (USER_MODE_AWAY, tr(&lang, "Tạm vắng")),
+                        (USER_MODE_BUSY, tr(&lang, "Đang bận")),
+                        (USER_MODE_INVISIBLE, tr(&lang, "Ẩn truy cập")),
+                    ] {
+                        if draw_pill_tab_button(ui, pal, label, user_mode == mode).clicked()
+                            && user_mode != mode
+                        {
+                            if let Some(me) = &mut state.self_user {
+                                me.user_mode = mode;
+                            }
+                            if let Some(u) = state.users.get_mut(&state.self_uid) {
+                                u.user_mode = mode;
+                            }
+                            runtime.send(UiCommand::UpdateSelfUserMode(mode));
+                        }
                     }
                 });
+
+                ui.add_space(10.0);
+                Frame::new()
+                    .fill(pal.input_bg)
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(12))
+                    .stroke(Stroke::new(1.0, pal.border))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        if !username.trim().is_empty() {
+                            let at_username =
+                                format!("@{}", username.trim().trim_start_matches('@'));
+                            draw_copy_info_row(
+                                ui,
+                                state,
+                                pal,
+                                &lang,
+                                tr(&lang, "Tên người dùng"),
+                                &at_username,
+                                tr(&lang, "Đã sao chép tên người dùng"),
+                            );
+                        }
+                        if !phone.trim().is_empty() {
+                            draw_copy_info_row(
+                                ui,
+                                state,
+                                pal,
+                                &lang,
+                                tr(&lang, "Số điện thoại"),
+                                phone.trim(),
+                                tr(&lang, "Đã sao chép số điện thoại"),
+                            );
+                        }
+                        let gender_text = tr(&lang, format_zalo_gender(gender));
+                        profile_info_row(ui, pal, tr(&lang, "Giới tính"), gender_text);
+
+                        let dob_shown = if dob_text.is_empty() {
+                            tr(&lang, "Chưa cập nhật")
+                        } else {
+                            dob_text.as_str()
+                        };
+                        profile_info_row(ui, pal, tr(&lang, "Ngày sinh"), dob_shown);
+
+                        let bio_shown = if status.trim().is_empty() {
+                            tr(&lang, "Chưa cập nhật")
+                        } else {
+                            status.trim()
+                        };
+                        profile_info_row(ui, pal, tr(&lang, "Giới thiệu"), bio_shown);
+                    });
+
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                    if ui
+                        .add(
+                            Button::new(theme::semibold(
+                                tr(&lang, "Chỉnh sửa"),
+                                13.0,
+                                Color32::WHITE,
+                            ))
+                            .fill(pal.primary_btn_bg),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        state.modal = make_edit_self_profile_modal(state);
+                        keep_open = false;
+                    }
+                    if ui
+                        .button(tr(&lang, "Lịch sử ảnh đại diện"))
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        runtime.send(UiCommand::LoadAvatarHistory {
+                            next_photo_id: None,
+                        });
+                        state.modal = ModalKind::AvatarHistory { post_social: false };
+                        keep_open = false;
+                    }
+                    draw_share_contact_card_button(
+                        ui,
+                        state,
+                        runtime,
+                        pal,
+                        &lang,
+                        &state.self_uid.clone(),
+                    );
+                });
+
+                if let Some(qr_url) = own_qr.as_deref() {
+                    ui.add_space(12.0);
+                    let stem = format!("zalo_qr_{}", state.self_uid);
+                    draw_qr_code_card(
+                        ui,
+                        state,
+                        pal,
+                        tr(&lang, "Mã QR của tôi"),
+                        qr_url,
+                        &stem,
+                    );
+                }
             });
 
         ui.add_space(14.0);
@@ -1305,14 +1791,6 @@ fn draw_profile_modal(
                 .clicked()
             {
                 state.modal = ModalKind::Confirm(ConfirmAction::Logout);
-                keep_open = false;
-            }
-            if ui
-                .button(tr(&lang, "Chỉnh sửa hồ sơ"))
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .clicked()
-            {
-                state.modal = make_edit_self_profile_modal(state);
                 keep_open = false;
             }
             if ui
@@ -3316,11 +3794,7 @@ fn draw_image_lightbox_modal(
                         .filter(|s| !s.is_empty())
                         .unwrap_or("Sticker")
                         .to_string();
-                    state.modal = ModalKind::CustomStickerMaker {
-                        source_path: src_path,
-                        name: suggested_name,
-                        error: None,
-                    };
+                    state.modal = ModalKind::new_custom_sticker_maker(src_path, suggested_name);
                     keep_open = false;
                 }
 
@@ -3443,38 +3917,42 @@ fn draw_image_lightbox_modal(
             ui.add_space(10.0);
 
             let fallback_key = avatar::image_key_for_url("msg_img", url);
-            let anim_opt = state
-                .animated_images
-                .get(&hd_key)
-                .or_else(|| state.animated_images.get(image_key.as_str()))
-                .or_else(|| state.animated_images.get(&fallback_key));
-            let animated_tex = if let Some(anim) = anim_opt {
-                let elapsed = (now_ms - state.anim_start_ms).max(0) as u64;
-                if let Some((frame_tex, delay_ms)) = anim.frame_at(elapsed) {
+            let anim_key = if state.animated_images.contains_key(&hd_key) {
+                Some(hd_key.clone())
+            } else if state.animated_images.contains_key(image_key.as_str()) {
+                Some(image_key.clone())
+            } else if state.animated_images.contains_key(&fallback_key) {
+                Some(fallback_key.clone())
+            } else {
+                None
+            };
+            let animated_tex = anim_key.as_deref().and_then(|key| {
+                let frame_tex = {
+                    let anim = state.animated_images.get(key)?;
+                    let elapsed = (now_ms - state.anim_start_ms).max(0) as u64;
+                    let (frame_tex, delay_ms) = anim.frame_at(elapsed)?;
                     if anim.frames.len() > 1 {
                         ui.ctx()
                             .request_repaint_after(std::time::Duration::from_millis(
                                 delay_ms.clamp(16, 500),
                             ));
                     }
-                    Some(frame_tex.clone())
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+                    frame_tex.clone()
+                };
+                state.touch_animated_image(key);
+                Some(frame_tex)
+            });
 
             let tex_opt = animated_tex
-                .or_else(|| state.textures.get(&hd_key).cloned())
-                .or_else(|| state.textures.get(image_key.as_str()).cloned())
-                .or_else(|| state.textures.get(&fallback_key).cloned())
+                .or_else(|| state.get_texture_touch(&hd_key))
+                .or_else(|| state.get_texture_touch(image_key.as_str()))
+                .or_else(|| state.get_texture_touch(&fallback_key))
                 .or_else(|| {
-                    current_item.as_ref().and_then(|it| {
+                    let thumb_key = current_item.as_ref().map(|it| {
                         let thumb_u = resolve_gallery_thumb_url(state, thread.as_ref(), it);
-                        let thumb_key = avatar::image_key_for_url("msg_img", &thumb_u);
-                        state.textures.get(&thumb_key).cloned()
-                    })
+                        avatar::image_key_for_url("msg_img", &thumb_u)
+                    })?;
+                    state.get_texture_touch(&thumb_key)
                 });
 
             let (view_rect, view_resp) =
@@ -3682,71 +4160,79 @@ fn draw_image_lightbox_modal(
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             for (idx, item) in gallery.iter().enumerate() {
-                                let thumb_url =
-                                    resolve_gallery_thumb_url(state, thread.as_ref(), item);
+                                let (rect, resp) =
+                                    ui.allocate_exact_size(Vec2::splat(48.0), Sense::click());
+                                let near_vp =
+                                    !ui.is_sizing_pass() && ui.is_rect_visible(rect.expand(160.0));
+                                let on_screen = ui.is_rect_visible(rect);
+                                let thumb_url = if near_vp || on_screen {
+                                    resolve_gallery_thumb_url(state, thread.as_ref(), item)
+                                } else {
+                                    String::new()
+                                };
                                 let t_key = avatar::image_key_for_url("msg_img", &thumb_url);
-                                if !thumb_url.trim().is_empty() {
+                                if near_vp && !thumb_url.trim().is_empty() {
                                     let _ = avatar::ensure_image_texture(
                                         state, runtime, &t_key, &thumb_url,
                                     );
                                 }
-                                let hd_item_key = avatar::image_key_for_url("msg_hd", &item.url);
-                                let (rect, resp) =
-                                    ui.allocate_exact_size(Vec2::splat(48.0), Sense::click());
                                 let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
                                 let selected = current_idx == Some(idx);
-                                if let Some(tex) = state
-                                    .textures
-                                    .get(&t_key)
-                                    .or_else(|| state.textures.get(&hd_item_key))
-                                {
-                                    let uv = avatar::square_center_uv(tex.size_vec2());
-                                    egui::Image::new(tex)
-                                        .uv(uv)
-                                        .fit_to_exact_size(Vec2::splat(48.0))
-                                        .corner_radius(CornerRadius::same(6))
-                                        .paint_at(ui, rect);
-                                } else {
-                                    ui.painter().rect_filled(
-                                        rect,
-                                        CornerRadius::same(6),
-                                        pal.hover_bg,
-                                    );
+                                if on_screen {
+                                    let hd_item_key =
+                                        avatar::image_key_for_url("msg_hd", &item.url);
+                                    if let Some(tex) = state
+                                        .get_texture_touch(&t_key)
+                                        .or_else(|| state.get_texture_touch(&hd_item_key))
+                                    {
+                                        let uv = avatar::square_center_uv(tex.size_vec2());
+                                        egui::Image::new(&tex)
+                                            .uv(uv)
+                                            .fit_to_exact_size(Vec2::splat(48.0))
+                                            .corner_radius(CornerRadius::same(6))
+                                            .paint_at(ui, rect);
+                                    } else {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            CornerRadius::same(6),
+                                            pal.hover_bg,
+                                        );
+                                        if item.is_video {
+                                            icons::paint_icon(
+                                                ui.painter(),
+                                                rect.center(),
+                                                18.0,
+                                                IconKind::VideoPlay,
+                                                pal.text_muted,
+                                            );
+                                        }
+                                    }
                                     if item.is_video {
+                                        ui.painter().circle_filled(
+                                            rect.center(),
+                                            11.0,
+                                            Color32::from_black_alpha(150),
+                                        );
                                         icons::paint_icon(
                                             ui.painter(),
                                             rect.center(),
-                                            18.0,
-                                            IconKind::VideoPlay,
-                                            pal.text_muted,
+                                            10.0,
+                                            IconKind::Play,
+                                            Color32::WHITE,
                                         );
                                     }
-                                }
-                                if item.is_video {
-                                    ui.painter().circle_filled(
-                                        rect.center(),
-                                        11.0,
-                                        Color32::from_black_alpha(150),
-                                    );
-                                    icons::paint_icon(
-                                        ui.painter(),
-                                        rect.center(),
-                                        10.0,
-                                        IconKind::Play,
-                                        Color32::WHITE,
+                                    let stroke = if selected {
+                                        Stroke::new(2.0, pal.accent_blue)
+                                    } else {
+                                        Stroke::new(1.0, pal.border)
+                                    };
+                                    ui.painter().rect_stroke(
+                                        rect,
+                                        CornerRadius::same(6),
+                                        stroke,
+                                        StrokeKind::Inside,
                                     );
                                 }
-                                let stroke = if selected {
-                                    Stroke::new(2.0, pal.accent_blue)
-                                } else {
-                                    Stroke::new(1.0, pal.border)
-                                };
-                                ui.painter().rect_stroke(
-                                    rect,
-                                    CornerRadius::same(6),
-                                    stroke,
-                                    StrokeKind::Inside,
-                                );
                                 if resp.clicked() && !selected {
                                     navigate_to = Some(idx);
                                 }
@@ -6081,7 +6567,8 @@ fn draw_settings_modal(
                                         runtime.send(UiCommand::LoadAvatarHistory {
                                             next_photo_id: None,
                                         });
-                                        state.modal = ModalKind::AvatarHistory;
+                                        state.modal =
+                                            ModalKind::AvatarHistory { post_social: false };
                                         keep_open = false;
                                     }
                                     if ui
@@ -6211,76 +6698,7 @@ fn draw_settings_modal(
                                         });
                                 }
                                 ui.add_space(12.0);
-                                Frame::new()
-                                    .fill(pal.input_bg)
-                                    .corner_radius(CornerRadius::same(10))
-                                    .inner_margin(Margin::same(10))
-                                    .stroke(Stroke::new(1.0, pal.border))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        let sync_title = crate::i18n::tr(
-                                            &lang,
-                                            "Đồng bộ tin nhắn từ điện thoại",
-                                        );
-                                        ui.label(theme::semibold(
-                                            sync_title,
-                                            13.0,
-                                            pal.text_primary,
-                                        ));
-                                        if let Some(status_txt) =
-                                            state.mobile_sync_status.as_deref()
-                                        {
-                                            ui.add_space(4.0);
-                                            ui.add(
-                                                Label::new(
-                                                    RichText::new(status_txt)
-                                                        .size(theme::scaled_size(12.0))
-                                                        .color(pal.text_secondary),
-                                                )
-                                                .wrap(),
-                                            );
-                                        }
-                                        ui.add_space(6.0);
-                                        ui.horizontal_wrapped(|ui| {
-                                            let sync_btn = ui
-                                                .add(
-                                                    Button::new(theme::semibold(
-                                                        sync_title,
-                                                        12.5,
-                                                        Color32::WHITE,
-                                                    ))
-                                                    .fill(pal.primary_btn_bg),
-                                                )
-                                                .on_hover_cursor(CursorIcon::PointingHand);
-                                            sync_btn.widget_info(|| {
-                                                egui::WidgetInfo::labeled(
-                                                    egui::Role::Button,
-                                                    true,
-                                                    sync_title,
-                                                )
-                                            });
-                                            if sync_btn.clicked() {
-                                                runtime.send(UiCommand::RequestMobileMessageSync);
-                                            }
-                                            if state.mobile_sync_status.is_some() {
-                                                let cancel_lbl = crate::i18n::tr(&lang, "Hủy");
-                                                let cancel_btn = ui
-                                                    .button(cancel_lbl)
-                                                    .on_hover_cursor(CursorIcon::PointingHand);
-                                                cancel_btn.widget_info(|| {
-                                                    egui::WidgetInfo::labeled(
-                                                        egui::Role::Button,
-                                                        true,
-                                                        cancel_lbl,
-                                                    )
-                                                });
-                                                if cancel_btn.clicked() {
-                                                    runtime
-                                                        .send(UiCommand::CancelMobileMessageSync);
-                                                }
-                                            }
-                                        });
-                                    });
+                                draw_mobile_sync_card(ui, state, runtime, pal, &lang);
                                 if let Some(qr_url) =
                                     state.user_qr_codes.get(&state.self_uid).cloned()
                                 {
@@ -6352,6 +6770,274 @@ fn draw_settings_modal(
         });
     }
     keep_open
+}
+
+fn contains_mobile_sync_tech_jargon(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const FORBIDDEN: &[&str] = &[
+        "sync2",
+        "x3dh",
+        "chacha20",
+        "zstd",
+        "sqlite",
+        "rusqlite",
+        "cmd=",
+        "buffer",
+        "reqwest",
+        "serde",
+        "panic",
+        "backtrace",
+    ];
+    if FORBIDDEN.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| matches!(tok, "kv" | "sql"))
+}
+
+fn sanitize_mobile_sync_text<'a>(
+    raw: &'a str,
+    lang: &str,
+    fallback_vi: &'static str,
+) -> Cow<'a, str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || contains_mobile_sync_tech_jargon(trimmed) {
+        Cow::Borrowed(tr(lang, fallback_vi))
+    } else {
+        Cow::Borrowed(tr(lang, trimmed))
+    }
+}
+
+fn draw_mobile_sync_card(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    runtime: &RuntimeHandle,
+    pal: &ZaloPalette,
+    lang: &str,
+) {
+    let sync = &state.mobile_sync;
+    let is_running = sync.is_active();
+    Frame::new()
+        .fill(pal.input_bg)
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(12))
+        .stroke(Stroke::new(1.0, pal.border))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let sync_title = tr(lang, "Đồng bộ dữ liệu với điện thoại");
+            ui.label(theme::semibold(sync_title, 13.5, pal.text_primary));
+            ui.add_space(3.0);
+            let last_sync_lbl = if sync.last_synced_at_ms > 0 {
+                format!(
+                    "{}: {}",
+                    tr(lang, "Lần đồng bộ gần nhất"),
+                    format_local_datetime_opt(sync.last_synced_at_ms)
+                )
+            } else {
+                format!(
+                    "{}: {}",
+                    tr(lang, "Lần đồng bộ gần nhất"),
+                    tr(lang, "Chưa từng đồng bộ")
+                )
+            };
+            ui.label(
+                RichText::new(last_sync_lbl)
+                    .size(theme::scaled_size(11.5))
+                    .color(pal.text_muted),
+            );
+
+            if sync.phase == MobileSyncPhase::WaitingMobileConfirm {
+                ui.add_space(6.0);
+                Frame::new()
+                    .fill(pal.pin_banner_bg)
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(8))
+                    .stroke(Stroke::new(1.0, pal.pin_amber.gamma_multiply(0.55)))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            Label::new(
+                                RichText::new(tr(
+                                    lang,
+                                    "Vui lòng mở ứng dụng Zalo trên điện thoại và xác nhận đồng bộ dữ liệu.",
+                                ))
+                                .size(theme::scaled_size(12.5))
+                                .color(pal.text_primary),
+                            )
+                            .wrap(),
+                        );
+                    });
+            }
+
+            if sync.phase == MobileSyncPhase::Failed {
+                let err_raw = sync
+                    .error_message
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| sync.display_text());
+                if let Some(raw) = err_raw {
+                    let clean_err = sanitize_mobile_sync_text(
+                        raw,
+                        lang,
+                        "Không thể đồng bộ tin nhắn từ điện thoại.",
+                    );
+                    ui.add_space(6.0);
+                    ui.add(
+                        Label::new(
+                            RichText::new(clean_err.as_ref())
+                                .size(theme::scaled_size(12.0))
+                                .color(pal.danger_red),
+                        )
+                        .wrap(),
+                    );
+                }
+            } else if let Some(status_txt) = sync.display_text() {
+                let clean_status = sanitize_mobile_sync_text(
+                    status_txt,
+                    lang,
+                    "Đang đồng bộ dữ liệu với điện thoại...",
+                );
+                let status_col = if sync.phase == MobileSyncPhase::Completed {
+                    pal.online_text
+                } else {
+                    pal.text_secondary
+                };
+                ui.add_space(6.0);
+                ui.add(
+                    Label::new(
+                        RichText::new(clean_status.as_ref())
+                            .size(theme::scaled_size(12.0))
+                            .color(status_col),
+                    )
+                    .wrap(),
+                );
+            }
+
+            if is_running {
+                ui.add_space(6.0);
+                let conv_stage = matches!(
+                    sync.phase,
+                    MobileSyncPhase::DownloadingMetadata | MobileSyncPhase::ImportingConversations
+                );
+                let determinate_frac = if conv_stage && sync.conversations_total > 0 {
+                    Some(
+                        (sync.conversations_done as f32 / sync.conversations_total as f32)
+                            .clamp(0.0, 1.0),
+                    )
+                } else if sync.batches_total > 0 {
+                    Some((sync.batches_done as f32 / sync.batches_total as f32).clamp(0.0, 1.0))
+                } else if sync.conversations_total > 0 {
+                    Some(
+                        (sync.conversations_done as f32 / sync.conversations_total as f32)
+                            .clamp(0.0, 1.0),
+                    )
+                } else {
+                    None
+                };
+                if let Some(frac) = determinate_frac {
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .desired_width(ui.available_width())
+                            .fill(pal.accent_blue)
+                            .show_percentage()
+                            .animate(true),
+                    );
+                } else {
+                    ui.add(
+                        egui::ProgressBar::new(1.0)
+                            .desired_width(ui.available_width())
+                            .fill(pal.accent_blue.gamma_multiply(0.55))
+                            .animate(true),
+                    );
+                }
+            }
+
+            let show_conv_counter = sync.conversations_total > 0 || sync.conversations_done > 0;
+            let show_msg_counter = sync.messages_downloaded > 0;
+            if show_conv_counter || show_msg_counter {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(14.0, 4.0);
+                    if show_conv_counter {
+                        let conv_lbl = if sync.conversations_total > 0 {
+                            format!(
+                                "{}: {} / {}",
+                                tr(lang, "Cuộc trò chuyện"),
+                                sync.conversations_done,
+                                sync.conversations_total
+                            )
+                        } else {
+                            format!(
+                                "{}: {}",
+                                tr(lang, "Cuộc trò chuyện"),
+                                sync.conversations_done
+                            )
+                        };
+                        ui.label(
+                            RichText::new(conv_lbl)
+                                .size(theme::scaled_size(12.0))
+                                .color(pal.text_secondary),
+                        );
+                    }
+                    if show_msg_counter {
+                        ui.label(
+                            RichText::new(format!(
+                                "{}: {}",
+                                tr(lang, "Tin nhắn đã tải"),
+                                sync.messages_downloaded
+                            ))
+                            .size(theme::scaled_size(12.0))
+                            .color(pal.text_secondary),
+                        );
+                    }
+                });
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                if !is_running {
+                    let sync_lbl = tr(lang, "Đồng bộ ngay");
+                    let sync_btn = ui
+                        .add(
+                            Button::new(theme::semibold(sync_lbl, 12.5, Color32::WHITE))
+                                .fill(pal.primary_btn_bg),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    sync_btn.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, true, sync_lbl)
+                    });
+                    if sync_btn.clicked() {
+                        runtime.send(UiCommand::RequestMobileMessageSync);
+                    }
+                } else {
+                    if sync.can_wake_mobile {
+                        let wake_lbl = tr(lang, "Đánh thức điện thoại");
+                        let wake_btn = ui
+                            .button(wake_lbl)
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        wake_btn.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, wake_lbl)
+                        });
+                        if wake_btn.clicked() {
+                            runtime.send(UiCommand::WakeMobileForSync);
+                        }
+                    }
+                    let cancel_lbl = tr(lang, "Hủy đồng bộ");
+                    let cancel_btn = ui
+                        .button(RichText::new(cancel_lbl).color(pal.danger_red))
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    cancel_btn.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, true, cancel_lbl)
+                    });
+                    if cancel_btn.clicked() {
+                        runtime.send(UiCommand::CancelMobileMessageSync);
+                    }
+                }
+            });
+        });
 }
 
 fn send_account_setting_update(
@@ -7482,6 +8168,42 @@ fn draw_settings_quick_messages_tab(
     }
 }
 
+struct OaCardDetails {
+    category: Option<String>,
+    description: Option<String>,
+    cover: Option<String>,
+}
+
+fn extract_oa_card_info(user: Option<&DbUser>) -> OaCardDetails {
+    let mut out = OaCardDetails {
+        category: None,
+        description: None,
+        cover: None,
+    };
+    let Some(u) = user else {
+        return out;
+    };
+    let raw = u.oa_info_json.trim();
+    if raw.is_empty() {
+        return out;
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return out;
+    };
+    let pick = |keys: &[&str]| -> Option<String> {
+        keys.iter()
+            .find_map(|k| val.get(*k))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    out.category = pick(&["cateName", "category"]);
+    out.description = pick(&["description", "desc"]);
+    out.cover = pick(&["cover", "oaCover"]);
+    out
+}
+
 fn draw_user_profile_modal(
     ui: &mut egui::Ui,
     state: &mut AppState,
@@ -7499,17 +8221,29 @@ fn draw_user_profile_modal(
     let is_friend = db_user.as_ref().is_some_and(|u| u.is_friend);
     let is_blocked = db_user.as_ref().is_some_and(|u| u.is_blocked)
         || state.blocked_users.iter().any(|u| u.uid == uid);
+    let (is_oa, is_verified_oa) = state.user_is_oa(&uid);
 
     if should_trigger_modal_once(ui.ctx(), egui::Id::unique("modal_once_user_profile"), &uid) {
-        runtime.send(UiCommand::FetchUserProfile(uid.clone()));
-        runtime.send(UiCommand::FetchUserQrCode(uid.clone()));
+        if !state.profile_loading_uids.contains(&uid) {
+            state.profile_loading_uids.insert(uid.clone());
+            runtime.send(UiCommand::FetchUserProfile(uid.clone()));
+        }
+        if !state.user_qr_codes.contains_key(&uid) {
+            runtime.send(UiCommand::FetchUserQrCodeSilent(uid.clone()));
+        }
+        if !state.profile_extra_by_uid.contains_key(&uid) {
+            runtime.send(UiCommand::FetchProfileExtra(uid.clone()));
+        }
+        if !state.full_avatar_by_uid.contains_key(&uid) {
+            runtime.send(UiCommand::FetchFullAvatar(uid.clone()));
+        }
         if !is_self {
             runtime.send(UiCommand::LoadCommonGroups(uid.clone()));
         }
     }
 
     let has_loaded_details = (is_self && state.self_user.is_some()) || db_user.is_some();
-    let (real_name, display_name, avatar_url, cover_url, phone, status, gender, dob, sdob) =
+    let (real_name, display_name, username, avatar_url, cover_url, phone, status, gender, dob, sdob) =
         if is_self {
             if let Some(me) = &state.self_user {
                 let name = if !me.display_name.is_empty() {
@@ -7519,9 +8253,18 @@ fn draw_user_profile_modal(
                 } else {
                     uid.clone()
                 };
+                let uname = if !me.username.trim().is_empty() {
+                    me.username.clone()
+                } else {
+                    db_user
+                        .as_ref()
+                        .map(|u| u.username.clone())
+                        .unwrap_or_default()
+                };
                 (
                     name.clone(),
                     name,
+                    uname,
                     me.avatar.clone(),
                     me.cover.clone(),
                     me.phone_number.clone(),
@@ -7535,6 +8278,7 @@ fn draw_user_profile_modal(
                 (
                     rn.clone(),
                     rn,
+                    u.username.clone(),
                     u.avatar.clone(),
                     u.cover.clone(),
                     u.phone.clone(),
@@ -7551,6 +8295,7 @@ fn draw_user_profile_modal(
                     String::new(),
                     String::new(),
                     String::new(),
+                    String::new(),
                     0,
                     0,
                     String::new(),
@@ -7562,6 +8307,7 @@ fn draw_user_profile_modal(
             (
                 rn,
                 dl,
+                u.username.clone(),
                 u.avatar.clone(),
                 u.cover.clone(),
                 u.phone.clone(),
@@ -7576,6 +8322,7 @@ fn draw_user_profile_modal(
             (
                 rn,
                 dl,
+                String::new(),
                 state.resolve_avatar_url(&uid).unwrap_or("").to_string(),
                 String::new(),
                 String::new(),
@@ -7586,15 +8333,67 @@ fn draw_user_profile_modal(
             )
         };
 
+    let oa_details = if is_oa {
+        extract_oa_card_info(db_user.as_ref())
+    } else {
+        OaCardDetails {
+            category: None,
+            description: None,
+            cover: None,
+        }
+    };
+    let effective_cover = if !cover_url.trim().is_empty() {
+        cover_url.clone()
+    } else {
+        oa_details.cover.clone().unwrap_or_default()
+    };
+
+    let incoming_req_msg: Option<String> = if !is_self && !is_friend && !is_oa {
+        state
+            .incoming_requests
+            .iter()
+            .find(|r| r.uid == uid)
+            .map(|r| r.message.clone())
+            .or_else(|| {
+                state
+                    .incoming_friend_requests
+                    .iter()
+                    .find(|r| r.recomm_type == 2 && r.user_id == uid)
+                    .map(|r| r.message.clone())
+            })
+    } else {
+        None
+    };
+    let has_incoming_req = incoming_req_msg.is_some();
+    let has_outgoing_req = state.sent_requests.iter().any(|r| r.user_id == uid);
+
     let lang = state.settings.ui_language.clone();
+    let is_loading = state.profile_loading_uids.contains(&uid);
     let mut keep_open = true;
     let resp = show_themed_modal(ui.ctx(), egui::Id::unique("modal_user_profile"), pal, |ui| {
-        let (max_w, max_body_h) = modal_bounds(ui.ctx(), 440.0);
+        let (max_w, max_body_h) = modal_bounds(ui.ctx(), 460.0);
         ui.set_min_width(370.0_f32.min(max_w));
         ui.set_max_width(max_w);
 
-        if draw_modal_header(ui, pal, &lang, tr(&lang, "Thông tin cá nhân")) {
+        let (closed, refresh_clicked) = draw_modal_header_with_refresh(
+            ui,
+            pal,
+            &lang,
+            tr(&lang, "Thông tin cá nhân"),
+            is_loading,
+        );
+        if closed {
             keep_open = false;
+        }
+        if refresh_clicked {
+            state.profile_loading_uids.insert(uid.clone());
+            runtime.send(UiCommand::FetchUserProfile(uid.clone()));
+            runtime.send(UiCommand::FetchProfileExtra(uid.clone()));
+            runtime.send(UiCommand::FetchFullAvatar(uid.clone()));
+            runtime.send(UiCommand::FetchUserQrCodeSilent(uid.clone()));
+            if !is_self {
+                runtime.send(UiCommand::LoadCommonGroups(uid.clone()));
+            }
         }
         ui.add_space(10.0);
 
@@ -7603,7 +8402,17 @@ fn draw_user_profile_modal(
             .max_height(max_body_h)
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                draw_profile_cover_banner(ui, state, runtime, pal, &cover_url);
+                let cover_title = format!("{} — {}", tr(&lang, "Ảnh bìa"), display_name);
+                if draw_profile_cover_banner(
+                    ui,
+                    state,
+                    runtime,
+                    pal,
+                    &effective_cover,
+                    &cover_title,
+                ) {
+                    keep_open = false;
+                }
 
                 let now_ms = Utc::now().timestamp_millis();
                 let presence = state.resolve_user_presence(&uid, now_ms);
@@ -7629,7 +8438,7 @@ fn draw_user_profile_modal(
                     } else {
                         matches!(presence, UserPresenceStatus::Online { .. })
                     };
-                    avatar::draw_avatar_on(
+                    let avt_resp = avatar::draw_avatar_on(
                         ui,
                         state,
                         runtime,
@@ -7641,25 +8450,44 @@ fn draw_user_profile_modal(
                         false,
                         pal.card_bg,
                     );
+                    let best_avt = resolve_best_avatar_url(state, &uid, &avatar_url).to_string();
+                    if !best_avt.is_empty()
+                        && avt_resp
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(tr(&lang, "Xem ảnh đại diện"))
+                            .clicked()
+                    {
+                        let key = (best_avt == avatar_url.trim())
+                            .then(|| format!("avt:{best_avt}"));
+                        open_profile_image_lightbox(
+                            state,
+                            &display_name,
+                            &best_avt,
+                            key,
+                            Vec::new(),
+                        );
+                        keep_open = false;
+                    }
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(theme::semibold(&display_name, 16.5, pal.text_primary));
                         if is_self {
                             draw_status_badge(ui, pal, tr(&lang, "Chính bạn"));
-                        } else if icons::icon_button(
-                            ui,
-                            Vec2::splat(24.0),
-                            13.0,
-                            IconKind::Edit,
-                            pal.text_secondary,
-                            Color32::TRANSPARENT,
-                            pal.hover_bg,
-                            pal.selected_bg,
-                            false,
-                            6.0,
-                            tr(&lang, "Đổi tên gợi nhớ"),
-                        )
-                        .clicked()
+                        } else if !is_oa
+                            && icons::icon_button(
+                                ui,
+                                Vec2::splat(24.0),
+                                13.0,
+                                IconKind::Edit,
+                                pal.text_secondary,
+                                Color32::TRANSPARENT,
+                                pal.hover_bg,
+                                pal.selected_bg,
+                                false,
+                                6.0,
+                                tr(&lang, "Đổi tên gợi nhớ"),
+                            )
+                            .clicked()
                         {
                             let existing_alias = db_user
                                 .as_ref()
@@ -7669,6 +8497,7 @@ fn draw_user_profile_modal(
                                 uid: uid.clone(),
                                 current_name: real_name.clone(),
                                 alias_input: existing_alias,
+                                return_to_profile: true,
                             };
                             keep_open = false;
                         }
@@ -7678,6 +8507,13 @@ fn draw_user_profile_modal(
                             RichText::new(format!("{}: {real_name}", tr(&lang, "Tên Zalo")))
                                 .size(theme::scaled_size(12.0))
                                 .color(pal.text_muted),
+                        );
+                    }
+                    if !username.trim().is_empty() {
+                        ui.label(
+                            RichText::new(format!("@{}", username.trim().trim_start_matches('@')))
+                                .size(theme::scaled_size(12.5))
+                                .color(pal.accent_blue),
                         );
                     }
                     if let Some((txt, is_on)) = &access_status {
@@ -7722,6 +8558,104 @@ fn draw_user_profile_modal(
                     }
                 });
 
+                if let Some(req_msg) = incoming_req_msg.as_deref() {
+                    ui.add_space(10.0);
+                    Frame::new()
+                        .fill(pal.selected_bg)
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(10))
+                        .stroke(Stroke::new(1.0, pal.accent_blue.gamma_multiply(0.45)))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(theme::semibold(
+                                tr(&lang, "Đã gửi lời mời kết bạn cho bạn"),
+                                13.0,
+                                pal.accent_blue,
+                            ));
+                            if !req_msg.trim().is_empty() {
+                                ui.add_space(4.0);
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(req_msg.trim())
+                                            .size(theme::scaled_size(12.5))
+                                            .color(pal.text_secondary),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(
+                                        Button::new(theme::semibold(
+                                            tr(&lang, "Chấp nhận"),
+                                            12.5,
+                                            Color32::WHITE,
+                                        ))
+                                        .fill(pal.primary_btn_bg),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    runtime.send(UiCommand::AcceptFriendRequest(uid.clone()));
+                                    state.incoming_requests.retain(|r| r.uid != uid);
+                                    state.incoming_friend_requests.retain(|r| r.user_id != uid);
+                                }
+                                if ui
+                                    .button(tr(&lang, "Từ chối"))
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    runtime.send(UiCommand::RejectFriendRequest(uid.clone()));
+                                    state.incoming_requests.retain(|r| r.uid != uid);
+                                    state.incoming_friend_requests.retain(|r| r.user_id != uid);
+                                }
+                            });
+                        });
+                }
+
+                if is_oa {
+                    ui.add_space(10.0);
+                    Frame::new()
+                        .fill(pal.selected_bg.gamma_multiply(0.75))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(10))
+                        .stroke(Stroke::new(1.0, pal.accent_blue.gamma_multiply(0.4)))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                let oa_badge_lbl = if is_verified_oa {
+                                    tr(&lang, "Official Account đã xác thực")
+                                } else {
+                                    tr(&lang, "Official Account")
+                                };
+                                draw_toned_status_badge(ui, oa_badge_lbl, pal.accent_blue);
+                                if let Some(cat) = oa_details.category.as_deref() {
+                                    ui.label(
+                                        RichText::new(cat)
+                                            .size(theme::scaled_size(12.0))
+                                            .color(pal.text_secondary),
+                                    );
+                                }
+                            });
+                            let desc_txt = oa_details
+                                .description
+                                .as_deref()
+                                .or_else(|| (!status.trim().is_empty()).then_some(status.trim()));
+                            if let Some(desc) = desc_txt {
+                                ui.add_space(6.0);
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(desc)
+                                            .size(theme::scaled_size(12.5))
+                                            .color(pal.text_secondary),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        });
+                }
+
                 ui.add_space(12.0);
                 Frame::new()
                     .fill(pal.input_bg)
@@ -7733,7 +8667,7 @@ fn draw_user_profile_modal(
                         if let Some((txt, _)) = &access_status {
                             profile_info_row(ui, pal, tr(&lang, "Trạng thái hoạt động"), txt);
                         }
-                        if has_loaded_details {
+                        if has_loaded_details && !is_oa {
                             let gender_text = tr(&lang, format_zalo_gender(gender));
                             profile_info_row(ui, pal, tr(&lang, "Giới tính"), gender_text);
 
@@ -7749,10 +8683,40 @@ fn draw_user_profile_modal(
                                 },
                             );
                         }
-                        if !phone.trim().is_empty() {
-                            profile_info_row(ui, pal, tr(&lang, "Điện thoại"), phone.trim());
+                        if !username.trim().is_empty() {
+                            let at_uname =
+                                format!("@{}", username.trim().trim_start_matches('@'));
+                            draw_copy_info_row(
+                                ui,
+                                state,
+                                pal,
+                                &lang,
+                                tr(&lang, "Tên người dùng"),
+                                &at_uname,
+                                tr(&lang, "Đã sao chép tên người dùng"),
+                            );
                         }
-                        if !is_self {
+                        if !phone.trim().is_empty() {
+                            draw_copy_info_row(
+                                ui,
+                                state,
+                                pal,
+                                &lang,
+                                tr(&lang, "Điện thoại"),
+                                phone.trim(),
+                                tr(&lang, "Đã sao chép số điện thoại"),
+                            );
+                        }
+                        draw_copy_info_row(
+                            ui,
+                            state,
+                            pal,
+                            &lang,
+                            tr(&lang, "Mã người dùng"),
+                            &uid,
+                            tr(&lang, "Đã sao chép mã người dùng"),
+                        );
+                        if !is_self && !is_oa {
                             let alias_val = db_user
                                 .as_ref()
                                 .map(|u| u.alias.trim())
@@ -7762,23 +8726,228 @@ fn draw_user_profile_modal(
                         }
                     });
 
+                if !is_self && !is_friend && !is_oa && !has_incoming_req && !has_outgoing_req {
+                    ui.add_space(10.0);
+                    let greet_id = egui::Id::unique("user_profile_friend_greeting");
+                    let mut greeting = ui.ctx().data(|d| {
+                        d.get_temp::<Option<(String, String)>>(greet_id)
+                            .flatten()
+                            .filter(|(cached_uid, _)| cached_uid == &uid)
+                            .map(|(_, g)| g)
+                            .unwrap_or_default()
+                    });
+                    Frame::new()
+                        .fill(pal.input_bg)
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(10))
+                        .stroke(Stroke::new(1.0, pal.border))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(theme::semibold(
+                                tr(&lang, "Lời chào kết bạn"),
+                                12.5,
+                                pal.text_primary,
+                            ));
+                            ui.add_space(4.0);
+                            ui.add(
+                                TextEdit::multiline(&mut greeting)
+                                    .desired_rows(2)
+                                    .desired_width(ui.available_width())
+                                    .hint_text(tr(&lang, "Xin chào, kết bạn với mình nhé!")),
+                            );
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(
+                                        Button::new(theme::semibold(
+                                            tr(&lang, "Kết bạn"),
+                                            13.0,
+                                            Color32::WHITE,
+                                        ))
+                                        .fill(pal.primary_btn_bg),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    let msg_text = if greeting.trim().is_empty() {
+                                        tr(&lang, "Xin chào, kết bạn với mình nhé!").to_string()
+                                    } else {
+                                        greeting.trim().to_string()
+                                    };
+                                    runtime.send(UiCommand::SendFriendRequest {
+                                        user_id: uid.clone(),
+                                        message: msg_text,
+                                    });
+                                    greeting.clear();
+                                }
+                            });
+                        });
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(greet_id, Some((uid.clone(), greeting)));
+                    });
+                }
+
+                let extra_cache = state.profile_extra_by_uid.get(&uid).cloned();
+                if let Some(extra) = extra_cache.as_ref() {
+                    let raw_photos: &[String] = if !extra.photos.is_empty() {
+                        &extra.photos
+                    } else {
+                        &extra.bk_photos
+                    };
+                    let photos: Vec<String> = raw_photos
+                        .iter()
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    if !photos.is_empty() {
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.label(theme::semibold(
+                                format!("{} ({})", tr(&lang, "Ảnh"), photos.len()),
+                                13.0,
+                                pal.text_primary,
+                            ));
+                            if !is_self
+                                && state.conversations.iter().any(|c| {
+                                    c.thread_id == uid && c.thread_type == thread_type::USER
+                                })
+                            {
+                                allocate_right_row(ui, 22.0, |ui| {
+                                    if ui
+                                        .small_button(tr(&lang, "Kho lưu trữ"))
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        state.modal = ModalKind::MediaGallery {
+                                            thread: ThreadKey::user(&uid),
+                                            filter: RightDrawerMediaTab::Images,
+                                        };
+                                        keep_open = false;
+                                    }
+                                });
+                            }
+                        });
+                        ui.add_space(4.0);
+                        let gallery_items: Vec<LightboxGalleryItem> = photos
+                            .iter()
+                            .map(|p_url| LightboxGalleryItem {
+                                url: p_url.clone(),
+                                title: display_name.clone(),
+                                msg_id: None,
+                                is_video: false,
+                                sender_name: String::new(),
+                                ts: 0,
+                                caption: String::new(),
+                            })
+                            .collect();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::splat(6.0);
+                            let thumb_side = theme::scaled_size(56.0);
+                            for (idx, p_url) in photos.iter().take(8).enumerate() {
+                                ui.push_id(("prof_extra_photo", idx, p_url), |ui| {
+                                    let (rect, p_resp) = ui.allocate_exact_size(
+                                        Vec2::splat(thumb_side),
+                                        Sense::click(),
+                                    );
+                                    if ui.is_rect_visible(rect) {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            CornerRadius::same(6),
+                                            pal.input_bg,
+                                        );
+                                        let key = avatar::image_key_for_url("msg_img", p_url);
+                                        let _ = avatar::ensure_image_texture(
+                                            state, runtime, &key, p_url,
+                                        );
+                                        if let Some(tex) = state.textures.get(&key) {
+                                            let uv = avatar::square_center_uv(tex.size_vec2());
+                                            ui.painter().image(
+                                                tex.id(),
+                                                rect.shrink(1.0),
+                                                uv,
+                                                Color32::WHITE,
+                                            );
+                                        } else {
+                                            icons::paint_icon(
+                                                ui.painter(),
+                                                rect.center(),
+                                                18.0,
+                                                IconKind::Image,
+                                                pal.text_muted,
+                                            );
+                                        }
+                                        if p_resp.hovered() {
+                                            ui.painter().rect_stroke(
+                                                rect,
+                                                CornerRadius::same(6),
+                                                Stroke::new(1.5, pal.accent_blue),
+                                                StrokeKind::Inside,
+                                            );
+                                        }
+                                    }
+                                    if p_resp
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text(tr(&lang, "Xem hình ảnh"))
+                                        .clicked()
+                                    {
+                                        open_profile_image_lightbox(
+                                            state,
+                                            &display_name,
+                                            p_url,
+                                            None,
+                                            gallery_items.clone(),
+                                        );
+                                        keep_open = false;
+                                    }
+                                });
+                            }
+                        });
+                    }
+                }
+
                 if !is_self {
-                    let common_ids = state
-                        .common_groups_by_uid
-                        .get(&uid)
-                        .cloned()
-                        .unwrap_or_default();
-                    if !common_ids.is_empty() {
+                    let mut merged_groups: Vec<String> = Vec::new();
+                    let mut seen_groups = HashSet::new();
+                    if let Some(list) = state.common_groups_by_uid.get(&uid) {
+                        for gid in list {
+                            if !gid.trim().is_empty() && seen_groups.insert(gid.clone()) {
+                                merged_groups.push(gid.clone());
+                            }
+                        }
+                    }
+                    if let Some(extra) = extra_cache.as_ref() {
+                        for gid in &extra.group_ids {
+                            if !gid.trim().is_empty() && seen_groups.insert(gid.clone()) {
+                                merged_groups.push(gid.clone());
+                            }
+                        }
+                    }
+                    if !merged_groups.is_empty() {
+                        const COLLAPSED_GROUPS: usize = 6;
+                        let exp_id = egui::Id::unique("user_profile_groups_expanded");
+                        let mut expanded = ui.ctx().data(|d| {
+                            d.get_temp::<Option<(String, bool)>>(exp_id)
+                                .flatten()
+                                .filter(|(cached_uid, _)| cached_uid == &uid)
+                                .map(|(_, flag)| flag)
+                                .unwrap_or(false)
+                        });
                         ui.add_space(10.0);
                         ui.label(theme::semibold(
-                            format!("{} ({})", tr(&lang, "Nhóm chung"), common_ids.len()),
+                            format!("{} ({})", tr(&lang, "Nhóm chung"), merged_groups.len()),
                             13.0,
                             pal.text_primary,
                         ));
                         ui.add_space(4.0);
+                        let shown_limit = if expanded {
+                            merged_groups.len()
+                        } else {
+                            COLLAPSED_GROUPS
+                        };
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                            for gid in common_ids.iter().take(8) {
+                            for gid in merged_groups.iter().take(shown_limit) {
                                 let gname = state
                                     .groups
                                     .get(gid)
@@ -7811,7 +8980,36 @@ fn draw_user_profile_modal(
                                     keep_open = false;
                                 }
                             }
+                            if merged_groups.len() > COLLAPSED_GROUPS {
+                                let toggle_lbl = if expanded {
+                                    tr(&lang, "Thu gọn").to_string()
+                                } else {
+                                    format!(
+                                        "+{} {}",
+                                        merged_groups.len() - COLLAPSED_GROUPS,
+                                        tr(&lang, "nhóm khác")
+                                    )
+                                };
+                                if ui
+                                    .add(
+                                        Button::new(
+                                            RichText::new(toggle_lbl)
+                                                .size(theme::scaled_size(12.0))
+                                                .color(pal.text_secondary),
+                                        )
+                                        .fill(pal.input_bg)
+                                        .stroke(Stroke::new(1.0, pal.border))
+                                        .corner_radius(CornerRadius::same(12)),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    expanded = !expanded;
+                                }
+                            }
                         });
+                        ui.ctx()
+                            .data_mut(|d| d.insert_temp(exp_id, Some((uid.clone(), expanded))));
                     }
                 }
 
@@ -7834,231 +9032,204 @@ fn draw_user_profile_modal(
             });
 
         ui.add_space(14.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
-                if is_self {
-                    if ui
-                        .add(
-                            Button::new(theme::semibold(
-                                tr(&lang, "Chỉnh sửa hồ sơ"),
-                                13.0,
-                                Color32::WHITE,
-                            ))
-                            .fill(pal.primary_btn_bg),
-                        )
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        state.modal = make_edit_self_profile_modal(state);
-                        keep_open = false;
-                    }
-                } else {
-                    if ui
-                        .add(
-                            Button::new(theme::semibold(
-                                tr(&lang, "Nhắn tin"),
-                                13.0,
-                                Color32::WHITE,
-                            ))
-                            .fill(pal.primary_btn_bg),
-                        )
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        let key = ThreadKey::user(&uid);
-                        state.nav_tab = NavTab::Messages;
-                        state.selected_thread = Some(key.clone());
-                        state.in_chat_search_open = false;
-                        state.in_chat_search_query.clear();
-                        state.in_chat_search_results.clear();
-                        runtime.send(UiCommand::SelectConversation(key));
-                        keep_open = false;
-                    }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+            if is_self {
+                if ui
+                    .add(
+                        Button::new(theme::semibold(
+                            tr(&lang, "Chỉnh sửa hồ sơ"),
+                            13.0,
+                            Color32::WHITE,
+                        ))
+                        .fill(pal.primary_btn_bg),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    state.modal = make_edit_self_profile_modal(state);
+                    keep_open = false;
+                }
+                draw_share_contact_card_button(ui, state, runtime, pal, &lang, &uid);
+            } else {
+                if ui
+                    .add(
+                        Button::new(theme::semibold(
+                            tr(&lang, "Nhắn tin"),
+                            13.0,
+                            Color32::WHITE,
+                        ))
+                        .fill(pal.primary_btn_bg),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    let key = ThreadKey::user(&uid);
+                    state.nav_tab = NavTab::Messages;
+                    state.selected_thread = Some(key.clone());
+                    state.in_chat_search_open = false;
+                    state.in_chat_search_query.clear();
+                    state.in_chat_search_results.clear();
+                    runtime.send(UiCommand::SelectConversation(key));
+                    keep_open = false;
+                }
 
-                    let now_ms = Utc::now().timestamp_millis();
-                    let hidden_unlocked = state.is_hidden_unlocked(now_ms);
-                    let share_targets: Vec<(ThreadKey, String)> = state
-                        .conversations
-                        .iter()
-                        .filter(|conv| {
-                            conv.thread_id != uid && (!conv.is_hidden || hidden_unlocked)
-                        })
-                        .map(|conv| {
-                            let cname = if conv.is_cloud {
-                                tr(&lang, "Cloud của tôi").to_string()
-                            } else if conv.thread_type == thread_type::USER {
-                                state.user_display_label(&conv.thread_id, &conv.title)
-                            } else if !conv.title.is_empty() {
-                                conv.title.clone()
-                            } else if let Some(g) = state.groups.get(&conv.thread_id)
-                                && !g.name.trim().is_empty()
-                            {
-                                g.name.clone()
-                            } else {
-                                conv.thread_id.clone()
-                            };
-                            (ThreadKey::from_db(&conv.thread_id, conv.thread_type), cname)
-                        })
-                        .collect();
-                    let share_search_id = egui::Id::unique(("user_profile_share_search", uid.as_str()));
-                    let mut share_search = ui
-                        .ctx()
-                        .data(|d| d.get_temp::<String>(share_search_id).unwrap_or_default());
-                    let share_btn = ui
-                        .button(tr(&lang, "Chia sẻ danh thiếp"))
-                        .on_hover_cursor(CursorIcon::PointingHand);
-                    Popup::menu(&share_btn)
-                        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-                        .width(250.0)
-                        .show(|ui| {
-                            ui.add(
-                                TextEdit::singleline(&mut share_search)
-                                    .hint_text(tr(&lang, "Tìm hội thoại để chia sẻ..."))
-                                    .desired_width(ui.available_width()),
-                            );
-                            ui.ctx()
-                                .data_mut(|d| d.insert_temp(share_search_id, share_search.clone()));
-                            ui.add_space(6.0);
-                            let q_folded = fold_vietnamese(share_search.trim());
-                            let filtered: Vec<&(ThreadKey, String)> = share_targets
-                                .iter()
-                                .filter(|(_, cname)| {
-                                    q_folded.is_empty()
-                                        || fold_vietnamese(cname).contains(&q_folded)
-                                })
-                                .collect();
-                            ScrollArea::vertical()
-                                .id_salt("user_profile_share_contact_scroll")
-                                .max_height(220.0)
-                                .show(ui, |ui| {
-                                if filtered.is_empty() {
-                                    ui.label(
-                                        RichText::new(tr(&lang, "Không tìm thấy hội thoại phù hợp"))
-                                            .size(theme::scaled_size(12.5))
-                                            .color(pal.text_muted),
-                                    );
-                                }
-                                for (target_key, cname) in filtered {
-                                    if ui.button(cname).clicked() {
-                                        runtime.send(UiCommand::SendContactCard {
-                                            thread: target_key.clone(),
-                                            contact_uid: uid.clone(),
-                                        });
-                                        state.show_toast(tr(&lang, "Đã gửi danh thiếp"), false);
-                                        ui.close();
-                                    }
-                                }
-                            });
-                        });
-
-                    if is_friend {
-                        let is_close = state.close_friend_uids.contains(&uid);
-                        let close_lbl = if is_close {
-                            tr(&lang, "Bỏ bạn thân")
-                        } else {
-                            tr(&lang, "Đánh dấu bạn thân")
-                        };
-                        if ui
-                            .button(close_lbl)
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            let next = !is_close;
-                            if next {
-                                state.close_friend_uids.insert(uid.clone());
-                            } else {
-                                state.close_friend_uids.remove(&uid);
-                            }
-                            runtime.send(UiCommand::SetCloseFriend {
-                                uid: uid.clone(),
-                                is_close: next,
-                            });
-                        }
-                        if ui
-                            .button(RichText::new(tr(&lang, "Hủy kết bạn")).color(pal.danger_red))
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            state.modal =
-                                ModalKind::Confirm(ConfirmAction::RemoveFriend(uid.clone()));
-                            keep_open = false;
-                        }
-                    } else if state.sent_requests.iter().any(|r| r.user_id == uid) {
-                        draw_status_badge(ui, pal, tr(&lang, "Đã gửi lời mời"));
-                        if ui
-                            .button(tr(&lang, "Thu hồi"))
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            runtime.send(UiCommand::UndoFriendRequest(uid.clone()));
-                            state.sent_requests.retain(|r| r.user_id != uid);
-                        }
-                    } else if ui
-                        .button(tr(&lang, "Kết bạn"))
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        runtime.send(UiCommand::SendFriendRequest {
-                            user_id: uid.clone(),
-                            message: tr(&lang, "Xin chào, kết bạn với mình nhé!").to_string(),
+                if !is_oa && !is_blocked {
+                    let voip_available = state.voip.sidecar_available;
+                    let in_call = state.voip.in_call || state.voip.sidecar_active;
+                    let can_call = voip_available && !in_call;
+                    let disabled_tip = if !voip_available {
+                        tr(&lang, "Tính năng gọi chưa sẵn sàng trên thiết bị này")
+                    } else {
+                        tr(&lang, "Đang trong cuộc gọi")
+                    };
+                    let voice_btn = theme::action_button(
+                        ui,
+                        can_call,
+                        Button::new(tr(&lang, "Gọi thoại")),
+                    )
+                    .on_disabled_hover_text(disabled_tip);
+                    if can_call && voice_btn.clicked() {
+                        runtime.send(UiCommand::StartVoiceCall {
+                            peer_uid: uid.clone(),
+                            peer_name: display_name.clone(),
+                            peer_avatar: avatar_url.clone(),
                         });
                         keep_open = false;
                     }
+                    let video_btn = theme::action_button(
+                        ui,
+                        can_call,
+                        Button::new(tr(&lang, "Gọi video")),
+                    )
+                    .on_disabled_hover_text(disabled_tip);
+                    if can_call && video_btn.clicked() {
+                        runtime.send(UiCommand::StartVideoCall {
+                            peer_uid: uid.clone(),
+                            peer_name: display_name.clone(),
+                            peer_avatar: avatar_url.clone(),
+                        });
+                        keep_open = false;
+                    }
+                }
 
-                    if contacts_view_oa_signal(state, &uid) {
-                        let oa_lbl = if is_blocked {
-                            tr(&lang, "Bỏ chặn Official Account")
-                        } else {
-                            tr(&lang, "Chặn Official Account")
-                        };
-                        if ui
-                            .button(RichText::new(oa_lbl).color(if is_blocked {
-                                pal.accent_blue
-                            } else {
-                                pal.danger_red
-                            }))
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            runtime.send(UiCommand::SetOaBlocked {
-                                oa_id: uid.clone(),
-                                blocked: !is_blocked,
-                            });
-                        }
-                    } else if is_blocked {
-                        if ui
-                            .button(RichText::new(tr(&lang, "Bỏ chặn")).color(pal.accent_blue))
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            runtime.send(UiCommand::UnblockUser(uid.clone()));
-                        }
-                    } else if ui
-                        .button(RichText::new(tr(&lang, "Chặn")).color(pal.danger_red))
+                draw_share_contact_card_button(ui, state, runtime, pal, &lang, &uid);
+
+                if !is_oa && ui
+                    .button(tr(&lang, "Đổi tên gợi nhớ"))
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    let existing_alias = db_user
+                        .as_ref()
+                        .map(|u| u.alias.clone())
+                        .unwrap_or_default();
+                    state.modal = ModalKind::AliasEdit {
+                        uid: uid.clone(),
+                        current_name: real_name.clone(),
+                        alias_input: existing_alias,
+                        return_to_profile: true,
+                    };
+                    keep_open = false;
+                }
+
+                if is_friend {
+                    let is_close = state.close_friend_uids.contains(&uid);
+                    let close_lbl = if is_close {
+                        tr(&lang, "Bỏ bạn thân")
+                    } else {
+                        tr(&lang, "Đánh dấu bạn thân")
+                    };
+                    if ui
+                        .button(close_lbl)
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .clicked()
                     {
-                        state.modal = ModalKind::Confirm(ConfirmAction::BlockUser {
+                        let next = !is_close;
+                        if next {
+                            state.close_friend_uids.insert(uid.clone());
+                        } else {
+                            state.close_friend_uids.remove(&uid);
+                        }
+                        runtime.send(UiCommand::SetCloseFriend {
                             uid: uid.clone(),
-                            name: display_name.clone(),
+                            is_close: next,
                         });
-                        keep_open = false;
                     }
-
                     if ui
-                        .button(RichText::new(tr(&lang, "Báo xấu")).color(pal.danger_red))
+                        .button(RichText::new(tr(&lang, "Hủy kết bạn")).color(pal.danger_red))
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .clicked()
                     {
-                        state.modal = ModalKind::ReportAbuse {
-                            target_uid: uid.clone(),
-                            display_name: display_name.clone(),
-                        };
+                        state.modal = ModalKind::Confirm(ConfirmAction::RemoveFriend(uid.clone()));
                         keep_open = false;
                     }
+                } else if has_outgoing_req {
+                    draw_status_badge(ui, pal, tr(&lang, "Đã gửi lời mời"));
+                    if ui
+                        .button(tr(&lang, "Thu hồi"))
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        runtime.send(UiCommand::UndoFriendRequest(uid.clone()));
+                        state.sent_requests.retain(|r| r.user_id != uid);
+                    }
+                }
 
-                    let multi_grp_lbl =
-                        crate::i18n::tr(&state.settings.ui_language, "Mời / Xóa nhiều nhóm");
+                if is_oa {
+                    let oa_lbl = if is_blocked {
+                        tr(&lang, "Bỏ chặn Official Account")
+                    } else {
+                        tr(&lang, "Chặn Official Account")
+                    };
+                    if ui
+                        .button(RichText::new(oa_lbl).color(if is_blocked {
+                            pal.accent_blue
+                        } else {
+                            pal.danger_red
+                        }))
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        runtime.send(UiCommand::SetOaBlocked {
+                            oa_id: uid.clone(),
+                            blocked: !is_blocked,
+                        });
+                    }
+                } else if is_blocked {
+                    if ui
+                        .button(RichText::new(tr(&lang, "Bỏ chặn")).color(pal.accent_blue))
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        runtime.send(UiCommand::UnblockUser(uid.clone()));
+                    }
+                } else if ui
+                    .button(RichText::new(tr(&lang, "Chặn")).color(pal.danger_red))
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    state.modal = ModalKind::Confirm(ConfirmAction::BlockUser {
+                        uid: uid.clone(),
+                        name: display_name.clone(),
+                    });
+                    keep_open = false;
+                }
+
+                if ui
+                    .button(RichText::new(tr(&lang, "Báo xấu")).color(pal.danger_red))
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    state.modal = ModalKind::ReportAbuse {
+                        target_uid: uid.clone(),
+                        display_name: display_name.clone(),
+                    };
+                    keep_open = false;
+                }
+
+                if !is_oa {
+                    let multi_grp_lbl = tr(&lang, "Mời / Xóa nhiều nhóm");
                     let multi_grp_btn = ui
                         .button(multi_grp_lbl)
                         .on_hover_cursor(CursorIcon::PointingHand);
@@ -8076,26 +9247,26 @@ fn draw_user_profile_modal(
                         keep_open = false;
                     }
                 }
+            }
 
-                ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
-                    let close_lbl = crate::i18n::tr(&state.settings.ui_language, "Đóng");
-                    let close_btn = ui.button(close_lbl).on_hover_cursor(CursorIcon::PointingHand);
-                    close_btn.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::Role::Button, true, close_lbl)
-                    });
-                    if close_btn.clicked() {
-                        keep_open = false;
-                    }
+            ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
+                let close_lbl = tr(&lang, "Đóng");
+                let close_btn = ui.button(close_lbl).on_hover_cursor(CursorIcon::PointingHand);
+                close_btn.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, true, close_lbl)
                 });
+                if close_btn.clicked() {
+                    keep_open = false;
+                }
             });
         });
+    });
 
     if resp.should_close() {
         keep_open = false;
     }
     keep_open
 }
-
 
 fn make_edit_self_profile_modal(state: &AppState) -> ModalKind {
     if let Some(me) = &state.self_user {
@@ -8107,19 +9278,28 @@ fn make_edit_self_profile_modal(state: &AppState) -> ModalKind {
             state.self_uid.clone()
         };
         let dob_str = format_sdob_or_dob(&me.sdob, me.dob);
+        let status = me.status.clone();
         return ModalKind::EditSelfProfile {
             name,
             gender: me.gender,
-            dob_str,
+            dob_str: dob_str.clone(),
+            initial_dob_str: dob_str,
+            status: status.clone(),
+            initial_status: status,
             avatar_path: None,
             saving: false,
         };
     }
     if let Some(u) = state.users.get(&state.self_uid) {
+        let dob_str = format_sdob_or_dob(&u.sdob, u.dob);
+        let status = u.status.clone();
         return ModalKind::EditSelfProfile {
             name: best_db_user_name(u),
             gender: u.gender,
-            dob_str: format_sdob_or_dob(&u.sdob, u.dob),
+            dob_str: dob_str.clone(),
+            initial_dob_str: dob_str,
+            status: status.clone(),
+            initial_status: status,
             avatar_path: None,
             saving: false,
         };
@@ -8128,27 +9308,12 @@ fn make_edit_self_profile_modal(state: &AppState) -> ModalKind {
         name: String::new(),
         gender: 0,
         dob_str: String::new(),
+        initial_dob_str: String::new(),
+        status: String::new(),
+        initial_status: String::new(),
         avatar_path: None,
         saving: false,
     }
-}
-
-fn contacts_view_oa_signal(state: &AppState, uid: &str) -> bool {
-    let tmap_key = AppState::thread_map_key(uid, ThreadType::User);
-    if state.messages_by_thread.get(&tmap_key).is_some_and(|msgs| {
-        msgs.iter().any(|m| {
-            m.msg_type.starts_with("oa")
-                || m.content_json.contains("\"oaId\"")
-                || m.content_json.contains("\"oaid\"")
-                || m.extra_json.contains("\"oaInfo\"")
-        })
-    }) {
-        return true;
-    }
-    state
-        .conversations
-        .iter()
-        .any(|c| c.thread_id == uid && c.title.contains("Official Account"))
 }
 
 fn parse_picker_date_parts(date_str: &str) -> (i32, u32, u32) {
@@ -9328,10 +10493,14 @@ fn draw_edit_self_profile_modal(
     pal: &ZaloPalette,
     modal: &mut ModalKind,
 ) -> bool {
+    const BIO_MAX_CHARS: usize = 200;
     let ModalKind::EditSelfProfile {
         name,
         gender,
         dob_str,
+        initial_dob_str,
+        status,
+        initial_status,
         avatar_path,
         saving,
     } = modal
@@ -9339,44 +10508,18 @@ fn draw_edit_self_profile_modal(
         return false;
     };
 
-    let err_id = ui.make_persistent_id("edit_self_profile_err");
+    let err_id = egui::Id::unique("edit_self_profile_err");
     let mut err_msg = ui
         .ctx()
         .data(|d| d.get_temp::<Option<String>>(err_id).unwrap_or(None));
-    let (current_name, current_avt, _, current_server_status) = resolve_self_details(state);
-    let (current_gender, current_dob_str) = if let Some(me) = &state.self_user {
-        (me.gender, format_sdob_or_dob(&me.sdob, me.dob))
+    let (current_name, current_avt, _, _) = resolve_self_details(state);
+    let current_gender = if let Some(me) = &state.self_user {
+        me.gender
     } else if let Some(u) = state.users.get(&state.self_uid) {
-        (u.gender, format_sdob_or_dob(&u.sdob, u.dob))
+        u.gender
     } else {
-        (0, String::new())
+        0
     };
-    let current_dob_ymd = NaiveDate::parse_from_str(current_dob_str.trim(), "%d/%m/%Y")
-        .ok()
-        .map(|nd| nd.format("%Y-%m-%d").to_string());
-    let status_draft_id = egui::Id::unique("edit_self_status_draft");
-    let pending_status_id = egui::Id::unique("edit_self_pending_status");
-    let status_err_watch_id = egui::Id::unique("edit_self_status_pending_err");
-    let (synced_server_status, mut status_draft) = ui.ctx().data(|d| {
-        d.get_temp::<Option<(String, String)>>(status_draft_id)
-            .flatten()
-            .unwrap_or_else(|| (current_server_status.clone(), current_server_status.clone()))
-    });
-    if !*saving {
-        ui.ctx()
-            .data_mut(|d| d.remove::<Option<String>>(pending_status_id));
-    } else if let Some((prev_toast_exp, _)) = ui
-        .ctx()
-        .data(|d| d.get_temp::<Option<(Option<i64>, String)>>(status_err_watch_id).flatten())
-        && let Some(toast) = state.toast.as_ref()
-        && toast.is_error
-        && Some(toast.expires_at_ms) != prev_toast_exp
-    {
-        *saving = false;
-        err_msg = Some(toast.text.clone());
-        ui.ctx()
-            .data_mut(|d| d.remove::<Option<(Option<i64>, String)>>(status_err_watch_id));
-    }
 
     let lang = state.settings.ui_language.clone();
     let mut keep_open = true;
@@ -9385,7 +10528,7 @@ fn draw_edit_self_profile_modal(
         egui::Id::unique("modal_edit_self_profile"),
         pal,
         |ui| {
-            let (max_w, max_body_h) = modal_bounds(ui.ctx(), 440.0);
+            let (max_w, max_body_h) = modal_bounds(ui.ctx(), 450.0);
             ui.set_min_width(380.0_f32.min(max_w));
             ui.set_max_width(max_w);
 
@@ -9399,156 +10542,195 @@ fn draw_edit_self_profile_modal(
                 .max_height(max_body_h)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let preview_name = if name.trim().is_empty() {
-                            tr(&lang, "Bạn")
-                        } else {
-                            name.trim()
-                        };
-                        let mut drew_local_preview = false;
-                        if let Some(path) = avatar_path.as_ref() {
-                            let preview_key = format!("self_avatar_preview:{}", path.display());
-                            let fail_id =
-                                ui.make_persistent_id(("self_avatar_preview_fail", &preview_key));
-                            if !state.textures.contains_key(&preview_key)
-                                && !ui.ctx().data(|d| d.get_temp::<bool>(fail_id).unwrap_or(false))
-                            {
-                                if let Ok(bytes) = std::fs::read(path)
-                                    && let Some((w, h, rgba)) =
-                                        crate::state::decode_rgba_image(&bytes, 256)
+                    ui.add_enabled_ui(!*saving, |ui| {
+                        ui.horizontal(|ui| {
+                            let preview_name = if name.trim().is_empty() {
+                                tr(&lang, "Bạn")
+                            } else {
+                                name.trim()
+                            };
+                            let mut drew_local_preview = false;
+                            if let Some(path) = avatar_path.as_ref() {
+                                let preview_key = format!("self_avatar_preview:{}", path.display());
+                                let fail_id = ui
+                                    .make_persistent_id(("self_avatar_preview_fail", &preview_key));
+                                if !state.textures.contains_key(&preview_key)
+                                    && !ui
+                                        .ctx()
+                                        .data(|d| d.get_temp::<bool>(fail_id).unwrap_or(false))
                                 {
-                                    let color_img = crate::state::color_image_from_rgba(w, h, &rgba);
-                                    let tex = ui.ctx().load_texture(
-                                        preview_key.clone(),
-                                        color_img,
-                                        egui::TextureOptions::LINEAR,
-                                    );
-                                    state.textures.insert(preview_key.clone(), tex);
-                                } else {
-                                    ui.ctx().data_mut(|d| d.insert_temp(fail_id, true));
+                                    if let Ok(bytes) = std::fs::read(path)
+                                        && let Some((w, h, rgba)) =
+                                            crate::state::decode_rgba_image(&bytes, 256)
+                                    {
+                                        let color_img =
+                                            crate::state::color_image_from_rgba(w, h, &rgba);
+                                        let tex = ui.ctx().load_texture(
+                                            preview_key.clone(),
+                                            color_img,
+                                            egui::TextureOptions::LINEAR,
+                                        );
+                                        state.insert_texture(preview_key.clone(), tex);
+                                    } else {
+                                        ui.ctx().data_mut(|d| d.insert_temp(fail_id, true));
+                                    }
+                                }
+                                if let Some(tex) = state.get_texture_touch(&preview_key) {
+                                    let (av_rect, _) =
+                                        ui.allocate_exact_size(Vec2::splat(52.0), Sense::hover());
+                                    let uv = avatar::square_center_uv(tex.size_vec2());
+                                    egui::Image::new(&tex)
+                                        .uv(uv)
+                                        .fit_to_exact_size(Vec2::splat(52.0))
+                                        .corner_radius(CornerRadius::same(26))
+                                        .paint_at(ui, av_rect);
+                                    drew_local_preview = true;
                                 }
                             }
-                            if let Some(tex) = state.textures.get(&preview_key) {
-                                let (av_rect, _) =
-                                    ui.allocate_exact_size(Vec2::splat(52.0), Sense::hover());
-                                let uv = avatar::square_center_uv(tex.size_vec2());
-                                egui::Image::new(tex)
-                                    .uv(uv)
-                                    .fit_to_exact_size(Vec2::splat(52.0))
-                                    .corner_radius(CornerRadius::same(26))
-                                    .paint_at(ui, av_rect);
-                                drew_local_preview = true;
+                            if !drew_local_preview {
+                                let _ = avatar::draw_avatar_on(
+                                    ui,
+                                    state,
+                                    runtime,
+                                    pal,
+                                    &current_avt,
+                                    preview_name,
+                                    52.0,
+                                    true,
+                                    false,
+                                    pal.card_bg,
+                                );
                             }
-                        }
-                        if !drew_local_preview {
-                            let _ = avatar::draw_avatar_on(
-                                ui,
-                                state,
-                                runtime,
-                                pal,
-                                &current_avt,
-                                preview_name,
-                                52.0,
-                                true,
-                                false,
-                                pal.card_bg,
-                            );
-                        }
-                        ui.add_space(10.0);
-                        ui.vertical(|ui| {
-                            if ui
-                                .button(tr(&lang, "Chọn ảnh đại diện..."))
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                runtime.send(UiCommand::PickSelfAvatar);
-                            }
-                            let picked_fname = avatar_path.as_ref().map(|p| {
-                                p.file_name()
-                                    .and_then(|s| s.to_str())
-                                    .unwrap_or(tr(&lang, "Ảnh đã chọn"))
-                                    .to_string()
-                            });
-                            if let Some(fname) = picked_fname {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(fname)
-                                            .size(theme::scaled_size(12.0))
-                                            .color(pal.accent_blue),
-                                    );
-                                    if ui.small_button(tr(&lang, "Bỏ")).clicked() {
-                                        *avatar_path = None;
+                            ui.add_space(10.0);
+                            ui.vertical(|ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .button(tr(&lang, "Chọn ảnh đại diện..."))
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        runtime.send(UiCommand::PickSelfAvatar);
+                                    }
+                                    if ui
+                                        .button(tr(&lang, "Chọn từ lịch sử ảnh"))
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        runtime.send(UiCommand::LoadAvatarHistory {
+                                            next_photo_id: None,
+                                        });
+                                        state.modal =
+                                            ModalKind::AvatarHistory { post_social: false };
+                                        keep_open = false;
                                     }
                                 });
+                                let picked_fname = avatar_path.as_ref().map(|p| {
+                                    p.file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or(tr(&lang, "Ảnh đã chọn"))
+                                        .to_string()
+                                });
+                                if let Some(fname) = picked_fname {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(fname)
+                                                .size(theme::scaled_size(12.0))
+                                                .color(pal.accent_blue),
+                                        );
+                                        if ui.small_button(tr(&lang, "Bỏ")).clicked() {
+                                            *avatar_path = None;
+                                        }
+                                    });
+                                }
+                            });
+                        });
+
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(tr(&lang, "Tên hiển thị"))
+                                .size(theme::scaled_size(12.5))
+                                .color(pal.text_secondary),
+                        );
+                        ui.add_space(4.0);
+                        ui.add(
+                            TextEdit::singleline(name)
+                                .hint_text(tr(&lang, "Nhập tên hiển thị..."))
+                                .desired_width(ui.available_width()),
+                        );
+
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(tr(&lang, "Giới tính"))
+                                .size(theme::scaled_size(12.5))
+                                .color(pal.text_secondary),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            for (val, label) in [(0, tr(&lang, "Nam")), (1, tr(&lang, "Nữ"))] {
+                                if ui
+                                    .selectable_label(*gender == val, label)
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    *gender = val;
+                                }
+                            }
+                            if *gender != 0 && *gender != 1 {
+                                let _ = ui.selectable_label(true, tr(&lang, "Chưa cập nhật"));
                             }
                         });
-                    });
 
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new(tr(&lang, "Tên hiển thị"))
-                            .size(theme::scaled_size(12.5))
-                            .color(pal.text_secondary),
-                    );
-                    ui.add_space(4.0);
-                    ui.add(
-                        TextEdit::singleline(name)
-                            .hint_text(tr(&lang, "Nhập tên hiển thị..."))
-                            .desired_width(ui.available_width()),
-                    );
-
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new(tr(&lang, "Giới tính"))
-                            .size(theme::scaled_size(12.5))
-                            .color(pal.text_secondary),
-                    );
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        for (val, label) in [(0, tr(&lang, "Nam")), (1, tr(&lang, "Nữ"))] {
-                            if ui
-                                .selectable_label(*gender == val, label)
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                *gender = val;
-                            }
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(tr(&lang, "Ngày sinh (dd/mm/yyyy)"))
+                                .size(theme::scaled_size(12.5))
+                                .color(pal.text_secondary),
+                        );
+                        ui.add_space(4.0);
+                        if ui
+                            .add(
+                                TextEdit::singleline(dob_str)
+                                    .hint_text(tr(&lang, "Ví dụ: 15/08/1998"))
+                                    .desired_width(ui.available_width()),
+                            )
+                            .changed()
+                        {
+                            err_msg = None;
                         }
-                        if *gender != 0 && *gender != 1 {
-                            let _ = ui.selectable_label(true, tr(&lang, "Chưa cập nhật"));
-                        }
-                    });
 
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new(tr(&lang, "Ngày sinh (dd/mm/yyyy)"))
-                            .size(theme::scaled_size(12.5))
-                            .color(pal.text_secondary),
-                    );
-                    ui.add_space(4.0);
-                    if ui
-                        .add(
-                            TextEdit::singleline(dob_str)
-                                .hint_text(tr(&lang, "Ví dụ: 15/08/1998"))
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(tr(&lang, "Tiểu sử"))
+                                    .size(theme::scaled_size(12.5))
+                                    .color(pal.text_secondary),
+                            );
+                            allocate_right_row(ui, 18.0, |ui| {
+                                let count = status.chars().count();
+                                let count_col = if count >= BIO_MAX_CHARS {
+                                    pal.pin_amber
+                                } else {
+                                    pal.text_muted
+                                };
+                                ui.label(
+                                    RichText::new(format!("{count}/{BIO_MAX_CHARS}"))
+                                        .size(theme::scaled_size(11.5))
+                                        .color(count_col),
+                                );
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.add(
+                            TextEdit::multiline(status)
+                                .char_limit(BIO_MAX_CHARS)
+                                .desired_rows(3)
+                                .hint_text(tr(&lang, "Nhập tiểu sử hoặc lời giới thiệu..."))
                                 .desired_width(ui.available_width()),
-                        )
-                        .changed()
-                    {
-                        err_msg = None;
-                    }
-
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new(tr(&lang, "Tiểu sử"))
-                            .size(theme::scaled_size(12.5))
-                            .color(pal.text_secondary),
-                    );
-                    ui.add_space(4.0);
-                    ui.add(
-                        TextEdit::singleline(&mut status_draft)
-                            .hint_text(tr(&lang, "Nhập tiểu sử hoặc lời giới thiệu..."))
-                            .desired_width(ui.available_width()),
-                    );
+                        );
+                        if status.chars().count() > BIO_MAX_CHARS {
+                            *status = status.chars().take(BIO_MAX_CHARS).collect();
+                        }
+                    });
 
                     if let Some(err) = err_msg.as_deref() {
                         ui.add_space(6.0);
@@ -9576,58 +10758,37 @@ fn draw_edit_self_profile_modal(
                 .clicked()
                 {
                     let trimmed_dob = dob_str.trim();
-                    let parsed_dob: Result<Option<String>, &str> = if trimmed_dob.is_empty() {
-                        Ok(None)
-                    } else if let Ok(nd) = NaiveDate::parse_from_str(trimmed_dob, "%d/%m/%Y") {
-                        Ok(Some(nd.format("%Y-%m-%d").to_string()))
-                    } else {
-                        Err(tr(&lang, "Ngày sinh cần đúng định dạng dd/mm/yyyy"))
-                    };
+                    let parsed_dob: Result<Option<String>, &str> =
+                        if trimmed_dob == initial_dob_str.trim() {
+                            Ok(None)
+                        } else if let Ok(nd) = NaiveDate::parse_from_str(trimmed_dob, "%d/%m/%Y") {
+                            Ok(Some(nd.format("%Y-%m-%d").to_string()))
+                        } else {
+                            Err(tr(&lang, "Ngày sinh cần đúng định dạng dd/mm/yyyy"))
+                        };
                     match parsed_dob {
                         Ok(dob_ymd) => {
                             err_msg = None;
                             let trimmed_name = name.trim().to_string();
-                            let trimmed_status = status_draft.trim().to_string();
-                            let profile_changed = trimmed_name != current_name.trim()
+                            let trimmed_status = status.trim().to_string();
+                            let status_opt =
+                                (trimmed_status != initial_status.trim()).then_some(trimmed_status);
+                            let any_changed = trimmed_name != current_name.trim()
                                 || *gender != current_gender
-                                || dob_ymd != current_dob_ymd
+                                || dob_ymd.is_some()
+                                || status_opt.is_some()
                                 || avatar_path.is_some();
-                            let status_changed = trimmed_status != synced_server_status.trim();
 
-                            if !profile_changed && !status_changed {
+                            if !any_changed {
                                 keep_open = false;
-                            } else if profile_changed {
+                            } else {
                                 *saving = true;
-                                ui.ctx().data_mut(|d| {
-                                    d.remove::<Option<(Option<i64>, String)>>(status_err_watch_id);
-                                    if status_changed {
-                                        d.insert_temp(
-                                            pending_status_id,
-                                            Some(trimmed_status.clone()),
-                                        );
-                                    } else {
-                                        d.remove::<Option<String>>(pending_status_id);
-                                    }
-                                });
                                 runtime.send(UiCommand::UpdateSelfProfile {
                                     name: trimmed_name,
                                     gender: *gender,
                                     dob_ymd,
+                                    status: status_opt,
                                     avatar_path: avatar_path.clone(),
-                                });
-                            } else {
-                                *saving = true;
-                                let prev_toast_exp =
-                                    state.toast.as_ref().map(|t| t.expires_at_ms);
-                                ui.ctx().data_mut(|d| {
-                                    d.remove::<Option<String>>(pending_status_id);
-                                    d.insert_temp(
-                                        status_err_watch_id,
-                                        Some((prev_toast_exp, trimmed_status.clone())),
-                                    );
-                                });
-                                runtime.send(UiCommand::UpdateSelfStatus {
-                                    status: trimmed_status,
                                 });
                             }
                         }
@@ -9637,27 +10798,22 @@ fn draw_edit_self_profile_modal(
                         }
                     }
                 }
+                if *saving {
+                    ui.spinner();
+                }
             });
         });
-
-    ui.ctx().data_mut(|d| {
-        d.insert_temp(err_id, err_msg);
-        d.insert_temp(
-            status_draft_id,
-            Some((synced_server_status, status_draft)),
-        );
-    });
 
     if resp.should_close() {
         keep_open = false;
     }
-    if !keep_open {
-        ui.ctx().data_mut(|d| {
-            d.remove::<Option<(String, String)>>(status_draft_id);
-            d.remove::<Option<String>>(pending_status_id);
-            d.remove::<Option<(Option<i64>, String)>>(status_err_watch_id);
-        });
-    }
+    ui.ctx().data_mut(|d| {
+        if keep_open {
+            d.insert_temp(err_id, err_msg);
+        } else {
+            d.remove::<Option<String>>(err_id);
+        }
+    });
     keep_open
 }
 
@@ -13534,78 +14690,95 @@ fn draw_hidden_unlock_modal(
 
 fn draw_alias_edit_modal(
     ui: &mut egui::Ui,
+    state: &mut AppState,
     runtime: &RuntimeHandle,
     pal: &ZaloPalette,
     modal: &mut ModalKind,
-    lang: &str,
 ) -> bool {
     let ModalKind::AliasEdit {
         uid,
         current_name,
         alias_input,
+        return_to_profile,
     } = modal
     else {
         return false;
     };
 
+    let lang = state.settings.ui_language.clone();
     let mut keep_open = true;
     let resp = show_themed_modal(ui.ctx(), egui::Id::unique("modal_alias_edit"), pal, |ui| {
         let (max_w, _) = modal_bounds(ui.ctx(), 400.0);
         ui.set_min_width(340.0_f32.min(max_w));
         ui.set_max_width(max_w);
 
-        if draw_modal_header(ui, pal, lang, tr(lang, "Đặt tên gợi nhớ")) {
+        if draw_modal_header(ui, pal, &lang, tr(&lang, "Đặt tên gợi nhớ")) {
             keep_open = false;
         }
         ui.add_space(8.0);
         ui.label(
-            RichText::new(tr(lang, "Tên Zalo gốc: {name}").replace("{name}", current_name))
+            RichText::new(tr(&lang, "Tên Zalo gốc: {name}").replace("{name}", current_name))
                 .size(theme::scaled_size(12.5))
                 .color(pal.text_secondary),
         );
-            ui.add_space(6.0);
+        ui.add_space(6.0);
 
-            let input_resp = ui.add(
-                TextEdit::singleline(alias_input)
-                    .hint_text(tr(lang, "Nhập tên gợi nhớ (để trống để dùng tên gốc)..."))
-                    .desired_width(ui.available_width()),
-            );
+        let input_resp = ui.add(
+            TextEdit::singleline(alias_input)
+                .hint_text(tr(&lang, "Nhập tên gợi nhớ (để trống để dùng tên gốc)..."))
+                .desired_width(ui.available_width()),
+        );
 
-            ui.add_space(12.0);
-            ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
-                if ui.button(tr(lang, "Hủy")).clicked() {
-                    keep_open = false;
+        ui.add_space(12.0);
+        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
+            let cancel_lbl = if *return_to_profile {
+                tr(&lang, "Quay lại")
+            } else {
+                tr(&lang, "Hủy")
+            };
+            if ui.button(cancel_lbl).clicked() {
+                keep_open = false;
+            }
+            let enter_hit =
+                input_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            let clicked_save = ui
+                .add(
+                    Button::new(theme::semibold(tr(&lang, "Lưu"), 13.0, Color32::WHITE))
+                        .fill(pal.primary_btn_bg),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .clicked();
+            if clicked_save || enter_hit {
+                let clean_alias = alias_input.trim().to_string();
+                if let Some(u) = state.users.get_mut(uid) {
+                    u.alias = clean_alias.clone();
                 }
-                let enter_hit =
-                    input_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                let clicked_save = ui
-                    .add(
-                        Button::new(theme::semibold(tr(lang, "Lưu"), 13.0, Color32::WHITE))
-                            .fill(pal.primary_btn_bg),
-                    )
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .clicked();
-                if clicked_save || enter_hit {
-                    runtime.send(UiCommand::SetUserAlias {
-                        uid: uid.clone(),
-                        alias: alias_input.trim().to_string(),
-                    });
-                    keep_open = false;
+                runtime.send(UiCommand::SetUserAlias {
+                    uid: uid.clone(),
+                    alias: clean_alias,
+                });
+                keep_open = false;
+            }
+            if !alias_input.trim().is_empty()
+                && ui.button(tr(&lang, "Xóa tên gợi nhớ")).clicked()
+            {
+                if let Some(u) = state.users.get_mut(uid) {
+                    u.alias.clear();
                 }
-                if !alias_input.trim().is_empty()
-                    && ui.button(tr(lang, "Xóa tên gợi nhớ")).clicked()
-                {
-                    runtime.send(UiCommand::SetUserAlias {
-                        uid: uid.clone(),
-                        alias: String::new(),
-                    });
-                    keep_open = false;
-                }
-            });
+                runtime.send(UiCommand::SetUserAlias {
+                    uid: uid.clone(),
+                    alias: String::new(),
+                });
+                keep_open = false;
+            }
         });
+    });
 
     if resp.should_close() {
         keep_open = false;
+    }
+    if !keep_open && *return_to_profile {
+        state.modal = ModalKind::UserProfile(uid.clone());
     }
     keep_open
 }
@@ -17050,11 +18223,11 @@ fn draw_poll_voters_modal(
 
 fn current_animated_or_static_tex(
     ctx: &egui::Context,
-    state: &AppState,
+    state: &mut AppState,
     key: &str,
     now_ms: i64,
 ) -> Option<egui::TextureHandle> {
-    if let Some(anim) = state.animated_images.get(key) {
+    let animated = if let Some(anim) = state.animated_images.get(key) {
         let elapsed = (now_ms - state.anim_start_ms).max(0) as u64;
         if let Some((frame_tex, delay_ms)) = anim.frame_at(elapsed) {
             if anim.frames.len() > 1 {
@@ -17062,10 +18235,18 @@ fn current_animated_or_static_tex(
                     delay_ms.clamp(16, 500),
                 ));
             }
-            return Some(frame_tex.clone());
+            Some(frame_tex.clone())
+        } else {
+            None
         }
+    } else {
+        None
+    };
+    if let Some(frame_tex) = animated {
+        state.touch_animated_image(key);
+        return Some(frame_tex);
     }
-    state.textures.get(key).cloned()
+    state.get_texture_touch(key)
 }
 
 fn draw_sticker_store_modal(
@@ -17133,11 +18314,7 @@ fn draw_sticker_store_modal(
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .clicked()
                 {
-                    state.modal = ModalKind::CustomStickerMaker {
-                        source_path: None,
-                        name: String::new(),
-                        error: None,
-                    };
+                    state.modal = ModalKind::new_custom_sticker_maker(None, String::new());
                     keep_open = false;
                 }
             });
@@ -17191,36 +18368,48 @@ fn draw_sticker_store_modal(
                                         .stroke(Stroke::new(1.0, pal.border))
                                         .show(ui, |ui| {
                                             ui.vertical_centered(|ui| {
-                                                let url = if !st.sticker_url.is_empty() {
-                                                    st.sticker_url.as_str()
-                                                } else {
-                                                    st.sticker_sprite_url.as_str()
-                                                };
-                                                let key = avatar::image_key_for_url("sticker", url);
-                                                let _ = avatar::ensure_image_texture(
-                                                    state, runtime, &key, url,
-                                                );
                                                 let (r, _) = ui.allocate_exact_size(
                                                     Vec2::splat(64.0),
                                                     Sense::hover(),
                                                 );
-                                                if let Some(tex) = current_animated_or_static_tex(
-                                                    ui.ctx(),
-                                                    state,
-                                                    &key,
-                                                    now_ms,
-                                                ) {
-                                                    egui::Image::new(&tex)
-                                                        .fit_to_exact_size(Vec2::splat(64.0))
-                                                        .paint_at(ui, r);
-                                                } else {
-                                                    icons::paint_icon(
-                                                        ui.painter(),
-                                                        r.center(),
-                                                        24.0,
-                                                        IconKind::Sticker,
-                                                        pal.text_muted,
-                                                    );
+                                                let on_screen = ui.is_rect_visible(r);
+                                                let near_vp = !ui.is_sizing_pass()
+                                                    && ui.is_rect_visible(r.expand(160.0));
+                                                if on_screen || near_vp {
+                                                    let url = if !st.sticker_url.is_empty() {
+                                                        st.sticker_url.as_str()
+                                                    } else {
+                                                        st.sticker_sprite_url.as_str()
+                                                    };
+                                                    let key =
+                                                        avatar::image_key_for_url("sticker", url);
+                                                    if near_vp {
+                                                        let _ = avatar::ensure_image_texture(
+                                                            state, runtime, &key, url,
+                                                        );
+                                                    }
+                                                    if on_screen {
+                                                        if let Some(tex) =
+                                                            current_animated_or_static_tex(
+                                                                ui.ctx(),
+                                                                state,
+                                                                &key,
+                                                                now_ms,
+                                                            )
+                                                        {
+                                                            egui::Image::new(&tex)
+                                                                .fit_to_exact_size(Vec2::splat(64.0))
+                                                                .paint_at(ui, r);
+                                                        } else {
+                                                            icons::paint_icon(
+                                                                ui.painter(),
+                                                                r.center(),
+                                                                24.0,
+                                                                IconKind::Sticker,
+                                                                pal.text_muted,
+                                                            );
+                                                        }
+                                                    }
                                                 }
                                                 if ui
                                                     .small_button(tr(&lang, "Bỏ thích"))
@@ -17326,31 +18515,38 @@ fn draw_sticker_store_modal(
                                 ui.horizontal(|ui| {
                                     let (ic_r, _) =
                                         ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
-                                    if !icon_url.is_empty() {
+                                    let on_screen = ui.is_rect_visible(ic_r);
+                                    let near_vp = !ui.is_sizing_pass()
+                                        && ui.is_rect_visible(ic_r.expand(160.0));
+                                    if !icon_url.is_empty() && (on_screen || near_vp) {
                                         let key =
                                             avatar::image_key_for_url("sticker_cat", &icon_url);
-                                        let _ = avatar::ensure_image_texture(
-                                            state, runtime, &key, &icon_url,
-                                        );
-                                        if let Some(tex) = current_animated_or_static_tex(
-                                            ui.ctx(),
-                                            state,
-                                            &key,
-                                            now_ms,
-                                        ) {
-                                            egui::Image::new(&tex)
-                                                .fit_to_exact_size(Vec2::splat(36.0))
-                                                .paint_at(ui, ic_r);
-                                        } else {
-                                            icons::paint_icon(
-                                                ui.painter(),
-                                                ic_r.center(),
-                                                20.0,
-                                                IconKind::Sticker,
-                                                pal.text_muted,
+                                        if near_vp {
+                                            let _ = avatar::ensure_image_texture(
+                                                state, runtime, &key, &icon_url,
                                             );
                                         }
-                                    } else {
+                                        if on_screen {
+                                            if let Some(tex) = current_animated_or_static_tex(
+                                                ui.ctx(),
+                                                state,
+                                                &key,
+                                                now_ms,
+                                            ) {
+                                                egui::Image::new(&tex)
+                                                    .fit_to_exact_size(Vec2::splat(36.0))
+                                                    .paint_at(ui, ic_r);
+                                            } else {
+                                                icons::paint_icon(
+                                                    ui.painter(),
+                                                    ic_r.center(),
+                                                    20.0,
+                                                    IconKind::Sticker,
+                                                    pal.text_muted,
+                                                );
+                                            }
+                                        }
+                                    } else if on_screen {
                                         icons::paint_icon(
                                             ui.painter(),
                                             ic_r.center(),
@@ -17466,15 +18662,6 @@ fn draw_sticker_store_modal(
                                         ui.horizontal_wrapped(|ui| {
                                             ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                                             for st in items.into_iter().take(24) {
-                                                let url = if !st.sticker_url.is_empty() {
-                                                    st.sticker_url.as_str()
-                                                } else {
-                                                    st.sticker_sprite_url.as_str()
-                                                };
-                                                let key = avatar::image_key_for_url("sticker", url);
-                                                let _ = avatar::ensure_image_texture(
-                                                    state, runtime, &key, url,
-                                                );
                                                 let is_fav = state
                                                     .favorite_stickers
                                                     .iter()
@@ -17483,30 +18670,54 @@ fn draw_sticker_store_modal(
                                                     Vec2::splat(48.0),
                                                     Sense::click(),
                                                 );
-                                                if let Some(tex) = current_animated_or_static_tex(
-                                                    ui.ctx(),
-                                                    state,
-                                                    &key,
-                                                    now_ms,
-                                                ) {
-                                                    egui::Image::new(&tex)
-                                                        .fit_to_exact_size(Vec2::splat(48.0))
-                                                        .paint_at(ui, r);
-                                                } else {
-                                                    icons::paint_icon(
-                                                        ui.painter(),
-                                                        r.center(),
-                                                        18.0,
-                                                        IconKind::Sticker,
-                                                        pal.text_muted,
-                                                    );
-                                                }
-                                                if is_fav {
-                                                    ui.painter().circle_filled(
-                                                        Pos2::new(r.right() - 6.0, r.top() + 6.0),
-                                                        4.5,
-                                                        pal.pin_amber,
-                                                    );
+                                                let on_screen = ui.is_rect_visible(r);
+                                                let near_vp = !ui.is_sizing_pass()
+                                                    && ui.is_rect_visible(r.expand(160.0));
+                                                if on_screen || near_vp {
+                                                    let url = if !st.sticker_url.is_empty() {
+                                                        st.sticker_url.as_str()
+                                                    } else {
+                                                        st.sticker_sprite_url.as_str()
+                                                    };
+                                                    let key =
+                                                        avatar::image_key_for_url("sticker", url);
+                                                    if near_vp {
+                                                        let _ = avatar::ensure_image_texture(
+                                                            state, runtime, &key, url,
+                                                        );
+                                                    }
+                                                    if on_screen {
+                                                        if let Some(tex) =
+                                                            current_animated_or_static_tex(
+                                                                ui.ctx(),
+                                                                state,
+                                                                &key,
+                                                                now_ms,
+                                                            )
+                                                        {
+                                                            egui::Image::new(&tex)
+                                                                .fit_to_exact_size(Vec2::splat(48.0))
+                                                                .paint_at(ui, r);
+                                                        } else {
+                                                            icons::paint_icon(
+                                                                ui.painter(),
+                                                                r.center(),
+                                                                18.0,
+                                                                IconKind::Sticker,
+                                                                pal.text_muted,
+                                                            );
+                                                        }
+                                                        if is_fav {
+                                                            ui.painter().circle_filled(
+                                                                Pos2::new(
+                                                                    r.right() - 6.0,
+                                                                    r.top() + 6.0,
+                                                                ),
+                                                                4.5,
+                                                                pal.pin_amber,
+                                                            );
+                                                        }
+                                                    }
                                                 }
                                                 if st_resp
                                                     .on_hover_cursor(CursorIcon::PointingHand)
@@ -17611,27 +18822,27 @@ fn invalidate_draft_att_cache(
     path: Option<&PathBuf>,
     filename: &str,
     size_bytes: u64,
+    edited_sig: u64,
 ) {
-    state
-        .textures
-        .remove(&format!("draft_att:{att_id}:{filename}:{size_bytes}"));
+    state.evict_textures_with_prefix(&format!("draft_att:{att_id}:"));
     if let Some(p) = path {
-        state
-            .textures
-            .remove(&format!("draft_file:{}:{size_bytes}", p.display()));
+        let fkey = format!("draft_file:{}:{size_bytes}", p.display());
+        state.remove_texture_entry(&fkey);
     }
     ctx.data_mut(|d| {
-        d.remove::<Option<egui::TextureHandle>>(egui::Id::unique((
+        d.remove_temp::<Option<egui::TextureHandle>>(egui::Id::unique((
             "draft_att_tex",
             att_id,
             filename,
             size_bytes,
+            edited_sig,
         )));
         d.remove::<bool>(egui::Id::unique((
             "draft_att_started",
             att_id,
             filename,
             size_bytes,
+            edited_sig,
         )));
     });
 }
@@ -17698,6 +18909,7 @@ fn draw_pending_image_edit_modal(
         return false;
     };
 
+    let old_edited_sig = crate::state::draft_edited_bytes_sig(edited_bytes_opt.as_deref());
     let lang = state.settings.ui_language.clone();
     let needs_init = state.pending_image_editor.as_ref().is_none_or(|ed| {
         &ed.thread != thread || ed.attachment_id != *attachment_id
@@ -18351,8 +19563,9 @@ fn draw_pending_image_edit_modal(
             path_opt.as_ref(),
             &filename,
             att_size_bytes,
+            old_edited_sig,
         );
-        if restored_size != att_size_bytes {
+        if restored_size != att_size_bytes || old_edited_sig != 0 {
             invalidate_draft_att_cache(
                 ui.ctx(),
                 state,
@@ -18360,6 +19573,7 @@ fn draw_pending_image_edit_modal(
                 path_opt.as_ref(),
                 &filename,
                 restored_size,
+                0,
             );
         }
     }
@@ -18401,6 +19615,7 @@ fn draw_pending_image_edit_modal(
                 .is_ok()
             {
                 let new_size = png_bytes.len() as u64;
+                let new_edited_sig = crate::state::draft_edited_bytes_sig(Some(&png_bytes));
                 let new_filename = rename_filename_to_png(&filename);
                 if let Some(draft) = state.drafts.get_mut(thread)
                     && let Some(att) = draft.attachments.iter_mut().find(|a| a.id == *attachment_id)
@@ -18420,6 +19635,7 @@ fn draw_pending_image_edit_modal(
                     path_opt.as_ref(),
                     &filename,
                     att_size_bytes,
+                    old_edited_sig,
                 );
                 invalidate_draft_att_cache(
                     ui.ctx(),
@@ -18428,6 +19644,7 @@ fn draw_pending_image_edit_modal(
                     path_opt.as_ref(),
                     &new_filename,
                     new_size,
+                    new_edited_sig,
                 );
                 keep_open = false;
             } else {
@@ -18466,7 +19683,11 @@ fn draw_avatar_history_modal(
     state: &mut AppState,
     runtime: &RuntimeHandle,
     pal: &ZaloPalette,
+    modal: &mut ModalKind,
 ) -> bool {
+    let ModalKind::AvatarHistory { post_social } = modal else {
+        return false;
+    };
     if should_trigger_modal_once(ui.ctx(), egui::Id::unique("modal_once_avatar_history"), "open") {
         runtime.send(UiCommand::LoadAvatarHistory {
             next_photo_id: None,
@@ -18485,7 +19706,8 @@ fn draw_avatar_history_modal(
         }
         ui.add_space(8.0);
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(12.0, 6.0);
             if ui
                 .button(tr(&lang, "Làm mới"))
                 .on_hover_cursor(CursorIcon::PointingHand)
@@ -18495,6 +19717,7 @@ fn draw_avatar_history_modal(
                     next_photo_id: None,
                 });
             }
+            ui.checkbox(post_social, tr(&lang, "Chia sẻ lên nhật ký"));
         });
         ui.add_space(8.0);
 
@@ -18511,6 +19734,28 @@ fn draw_avatar_history_modal(
                             .color(pal.text_muted),
                     );
                 } else {
+                    let avatar_title = tr(&lang, "Ảnh đại diện");
+                    let gallery_items: Vec<LightboxGalleryItem> = items
+                        .iter()
+                        .filter_map(|it| {
+                            let full_u = if !it.url.trim().is_empty() {
+                                it.url.trim()
+                            } else if !it.bk_url.trim().is_empty() {
+                                it.bk_url.trim()
+                            } else {
+                                it.thumbnail.trim()
+                            };
+                            (!full_u.is_empty()).then(|| LightboxGalleryItem {
+                                url: full_u.to_string(),
+                                title: avatar_title.to_string(),
+                                msg_id: None,
+                                is_video: false,
+                                sender_name: String::new(),
+                                ts: 0,
+                                caption: String::new(),
+                            })
+                        })
+                        .collect();
                     let cols = 3usize;
                     let spacing = 10.0;
                     let card_w = ((ui.available_width() - spacing * (cols as f32 - 1.0))
@@ -18530,24 +19775,36 @@ fn draw_avatar_history_modal(
                                         .show(ui, |ui| {
                                             ui.set_width(card_w - 18.0);
                                             ui.vertical_centered(|ui| {
-                                                let url = if !item.thumbnail.is_empty() {
+                                                let thumb_url = if !item.thumbnail.is_empty() {
                                                     item.thumbnail.as_str()
                                                 } else if !item.url.is_empty() {
                                                     item.url.as_str()
                                                 } else {
                                                     item.bk_url.as_str()
                                                 };
+                                                let full_url = if !item.url.trim().is_empty() {
+                                                    item.url.trim()
+                                                } else if !item.bk_url.trim().is_empty() {
+                                                    item.bk_url.trim()
+                                                } else {
+                                                    item.thumbnail.trim()
+                                                };
                                                 let img_side = (card_w - 32.0).max(76.0);
-                                                let (r, _) = ui.allocate_exact_size(
+                                                let (r, thumb_resp) = ui.allocate_exact_size(
                                                     Vec2::splat(img_side),
-                                                    Sense::hover(),
+                                                    if full_url.is_empty() {
+                                                        Sense::hover()
+                                                    } else {
+                                                        Sense::click()
+                                                    },
                                                 );
-                                                if !url.is_empty() {
+                                                let mut thumb_key = None;
+                                                if !thumb_url.is_empty() {
                                                     let key = avatar::image_key_for_url(
-                                                        "avt_hist", url,
+                                                        "avt_hist", thumb_url,
                                                     );
                                                     let _ = avatar::ensure_image_texture(
-                                                        state, runtime, &key, url,
+                                                        state, runtime, &key, thumb_url,
                                                     );
                                                     if let Some(tex) = state.textures.get(&key) {
                                                         let uv = avatar::square_center_uv(
@@ -18568,6 +19825,33 @@ fn draw_avatar_history_modal(
                                                             pal.text_muted,
                                                         );
                                                     }
+                                                    if full_url == thumb_url.trim() {
+                                                        thumb_key = Some(key);
+                                                    }
+                                                }
+                                                if !full_url.is_empty() {
+                                                    if thumb_resp.hovered() {
+                                                        ui.painter().rect_stroke(
+                                                            r,
+                                                            CornerRadius::same(4),
+                                                            Stroke::new(1.5, pal.accent_blue),
+                                                            StrokeKind::Inside,
+                                                        );
+                                                    }
+                                                    if thumb_resp
+                                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                                        .on_hover_text(tr(&lang, "Xem hình ảnh"))
+                                                        .clicked()
+                                                    {
+                                                        open_profile_image_lightbox(
+                                                            state,
+                                                            avatar_title,
+                                                            full_url,
+                                                            thumb_key,
+                                                            gallery_items.clone(),
+                                                        );
+                                                        keep_open = false;
+                                                    }
                                                 }
                                                 ui.add_space(6.0);
                                                 ui.horizontal(|ui| {
@@ -18576,9 +19860,10 @@ fn draw_avatar_history_modal(
                                                         .on_hover_cursor(CursorIcon::PointingHand)
                                                         .clicked()
                                                     {
-                                                        runtime.send(UiCommand::ReuseAvatar(
-                                                            item.photo_id.clone(),
-                                                        ));
+                                                        runtime.send(UiCommand::ReuseAvatar {
+                                                            photo_id: item.photo_id.clone(),
+                                                            post_social: *post_social,
+                                                        });
                                                     }
                                                     if ui
                                                         .small_button(
@@ -23685,6 +24970,524 @@ fn draw_webcam_capture_modal(
     keep_open
 }
 
+#[derive(Clone)]
+enum StickerAiMatteSlot {
+    Pending,
+    Running,
+    Ready(Arc<CachedAiMatte>),
+    Unavailable,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StickerAiProgressBadge {
+    DownloadingModel,
+    SegmentingSubject,
+}
+
+#[derive(Clone)]
+struct CachedStickerSourceImage {
+    path: PathBuf,
+    img: Option<Arc<image::DynamicImage>>,
+    is_anim_webp: bool,
+    has_transparent_border: bool,
+    ai_matte: Arc<Mutex<StickerAiMatteSlot>>,
+    decode_err: Option<String>,
+}
+
+#[derive(Clone)]
+struct CachedStickerPreview {
+    key_hash: u64,
+    tex: Option<egui::TextureHandle>,
+    size: (u32, u32),
+    work_size: (u32, u32),
+    trim_bbox: (u32, u32, u32, u32),
+    subj_rect: (u32, u32, u32, u32),
+    preview_err: Option<String>,
+}
+
+struct StickerEditorFields<'a> {
+    cutout_mode: &'a mut StickerCutoutMode,
+    bg_tolerance: &'a mut u8,
+    caption_text: &'a mut String,
+    caption_pos: &'a mut StickerTextPosition,
+    seed_point: &'a mut Option<(f32, f32)>,
+}
+
+fn custom_sticker_src_cache_id() -> egui::Id {
+    egui::Id::unique("custom_sticker_src_cache")
+}
+
+fn custom_sticker_preview_cache_id() -> egui::Id {
+    egui::Id::unique("custom_sticker_preview_cache")
+}
+
+fn clear_custom_sticker_editor_cache(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        d.remove::<CachedStickerSourceImage>(custom_sticker_src_cache_id());
+        d.remove::<CachedStickerPreview>(custom_sticker_preview_cache_id());
+    });
+}
+
+fn load_or_update_sticker_source(ctx: &egui::Context, src_path: &Path) -> CachedStickerSourceImage {
+    let cache_id = custom_sticker_src_cache_id();
+    if let Some(cached) = ctx.data(|d| d.get_temp::<CachedStickerSourceImage>(cache_id))
+        && cached.path == src_path
+    {
+        return cached;
+    }
+
+    let is_anim_webp = is_animated_webp_file(src_path);
+    let (img, has_transparent_border, decode_err) = match image::open(src_path) {
+        Ok(decoded) => {
+            let has_alpha_border = image_has_transparent_border(&decoded);
+            (Some(Arc::new(decoded)), has_alpha_border, None)
+        }
+        Err(err) => (None, false, Some(format!("Không mở được ảnh nguồn: {err}"))),
+    };
+    let entry = CachedStickerSourceImage {
+        path: src_path.to_path_buf(),
+        img,
+        is_anim_webp,
+        has_transparent_border,
+        ai_matte: Arc::new(Mutex::new(StickerAiMatteSlot::Pending)),
+        decode_err,
+    };
+    ctx.data_mut(|d| {
+        d.insert_temp(cache_id, entry.clone());
+        d.remove::<CachedStickerPreview>(custom_sticker_preview_cache_id());
+    });
+    entry
+}
+
+fn sticker_preview_key_hash(
+    src_path: &Path,
+    opts: &StickerBuildOptions,
+    has_ai_matte: bool,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    src_path.hash(&mut hasher);
+    has_ai_matte.hash(&mut hasher);
+    opts.cutout_mode.hash(&mut hasher);
+    opts.bg_tolerance.hash(&mut hasher);
+    opts.padding_px.hash(&mut hasher);
+    opts.caption_text.hash(&mut hasher);
+    opts.caption_pos.hash(&mut hasher);
+    let quantized_seed = opts.seed_point.map(|(nx, ny)| {
+        let qx = (if nx.is_finite() { nx.clamp(0.0, 1.0) } else { 0.5 } * 1000.0).round() as u16;
+        let qy = (if ny.is_finite() { ny.clamp(0.0, 1.0) } else { 0.5 } * 1000.0).round() as u16;
+        (qx, qy)
+    });
+    quantized_seed.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn resolve_sticker_ai_matte(
+    ctx: &egui::Context,
+    runtime: &RuntimeHandle,
+    src_entry: &CachedStickerSourceImage,
+    cutout_mode: StickerCutoutMode,
+) -> (Option<Arc<CachedAiMatte>>, Option<StickerAiProgressBadge>) {
+    if cutout_mode != StickerCutoutMode::AutoBackground || src_entry.has_transparent_border {
+        return (None, None);
+    }
+    let Some(ref img_arc) = src_entry.img else {
+        return (None, None);
+    };
+
+    let current_slot = src_entry
+        .ai_matte
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    match current_slot {
+        StickerAiMatteSlot::Ready(matte) => return (Some(matte), None),
+        StickerAiMatteSlot::Unavailable => return (None, None),
+        StickerAiMatteSlot::Pending | StickerAiMatteSlot::Running => {}
+    }
+
+    if !crate::platform::ort_win::is_onnxruntime_available() {
+        return (None, None);
+    }
+
+    if !is_rmbg_model_ready() {
+        match ai_model_status() {
+            AiModelDownloadStatus::NotStarted => {
+                if should_trigger_modal_once(
+                    ctx,
+                    egui::Id::unique("modal_once_sticker_ai_model"),
+                    "ensure",
+                ) {
+                    runtime.send(UiCommand::EnsureStickerAiModel);
+                    ctx.request_repaint_after(std::time::Duration::from_millis(120));
+                }
+                return (None, None);
+            }
+            AiModelDownloadStatus::Downloading { .. } => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+                return (None, Some(StickerAiProgressBadge::DownloadingModel));
+            }
+            AiModelDownloadStatus::Ready => {
+                ctx.request_repaint();
+                return (None, None);
+            }
+            AiModelDownloadStatus::Failed(_) => return (None, None),
+        }
+    }
+
+    let should_spawn = {
+        let mut guard = src_entry
+            .ai_matte
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match &*guard {
+            StickerAiMatteSlot::Ready(matte) => return (Some(Arc::clone(matte)), None),
+            StickerAiMatteSlot::Unavailable => return (None, None),
+            StickerAiMatteSlot::Running => false,
+            StickerAiMatteSlot::Pending => {
+                *guard = StickerAiMatteSlot::Running;
+                true
+            }
+        }
+    };
+
+    if should_spawn {
+        let img_for_thread = Arc::clone(img_arc);
+        let slot_for_thread = Arc::clone(&src_entry.ai_matte);
+        let ctx_for_thread = ctx.clone();
+        std::thread::spawn(move || {
+            let next_slot = match infer_ai_background_matte(&img_for_thread) {
+                Ok(matte) => StickerAiMatteSlot::Ready(matte),
+                Err(_) => StickerAiMatteSlot::Unavailable,
+            };
+            *slot_for_thread.lock().unwrap_or_else(|e| e.into_inner()) = next_slot;
+            ctx_for_thread.request_repaint();
+        });
+    }
+
+    ctx.request_repaint_after(std::time::Duration::from_millis(120));
+    (None, Some(StickerAiProgressBadge::SegmentingSubject))
+}
+
+fn load_or_update_sticker_preview(
+    ctx: &egui::Context,
+    src_path: &Path,
+    src_img: &image::DynamicImage,
+    opts: &StickerBuildOptions,
+    ai_matte: Option<&CachedAiMatte>,
+) -> CachedStickerPreview {
+    let key_hash = sticker_preview_key_hash(src_path, opts, ai_matte.is_some());
+    let cache_id = custom_sticker_preview_cache_id();
+    if let Some(cached) = ctx.data(|d| d.get_temp::<CachedStickerPreview>(cache_id))
+        && cached.key_hash == key_hash
+    {
+        return cached;
+    }
+
+    let entry =
+        match build_sticker_rgba_with_matte(src_img, opts, STICKER_PREVIEW_MAX_DIM, ai_matte) {
+            Ok(out) => {
+                let color_img = crate::state::color_image_from_rgba(
+                    out.width as usize,
+                    out.height as usize,
+                    &out.rgba,
+                );
+                let tex = ctx.load_texture(
+                    "custom_sticker_live_preview",
+                    color_img,
+                    egui::TextureOptions::LINEAR,
+                );
+                CachedStickerPreview {
+                    key_hash,
+                    tex: Some(tex),
+                    size: (out.width, out.height),
+                    work_size: out.work_size,
+                    trim_bbox: out.trim_bbox,
+                    subj_rect: out.subj_rect,
+                    preview_err: None,
+                }
+            }
+            Err(err) => CachedStickerPreview {
+                key_hash,
+                tex: None,
+                size: (0, 0),
+                work_size: (0, 0),
+                trim_bbox: (0, 0, 0, 0),
+                subj_rect: (0, 0, 0, 0),
+                preview_err: Some(err.to_string()),
+            },
+        };
+    ctx.data_mut(|d| d.insert_temp(cache_id, entry.clone()));
+    entry
+}
+
+fn fit_rect_preserving_aspect(container: Rect, content_w: f32, content_h: f32) -> Rect {
+    if content_w <= 0.0 || content_h <= 0.0 || container.width() <= 0.0 || container.height() <= 0.0
+    {
+        return container;
+    }
+    let scale = (container.width() / content_w).min(container.height() / content_h);
+    let size = Vec2::new((content_w * scale).max(1.0), (content_h * scale).max(1.0));
+    Rect::from_center_size(container.center(), size)
+}
+
+fn draw_checkerboard_bg(painter: &egui::Painter, rect: Rect, pal: &ZaloPalette, cell_px: f32) {
+    if !rect.is_positive() || cell_px <= 0.5 {
+        return;
+    }
+    let (c_a, c_b) = if modal_is_dark(pal) {
+        (
+            Color32::from_rgb(0x26, 0x2B, 0x33),
+            Color32::from_rgb(0x32, 0x38, 0x42),
+        )
+    } else {
+        (
+            Color32::from_rgb(0xE8, 0xEC, 0xF1),
+            Color32::from_rgb(0xFB, 0xFC, 0xFE),
+        )
+    };
+    let clipped = painter.with_clip_rect(rect);
+    clipped.rect_filled(rect, CornerRadius::ZERO, c_a);
+
+    let cols = (rect.width() / cell_px).ceil().max(0.0) as usize;
+    let rows = (rect.height() / cell_px).ceil().max(0.0) as usize;
+    for row in 0..rows {
+        let y0 = rect.top() + (row as f32) * cell_px;
+        let y1 = (y0 + cell_px).min(rect.bottom());
+        for col in 0..cols {
+            if (row + col) & 1 == 1 {
+                let x0 = rect.left() + (col as f32) * cell_px;
+                let x1 = (x0 + cell_px).min(rect.right());
+                clipped.rect_filled(
+                    Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1)),
+                    CornerRadius::ZERO,
+                    c_b,
+                );
+            }
+        }
+    }
+}
+
+fn map_preview_click_to_source_seed(
+    preview: Option<&CachedStickerPreview>,
+    draw_rect: Rect,
+    pointer_pos: Pos2,
+) -> (f32, f32) {
+    let nx = ((pointer_pos.x - draw_rect.left()) / draw_rect.width()).clamp(0.0, 1.0);
+    let ny = ((pointer_pos.y - draw_rect.top()) / draw_rect.height()).clamp(0.0, 1.0);
+    if let Some(prev) = preview
+        && prev.size.0 > 0
+        && prev.size.1 > 0
+        && prev.work_size.0 > 0
+        && prev.work_size.1 > 0
+        && prev.subj_rect.2 > 0
+        && prev.subj_rect.3 > 0
+        && prev.trim_bbox.2 > 0
+        && prev.trim_bbox.3 > 0
+    {
+        let cx = nx * (prev.size.0 as f32);
+        let cy = ny * (prev.size.1 as f32);
+        let (sx, sy, sw, sh) = prev.subj_rect;
+        let (tx, ty, tw, th) = prev.trim_bbox;
+        let (ww, wh) = prev.work_size;
+        let u = ((cx - sx as f32) / (sw.max(1) as f32)).clamp(0.0, 1.0);
+        let v = ((cy - sy as f32) / (sh.max(1) as f32)).clamp(0.0, 1.0);
+        let orig_nx = ((tx as f32 + u * (tw as f32)) / (ww.max(1) as f32)).clamp(0.0, 1.0);
+        let orig_ny = ((ty as f32 + v * (th as f32)) / (wh.max(1) as f32)).clamp(0.0, 1.0);
+        (orig_nx, orig_ny)
+    } else {
+        (nx, ny)
+    }
+}
+
+fn draw_sticker_preview_pane(
+    ui: &mut egui::Ui,
+    pal: &ZaloPalette,
+    lang: &str,
+    preview_side: f32,
+    preview: Option<&CachedStickerPreview>,
+    ai_badge: Option<StickerAiProgressBadge>,
+    fields: &mut StickerEditorFields<'_>,
+) {
+    ui.vertical(|ui| {
+        ui.set_width(preview_side);
+        ui.set_max_width(preview_side);
+        let (rect, preview_resp) =
+            ui.allocate_exact_size(Vec2::splat(preview_side), Sense::click());
+        draw_checkerboard_bg(ui.painter(), rect, pal, 10.0);
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::ZERO,
+            Stroke::new(1.0, pal.border),
+            StrokeKind::Inside,
+        );
+
+        let mut draw_rect = rect.shrink(6.0);
+        if let Some(prev) = preview
+            && let Some(tex) = prev.tex.as_ref()
+        {
+            let (pw, ph) = prev.size;
+            draw_rect = fit_rect_preserving_aspect(rect.shrink(6.0), pw as f32, ph as f32);
+            egui::Image::new(tex)
+                .fit_to_exact_size(draw_rect.size())
+                .corner_radius(CornerRadius::ZERO)
+                .paint_at(ui, draw_rect);
+        } else {
+            icons::paint_icon(
+                ui.painter(),
+                rect.center(),
+                32.0,
+                IconKind::Sticker,
+                pal.text_muted,
+            );
+        }
+
+        if let Some(badge) = ai_badge {
+            let badge_text = match badge {
+                StickerAiProgressBadge::DownloadingModel => tr(lang, "Đang tải bộ lọc nền..."),
+                StickerAiProgressBadge::SegmentingSubject => tr(lang, "Đang tách nền..."),
+            };
+            let pill_rect = Rect::from_min_max(
+                Pos2::new(rect.left() + 4.0, rect.bottom() - 24.0),
+                Pos2::new(rect.right() - 4.0, rect.bottom() - 4.0),
+            );
+            ui.painter().rect_filled(
+                pill_rect,
+                CornerRadius::same(6),
+                pal.toast_bg.gamma_multiply(0.92),
+            );
+            let mut badge_ui = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(pill_rect.shrink2(Vec2::new(6.0, 2.0)))
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            badge_ui.spacing_mut().item_spacing.x = 5.0;
+            badge_ui.add(egui::Spinner::new().size(11.0).color(Color32::WHITE));
+            badge_ui.add(
+                Label::new(
+                    RichText::new(badge_text)
+                        .size(theme::scaled_size(10.5))
+                        .color(Color32::WHITE),
+                )
+                .truncate(),
+            );
+        }
+
+        let preview_resp = preview_resp
+            .on_hover_cursor(CursorIcon::Crosshair)
+            .on_hover_text(tr(
+                lang,
+                "Nhấp vào vùng nền để chọn lại điểm tách nền",
+            ));
+        if preview_resp.clicked()
+            && let Some(pos) = preview_resp.interact_pointer_pos()
+            && draw_rect.width() > 0.0
+            && draw_rect.height() > 0.0
+        {
+            *fields.seed_point = Some(map_preview_click_to_source_seed(preview, draw_rect, pos));
+            *fields.cutout_mode = StickerCutoutMode::AutoBackground;
+        }
+
+        if fields.seed_point.is_some() {
+            ui.add_space(4.0);
+            if ui
+                .small_button(tr(lang, "Đặt lại điểm chọn"))
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .clicked()
+            {
+                *fields.seed_point = None;
+            }
+        }
+    });
+}
+
+fn draw_sticker_controls_pane(
+    ui: &mut egui::Ui,
+    pal: &ZaloPalette,
+    lang: &str,
+    controls_w: f32,
+    is_anim_webp: bool,
+    fields: &mut StickerEditorFields<'_>,
+) {
+    ui.vertical(|ui| {
+        ui.set_width(controls_w);
+        ui.set_max_width(controls_w);
+        ui.spacing_mut().item_spacing.y = 7.0;
+        ui.spacing_mut().slider_width = (controls_w - 134.0).clamp(68.0, 180.0);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+            ui.label(
+                RichText::new(tr(lang, "Tách nền:"))
+                    .size(theme::scaled_size(12.0))
+                    .color(pal.text_secondary),
+            );
+            for (mode, lbl) in [
+                (StickerCutoutMode::AutoBackground, tr(lang, "Tự động")),
+                (StickerCutoutMode::RoundedSquare, tr(lang, "Bo tròn")),
+                (StickerCutoutMode::Circle, tr(lang, "Hình tròn")),
+                (StickerCutoutMode::KeepOriginal, tr(lang, "Ảnh gốc")),
+            ] {
+                if ui
+                    .selectable_label(*fields.cutout_mode == mode, lbl)
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    *fields.cutout_mode = mode;
+                }
+            }
+        });
+
+        if *fields.cutout_mode == StickerCutoutMode::AutoBackground {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(tr(lang, "Độ tách nền:"))
+                        .size(theme::scaled_size(12.0))
+                        .color(pal.text_secondary),
+                );
+                ui.add(egui::Slider::new(fields.bg_tolerance, 0..=80));
+            });
+        }
+
+        ui.horizontal(|ui| {
+            let cap_w = (controls_w - 92.0).max(80.0);
+            ui.add_sized(
+                [cap_w, 26.0],
+                TextEdit::singleline(fields.caption_text)
+                    .hint_text(tr(lang, "Chữ trên nhãn dán...")),
+            );
+            for (pos, lbl) in [
+                (StickerTextPosition::Bottom, tr(lang, "Dưới")),
+                (StickerTextPosition::Top, tr(lang, "Trên")),
+            ] {
+                if ui
+                    .selectable_label(*fields.caption_pos == pos, lbl)
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    *fields.caption_pos = pos;
+                }
+            }
+        });
+
+        if is_anim_webp
+            && (*fields.cutout_mode != StickerCutoutMode::KeepOriginal
+                || !fields.caption_text.trim().is_empty())
+        {
+            ui.add(
+                Label::new(
+                    RichText::new(tr(
+                        lang,
+                        "Ảnh động chỉ giữ chuyển động khi chọn Ảnh gốc và không chữ.",
+                    ))
+                    .size(theme::scaled_size(11.5))
+                    .color(pal.text_muted),
+                )
+                .wrap(),
+            );
+        }
+    });
+}
+
 fn draw_custom_sticker_maker_modal(
     ui: &mut egui::Ui,
     state: &mut AppState,
@@ -23695,6 +25498,11 @@ fn draw_custom_sticker_maker_modal(
     let ModalKind::CustomStickerMaker {
         source_path,
         name,
+        cutout_mode,
+        bg_tolerance,
+        caption_text,
+        caption_pos,
+        seed_point,
         error,
     } = modal
     else {
@@ -23708,7 +25516,9 @@ fn draw_custom_sticker_maker_modal(
             *name = stem.to_string_lossy().to_string();
         }
         *source_path = Some(picked);
+        *seed_point = None;
         *error = None;
+        clear_custom_sticker_editor_cache(ui.ctx());
     }
 
     let lang = state.settings.ui_language.clone();
@@ -23718,9 +25528,23 @@ fn draw_custom_sticker_maker_modal(
         egui::Id::unique("modal_custom_sticker_maker"),
         pal,
         |ui| {
-            let (max_w, max_body_h) = modal_bounds(ui.ctx(), 560.0);
-            ui.set_min_width(440.0_f32.min(max_w));
-            ui.set_max_width(max_w);
+            let vp = ui.ctx().content_rect();
+            let avail_vp_w = (vp.width() - 64.0).max(320.0);
+            let target_w = (vp.width() * 0.72).clamp(520.0, 720.0);
+            let modal_w = avail_vp_w.min(target_w).clamp(320.0, avail_vp_w);
+            let modal_max_h = (vp.height() - 72.0).max(300.0);
+            ui.set_width(modal_w);
+            ui.set_max_width(modal_w);
+
+            let card_inner_w = (modal_w - 22.0).max(240.0);
+            let stacked = card_inner_w < 460.0;
+            let preview_side = if stacked {
+                (card_inner_w * 0.44).clamp(112.0, 160.0)
+            } else {
+                (card_inner_w * 0.28)
+                    .clamp(128.0, 176.0)
+                    .min((vp.height() * 0.26).max(112.0))
+            };
 
             if draw_modal_header(ui, pal, &lang, tr(&lang, "Tạo nhãn dán cá nhân")) {
                 keep_open = false;
@@ -23733,7 +25557,8 @@ fn draw_custom_sticker_maker_modal(
                 .inner_margin(Margin::same(10))
                 .stroke(Stroke::new(1.0, pal.border))
                 .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
+                    ui.set_width(card_inner_w);
+                    ui.set_max_width(card_inner_w);
                     ui.horizontal(|ui| {
                         if ui
                             .button(tr(&lang, "Chọn ảnh..."))
@@ -23745,7 +25570,7 @@ fn draw_custom_sticker_maker_modal(
                                 "custom_sticker_source",
                                 tr(&lang, "Chọn ảnh tạo nhãn dán"),
                                 tr(&lang, "Hình ảnh"),
-                                &["png", "jpg", "jpeg", "webp"],
+                                &["png", "jpg", "jpeg", "webp", "gif", "bmp"],
                             );
                         }
                         let file_txt = source_path
@@ -23755,9 +25580,7 @@ fn draw_custom_sticker_maker_modal(
                                     .map(|n| n.to_string_lossy().to_string())
                                     .unwrap_or_else(|| p.to_string_lossy().to_string())
                             })
-                            .unwrap_or_else(|| {
-                                tr(&lang, "Chưa chọn ảnh (PNG, JPG, WEBP)").to_string()
-                            });
+                            .unwrap_or_else(|| tr(&lang, "Chưa chọn ảnh").to_string());
                         ui.add(
                             Label::new(
                                 RichText::new(file_txt)
@@ -23771,22 +25594,115 @@ fn draw_custom_sticker_maker_modal(
                             .truncate(),
                         );
                     });
+
+                    let mut local_preview_err: Option<String> = None;
+                    if let Some(src_path) = source_path.as_ref() {
+                        let opts = StickerBuildOptions {
+                            cutout_mode: *cutout_mode,
+                            bg_tolerance: *bg_tolerance,
+                            padding_px: 10,
+                            caption_text: caption_text.clone(),
+                            caption_pos: *caption_pos,
+                            seed_point: *seed_point,
+                        };
+                        let src_entry = load_or_update_sticker_source(ui.ctx(), src_path);
+                        let (ai_matte, ai_badge) = resolve_sticker_ai_matte(
+                            ui.ctx(),
+                            runtime,
+                            &src_entry,
+                            *cutout_mode,
+                        );
+                        let preview = src_entry.img.as_deref().map(|img| {
+                            load_or_update_sticker_preview(
+                                ui.ctx(),
+                                src_path,
+                                img,
+                                &opts,
+                                ai_matte.as_deref(),
+                            )
+                        });
+                        if let Some(err) = src_entry.decode_err.as_ref() {
+                            local_preview_err = Some(err.clone());
+                        } else if let Some(err) =
+                            preview.as_ref().and_then(|p| p.preview_err.as_ref())
+                        {
+                            local_preview_err = Some(err.clone());
+                        }
+
+                        let mut editor_fields = StickerEditorFields {
+                            cutout_mode: &mut *cutout_mode,
+                            bg_tolerance: &mut *bg_tolerance,
+                            caption_text: &mut *caption_text,
+                            caption_pos: &mut *caption_pos,
+                            seed_point: &mut *seed_point,
+                        };
+
+                        ui.add_space(8.0);
+                        if stacked {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 8.0;
+                                draw_sticker_preview_pane(
+                                    ui,
+                                    pal,
+                                    &lang,
+                                    preview_side,
+                                    preview.as_ref(),
+                                    ai_badge,
+                                    &mut editor_fields,
+                                );
+                                draw_sticker_controls_pane(
+                                    ui,
+                                    pal,
+                                    &lang,
+                                    card_inner_w,
+                                    src_entry.is_anim_webp,
+                                    &mut editor_fields,
+                                );
+                            });
+                        } else {
+                            let controls_w = (card_inner_w - preview_side - 12.0).max(160.0);
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 12.0;
+                                draw_sticker_preview_pane(
+                                    ui,
+                                    pal,
+                                    &lang,
+                                    preview_side,
+                                    preview.as_ref(),
+                                    ai_badge,
+                                    &mut editor_fields,
+                                );
+                                draw_sticker_controls_pane(
+                                    ui,
+                                    pal,
+                                    &lang,
+                                    controls_w,
+                                    src_entry.is_anim_webp,
+                                    &mut editor_fields,
+                                );
+                            });
+                        }
+                    }
+
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        let w = (ui.available_width() - 120.0).max(160.0);
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let btn_w = 104.0;
+                        let name_w = (card_inner_w - btn_w - 8.0).max(120.0);
                         ui.add_sized(
-                            [w, 30.0],
+                            [name_w, 30.0],
                             TextEdit::singleline(name)
                                 .hint_text(tr(&lang, "Tên nhãn dán cá nhân...")),
                         );
                         if ui
-                            .add(
+                            .add_sized(
+                                [btn_w, 30.0],
                                 Button::new(theme::semibold(
                                     tr(&lang, "Tạo Sticker"),
                                     12.5,
                                     Color32::WHITE,
                                 ))
-                                    .fill(pal.primary_btn_bg),
+                                .fill(pal.primary_btn_bg),
                             )
                             .on_hover_cursor(CursorIcon::PointingHand)
                             .clicked()
@@ -23800,13 +25716,29 @@ fn draw_custom_sticker_maker_modal(
                                 } else {
                                     name.trim().to_string()
                                 };
+                                let options = StickerBuildOptions {
+                                    cutout_mode: *cutout_mode,
+                                    bg_tolerance: *bg_tolerance,
+                                    padding_px: 10,
+                                    caption_text: caption_text.clone(),
+                                    caption_pos: *caption_pos,
+                                    seed_point: *seed_point,
+                                };
                                 runtime.send(UiCommand::PickAndCreateCustomSticker {
                                     src_path,
                                     name: final_name,
+                                    options,
                                 });
+                                let defaults = StickerBuildOptions::default();
                                 *source_path = None;
                                 name.clear();
+                                *cutout_mode = defaults.cutout_mode;
+                                *bg_tolerance = defaults.bg_tolerance;
+                                caption_text.clear();
+                                *caption_pos = defaults.caption_pos;
+                                *seed_point = defaults.seed_point;
                                 *error = None;
+                                clear_custom_sticker_editor_cache(ui.ctx());
                             } else {
                                 *error = Some(
                                     tr(&lang, "Vui lòng chọn tệp ảnh trước khi tạo.").to_string(),
@@ -23814,7 +25746,7 @@ fn draw_custom_sticker_maker_modal(
                             }
                         }
                     });
-                    if let Some(err) = error.as_deref() {
+                    if let Some(err) = error.as_deref().or(local_preview_err.as_deref()) {
                         ui.add_space(6.0);
                         ui.add(
                             Label::new(
@@ -23841,11 +25773,18 @@ fn draw_custom_sticker_maker_modal(
 
             let now_ms = chrono::Utc::now().timestamp_millis();
             let items = state.custom_stickers.clone();
+            let gallery_max_h = if source_path.is_some() {
+                (modal_max_h - (if stacked { 430.0 } else { 360.0 })).clamp(110.0, 260.0)
+            } else {
+                (modal_max_h - 210.0).clamp(150.0, 340.0)
+            };
             ScrollArea::vertical()
                 .id_salt("modal_custom_stickers_gallery")
-                .max_height((max_body_h - 165.0).clamp(150.0, 290.0))
+                .max_width(modal_w)
+                .max_height(gallery_max_h)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    ui.set_max_width(modal_w);
                     if items.is_empty() {
                         ui.label(
                             RichText::new(tr(&lang, "Chưa có nhãn dán cá nhân nào."))
@@ -23853,90 +25792,149 @@ fn draw_custom_sticker_maker_modal(
                                 .color(pal.text_muted),
                         );
                     } else {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
-                            for st in items {
-                                ui.push_id(("custom_sticker_item", &st.id), |ui| {
-                                    Frame::new()
-                                        .fill(pal.input_bg)
-                                        .corner_radius(CornerRadius::same(8))
-                                        .inner_margin(Margin::same(8))
-                                        .stroke(Stroke::new(1.0, pal.border))
-                                        .show(ui, |ui| {
-                                            ui.set_width(98.0);
-                                            ui.vertical_centered(|ui| {
-                                                let (r, _) = ui.allocate_exact_size(
-                                                    Vec2::splat(64.0),
-                                                    Sense::hover(),
-                                                );
-                                                let key = format!("custom_sticker:{}", st.id);
-                                                if let Some(tex) = current_animated_or_static_tex(
-                                                    ui.ctx(),
-                                                    state,
-                                                    &key,
-                                                    now_ms,
-                                                ) {
-                                                    egui::Image::new(&tex)
-                                                        .fit_to_exact_size(Vec2::splat(64.0))
-                                                        .paint_at(ui, r);
-                                                } else {
-                                                    icons::paint_icon(
-                                                        ui.painter(),
-                                                        r.center(),
-                                                        24.0,
-                                                        IconKind::Sticker,
-                                                        pal.text_muted,
+                        let avail_w = (modal_w - 14.0).max(200.0);
+                        let gap = 8.0;
+                        let min_card_outer_w = 114.0;
+                        let cols = (((avail_w + gap) / (min_card_outer_w + gap)).floor() as usize)
+                            .clamp(2, 6);
+                        let card_outer_w = ((avail_w - gap * (cols.saturating_sub(1) as f32))
+                            / (cols as f32))
+                            .floor()
+                            .max(96.0);
+                        let gallery_card_inner_w = (card_outer_w - 18.0).max(78.0);
+                        let thumb_side = (gallery_card_inner_w - 8.0).clamp(52.0, 84.0);
+
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for (row_idx, row) in items.chunks(cols).enumerate() {
+                            if row_idx > 0 {
+                                ui.add_space(gap);
+                            }
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for st in row {
+                                    ui.push_id(("custom_sticker_item", &st.id), |ui| {
+                                        Frame::new()
+                                            .fill(pal.input_bg)
+                                            .corner_radius(CornerRadius::same(8))
+                                            .inner_margin(Margin::same(8))
+                                            .stroke(Stroke::new(1.0, pal.border))
+                                            .show(ui, |ui| {
+                                                ui.set_width(gallery_card_inner_w);
+                                                ui.spacing_mut().item_spacing.y = 4.0;
+                                                ui.vertical_centered(|ui| {
+                                                    let (r, _) = ui.allocate_exact_size(
+                                                        Vec2::splat(thumb_side),
+                                                        Sense::hover(),
                                                     );
-                                                }
-                                                let lbl = if st.name.trim().is_empty() {
-                                                    "Sticker"
-                                                } else {
-                                                    st.name.trim()
-                                                };
-                                                ui.add(
-                                                    Label::new(
-                                                        RichText::new(lbl)
-                                                            .size(theme::scaled_size(11.5))
-                                                            .color(pal.text_primary),
-                                                    )
-                                                    .truncate(),
-                                                );
-                                                ui.horizontal(|ui| {
-                                                    if let Some(thread) =
-                                                        state.selected_thread.clone()
-                                                        && ui
-                                                            .small_button(tr(&lang, "Gửi"))
+                                                    let key = format!("custom_sticker:{}", st.id);
+                                                    let near_vp = !ui.is_sizing_pass()
+                                                        && ui.is_rect_visible(r.expand(360.0));
+                                                    let on_screen = !ui.is_sizing_pass()
+                                                        && ui.is_rect_visible(r);
+                                                    super::request_local_texture_if_needed(
+                                                        state,
+                                                        runtime,
+                                                        &key,
+                                                        &st.file_path,
+                                                        now_ms,
+                                                        !near_vp,
+                                                    );
+                                                    if on_screen {
+                                                        draw_checkerboard_bg(
+                                                            ui.painter(),
+                                                            r,
+                                                            pal,
+                                                            8.0,
+                                                        );
+                                                        if let Some(tex) =
+                                                            current_animated_or_static_tex(
+                                                                ui.ctx(),
+                                                                state,
+                                                                &key,
+                                                                now_ms,
+                                                            )
+                                                        {
+                                                            let ts = tex.size_vec2();
+                                                            let draw_r = fit_rect_preserving_aspect(
+                                                                r.shrink(2.0),
+                                                                ts.x,
+                                                                ts.y,
+                                                            );
+                                                            egui::Image::new(&tex)
+                                                                .fit_to_exact_size(draw_r.size())
+                                                                .corner_radius(CornerRadius::ZERO)
+                                                                .paint_at(ui, draw_r);
+                                                        } else {
+                                                            icons::paint_icon(
+                                                                ui.painter(),
+                                                                r.center(),
+                                                                24.0,
+                                                                IconKind::Sticker,
+                                                                pal.text_muted,
+                                                            );
+                                                        }
+                                                    } else if near_vp {
+                                                        if state.animated_images.contains_key(&key) {
+                                                            state.touch_animated_image(&key);
+                                                        } else {
+                                                            state.touch_texture(&key);
+                                                        }
+                                                    }
+                                                    let lbl = if st.name.trim().is_empty() {
+                                                        "Sticker"
+                                                    } else {
+                                                        st.name.trim()
+                                                    };
+                                                    ui.add(
+                                                        Label::new(
+                                                            RichText::new(lbl)
+                                                                .size(theme::scaled_size(11.5))
+                                                                .color(pal.text_primary),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                                        if let Some(thread) =
+                                                            state.selected_thread.clone()
+                                                            && ui
+                                                                .small_button(tr(&lang, "Gửi"))
+                                                                .on_hover_cursor(
+                                                                    CursorIcon::PointingHand,
+                                                                )
+                                                                .clicked()
+                                                        {
+                                                            runtime.send(
+                                                                UiCommand::SendCustomSticker {
+                                                                    thread,
+                                                                    sticker_id: st.id.clone(),
+                                                                },
+                                                            );
+                                                            keep_open = false;
+                                                        }
+                                                        if ui
+                                                            .small_button(
+                                                                RichText::new(tr(&lang, "Xóa"))
+                                                                    .color(pal.danger_red),
+                                                            )
                                                             .on_hover_cursor(
                                                                 CursorIcon::PointingHand,
                                                             )
                                                             .clicked()
-                                                    {
-                                                        runtime.send(UiCommand::SendCustomSticker {
-                                                            thread,
-                                                            sticker_id: st.id.clone(),
-                                                        });
-                                                        keep_open = false;
-                                                    }
-                                                    if ui
-                                                        .small_button(
-                                                            RichText::new(tr(&lang, "Xóa"))
-                                                                .color(pal.danger_red),
-                                                        )
-                                                        .on_hover_cursor(CursorIcon::PointingHand)
-                                                        .clicked()
-                                                    {
-                                                        runtime.send(
-                                                            UiCommand::DeleteCustomSticker(
-                                                                st.id.clone(),
-                                                            ),
-                                                        );
-                                                    }
+                                                        {
+                                                            runtime.send(
+                                                                UiCommand::DeleteCustomSticker(
+                                                                    st.id.clone(),
+                                                                ),
+                                                            );
+                                                        }
+                                                    });
                                                 });
                                             });
-                                        });
-                                });
-                            }
-                        });
+                                    });
+                                }
+                            });
+                        }
                     }
                 });
 
@@ -23951,6 +25949,10 @@ fn draw_custom_sticker_maker_modal(
 
     if resp.should_close() {
         keep_open = false;
+    }
+    if !keep_open {
+        clear_custom_sticker_editor_cache(ui.ctx());
+        release_ai_segmentation_resources();
     }
     keep_open
 }
@@ -25810,7 +27812,6 @@ fn draw_message_info_person_row(
             .on_hover_text(tr(lang, "Xem hồ sơ"));
         if row_resp.clicked() {
             state.modal = ModalKind::UserProfile(uid.to_string());
-            runtime.send(UiCommand::FetchUserProfile(uid.to_string()));
             *keep_open = false;
         }
     }

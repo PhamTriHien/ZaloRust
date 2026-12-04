@@ -75,6 +75,7 @@ impl ZaloHttp {
             .connect_timeout(Duration::from_secs(20))
             .timeout(Duration::from_secs(90))
             .pool_idle_timeout(Duration::from_secs(20))
+            .pool_max_idle_per_host(4)
             .tcp_keepalive(Duration::from_secs(30))
             .http2_keep_alive_interval(Duration::from_secs(25))
             .http2_keep_alive_timeout(Duration::from_secs(10));

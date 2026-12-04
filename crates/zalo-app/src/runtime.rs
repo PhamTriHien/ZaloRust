@@ -31,16 +31,16 @@ use zalo_proto::models::{
     CreateProductInput, DeleteMessageEvent, DeleteMessageTarget, DestType, ForwardMessageInput,
     ForwardReference, FriendEvent, FriendEventType, GetCloudMessageOptions, GroupEvent,
     GroupEventType, GroupInfo, MentionInfo, MuteAction, MuteDuration, OutgoingMention,
-    OutgoingMessage, OutgoingStyle, ParsedLink, PinBoardTopicOptions, PinnedTopicItem, ProductItem,
-    RawZaloMessage,
-    ReactionBatchEntry, ReactionEvent, ReactionKind, ReceiptMessageParam, RecentKeywordItem,
-    RecommendedFriendItem, ReminderItem, SendBankCardInput, SendLinkOptions, SendMessageQuote,
-    SetMuteParams, StickerBasic, StickerCategory, StickerDetail, SyncMediaActionItem, ThreadType,
-    TodoItem, TranslateAutoMsgInput, TranslateSetting, TranslateSuggestMsgInput, UndoEvent,
-    UndoTarget, UpdateBankCardInput, UpdateProductInput, UpdateTodoInput, UploadAttachmentResult,
-    UploadCancelFlag, UploadDoneData, UploadedAttachmentResult, UploadedFile, Urgency, User,
-    VoipCallDetail, ZaloMessage, forward_msg_type, is_delete_message, is_oa_account_type,
-    is_undo_message,
+    OutgoingMessage, OutgoingStyle, ParsedLink, PhotoStickerSendOptions, PinBoardTopicOptions,
+    PinnedTopicItem, ProductItem, RawZaloMessage, ReactionBatchEntry, ReactionEvent, ReactionKind,
+    ReceiptMessageParam, RecentKeywordItem, RecommendedFriendItem, ReminderItem, SendBankCardInput,
+    SendLinkOptions, SendMessageQuote, SetMuteParams, StickerBasic, StickerCategory,
+    StickerDetail, SyncMediaActionItem, ThreadType, TodoItem, TranslateAutoMsgInput,
+    TranslateSetting, TranslateSuggestMsgInput, UndoEvent, UndoTarget, UpdateBankCardInput,
+    UpdateProductInput, UpdateTodoInput, UploadAttachmentResult, UploadCancelFlag, UploadDoneData,
+    UploadedAttachmentResult, UploadedFile, Urgency, User, VoipCallDetail, ZaloMessage,
+    build_no_border_sticker_properties, forward_msg_type, is_borderless_photo_sticker,
+    is_delete_message, is_oa_account_type, is_undo_message,
 };
 use zalo_proto::ws::{WsEvent, WsHandle};
 use zalo_store::{
@@ -55,17 +55,18 @@ use zalo_store::{
 
 use crate::audio::{AudioEngine, AudioPlaybackSnapshot, extract_audio_waveform_peaks};
 use crate::e2ee_service::E2eeService;
+use crate::mobile_sync::MobileSyncCoordinator;
 use crate::platform;
 use crate::platform::media_win::{DecodedVideoFrame, VideoPlayerDecoder, VoiceRecorder};
 use crate::state::{
     ActiveMessageEffect, AppEvent, AppSettings, AppState, AuthPhase, CallSignalingAction,
     ConvListBannerState, CustomStickerItem, DELIVERY_FAILED, DocumentPreviewMeta,
-    IncomingFriendRequest, LoadedImage, LoginMethod, RightDrawerMediaTab, SearchDateFilter,
-    SearchTypeFilter, ThreadKey, ThreadStorageEntry, TodoFilterTab, TransferItem, UiCommand,
-    WsConnectionStatus, ZCloudMediaFilter, account_setting_value, apply_account_setting_value,
-    bake_annotations_onto_rgba, best_sticker_detail_url, crop_rgba_bytes, db_msg_key,
-    decode_animated_image, decode_rgba_image, is_image_filename, parse_message_attachment,
-    sticker_animation_meta,
+    IncomingFriendRequest, LoadedImage, LoginMethod, MobileSyncPhase, ProfileExtraCache,
+    RightDrawerMediaTab, SearchDateFilter, SearchTypeFilter, ThreadKey, ThreadStorageEntry,
+    TodoFilterTab, TransferItem, UiCommand, WsConnectionStatus, ZCloudMediaFilter,
+    account_setting_value, apply_account_setting_value, bake_annotations_onto_rgba,
+    best_sticker_detail_url, crop_rgba_bytes, db_msg_key, decode_animated_image,
+    decode_rgba_image, is_image_filename, parse_message_attachment, sticker_animation_meta,
 };
 use crate::theme::ThemeMode;
 use crate::ui::emoticons::slice_sprite_sheet_frames;
@@ -110,6 +111,14 @@ async fn acquire_e2ee_media_lock(url: &str) -> Arc<Mutex<()>> {
     let lock = Arc::new(Mutex::new(()));
     guard.insert(url.to_string(), Arc::downgrade(&lock));
     lock
+}
+
+fn trim_e2ee_media_inflight() {
+    if let Some(map) = E2EE_MEDIA_INFLIGHT.get() {
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, weak| weak.strong_count() > 0);
+        guard.shrink_to_fit();
+    }
 }
 
 async fn fetch_e2ee_decrypted_to_cache(
@@ -1282,18 +1291,6 @@ fn list_video_capture_devices_compat() -> Vec<(usize, String)> {
     }
 }
 
-fn build_custom_sticker_png_compat(src_path: &Path, out_path: &Path) -> anyhow::Result<(u32, u32)> {
-    #[cfg(windows)]
-    {
-        platform::media_win::build_custom_sticker_png(src_path, out_path)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (src_path, out_path);
-        Err(anyhow::anyhow!("Tạo sticker cá nhân chỉ hỗ trợ trên Windows."))
-    }
-}
-
 #[cfg(windows)]
 type WebcamSessionCompat = platform::media_win::WebcamCaptureSession;
 
@@ -2059,6 +2056,54 @@ async fn upload_e2ee_media_for_thread(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn run_tracked_upload<T, F, Fut>(
+    transfers: &Arc<std::sync::Mutex<HashMap<String, UploadCancelFlag>>>,
+    up_key: String,
+    filename: &str,
+    total_bytes: u64,
+    err_prefix: &str,
+    event_tx: &mpsc::UnboundedSender<AppEvent>,
+    egui_ctx: &egui::Context,
+    upload_fn: F,
+) -> zalo_proto::Result<T>
+where
+    F: FnOnce(zalo_proto::api::messaging::UploadProgressCallback, UploadCancelFlag) -> Fut,
+    Fut: std::future::Future<Output = zalo_proto::Result<T>>,
+{
+    let cancel_flag = register_transfer_cancel(transfers, &up_key);
+    let progress_cb = make_upload_progress_cb(
+        up_key.clone(),
+        filename.to_string(),
+        event_tx.clone(),
+        egui_ctx.clone(),
+    );
+    let res = upload_fn(progress_cb, cancel_flag).await;
+    clear_transfer_cancel(transfers, &up_key);
+    let _ = event_tx.send(AppEvent::TransferItemUpdated(TransferItem {
+        key: up_key.clone(),
+        filename: filename.to_string(),
+        dest_path: None,
+        url: None,
+        progress: if res.is_ok() { 1.0 } else { 0.0 },
+        done_bytes: if res.is_ok() { total_bytes } else { 0 },
+        total_bytes: (total_bytes > 0).then_some(total_bytes),
+        bytes_per_sec: 0,
+        eta_secs: None,
+        paused: false,
+        is_upload: true,
+        finished: res.is_ok(),
+        error: match &res {
+            Ok(_) => None,
+            Err(ZaloError::Cancelled) => Some("Đã hủy tải lên.".to_string()),
+            Err(err) => Some(friendly_error_text(err_prefix, err)),
+        },
+    }));
+    let _ = event_tx.send(AppEvent::TransferFinished(up_key));
+    egui_ctx.request_repaint();
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn upload_and_send_e2ee_media_item(
     e2ee: &E2eeService,
     client: &ZaloClient,
@@ -2075,6 +2120,44 @@ async fn upload_and_send_e2ee_media_item(
     event_tx: &mpsc::UnboundedSender<AppEvent>,
     egui_ctx: &egui::Context,
 ) -> zalo_proto::Result<(String, String, &'static str, String)> {
+    upload_and_send_e2ee_media_item_with_properties(
+        e2ee,
+        client,
+        thread,
+        raw_bytes,
+        upload_name,
+        width,
+        height,
+        is_gif,
+        desc,
+        ttl,
+        cid,
+        transfers,
+        event_tx,
+        egui_ctx,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_and_send_e2ee_media_item_with_properties(
+    e2ee: &E2eeService,
+    client: &ZaloClient,
+    thread: &ThreadKey,
+    raw_bytes: &[u8],
+    upload_name: &str,
+    width: Option<u32>,
+    height: Option<u32>,
+    is_gif: bool,
+    desc: &str,
+    ttl: u64,
+    cid: i64,
+    transfers: &Arc<std::sync::Mutex<HashMap<String, UploadCancelFlag>>>,
+    event_tx: &mpsc::UnboundedSender<AppEvent>,
+    egui_ctx: &egui::Context,
+    properties: Option<&serde_json::Value>,
+) -> zalo_proto::Result<(String, String, &'static str, String)> {
     let raw_len = raw_bytes.len() as u64;
     let detected_dims = if (width.is_none() || height.is_none())
         && !upload_name.to_ascii_lowercase().ends_with(".zip")
@@ -2086,78 +2169,94 @@ async fn upload_and_send_e2ee_media_item(
     let eff_width = width.or_else(|| detected_dims.map(|(w, _)| w));
     let eff_height = height.or_else(|| detected_dims.map(|(_, h)| h));
     let up_key = format!("up:{}:{cid}", thread.thread_id);
-    let cancel_flag = register_transfer_cancel(transfers, &up_key);
-    let progress_cb = make_upload_progress_cb(
-        up_key.clone(),
-        upload_name.to_string(),
-        event_tx.clone(),
-        egui_ctx.clone(),
-    );
-    let up_res = upload_e2ee_media_for_thread(
-        e2ee,
-        client,
-        thread,
-        raw_bytes,
+    let (uploaded, sess_b64) = run_tracked_upload(
+        transfers,
+        up_key,
         upload_name,
-        eff_width,
-        eff_height,
-        Some(progress_cb),
-        Some(cancel_flag),
-    )
-    .await;
-    clear_transfer_cancel(transfers, &up_key);
-    let _ = event_tx.send(AppEvent::TransferItemUpdated(TransferItem {
-        key: up_key.clone(),
-        filename: upload_name.to_string(),
-        dest_path: None,
-        url: None,
-        progress: if up_res.is_ok() { 1.0 } else { 0.0 },
-        done_bytes: if up_res.is_ok() { raw_len } else { 0 },
-        total_bytes: (raw_len > 0).then_some(raw_len),
-        bytes_per_sec: 0,
-        eta_secs: None,
-        paused: false,
-        is_upload: true,
-        finished: up_res.is_ok(),
-        error: match &up_res {
-            Ok(_) => None,
-            Err(ZaloError::Cancelled) => Some("Đã hủy tải lên.".to_string()),
-            Err(err) => Some(friendly_error_text("Tải lên tệp mã hóa thất bại", err)),
+        raw_len,
+        "Tải lên tệp mã hóa thất bại",
+        event_tx,
+        egui_ctx,
+        |progress_cb, cancel_flag| async move {
+            upload_e2ee_media_for_thread(
+                e2ee,
+                client,
+                thread,
+                raw_bytes,
+                upload_name,
+                eff_width,
+                eff_height,
+                Some(progress_cb),
+                Some(cancel_flag),
+            )
+            .await
         },
-    }));
-    let _ = event_tx.send(AppEvent::TransferFinished(up_key));
-    egui_ctx.request_repaint();
-
-    let (uploaded, sess_b64) = up_res?;
+    )
+    .await?;
     let is_group = thread.thread_type == ThreadType::Group;
+    let is_borderless_sticker = is_borderless_photo_sticker(properties, None);
     match uploaded {
         UploadAttachmentResult::Image(img) if !is_gif => {
             let outcome = if is_group {
-                e2ee.send_group_photo(&thread.thread_id, &img, desc, Some(&sess_b64), ttl, Some(cid))
-                    .await
+                e2ee.send_group_photo_with_properties(
+                    &thread.thread_id,
+                    &img,
+                    desc,
+                    Some(&sess_b64),
+                    ttl,
+                    Some(cid),
+                    properties.cloned(),
+                )
+                .await
             } else {
-                e2ee.send_uploaded_photo(&thread.thread_id, &img, desc, Some(&sess_b64), ttl, Some(cid))
-                    .await
+                e2ee.send_uploaded_photo_with_properties(
+                    &thread.thread_id,
+                    &img,
+                    desc,
+                    Some(&sess_b64),
+                    ttl,
+                    Some(cid),
+                    properties.cloned(),
+                )
+                .await
             }
             .map_err(anyhow_to_zalo_err)?;
             let href = attach_e2esession_to_url(&img.normal_url, &sess_b64, 1);
             let hd = attach_e2esession_to_url(&img.hd_url, &sess_b64, 1);
             let thumb = attach_e2esession_to_url(&img.thumb_url, &sess_b64, 1);
+            let is_webp = Path::new(upload_name)
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("webp"));
+            let mut params_map = serde_json::Map::new();
+            params_map.insert("hd".into(), serde_json::json!(hd));
+            params_map.insert("fileSize".into(), serde_json::json!(raw_bytes.len()));
+            params_map.insert("width".into(), serde_json::json!(img.width));
+            params_map.insert("height".into(), serde_json::json!(img.height));
+            if is_borderless_sticker && is_webp {
+                params_map.insert(
+                    "webp".into(),
+                    serde_json::json!({
+                        "width": img.width,
+                        "height": img.height,
+                        "url": href.as_str(),
+                    }),
+                );
+            }
             let json = serde_json::json!({
-                "title": upload_name,
-                "description": desc,
+                "title": desc,
+                "description": "",
                 "href": href,
                 "thumb": thumb,
-                "params": serde_json::json!({
-                    "hd": hd,
-                    "fileSize": raw_bytes.len(),
-                    "width": img.width,
-                    "height": img.height,
-                })
-                .to_string(),
+                "params": serde_json::Value::Object(params_map).to_string(),
             })
             .to_string();
-            Ok((outcome.msg_id, json, "chat.photo", "[Hình ảnh]".to_string()))
+            let preview = if is_borderless_sticker {
+                "[Sticker]".to_string()
+            } else {
+                photo_or_gif_preview_text("chat.photo", desc)
+            };
+            Ok((outcome.msg_id, json, "chat.photo", preview))
         }
         UploadAttachmentResult::Image(img) => {
             let f = UploadedFile {
@@ -2203,8 +2302,8 @@ async fn upload_and_send_e2ee_media_item(
             let href = attach_e2esession_to_url(&f.file_url, &sess_b64, 1);
             let thumb = attach_e2esession_to_url(&img.thumb_url, &sess_b64, 1);
             let json = serde_json::json!({
-                "title": upload_name,
-                "description": desc,
+                "title": desc,
+                "description": "",
                 "href": href,
                 "thumb": thumb,
                 "params": serde_json::json!({
@@ -2215,7 +2314,12 @@ async fn upload_and_send_e2ee_media_item(
                 .to_string(),
             })
             .to_string();
-            Ok((outcome.msg_id, json, "chat.gif", "[GIF]".to_string()))
+            Ok((
+                outcome.msg_id,
+                json,
+                "chat.gif",
+                photo_or_gif_preview_text("chat.gif", desc),
+            ))
         }
         UploadAttachmentResult::Video(f) | UploadAttachmentResult::Others(f) if is_gif => {
             let w = eff_width.unwrap_or(0);
@@ -2250,8 +2354,8 @@ async fn upload_and_send_e2ee_media_item(
             .map_err(anyhow_to_zalo_err)?;
             let href = attach_e2esession_to_url(&f.file_url, &sess_b64, 1);
             let json = serde_json::json!({
-                "title": upload_name,
-                "description": desc,
+                "title": desc,
+                "description": "",
                 "href": href,
                 "thumb": href,
                 "params": serde_json::json!({
@@ -2262,9 +2366,19 @@ async fn upload_and_send_e2ee_media_item(
                 .to_string(),
             })
             .to_string();
-            Ok((outcome.msg_id, json, "chat.gif", "[GIF]".to_string()))
+            Ok((
+                outcome.msg_id,
+                json,
+                "chat.gif",
+                photo_or_gif_preview_text("chat.gif", desc),
+            ))
         }
         UploadAttachmentResult::Video(f) | UploadAttachmentResult::Others(f) => {
+            if is_borderless_sticker {
+                return Err(ZaloError::InvalidArgument(
+                    "Sticker cá nhân tải lên không trả về dữ liệu ảnh".into(),
+                ));
+            }
             let outcome = if is_group {
                 e2ee.send_group_file(&thread.thread_id, &f, Some(&sess_b64), ttl, Some(cid))
                     .await
@@ -3265,6 +3379,20 @@ fn pending_att_to_input(att: &crate::state::PendingAttachment) -> Option<Attachm
     }
 }
 
+fn photo_or_gif_preview_text(mtype: &str, desc: &str) -> String {
+    let tag = if mtype == "chat.gif" {
+        "[GIF]"
+    } else {
+        "[Hình ảnh]"
+    };
+    let trimmed = desc.trim();
+    if trimmed.is_empty() {
+        tag.to_string()
+    } else {
+        format!("{tag} {trimmed}")
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn confirm_uploaded_att_msg(
     db: &ZaloDb,
@@ -3321,10 +3449,9 @@ fn confirm_uploaded_att_msg_with_styles(
     } else {
         attachment_msg_type(&fname, false)
     };
-    let preview = if mtype == "chat.photo" {
-        "[Hình ảnh]".to_string()
-    } else if mtype == "chat.gif" {
-        "[GIF]".to_string()
+    let is_photo_or_gif = matches!(mtype, "chat.photo" | "chat.gif");
+    let preview = if is_photo_or_gif {
+        photo_or_gif_preview_text(mtype, desc)
     } else if mtype == "chat.video.msg" {
         "[Video]".to_string()
     } else {
@@ -3349,9 +3476,14 @@ fn confirm_uploaded_att_msg_with_styles(
         "totalItemInGroup": att_res.total_item_in_group,
     })
     .to_string();
+    let (json_title, json_desc) = if is_photo_or_gif {
+        (desc, "")
+    } else {
+        (fname.as_str(), desc)
+    };
     let content_json = serde_json::json!({
-        "title": fname,
-        "description": desc,
+        "title": json_title,
+        "description": json_desc,
         "href": att_res.href,
         "thumb": thumb,
         "params": params_json,
@@ -3954,7 +4086,9 @@ impl RuntimeHandle {
     ) -> anyhow::Result<(Self, mpsc::UnboundedReceiver<AppEvent>)> {
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(4)
+                .worker_threads(2)
+                .max_blocking_threads(8)
+                .thread_keep_alive(Duration::from_secs(15))
                 .enable_all()
                 .build()?,
         );
@@ -4120,6 +4254,7 @@ struct ActiveSession {
     user_page_limits: Arc<Mutex<HashMap<String, usize>>>,
     history_tail_cursors: Arc<Mutex<HashMap<ThreadKey, (i64, i64)>>>,
     ws_queue_cmds_received: Arc<AtomicBool>,
+    ws_e2ee_q_synced: Arc<AtomicBool>,
     ws_e2ee_q_cmds: Arc<std::sync::Mutex<Vec<(u16, u8)>>>,
     next_client_id: Arc<AtomicI64>,
     self_user: Option<User>,
@@ -4129,6 +4264,7 @@ struct ActiveSession {
     hidden_unlocked_until_ms: Arc<AtomicI64>,
     hidden_auto_lock_mins: Arc<AtomicU32>,
     hidden_pin_cooldown: Arc<std::sync::Mutex<PinCooldownState>>,
+    window_visible: Arc<AtomicBool>,
     window_visible_and_focused: Arc<AtomicBool>,
     active_transfers: Arc<std::sync::Mutex<HashMap<String, UploadCancelFlag>>>,
     archived_version: Arc<AtomicI64>,
@@ -4142,7 +4278,9 @@ struct ActiveSession {
     pending_suggest_translates: Arc<std::sync::Mutex<HashMap<String, (ThreadKey, String)>>>,
     pending_auto_translates: Arc<std::sync::Mutex<AutoTranslateBatchMap>>,
     pending_seen_by_msg: PendingSeenMap,
-    mobile_sync_state: Arc<Mutex<Option<(String, String)>>>,
+    mobile_sync: MobileSyncCoordinator,
+    mobile_sync_ev_tx: mpsc::UnboundedSender<ControlSyncEvent>,
+    user_qr_codes: Arc<Mutex<HashMap<String, String>>>,
     todo_scroll_id: Arc<Mutex<String>>,
     todo_offset: Arc<AtomicU32>,
     gif_trending_offset: Arc<AtomicU32>,
@@ -4188,6 +4326,8 @@ impl ActiveSession {
             .rebind_transport(self.client.clone(), self.ws.clone(), &uid);
         self.zcloud
             .rebind_transport(self.client.clone(), self.ws.clone(), &uid);
+        self.mobile_sync
+            .rebind_transport(self.client.clone(), self.ws.clone(), &uid);
     }
 }
 
@@ -4219,12 +4359,14 @@ fn spawn_session_keepalive_task(
     db: ZaloDb,
     active_thread: Arc<Mutex<Option<ThreadKey>>>,
     friend_onlines_404: Arc<AtomicBool>,
+    window_visible: &Arc<AtomicBool>,
     internal_tx: mpsc::UnboundedSender<InternalEvent>,
     event_tx: mpsc::UnboundedSender<AppEvent>,
     egui_ctx: egui::Context,
 ) -> Arc<AtomicBool> {
     let keepalive_stop = Arc::new(AtomicBool::new(false));
     let ka_stop = Arc::clone(&keepalive_stop);
+    let window_visible = Arc::clone(window_visible);
     let keepalive_secs = client
         .server_info()
         .settings
@@ -4274,6 +4416,9 @@ fn spawn_session_keepalive_task(
                 _ = online_interval.tick() => {
                     if ka_stop.load(Ordering::Acquire) {
                         break;
+                    }
+                    if !window_visible.load(Ordering::Acquire) {
+                        continue;
                     }
                     online_tick_count = online_tick_count.saturating_add(1);
                     if !friend_onlines_404.load(Ordering::Acquire) {
@@ -4479,6 +4624,7 @@ fn replace_session_client_and_restart_ws(
         db.clone(),
         Arc::clone(&sess.active_thread),
         Arc::clone(&sess.friend_onlines_404),
+        &sess.window_visible,
         internal_tx.clone(),
         sess.session_event_tx.clone(),
         egui_ctx.clone(),
@@ -4916,6 +5062,7 @@ async fn run_coordinator(
         );
     }
     let startup_cache_cap = max_cache_bytes_from_settings(&initial_settings);
+    let window_visible = Arc::new(AtomicBool::new(!initial_settings.start_minimized));
     let window_visible_and_focused = Arc::new(AtomicBool::new(!initial_settings.start_minimized));
     let hidden_auto_lock_mins = Arc::new(AtomicU32::new(initial_settings.hidden_auto_lock_mins.max(1)));
     let account_generation = Arc::new(AtomicU64::new(1));
@@ -4982,21 +5129,20 @@ async fn run_coordinator(
     let audio = Arc::new(AudioEngine::new());
     audio.set_speed(initial_settings.voice_playback_speed);
     audio.set_output_device(initial_settings.audio_output_device_id.clone());
-    let audio_stop = Arc::new(AtomicBool::new(false));
+    let (audio_stop_tx, mut audio_stop_rx) = tokio::sync::watch::channel(false);
     {
         let audio_ref = Arc::clone(&audio);
-        let stop_ref = Arc::clone(&audio_stop);
+        let notify = audio.state_notify();
         let audio_tx = event_tx.clone();
         let audio_ctx = egui_ctx.clone();
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_millis(200));
             let mut last_snap: Option<AudioPlaybackSnapshot> = None;
             loop {
-                ticker.tick().await;
-                if stop_ref.load(Ordering::Relaxed) {
+                if *audio_stop_rx.borrow_and_update() {
                     break;
                 }
                 let snap = audio_ref.snapshot();
+                let is_playing = snap.is_playing;
                 let should_emit = if let Some(prev) = last_snap.as_ref() {
                     *prev != snap
                         && (snap.is_playing
@@ -5012,6 +5158,28 @@ async fn run_coordinator(
                     last_snap = Some(snap.clone());
                     let _ = audio_tx.send(AppEvent::AudioPlaybackUpdated(snap));
                     audio_ctx.request_repaint();
+                }
+                if is_playing {
+                    tokio::select! {
+                        biased;
+                        res = audio_stop_rx.changed() => {
+                            if res.is_err() || *audio_stop_rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = notify.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        res = audio_stop_rx.changed() => {
+                            if res.is_err() || *audio_stop_rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = notify.notified() => {}
+                    }
                 }
             }
         });
@@ -5038,6 +5206,7 @@ async fn run_coordinator(
     let auth_deps = AuthSessionDeps {
         account_generation: &account_generation,
         sticker_meta: &sticker_meta,
+        window_visible: &window_visible,
         window_visible_and_focused: &window_visible_and_focused,
         app_lock_locked: &app_lock_locked,
         hidden_auto_lock_mins: &hidden_auto_lock_mins,
@@ -5048,6 +5217,7 @@ async fn run_coordinator(
         egui_ctx: &egui_ctx,
     };
     let mut active: Option<ActiveSession> = None;
+    let mut bg_trim_ticks: u32 = 0;
 
     start_session_restore(
         &db,
@@ -5063,6 +5233,13 @@ async fn run_coordinator(
             biased;
             _ = ttl_tick.tick() => {
                 run_ttl_purge_pass(&db, &emit);
+                let now_ms = Utc::now().timestamp_millis();
+                if let Ok(expired) = db.expire_due_mutes(now_ms)
+                    && !expired.is_empty()
+                    && let Ok(convs) = db.list_conversations()
+                {
+                    emit(AppEvent::ConversationsUpdated(convs));
+                }
                 if let Some(sess) = active.as_ref() {
                     let current_settings = settings_state.lock().await.clone();
                     let hide_locked = app_lock_locked.load(Ordering::Acquire);
@@ -5078,8 +5255,32 @@ async fn run_coordinator(
                         &emit,
                     );
                 }
+                if !window_visible.load(Ordering::Acquire) {
+                    bg_trim_ticks = bg_trim_ticks.saturating_add(1);
+                    if bg_trim_ticks >= 6 {
+                        bg_trim_ticks = 0;
+                        db.trim_memory();
+                        media_cache.trim_memory();
+                        audio.release_idle_output();
+                        if let Some(sess) = active.as_ref() {
+                            sess.e2ee.trim_memory();
+                        }
+                        trim_e2ee_media_inflight();
+                        platform::trim_process_memory();
+                    }
+                } else {
+                    bg_trim_ticks = 0;
+                }
             }
             _ = scheduled_tick.tick() => {
+                if let Some(sess) = active.as_ref()
+                    && sess.mobile_sync.current_progress().is_active()
+                {
+                    let ms = sess.mobile_sync.clone();
+                    tokio::spawn(async move {
+                        ms.check_watchdog().await;
+                    });
+                }
                 if platform::take_power_resumed()
                     && let Some(sess) = active.as_ref()
                     && !sess.ws_intentional_stop.load(Ordering::Relaxed)
@@ -5093,12 +5294,6 @@ async fn run_coordinator(
                     }
                 }
                 let now_ms = Utc::now().timestamp_millis();
-                if let Ok(expired) = db.expire_due_mutes(now_ms)
-                    && !expired.is_empty()
-                    && let Ok(convs) = db.list_conversations()
-                {
-                    emit(AppEvent::ConversationsUpdated(convs));
-                }
                 if let Some(sess) = active.as_ref()
                     && sess.ws_connected.load(Ordering::Acquire)
                     && !scheduled_dispatch_in_flight.load(Ordering::Acquire)
@@ -5725,6 +5920,14 @@ async fn run_coordinator(
                             renew_ctx,
                             media_cache.clone(),
                             Arc::clone(&sticker_meta),
+                            event_tx.clone(),
+                            egui_ctx.clone(),
+                        );
+                    }
+                    UiCommand::LoadLocalImage { key, path } => {
+                        spawn_load_local_image(
+                            key,
+                            path,
                             event_tx.clone(),
                             egui_ctx.clone(),
                         );
@@ -6682,58 +6885,204 @@ async fn run_coordinator(
                         }
                     }
                     UiCommand::WindowVisibilityChanged { visible, focused } => {
+                        let was_visible = window_visible.swap(visible, Ordering::AcqRel);
                         let now_active = visible && focused;
                         let was_active =
                             window_visible_and_focused.swap(now_active, Ordering::Relaxed);
-                        if !was_active
+                        let need_last_online_refresh = !was_visible && visible;
+                        let need_unread_reset = !was_active
                             && now_active
-                            && !app_lock_locked.load(Ordering::Acquire)
+                            && !app_lock_locked.load(Ordering::Acquire);
+                        if (need_last_online_refresh || need_unread_reset)
                             && let Some(sess) = active.as_ref()
                             && let Some(thread) = sess.active_thread.lock().await.clone()
                         {
-                            let is_manual_unread = sess
-                                .manual_unread_threads
-                                .lock()
-                                .ok()
-                                .is_some_and(|g| g.contains(&thread));
-                            let has_unread = db
-                                .get_conversation(&thread.thread_id, thread.db_type())
-                                .ok()
-                                .flatten()
-                                .is_some_and(|c| c.unread_count > 0 || c.unread_mentions > 0);
-                            if !is_manual_unread && has_unread {
-                                log_db_err(
-                                    db.set_unread_count(&thread.thread_id, thread.db_type(), 0),
-                                    "window focus reset unread",
-                                );
-                                log_db_err(
-                                    db.clear_unread_mentions(&thread.thread_id, thread.db_type()),
-                                    "window focus clear unread_mentions",
-                                );
-                                if let Ok(convs) = db.list_conversations() {
-                                    emit(AppEvent::ConversationsUpdated(convs));
-                                }
-                                let last_peer_msg = db
-                                    .get_messages(&thread.thread_id, thread.db_type(), 30, None)
-                                    .ok()
-                                    .and_then(|msgs| {
-                                        msgs.into_iter()
-                                            .rev()
-                                            .find(|m| !m.is_self && !m.msg_id.is_empty())
-                                    });
+                            if need_last_online_refresh
+                                && thread.thread_type == ThreadType::User
+                                && !thread.thread_id.is_empty()
+                                && thread.thread_id != sess.client.uid()
+                                && !is_cloud_thread(&sess.client, &thread)
+                            {
                                 let client_bg = sess.client.clone();
-                                let e2ee_bg = sess.e2ee.clone();
+                                let db_bg = db.clone();
+                                let ev_tx = sess.session_event_tx.clone();
+                                let ctx_bg = egui_ctx.clone();
+                                let peer_uid = thread.thread_id.clone();
                                 tokio::spawn(async move {
-                                    let _ = client_bg
-                                        .remove_unread_mark(&thread.thread_id, thread.thread_type)
-                                        .await;
-                                    if let Some(m) = last_peer_msg {
-                                        send_thread_seen_receipt(&client_bg, &e2ee_bg, &thread, &m)
-                                            .await;
+                                    let conv_type = resolve_peer_conv_type(&db_bg, &peer_uid);
+                                    match client_bg
+                                        .last_online_with_conv_type(&peer_uid, conv_type)
+                                        .await
+                                    {
+                                        Ok(lo) => {
+                                            let _ = ev_tx.send(AppEvent::LastOnlineUpdated {
+                                                uid: peer_uid,
+                                                show_online_status: lo
+                                                    .settings
+                                                    .show_online_status,
+                                                last_online_ms: lo.last_online,
+                                            });
+                                            ctx_bg.request_repaint();
+                                        }
+                                        Err(err) => {
+                                            tracing::debug!(
+                                                uid = %peer_uid,
+                                                conv_type,
+                                                error = %err,
+                                                "visibility restore last_online failed"
+                                            );
+                                        }
                                     }
                                 });
                             }
+                            if need_unread_reset {
+                                let is_manual_unread = sess
+                                    .manual_unread_threads
+                                    .lock()
+                                    .ok()
+                                    .is_some_and(|g| g.contains(&thread));
+                                let has_unread = db
+                                    .get_conversation(&thread.thread_id, thread.db_type())
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|c| c.unread_count > 0 || c.unread_mentions > 0);
+                                if !is_manual_unread && has_unread {
+                                    log_db_err(
+                                        db.set_unread_count(&thread.thread_id, thread.db_type(), 0),
+                                        "window focus reset unread",
+                                    );
+                                    log_db_err(
+                                        db.clear_unread_mentions(
+                                            &thread.thread_id,
+                                            thread.db_type(),
+                                        ),
+                                        "window focus clear unread_mentions",
+                                    );
+                                    if let Ok(convs) = db.list_conversations() {
+                                        emit(AppEvent::ConversationsUpdated(convs));
+                                    }
+                                    let last_peer_msg = db
+                                        .get_messages(&thread.thread_id, thread.db_type(), 30, None)
+                                        .ok()
+                                        .and_then(|msgs| {
+                                            msgs.into_iter()
+                                                .rev()
+                                                .find(|m| !m.is_self && !m.msg_id.is_empty())
+                                        });
+                                    let client_bg = sess.client.clone();
+                                    let e2ee_bg = sess.e2ee.clone();
+                                    tokio::spawn(async move {
+                                        let _ = client_bg
+                                            .remove_unread_mark(
+                                                &thread.thread_id,
+                                                thread.thread_type,
+                                            )
+                                            .await;
+                                        if let Some(m) = last_peer_msg {
+                                            send_thread_seen_receipt(
+                                                &client_bg,
+                                                &e2ee_bg,
+                                                &thread,
+                                                &m,
+                                            )
+                                            .await;
+                                        }
+                                    });
+                                }
+                            }
                         }
+                    }
+                    UiCommand::EnterBackgroundLowRam => {
+                        db.trim_memory();
+                        media_cache.trim_memory();
+                        audio.release_idle_output();
+                        trim_e2ee_media_inflight();
+                        if let Ok(mut guard) = waveform_requested.lock() {
+                            guard.clear();
+                            guard.shrink_to_fit();
+                        }
+                        if let Ok(mut guard) = sticker_meta.lock() {
+                            guard.shrink_to_fit();
+                        }
+                        {
+                            let mut guard = auto_translate_map.lock().await;
+                            if guard.is_empty() {
+                                guard.shrink_to_fit();
+                            }
+                        }
+                        if let Ok(mut guard) = active_transfers.lock()
+                            && guard.is_empty()
+                        {
+                            guard.shrink_to_fit();
+                        }
+                        if let Ok(mut guard) = active_download_controls.lock()
+                            && guard.is_empty()
+                        {
+                            guard.shrink_to_fit();
+                        }
+                        if let Some(sess) = active.as_ref() {
+                            sess.e2ee.trim_memory();
+                            {
+                                let mut guard = sess.user_page_limits.lock().await;
+                                guard.clear();
+                                guard.shrink_to_fit();
+                            }
+                            {
+                                let mut guard = sess.history_tail_cursors.lock().await;
+                                guard.clear();
+                                guard.shrink_to_fit();
+                            }
+                            {
+                                let mut guard = sess.todos_cache.lock().await;
+                                guard.clear();
+                                guard.shrink_to_fit();
+                            }
+                            {
+                                let mut guard = sess.incoming_requests_cache.lock().await;
+                                guard.clear();
+                                guard.shrink_to_fit();
+                            }
+                            {
+                                let mut guard = sess.incoming_friend_requests_cache.lock().await;
+                                guard.clear();
+                                guard.shrink_to_fit();
+                            }
+                            {
+                                let mut guard = sess.sent_requests_cache.lock().await;
+                                guard.clear();
+                                guard.shrink_to_fit();
+                            }
+                            if let Ok(mut guard) = sess.pending_suggest_translates.lock() {
+                                guard.clear();
+                                guard.shrink_to_fit();
+                            }
+                            if let Ok(mut guard) = sess.pending_auto_translates.lock() {
+                                guard.clear();
+                                guard.shrink_to_fit();
+                            }
+                            if let Ok(mut guard) = sess.recent_self_reactions.lock() {
+                                guard.clear();
+                                guard.shrink_to_fit();
+                            }
+                            if let Ok(mut guard) = sess.fired_reminder_ids.lock()
+                                && guard.len() > 256
+                            {
+                                guard.clear();
+                                guard.shrink_to_fit();
+                            }
+                            if let Ok(mut guard) = sess.pending_seen_by_msg.lock()
+                                && guard.is_empty()
+                            {
+                                guard.shrink_to_fit();
+                            }
+                            {
+                                let mut guard = sess.reaction_batches.lock().await;
+                                if guard.is_empty() {
+                                    guard.shrink_to_fit();
+                                }
+                            }
+                        }
+                        platform::trim_process_memory();
                     }
                     UiCommand::PickGroupAvatarForCreate => {
                         let tx = event_tx.clone();
@@ -8202,7 +8551,111 @@ async fn run_coordinator(
                             ctx_clone.request_repaint();
                         });
                     }
-                    UiCommand::PickAndCreateCustomSticker { src_path, name } => {
+                    UiCommand::EnsureStickerAiModel => {
+                        use crate::sticker_maker::{
+                            AiModelDownloadStatus, RMBG_MODEL_FILENAME, RMBG_MODEL_SHA256,
+                            RMBG_MODEL_SIZE_BYTES, RMBG_MODEL_URL, ai_model_status,
+                            is_rmbg_model_ready, set_ai_model_status,
+                        };
+                        static STICKER_AI_DL_ACTIVE: AtomicBool = AtomicBool::new(false);
+                        let skip_spawn = is_rmbg_model_ready()
+                            || matches!(
+                                ai_model_status(),
+                                AiModelDownloadStatus::Downloading { .. }
+                            );
+                        if !skip_spawn
+                            && STICKER_AI_DL_ACTIVE
+                                .compare_exchange(
+                                    false,
+                                    true,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                )
+                                .is_ok()
+                        {
+                            let ctx_clone = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                struct ActiveGuard;
+                                impl Drop for ActiveGuard {
+                                    fn drop(&mut self) {
+                                        STICKER_AI_DL_ACTIVE.store(false, Ordering::Release);
+                                    }
+                                }
+                                let _active_guard = ActiveGuard;
+
+                                set_ai_model_status(AiModelDownloadStatus::Downloading {
+                                    downloaded: 0,
+                                    total: RMBG_MODEL_SIZE_BYTES,
+                                });
+                                ctx_clone.request_repaint();
+
+                                let res = match zalo_store::models_dir() {
+                                    Ok(dest_dir) => {
+                                        let dest_path = dest_dir.join(RMBG_MODEL_FILENAME);
+                                        let progress_ctx = ctx_clone.clone();
+                                        let last_emit = std::sync::Mutex::new(
+                                            std::time::Instant::now()
+                                                .checked_sub(Duration::from_millis(150))
+                                                .unwrap_or_else(std::time::Instant::now),
+                                        );
+                                        zalo_store::download_verified_model_file(
+                                            RMBG_MODEL_URL,
+                                            &dest_path,
+                                            RMBG_MODEL_SIZE_BYTES,
+                                            RMBG_MODEL_SHA256,
+                                            move |downloaded, total| {
+                                                let should_emit =
+                                                    if total > 0 && downloaded >= total {
+                                                        true
+                                                    } else if let Ok(mut last) = last_emit.lock() {
+                                                        if last.elapsed()
+                                                            >= Duration::from_millis(150)
+                                                        {
+                                                            *last = std::time::Instant::now();
+                                                            true
+                                                        } else {
+                                                            false
+                                                        }
+                                                    } else {
+                                                        false
+                                                    };
+                                                if should_emit {
+                                                    set_ai_model_status(
+                                                        AiModelDownloadStatus::Downloading {
+                                                            downloaded,
+                                                            total,
+                                                        },
+                                                    );
+                                                    progress_ctx.request_repaint();
+                                                }
+                                            },
+                                        )
+                                        .await
+                                    }
+                                    Err(err) => Err(err),
+                                };
+
+                                match res {
+                                    Ok(_) => {
+                                        set_ai_model_status(AiModelDownloadStatus::Ready);
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!("Sticker AI model download failed: {err}");
+                                        set_ai_model_status(AiModelDownloadStatus::Failed(
+                                            err.to_string(),
+                                        ));
+                                    }
+                                }
+                                drop(_active_guard);
+                                ctx_clone.request_repaint();
+                            });
+                        }
+                    }
+                    UiCommand::PickAndCreateCustomSticker {
+                        src_path,
+                        name,
+                        options,
+                    } => {
                         let db_clone = db.clone();
                         let stickers_dir_opt = custom_stickers_dir.lock().ok().map(|g| g.clone());
                         let tx_clone = event_tx.clone();
@@ -8246,7 +8699,7 @@ async fn run_coordinator(
                                 }
                             };
                             let sticker_id = format!("cs_{}", Utc::now().timestamp_millis());
-                            let out_path = stickers_dir.join(format!("{sticker_id}.png"));
+                            let out_path = stickers_dir.join(format!("{sticker_id}.webp"));
                             let clean_name = if name.trim().is_empty() {
                                 actual_src
                                     .file_stem()
@@ -8259,7 +8712,11 @@ async fn run_coordinator(
                             let src_bg = actual_src;
                             let out_bg = out_path.clone();
                             match tokio::task::spawn_blocking(move || {
-                                build_custom_sticker_png_compat(&src_bg, &out_bg)
+                                let res = crate::sticker_maker::build_custom_sticker_file(
+                                    &src_bg, &out_bg, &options,
+                                );
+                                crate::sticker_maker::release_ai_segmentation_resources();
+                                res
                             })
                             .await
                             {
@@ -9508,10 +9965,12 @@ async fn run_coordinator(
                         if let Some(sess) = active.as_mut() {
                             ws_reconnect_pending.store(false, Ordering::Relaxed);
                             reconnect_attempt = 0;
-                            sess.ws_intentional_stop.store(true, Ordering::Relaxed);
+                            sess.ws_intentional_stop.store(true, Ordering::Release);
+                            sess.ws_generation = sess.ws_generation.saturating_add(1);
+                            sess.ws_generation_atomic
+                                .store(sess.ws_generation, Ordering::Release);
                             sess.lp_active.store(false, Ordering::Release);
                             sess.ws.stop();
-                            sess.ws_intentional_stop.store(false, Ordering::Relaxed);
                             emit(AppEvent::WsStatusChanged(WsConnectionStatus::Connecting));
                             emit(AppEvent::WsCriticalError(None));
                             spawn_refresh_session_and_reconnect_ws(
@@ -10214,6 +10673,10 @@ async fn run_coordinator(
                             && sess.account_gen == acct_gen
                             && !sess.ws_intentional_stop.load(Ordering::Relaxed)
                         {
+                            sess.ws_intentional_stop.store(true, Ordering::Release);
+                            sess.ws_generation = sess.ws_generation.saturating_add(1);
+                            sess.ws_generation_atomic
+                                .store(sess.ws_generation, Ordering::Release);
                             sess.ws.stop();
                             emit(AppEvent::WsStatusChanged(WsConnectionStatus::Connecting));
                             spawn_refresh_session_and_reconnect_ws(
@@ -10269,6 +10732,7 @@ async fn run_coordinator(
                                             error = %err,
                                             "Transient error refreshing session for WS reconnect; scheduling backoff"
                                         );
+                                        sess.ws_intentional_stop.store(false, Ordering::Release);
                                         let _ = internal_tx
                                             .send(InternalEvent::WsReconnectNeeded(acct_gen));
                                     }
@@ -10346,7 +10810,7 @@ async fn run_coordinator(
         }
     }
 
-    audio_stop.store(true, Ordering::Relaxed);
+    let _ = audio_stop_tx.send(true);
     if let Some((rec, stop_flag)) = mic_test_session.take() {
         stop_flag.store(true, Ordering::Release);
         rec.cancel();
@@ -10483,6 +10947,7 @@ impl AuthFlowState {
 struct AuthSessionDeps<'a> {
     account_generation: &'a Arc<AtomicU64>,
     sticker_meta: &'a Arc<std::sync::Mutex<HashMap<String, (u32, u32)>>>,
+    window_visible: &'a Arc<AtomicBool>,
     window_visible_and_focused: &'a Arc<AtomicBool>,
     app_lock_locked: &'a Arc<AtomicBool>,
     hidden_auto_lock_mins: &'a Arc<AtomicU32>,
@@ -10537,6 +11002,7 @@ async fn teardown_active_session(
     *reconnect_attempt = 0;
     if let Some(sess) = active.take() {
         sess.zcloud.cancel_grace_download();
+        sess.mobile_sync.reset_for_logout();
         sess.hidden_unlocked_until_ms.store(0, Ordering::SeqCst);
         if let Ok(mut guard) = sess.voip_active_call.lock() {
             *guard = None;
@@ -10869,6 +11335,7 @@ async fn activate_logged_in_client(
         is_legacy_root,
         deps.account_generation,
         deps.sticker_meta,
+        deps.window_visible,
         deps.window_visible_and_focused,
         deps.hidden_auto_lock_mins,
         deps.app_lock_locked,
@@ -12739,6 +13206,7 @@ async fn activate_client(
     is_legacy_root: bool,
     account_generation: &Arc<AtomicU64>,
     sticker_meta: &Arc<std::sync::Mutex<HashMap<String, (u32, u32)>>>,
+    window_visible: &Arc<AtomicBool>,
     window_visible_and_focused: &Arc<AtomicBool>,
     hidden_auto_lock_mins: &Arc<AtomicU32>,
     app_lock_locked: &Arc<AtomicBool>,
@@ -12789,6 +13257,7 @@ async fn activate_client(
         db.clone(),
         Arc::clone(&active_thread),
         Arc::clone(&friend_onlines_404),
+        window_visible,
         internal_tx.clone(),
         session_event_tx.clone(),
         egui_ctx.clone(),
@@ -12814,6 +13283,7 @@ async fn activate_client(
     let cloud_cursors = Arc::new(Mutex::new(initial_cursors));
     let user_page_limits = Arc::new(Mutex::new(HashMap::new()));
     let ws_queue_cmds_received = Arc::new(AtomicBool::new(false));
+    let ws_e2ee_q_synced = Arc::new(AtomicBool::new(false));
     let ws_e2ee_q_cmds = Arc::new(std::sync::Mutex::new(Vec::new()));
     let next_client_id = Arc::new(AtomicI64::new(Utc::now().timestamp_millis()));
 
@@ -13057,6 +13527,31 @@ async fn activate_client(
         client.clone(),
         ws.clone(),
     );
+    let mobile_sync = MobileSyncCoordinator::new(
+        db.clone(),
+        client.clone(),
+        ws.clone(),
+        session_event_tx.clone(),
+    );
+    mobile_sync.set_egui_ctx(egui_ctx.clone());
+    mobile_sync.rebind_transport(client.clone(), ws.clone(), client.uid());
+    emit(AppEvent::MobileSyncProgressUpdated(
+        mobile_sync.current_progress(),
+    ));
+    let (mobile_sync_ev_tx, mut mobile_sync_ev_rx) =
+        mpsc::unbounded_channel::<ControlSyncEvent>();
+    {
+        let ms_worker = mobile_sync.clone();
+        let ms_ctx = egui_ctx.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = mobile_sync_ev_rx.recv().await {
+                if let Err(err) = ms_worker.handle_control_sync_event(&ev).await {
+                    tracing::warn!(error = %err, "handle_control_sync_event failed");
+                }
+                ms_ctx.request_repaint();
+            }
+        });
+    }
     let voip_exe = discover_zalo_call_exe();
     emit(AppEvent::VoipAvailability {
         available: voip_exe.is_some(),
@@ -13269,6 +13764,7 @@ async fn activate_client(
         user_page_limits,
         history_tail_cursors: Arc::new(Mutex::new(HashMap::new())),
         ws_queue_cmds_received,
+        ws_e2ee_q_synced,
         ws_e2ee_q_cmds,
         next_client_id,
         self_user: None,
@@ -13292,7 +13788,9 @@ async fn activate_client(
         pending_suggest_translates: Arc::new(std::sync::Mutex::new(HashMap::new())),
         pending_auto_translates: Arc::new(std::sync::Mutex::new(HashMap::new())),
         pending_seen_by_msg: Arc::new(std::sync::Mutex::new(HashMap::new())),
-        mobile_sync_state: Arc::new(Mutex::new(None)),
+        mobile_sync,
+        mobile_sync_ev_tx,
+        user_qr_codes: Arc::new(Mutex::new(HashMap::new())),
         todo_scroll_id: Arc::new(Mutex::new(String::new())),
         todo_offset: Arc::new(AtomicU32::new(0)),
         gif_trending_offset: Arc::new(AtomicU32::new(0)),
@@ -13310,6 +13808,7 @@ async fn activate_client(
         voip_last_incoming_raw,
         selected_webcam_device_name: Arc::new(std::sync::Mutex::new(None)),
         friend_onlines_404,
+        window_visible: Arc::clone(window_visible),
     })
 }
 
@@ -13333,7 +13832,7 @@ async fn sync_account_and_bootstrap(
     if let Some(me) = &self_user {
         let mut db_me = proto_user_to_db(me, false, now);
         db_me.uid = client.uid().to_string();
-        log_db_err(db.upsert_users(&[db_me]), "upsert self user");
+        log_db_err(db.upsert_authoritative_profile(&db_me), "upsert self user");
     }
 
     match client.get_all_friends(20_000, 1, AvatarSize::Small).await {
@@ -15056,7 +15555,8 @@ async fn send_screenshot_png_now(
         msg_type: "chat.photo".to_string(),
         content_text: "[Hình ảnh]".to_string(),
         content_json: serde_json::json!({
-            "title": filename,
+            "title": "",
+            "description": "",
             "params": serde_json::json!({
                 "fileSize": byte_len,
                 "width": width,
@@ -15257,7 +15757,7 @@ async fn send_screenshot_png_now(
                     dbm.cli_msg_id = att_res.client_id.to_string();
                 }
                 dbm.content_json = serde_json::json!({
-                    "title": filename,
+                    "title": "",
                     "description": "",
                     "href": att_res.href,
                     "thumb": thumb,
@@ -16053,6 +16553,7 @@ async fn handle_ws_event(
         }
         WsEvent::CipherKey(_) => {
             sess.ws_queue_cmds_received.store(false, Ordering::SeqCst);
+            sess.ws_e2ee_q_synced.store(false, Ordering::Release);
             if let Ok(mut guard) = sess.ws_e2ee_q_cmds.lock() {
                 guard.clear();
             }
@@ -16060,6 +16561,7 @@ async fn handle_ws_event(
             let e2ee_ck = sess.e2ee.clone();
             let e2ee_init_ck = Arc::clone(&sess.e2ee_startup_initialized);
             let e2ee_q_cmds_ck = Arc::clone(&sess.ws_e2ee_q_cmds);
+            let e2ee_synced_ck = Arc::clone(&sess.ws_e2ee_q_synced);
             let q_flag_ck = Arc::clone(&sess.ws_queue_cmds_received);
             let db_ck = db.clone();
             let ev_tx_ck = event_tx.clone();
@@ -16077,6 +16579,7 @@ async fn handle_ws_event(
                                 .map(|g| g.clone())
                                 .unwrap_or_default();
                             if !advertised.is_empty()
+                                && !e2ee_synced_ck.swap(true, Ordering::AcqRel)
                                 && let Err(err) = e2ee_ck.sync_advertised_offline_queues(&advertised)
                             {
                                 tracing::warn!(
@@ -16189,6 +16692,7 @@ async fn handle_ws_event(
             }
             if !e2ee_advertised.is_empty()
                 && sess.e2ee.last_sync_state().is_some()
+                && !sess.ws_e2ee_q_synced.swap(true, Ordering::AcqRel)
                 && let Err(err) = sess.e2ee.sync_advertised_offline_queues(&e2ee_advertised)
             {
                 tracing::warn!(error = %err, "E2EE advertised offline queue sync failed");
@@ -16288,7 +16792,11 @@ async fn handle_ws_event(
                     });
                 }
             }
-            if !sess.ws_intentional_stop.load(Ordering::Relaxed) && code != 3000 && code != 3003 {
+            if !sess.ws_intentional_stop.load(Ordering::Relaxed)
+                && code != 1000
+                && code != 3000
+                && code != 3003
+            {
                 tracing::warn!(code, reason = %reason, "WebSocket closed unexpectedly; scheduling reconnect");
                 let disconnects = ws_consecutive_disconnects.fetch_add(1, Ordering::AcqRel) + 1;
                 if disconnects >= 3 && disconnects.is_multiple_of(3) {
@@ -16476,11 +16984,7 @@ async fn handle_ws_event(
                         tokio::spawn(async move {
                             let mut any_cached = false;
                             for url in urls {
-                                if cache_dl
-                                    .fetch_or_cached(&url, Some(ZALO_REFERER))
-                                    .await
-                                    .is_ok()
-                                {
+                                if cache_dl.fetch_to_path_or_cached(&url).await.is_ok() {
                                     any_cached = true;
                                 }
                             }
@@ -17529,12 +18033,26 @@ async fn handle_ws_event(
                         cleared_any_unread = true;
                     }
                 }
-                if !item.seen_uids.is_empty()
+                let one_to_one_seen_fallback = if item.seen_uids.is_empty()
+                    && item.thread_type == ThreadType::User
+                    && !item.is_self
+                    && !item.thread_id.is_empty()
+                {
+                    vec![item.thread_id.clone()]
+                } else {
+                    Vec::new()
+                };
+                let effective_seen_uids: &[String] = if !item.seen_uids.is_empty() {
+                    &item.seen_uids
+                } else {
+                    &one_to_one_seen_fallback
+                };
+                if !effective_seen_uids.is_empty()
                     && let Some(mid) = crate::state::parse_numeric_msg_id(&item.msg_id)
                         .or_else(|| crate::state::parse_numeric_msg_id(&item.real_msg_id))
                 {
                     let ws_receipts =
-                        build_ws_watermark_receipts(mid, self_uid, &item.seen_uids, &[]);
+                        build_ws_watermark_receipts(mid, self_uid, effective_seen_uids, &[]);
                     if !ws_receipts.is_empty() {
                         merge_and_save_cached_thread_receipts(db, &key, &ws_receipts);
                         emit(AppEvent::ThreadMemberReceiptsUpdated {
@@ -18201,6 +18719,10 @@ async fn handle_ws_event(
             FriendEventType::PinUnpin | FriendEventType::PinCreate | FriendEventType::Unknown => {}
         },
         WsEvent::ControlSync(sync_ev) => {
+            if matches!(sync_ev, ControlSyncEvent::MobileSyncStatus { .. }) {
+                let _ = sess.mobile_sync_ev_tx.send(sync_ev);
+                return;
+            }
             let client_bg = sess.client.clone();
             let db_bg = db.clone();
             let e2ee_bg = sess.e2ee.clone();
@@ -18235,7 +18757,6 @@ async fn handle_ws_event(
             let v2t_pending_arc = Arc::clone(&sess.v2t_pending);
             let suggest_tr_arc = Arc::clone(&sess.pending_suggest_translates);
             let auto_tr_arc = Arc::clone(&sess.pending_auto_translates);
-            let mobile_sync_arc = Arc::clone(&sess.mobile_sync_state);
             let caches_bg = sess.friend_request_caches();
             tokio::spawn(async move {
                 match sync_ev {
@@ -18466,16 +18987,16 @@ async fn handle_ws_event(
                         }
                     }
                     ControlSyncEvent::SelfProfileUpdated => {
-                        if let Ok(me) = client_bg.fetch_account_info().await {
-                            let now = Utc::now().timestamp_millis();
-                            let mut db_me = proto_user_to_db(&me, false, now);
-                            db_me.uid = client_bg.uid().to_string();
-                            log_db_err(
-                                db_bg.upsert_users(std::slice::from_ref(&db_me)),
-                                "ws sync upsert self profile",
-                            );
-                            let _ = ev_tx_bg.send(AppEvent::SelfProfileUpdated(db_me));
-                        }
+                        let _ = fetch_and_save_self_profile(
+                            &client_bg,
+                            &db_bg,
+                            None,
+                            None,
+                            None,
+                            None,
+                            &ev_tx_bg,
+                        )
+                        .await;
                     }
                     ControlSyncEvent::QuickMessagesUpdated => {
                         let now = Utc::now().timestamp_millis();
@@ -19578,49 +20099,7 @@ async fn handle_ws_event(
                     ControlSyncEvent::ConvListBannerRemoved { .. } => {
                         let _ = ev_tx_bg.send(AppEvent::ConvListBannerUpdated(None));
                     }
-                    ControlSyncEvent::MobileSyncStatus {
-                        act_type: _,
-                        act,
-                        sync_id,
-                        status,
-                        payload,
-                    } => {
-                        let clean_sync_id = sync_id.trim().to_string();
-                        if !clean_sync_id.is_empty() {
-                            let mut guard = mobile_sync_arc.lock().await;
-                            let prev_pk = guard
-                                .as_ref()
-                                .map(|(_, pk)| pk.clone())
-                                .unwrap_or_else(|| client_bg.secret_key().to_string());
-                            *guard = Some((clean_sync_id.clone(), prev_pk));
-                        }
-                        let act_low = act.trim().to_ascii_lowercase();
-                        let progress = payload
-                            .get("progress")
-                            .or_else(|| payload.get("percent"))
-                            .and_then(|v| v.as_i64());
-                        let next_status = if act_low.contains("cancel")
-                            || act_low.contains("delete")
-                            || act_low.contains("stop")
-                        {
-                            *mobile_sync_arc.lock().await = None;
-                            None
-                        } else if act_low.contains("done") || act_low.contains("finish") || status == 3 {
-                            *mobile_sync_arc.lock().await = None;
-                            let _ = ev_tx_bg.send(AppEvent::Toast {
-                                text: "Đã đồng bộ tin nhắn từ điện thoại.".into(),
-                                is_error: false,
-                            });
-                            None
-                        } else if let Some(pct) = progress {
-                            Some(format!("Đang đồng bộ tin nhắn từ điện thoại ({pct}%)..."))
-                        } else if !clean_sync_id.is_empty() {
-                            Some("Đang đồng bộ tin nhắn từ điện thoại...".to_string())
-                        } else {
-                            Some("Đã nhận cập nhật đồng bộ tin nhắn từ điện thoại.".to_string())
-                        };
-                        let _ = ev_tx_bg.send(AppEvent::MobileSyncStatusUpdated(next_status));
-                    }
+                    ControlSyncEvent::MobileSyncStatus { .. } => {}
                     ControlSyncEvent::PersonalCloud { act, data } => {
                         let act_low = act.trim().to_ascii_lowercase();
                         if act_low == "pcloud_info"
@@ -20185,6 +20664,7 @@ async fn handle_ws_event(
         }
         WsEvent::E2eeDeliveryAcks {
             cmd,
+            sub_cmd,
             is_group,
             items,
             more,
@@ -20193,7 +20673,7 @@ async fn handle_ws_event(
             if matches!(cmd, 518 | 519) {
                 let _ = sess.e2ee.request_next_offline_page(
                     cmd,
-                    1,
+                    sub_cmd,
                     more,
                     last_action_id.as_deref(),
                 );
@@ -22132,10 +22612,14 @@ async fn handle_authenticated_cmd(
                     let cid_i = att_base_cid + idx as i64;
                     let ts_i = now + idx as i64 + 1;
                     let mtype = attachment_msg_type(&att.filename, att.is_image);
-                    let preview = if mtype == "chat.photo" {
-                        "[Hình ảnh]".to_string()
-                    } else if mtype == "chat.gif" {
-                        "[GIF]".to_string()
+                    let item_desc = if first_is_desc_image && idx == 0 && !text.is_empty() {
+                        text.as_str()
+                    } else {
+                        ""
+                    };
+                    let is_photo_or_gif = matches!(mtype, "chat.photo" | "chat.gif");
+                    let preview = if is_photo_or_gif {
+                        photo_or_gif_preview_text(mtype, item_desc)
                     } else if mtype == "chat.video.msg" {
                         "[Video]".to_string()
                     } else {
@@ -22156,12 +22640,11 @@ async fn handle_authenticated_cmd(
                             }
                         }));
                     }
-                    let item_styles: &[OutgoingStyle] =
-                        if first_is_desc_image && idx == 0 && !text.is_empty() {
-                            &styles
-                        } else {
-                            &[]
-                        };
+                    let item_styles: &[OutgoingStyle] = if !item_desc.is_empty() {
+                        &styles
+                    } else {
+                        &[]
+                    };
                     let extra_json = if idx == 0 && !will_send_text && album_prop_ext.is_none() {
                         build_outgoing_extra_json(&mentions, None, urgency, item_styles)
                     } else {
@@ -22182,9 +22665,14 @@ async fn handle_authenticated_cmd(
                         None
                     };
                     let mut content_obj = serde_json::Map::new();
-                    content_obj.insert("title".into(), serde_json::json!(att.filename));
-                    if first_is_desc_image && idx == 0 && !text.is_empty() {
-                        content_obj.insert("description".into(), serde_json::json!(text));
+                    if is_photo_or_gif {
+                        content_obj.insert("title".into(), serde_json::json!(item_desc));
+                        content_obj.insert("description".into(), serde_json::json!(""));
+                    } else {
+                        content_obj.insert("title".into(), serde_json::json!(att.filename));
+                        if !item_desc.is_empty() {
+                            content_obj.insert("description".into(), serde_json::json!(item_desc));
+                        }
                     }
                     content_obj.insert(
                         "params".into(),
@@ -25051,6 +25539,7 @@ async fn handle_authenticated_cmd(
             let db_clone = db.clone();
             let cloud_cursors = Arc::clone(&sess.cloud_cursors);
             let user_page_limits = Arc::clone(&sess.user_page_limits);
+            let qr_cache = Arc::clone(&sess.user_qr_codes);
             let tx_clone = event_tx.clone();
             let ctx_clone = egui_ctx.clone();
             let cid = sess.alloc_client_id();
@@ -25105,11 +25594,43 @@ async fn handle_authenticated_cmd(
                             }
                         })
                 } else {
+                    let cached_qr = {
+                        let guard = qr_cache.lock().await;
+                        guard.get(&contact_uid).cloned()
+                    };
+                    let qr_code_url = if let Some(qr) = cached_qr.filter(|s| !s.trim().is_empty()) {
+                        Some(qr)
+                    } else if let Ok(Ok(map)) = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        client.get_user_qr_codes(&[contact_uid.as_str()]),
+                    )
+                    .await
+                    {
+                        let found = map
+                            .get(&contact_uid)
+                            .or_else(|| map.values().next())
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        if let Some(ref qr) = found {
+                            qr_cache
+                                .lock()
+                                .await
+                                .insert(contact_uid.clone(), qr.clone());
+                            let _ = tx_clone.send(AppEvent::UserQrCodeLoaded {
+                                uid: contact_uid.clone(),
+                                qr_url: qr.clone(),
+                            });
+                        }
+                        found
+                    } else {
+                        None
+                    };
                     client
-                        .send_contact_card(
+                        .send_contact_card_with_qr(
                             &thread.thread_id,
                             thread.thread_type,
                             &contact_uid,
+                            qr_code_url.as_deref(),
                             Some(cid),
                             Some(thread_ttl_i64),
                         )
@@ -27496,10 +28017,89 @@ async fn handle_authenticated_cmd(
                 ctx_clone.request_repaint();
             });
         }
+        UiCommand::RefreshSelfProfile => {
+            let client = sess.client.clone();
+            let db_clone = db.clone();
+            let tx_clone = event_tx.clone();
+            let ctx_clone = egui_ctx.clone();
+            tokio::spawn(async move {
+                let uid = client.uid().to_string();
+                if let Err(err) = fetch_and_save_self_profile(
+                    &client,
+                    &db_clone,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &tx_clone,
+                )
+                .await
+                {
+                    let _ = tx_clone.send(AppEvent::SelfProfileUpdateFailed(
+                        friendly_error_text("Không làm mới được hồ sơ cá nhân", &err),
+                    ));
+                }
+                let _ = tx_clone.send(AppEvent::UserProfileFetchFinished(uid));
+                ctx_clone.request_repaint();
+            });
+        }
+        UiCommand::UpdateSelfUserMode(mode) => {
+            let client = sess.client.clone();
+            let db_clone = db.clone();
+            let tx_clone = event_tx.clone();
+            let ctx_clone = egui_ctx.clone();
+            tokio::spawn(async move {
+                match client.update_user_mode(mode).await {
+                    Ok(()) => {
+                        match fetch_and_save_self_profile(
+                            &client,
+                            &db_clone,
+                            None,
+                            None,
+                            None,
+                            Some(mode),
+                            &tx_clone,
+                        )
+                        .await
+                        {
+                            Ok(_) => {
+                                let _ = tx_clone.send(AppEvent::Toast {
+                                    text: "Đã cập nhật chế độ tài khoản.".into(),
+                                    is_error: false,
+                                });
+                            }
+                            Err(err) => {
+                                let uid = client.uid().to_string();
+                                if let Ok(Some(mut local_me)) = db_clone.get_user(&uid) {
+                                    local_me.user_mode = mode;
+                                    local_me.updated_at = Utc::now().timestamp_millis();
+                                    log_db_err(
+                                        db_clone.upsert_authoritative_profile(&local_me),
+                                        "update_user_mode local fallback",
+                                    );
+                                    let _ = tx_clone.send(AppEvent::SelfProfileUpdated(local_me));
+                                }
+                                tracing::warn!(
+                                    error = %err,
+                                    "refresh self profile after update_user_mode failed"
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx_clone.send(AppEvent::SelfProfileUpdateFailed(
+                            friendly_error_text("Không cập nhật được chế độ tài khoản", &err),
+                        ));
+                    }
+                }
+                ctx_clone.request_repaint();
+            });
+        }
         UiCommand::UpdateSelfProfile {
             name,
             gender,
             dob_ymd,
+            status,
             avatar_path,
         } => {
             let client = sess.client.clone();
@@ -27518,23 +28118,29 @@ async fn handle_authenticated_cmd(
                     .update_self_profile(&name, gender, dob_ymd.as_deref())
                     .await
                 {
-                    let _ = tx_clone.send(AppEvent::SelfProfileUpdateFailed);
-                    let _ = tx_clone.send(AppEvent::Toast {
-                        text: friendly_error_text("Không cập nhật được hồ sơ", &err),
-                        is_error: true,
-                    });
+                    let _ = tx_clone.send(AppEvent::SelfProfileUpdateFailed(
+                        friendly_error_text("Không cập nhật được hồ sơ", &err),
+                    ));
                     ctx_clone.request_repaint();
                     return;
                 }
+                if let Some(ref bio) = status
+                    && let Err(err) = client.update_self_status(bio).await
+                {
+                    let _ = tx_clone.send(AppEvent::SelfProfileUpdateFailed(
+                        friendly_error_text("Không cập nhật được tiểu sử", &err),
+                    ));
+                    ctx_clone.request_repaint();
+                    return;
+                }
+                let had_avatar_upload = avatar_path.is_some();
                 if let Some(avt_path) = avatar_path {
                     let bytes = match tokio::fs::read(&avt_path).await {
                         Ok(b) => b,
                         Err(err) => {
-                            let _ = tx_clone.send(AppEvent::SelfProfileUpdateFailed);
-                            let _ = tx_clone.send(AppEvent::Toast {
-                                text: friendly_error_text("Không đọc được tệp ảnh đại diện", &err),
-                                is_error: true,
-                            });
+                            let _ = tx_clone.send(AppEvent::SelfProfileUpdateFailed(
+                                friendly_error_text("Không đọc được tệp ảnh đại diện", &err),
+                            ));
                             ctx_clone.request_repaint();
                             return;
                         }
@@ -27545,52 +28151,36 @@ async fn handle_authenticated_cmd(
                         .unwrap_or("avatar.jpg")
                         .to_string();
                     if let Err(err) = client.upload_self_avatar(&bytes, &fname, 240).await {
-                        let _ = tx_clone.send(AppEvent::SelfProfileUpdateFailed);
-                        let _ = tx_clone.send(AppEvent::Toast {
-                            text: friendly_error_text("Không tải lên được ảnh đại diện", &err),
-                            is_error: true,
-                        });
+                        let _ = tx_clone.send(AppEvent::SelfProfileUpdateFailed(
+                            friendly_error_text("Không tải lên được ảnh đại diện", &err),
+                        ));
                         ctx_clone.request_repaint();
                         return;
                     }
                 }
-                match client.fetch_account_info().await {
-                    Ok(me) => {
-                        let now = Utc::now().timestamp_millis();
-                        let mut db_me = proto_user_to_db(&me, false, now);
-                        db_me.uid = client.uid().to_string();
-                        log_db_err(
-                            db_clone.upsert_users(std::slice::from_ref(&db_me)),
-                            "upsert self profile",
-                        );
-                        let mut evict = Vec::new();
-                        if !old_avatar.is_empty() {
-                            let _ = std::fs::remove_file(cache_clone.cached_path(&old_avatar));
-                            evict.push(format!("avt:{old_avatar}"));
-                            evict.push(format!("scan_avt:{old_avatar}"));
-                        }
-                        if !db_me.avatar.is_empty() {
-                            if db_me.avatar != old_avatar {
-                                let _ = std::fs::remove_file(cache_clone.cached_path(&db_me.avatar));
-                            }
-                            evict.push(format!("avt:{}", db_me.avatar));
-                            evict.push(format!("scan_avt:{}", db_me.avatar));
-                        }
-                        if !evict.is_empty() {
-                            let _ = tx_clone.send(AppEvent::EvictTextureKeys(evict));
-                        }
-                        let _ = tx_clone.send(AppEvent::SelfProfileUpdated(db_me));
+                let cache_opt = had_avatar_upload.then_some(&cache_clone);
+                let old_avt_opt = had_avatar_upload.then_some(old_avatar.as_str());
+                match fetch_and_save_self_profile(
+                    &client,
+                    &db_clone,
+                    cache_opt,
+                    old_avt_opt,
+                    status.as_deref(),
+                    None,
+                    &tx_clone,
+                )
+                .await
+                {
+                    Ok(_) => {
                         let _ = tx_clone.send(AppEvent::Toast {
                             text: "Đã cập nhật hồ sơ cá nhân.".into(),
                             is_error: false,
                         });
                     }
                     Err(err) => {
-                        let _ = tx_clone.send(AppEvent::SelfProfileUpdateFailed);
-                        let _ = tx_clone.send(AppEvent::Toast {
-                            text: friendly_error_text("Không đồng bộ được hồ sơ mới", &err),
-                            is_error: true,
-                        });
+                        let _ = tx_clone.send(AppEvent::SelfProfileUpdateFailed(
+                            friendly_error_text("Không đồng bộ được hồ sơ mới", &err),
+                        ));
                     }
                 }
                 ctx_clone.request_repaint();
@@ -28694,6 +29284,10 @@ async fn handle_authenticated_cmd(
         UiCommand::FetchUserProfile(uid) => {
             let clean_uid = uid.trim().to_string();
             if clean_uid.is_empty() {
+                if !uid.is_empty() {
+                    let _ = event_tx.send(AppEvent::UserProfileFetchFinished(uid));
+                    egui_ctx.request_repaint();
+                }
                 return;
             }
             let client = sess.client.clone();
@@ -28701,54 +29295,115 @@ async fn handle_authenticated_cmd(
             let tx_clone = event_tx.clone();
             let ctx_clone = egui_ctx.clone();
             tokio::spawn(async move {
-                match client
-                    .get_user_info(&[clean_uid.as_str()], AvatarSize::Large)
-                    .await
-                {
-                    Ok(info) => {
-                        let mut updated_user = false;
-                        if let Some(u) = info.find_profile(&clean_uid) {
-                            let existing = db_clone.get_user(&clean_uid).ok().flatten();
-                            let was_friend = existing.as_ref().is_some_and(|e| e.is_friend);
-                            let mut du =
-                                proto_user_to_db(u, was_friend, Utc::now().timestamp_millis());
-                            if let Some(prev) = existing {
-                                du.alias = prev.alias;
-                                du.is_blocked = u.is_blocked != 0 || prev.is_blocked;
-                            }
-                            log_db_err(db_clone.upsert_users(&[du]), "fetch user profile upsert");
-                            updated_user = true;
-                        } else if let Some(up) = info
-                            .unchanged_profiles
-                            .get(&clean_uid)
-                            .or_else(|| info.unchanged_profiles.get(&format!("{clean_uid}_0")))
-                            && let Some(mut du) = db_clone.get_user(&clean_uid).ok().flatten()
-                        {
-                            if up.last_action_time > 0 {
-                                du.last_action_time = up.last_action_time;
-                            }
-                            du.is_friend |= up.is_fr != 0;
-                            du.is_blocked |= up.is_blocked;
-                            du.updated_at = Utc::now().timestamp_millis();
-                            log_db_err(
-                                db_clone.upsert_users(&[du]),
-                                "fetch user profile unchanged upsert",
-                            );
-                            updated_user = true;
+                let c_extra = client.clone();
+                let uid_extra = clean_uid.clone();
+                let tx_extra = tx_clone.clone();
+                let ctx_extra = ctx_clone.clone();
+                tokio::spawn(async move {
+                    fetch_and_emit_profile_extra(&c_extra, &uid_extra, &tx_extra, &ctx_extra)
+                        .await;
+                });
+                let c_avt = client.clone();
+                let uid_avt = clean_uid.clone();
+                let tx_avt = tx_clone.clone();
+                let ctx_avt = ctx_clone.clone();
+                tokio::spawn(async move {
+                    fetch_and_emit_full_avatar(&c_avt, &uid_avt, &tx_avt, &ctx_avt).await;
+                });
+
+                let is_self = clean_uid == client.uid();
+                if is_self {
+                    let clean_uid_slice = [clean_uid.as_str()];
+                    let (info_res, acct_res) = tokio::join!(
+                        client.get_user_info(&clean_uid_slice, AvatarSize::Large),
+                        client.fetch_account_info(),
+                    );
+                    if let Err(ref err) = info_res {
+                        tracing::warn!(uid = %clean_uid, error = %err, "FetchUserProfile get_user_info failed");
+                    }
+                    if let Err(ref err) = acct_res {
+                        tracing::warn!(uid = %clean_uid, error = %err, "FetchUserProfile fetch_account_info failed");
+                    }
+                    let extra_profile = info_res.as_ref().ok().and_then(|i| i.find_profile(&clean_uid));
+                    let acct_profile = acct_res.as_ref().ok();
+                    if let Some(mut du) = merge_self_profile_user(
+                        acct_profile,
+                        extra_profile,
+                        &clean_uid,
+                        Utc::now().timestamp_millis(),
+                    ) {
+                        if let Some(prev) = db_clone.get_user(&clean_uid).ok().flatten() {
+                            du.is_friend |= prev.is_friend;
+                            du.alias = prev.alias;
+                            du.is_blocked |= prev.is_blocked;
                         }
-                        if updated_user && let Ok(users) = db_clone.list_all_users() {
+                        log_db_err(
+                            db_clone.upsert_authoritative_profile(&du),
+                            "fetch self profile upsert",
+                        );
+                        let saved = db_clone.get_user(&clean_uid).ok().flatten().unwrap_or(du);
+                        let _ = tx_clone.send(AppEvent::SelfProfileUpdated(saved));
+                        if let Ok(users) = db_clone.list_all_users() {
                             let _ = tx_clone.send(AppEvent::UsersUpdated(users));
                         }
                     }
-                    Err(err) => {
-                        tracing::warn!(uid = %clean_uid, error = %err, "FetchUserProfile failed");
+                } else {
+                    match client
+                        .get_user_info(&[clean_uid.as_str()], AvatarSize::Large)
+                        .await
+                    {
+                        Ok(info) => {
+                            let mut updated_user = false;
+                            if let Some(u) = info.find_profile(&clean_uid) {
+                                let existing = db_clone.get_user(&clean_uid).ok().flatten();
+                                let was_friend = existing.as_ref().is_some_and(|e| e.is_friend);
+                                let mut du = proto_user_to_db(
+                                    u,
+                                    was_friend,
+                                    Utc::now().timestamp_millis(),
+                                );
+                                if let Some(prev) = existing {
+                                    du.alias = prev.alias;
+                                    du.is_blocked = u.is_blocked != 0 || prev.is_blocked;
+                                }
+                                log_db_err(
+                                    db_clone.upsert_authoritative_profile(&du),
+                                    "fetch user profile upsert",
+                                );
+                                updated_user = true;
+                            } else if let Some(up) = info
+                                .unchanged_profiles
+                                .get(&clean_uid)
+                                .or_else(|| info.unchanged_profiles.get(&format!("{clean_uid}_0")))
+                                && let Some(mut du) = db_clone.get_user(&clean_uid).ok().flatten()
+                            {
+                                if up.last_action_time > 0 {
+                                    du.last_action_time = up.last_action_time;
+                                }
+                                du.is_friend |= up.is_fr != 0;
+                                du.is_blocked |= up.is_blocked;
+                                du.updated_at = Utc::now().timestamp_millis();
+                                log_db_err(
+                                    db_clone.upsert_authoritative_profile(&du),
+                                    "fetch user profile unchanged upsert",
+                                );
+                                updated_user = true;
+                            }
+                            if updated_user && let Ok(users) = db_clone.list_all_users() {
+                                let _ = tx_clone.send(AppEvent::UsersUpdated(users));
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(uid = %clean_uid, error = %err, "FetchUserProfile failed");
+                        }
                     }
                 }
+
                 let conv_type = resolve_peer_conv_type(&db_clone, &clean_uid);
                 match client.last_online_with_conv_type(&clean_uid, conv_type).await {
                     Ok(lo) => {
                         let _ = tx_clone.send(AppEvent::LastOnlineUpdated {
-                            uid: clean_uid,
+                            uid: clean_uid.clone(),
                             show_online_status: lo.settings.show_online_status,
                             last_online_ms: lo.last_online,
                         });
@@ -28762,6 +29417,7 @@ async fn handle_authenticated_cmd(
                         );
                     }
                 }
+                let _ = tx_clone.send(AppEvent::UserProfileFetchFinished(clean_uid));
                 ctx_clone.request_repaint();
             });
         }
@@ -28802,36 +29458,57 @@ async fn handle_authenticated_cmd(
                 return;
             }
             let client = sess.client.clone();
+            let qr_cache = Arc::clone(&sess.user_qr_codes);
             let tx_clone = event_tx.clone();
             let ctx_clone = egui_ctx.clone();
             tokio::spawn(async move {
-                match client.get_user_qr_codes(&[clean_uid.as_str()]).await {
-                    Ok(map) => {
-                        if let Some(qr_url) = map
-                            .get(&clean_uid)
-                            .or_else(|| map.values().next())
-                            .map(|s| s.trim())
-                            .filter(|s| !s.is_empty())
-                        {
-                            let _ = tx_clone.send(AppEvent::UserQrCodeLoaded {
-                                uid: clean_uid,
-                                qr_url: qr_url.to_string(),
-                            });
-                        } else {
-                            let _ = tx_clone.send(AppEvent::Toast {
-                                text: "Không tìm thấy mã QR cho tài khoản này.".into(),
-                                is_error: false,
-                            });
-                        }
-                    }
-                    Err(err) => {
-                        let _ = tx_clone.send(AppEvent::Toast {
-                            text: friendly_error_text("Không lấy được mã QR", &err),
-                            is_error: true,
-                        });
-                    }
-                }
-                ctx_clone.request_repaint();
+                fetch_user_qr_code_impl(&client, &qr_cache, &clean_uid, &tx_clone, &ctx_clone, true)
+                    .await;
+            });
+        }
+        UiCommand::FetchUserQrCodeSilent(uid) => {
+            let clean_uid = uid.trim().to_string();
+            if clean_uid.is_empty() {
+                return;
+            }
+            let client = sess.client.clone();
+            let qr_cache = Arc::clone(&sess.user_qr_codes);
+            let tx_clone = event_tx.clone();
+            let ctx_clone = egui_ctx.clone();
+            tokio::spawn(async move {
+                fetch_user_qr_code_impl(
+                    &client,
+                    &qr_cache,
+                    &clean_uid,
+                    &tx_clone,
+                    &ctx_clone,
+                    false,
+                )
+                .await;
+            });
+        }
+        UiCommand::FetchProfileExtra(uid) => {
+            let clean_uid = uid.trim().to_string();
+            if clean_uid.is_empty() {
+                return;
+            }
+            let client = sess.client.clone();
+            let tx_clone = event_tx.clone();
+            let ctx_clone = egui_ctx.clone();
+            tokio::spawn(async move {
+                fetch_and_emit_profile_extra(&client, &clean_uid, &tx_clone, &ctx_clone).await;
+            });
+        }
+        UiCommand::FetchFullAvatar(uid) => {
+            let clean_uid = uid.trim().to_string();
+            if clean_uid.is_empty() {
+                return;
+            }
+            let client = sess.client.clone();
+            let tx_clone = event_tx.clone();
+            let ctx_clone = egui_ctx.clone();
+            tokio::spawn(async move {
+                fetch_and_emit_full_avatar(&client, &clean_uid, &tx_clone, &ctx_clone).await;
             });
         }
         UiCommand::RefreshGroupInfo(group_id) => {
@@ -29079,23 +29756,30 @@ async fn handle_authenticated_cmd(
                 match client.update_self_status(&status).await {
                     Ok(_) => {
                         let uid = client.uid().to_string();
-                        if let Ok(me) = client.fetch_account_info().await {
-                            let now = Utc::now().timestamp_millis();
-                            let mut db_me = proto_user_to_db(&me, false, now);
-                            db_me.uid = uid;
-                            db_me.status = status.clone();
-                            log_db_err(
-                                db_clone.upsert_users(std::slice::from_ref(&db_me)),
-                                "update_self_status upsert",
+                        if let Err(err) = fetch_and_save_self_profile(
+                            &client,
+                            &db_clone,
+                            None,
+                            None,
+                            Some(&status),
+                            None,
+                            &tx_clone,
+                        )
+                        .await
+                        {
+                            tracing::warn!(
+                                error = %err,
+                                "refresh self profile after update_self_status failed"
                             );
-                            let _ = tx_clone.send(AppEvent::SelfProfileUpdated(db_me));
-                        } else if let Ok(Some(mut db_me)) = db_clone.get_user(&uid) {
-                            db_me.status = status.clone();
-                            log_db_err(
-                                db_clone.upsert_users(std::slice::from_ref(&db_me)),
-                                "update_self_status local upsert",
-                            );
-                            let _ = tx_clone.send(AppEvent::SelfProfileUpdated(db_me));
+                            if let Ok(Some(mut db_me)) = db_clone.get_user(&uid) {
+                                db_me.status = status.clone();
+                                db_me.updated_at = Utc::now().timestamp_millis();
+                                log_db_err(
+                                    db_clone.upsert_authoritative_profile(&db_me),
+                                    "update_self_status local upsert",
+                                );
+                                let _ = tx_clone.send(AppEvent::SelfProfileUpdated(db_me));
+                            }
                         }
                         let _ = tx_clone.send(AppEvent::SelfStatusUpdated { status });
                         let _ = tx_clone.send(AppEvent::Toast {
@@ -30426,34 +31110,55 @@ async fn handle_authenticated_cmd(
                 ctx_clone.request_repaint();
             });
         }
-        UiCommand::ReuseAvatar(photo_id) => {
+        UiCommand::ReuseAvatar {
+            photo_id,
+            post_social,
+        } => {
             let client = sess.client.clone();
             let db_clone = db.clone();
+            let cache_clone = media_cache.clone();
             let tx_clone = event_tx.clone();
             let ctx_clone = egui_ctx.clone();
             tokio::spawn(async move {
-                match client.reuse_avatar(&photo_id, false).await {
+                let old_avatar = db_clone
+                    .get_user(client.uid())
+                    .ok()
+                    .flatten()
+                    .map(|u| u.avatar)
+                    .unwrap_or_default();
+                match client.reuse_avatar(&photo_id, post_social).await {
                     Ok(_) => {
-                        if let Ok(me) = client.fetch_account_info().await {
-                            let mut db_me =
-                                proto_user_to_db(&me, false, Utc::now().timestamp_millis());
-                            db_me.uid = client.uid().to_string();
-                            log_db_err(
-                                db_clone.upsert_users(std::slice::from_ref(&db_me)),
-                                "reuse avatar upsert self",
-                            );
-                            let _ = tx_clone.send(AppEvent::SelfProfileUpdated(db_me));
+                        match fetch_and_save_self_profile(
+                            &client,
+                            &db_clone,
+                            Some(&cache_clone),
+                            Some(&old_avatar),
+                            None,
+                            None,
+                            &tx_clone,
+                        )
+                        .await
+                        {
+                            Ok(_) => {
+                                let _ = tx_clone.send(AppEvent::Toast {
+                                    text: "Đã đặt lại ảnh đại diện.".into(),
+                                    is_error: false,
+                                });
+                            }
+                            Err(err) => {
+                                let _ = tx_clone.send(AppEvent::SelfProfileUpdateFailed(
+                                    friendly_error_text(
+                                        "Đã đặt lại ảnh nhưng không đồng bộ được hồ sơ mới",
+                                        &err,
+                                    ),
+                                ));
+                            }
                         }
-                        let _ = tx_clone.send(AppEvent::Toast {
-                            text: "Đã đặt lại ảnh đại diện.".into(),
-                            is_error: false,
-                        });
                     }
                     Err(err) => {
-                        let _ = tx_clone.send(AppEvent::Toast {
-                            text: friendly_error_text("Không dùng lại được ảnh đại diện", &err),
-                            is_error: true,
-                        });
+                        let _ = tx_clone.send(AppEvent::SelfProfileUpdateFailed(
+                            friendly_error_text("Không dùng lại được ảnh đại diện", &err),
+                        ));
                     }
                 }
                 ctx_clone.request_repaint();
@@ -32044,171 +32749,253 @@ async fn handle_authenticated_cmd(
                         return;
                     }
                 };
-                let fname = format!("{}.png", item.id);
-                if is_e2ee_any_thread(&e2ee_svc, &thread) {
-                    match upload_and_send_e2ee_media_item(
-                        &e2ee_svc,
-                        &client,
-                        &thread,
-                        &bytes,
-                        &fname,
-                        (item.width > 0).then_some(item.width),
-                        (item.height > 0).then_some(item.height),
-                        false,
-                        "",
-                        ttl,
-                        cid,
-                        &transfers,
-                        &tx_clone,
-                        &ctx_clone,
-                    )
-                    .await
-                    {
-                        Ok((msg_id, content_json, mtype, preview)) => {
-                            let now = Utc::now().timestamp_millis();
-                            let dbm = DbMessage {
-                                id: 0,
-                                msg_id: msg_id.clone(),
-                                cli_msg_id: cid.to_string(),
-                                thread_id: thread.thread_id.clone(),
-                                thread_type: thread.db_type(),
-                                uid_from: client.uid().to_string(),
-                                sender_name: "Bạn".to_string(),
-                                msg_type: mtype.to_string(),
-                                content_text: preview.clone(),
-                                content_json,
-                                quote: None,
-                                reactions: Vec::new(),
-                                ts: now,
-                                is_self: true,
-                                is_recalled: false,
-                                is_deleted: false,
-                                delivery_state: delivery_state::SENT,
-                                raw_cmd: 0,
-                                raw_st: 0,
-                                raw_at: 0,
-                                extra_json: tag_e2ee_extra_json(""),
-                                ttl: ttl_i64,
-                                is_starred: false,
-                            };
-                            log_db_err(
-                                db_clone.upsert_message(&dbm),
-                                "send e2ee custom sticker upsert",
-                            );
-                            let pid = if msg_id.is_empty() {
-                                cid.to_string()
-                            } else {
-                                msg_id
-                            };
-                            log_db_err(
-                                db_clone.update_conversation_preview_if_newer(
-                                    &thread.thread_id,
-                                    thread.db_type(),
-                                    &pid,
-                                    &preview,
-                                    "Bạn",
-                                    now,
-                                ),
-                                "send e2ee custom sticker preview",
-                            );
-                            refresh_thread_and_convs(
-                                &ThreadRefreshCtx {
-                                    db: &db_clone,
-                                    client: &client,
-                                    cloud_cursors: &cloud_cursors,
-                                    user_page_limits: &user_page_limits,
-                                    event_tx: &tx_clone,
-                                    egui_ctx: &ctx_clone,
-                                },
-                                &thread,
-                                true,
-                            )
-                            .await;
-                        }
-                        Err(err) => {
-                            let _ = tx_clone.send(AppEvent::Toast {
-                                text: friendly_error_text("Không gửi được sticker cá nhân", &err),
-                                is_error: true,
-                            });
-                        }
-                    }
+                let raw_len = bytes.len() as u64;
+                let ext = item
+                    .file_path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .filter(|s| matches!(s.as_str(), "webp" | "png" | "jpg" | "jpeg"))
+                    .unwrap_or_else(|| "webp".to_string());
+                let fname = format!("{}.{ext}", item.id);
+                let sticker_props = build_no_border_sticker_properties(Some(""), Some(-1));
+                let detected_dims = if item.width == 0 || item.height == 0 {
+                    zalo_proto::api::messaging::detect_image_dimensions(&bytes)
                 } else {
-                    let out = OutgoingMessage {
-                        attachments: vec![AttachmentInput::Bytes {
+                    None
+                };
+                let eff_w = (item.width > 0)
+                    .then_some(item.width)
+                    .or_else(|| detected_dims.map(|(w, _)| w));
+                let eff_h = (item.height > 0)
+                    .then_some(item.height)
+                    .or_else(|| detected_dims.map(|(_, h)| h));
+                let base_extra = build_outgoing_extra_json(&[], Some(&sticker_props), 0, &[]);
+
+                let send_outcome: zalo_proto::Result<(String, String, String)> =
+                    if is_e2ee_any_thread(&e2ee_svc, &thread) {
+                        upload_and_send_e2ee_media_item_with_properties(
+                            &e2ee_svc,
+                            &client,
+                            &thread,
+                            &bytes,
+                            &fname,
+                            eff_w,
+                            eff_h,
+                            false,
+                            "",
+                            ttl,
+                            cid,
+                            &transfers,
+                            &tx_clone,
+                            &ctx_clone,
+                            Some(&sticker_props),
+                        )
+                        .await
+                        .map(|(msg_id, content_json, _mtype, _preview)| {
+                            (msg_id, content_json, tag_e2ee_extra_json(&base_extra))
+                        })
+                    } else {
+                        let input = AttachmentInput::Bytes {
                             data: bytes,
                             filename: fname.clone(),
-                            width: (item.width > 0).then_some(item.width),
-                            height: (item.height > 0).then_some(item.height),
-                        }],
-                        ttl: Some(ttl),
-                        client_id: Some(cid),
-                        ..Default::default()
+                            width: eff_w,
+                            height: eff_h,
+                        };
+                        let client_ref = &client;
+                        let thread_ref = &thread;
+                        let uploaded_res = run_tracked_upload(
+                            &transfers,
+                            format!("up:{}:{cid}", thread.thread_id),
+                            &fname,
+                            raw_len,
+                            "Tải lên sticker cá nhân thất bại",
+                            &tx_clone,
+                            &ctx_clone,
+                            |progress_cb, cancel_flag| async move {
+                                client_ref
+                                    .upload_raw_file_with_progress_cancel(
+                                        std::slice::from_ref(&input),
+                                        &thread_ref.thread_id,
+                                        thread_ref.thread_type,
+                                        Some(progress_cb),
+                                        Some(cancel_flag),
+                                    )
+                                    .await
+                            },
+                        )
+                        .await;
+                        match uploaded_res {
+                            Ok(items) => match items.into_iter().next() {
+                                Some(UploadAttachmentResult::Others(uploaded)) => {
+                                    let raw_url = uploaded.file_url.trim().to_string();
+                                    if raw_url.is_empty() {
+                                        Err(ZaloError::api(
+                                            None,
+                                            "Máy chủ không trả về URL tệp cho nhãn dán".to_string(),
+                                        ))
+                                    } else {
+                                        let w = eff_w.unwrap_or(512);
+                                        let h = eff_h.unwrap_or(512);
+                                        let content_id = cid.to_string();
+                                        let webp_url = (ext == "webp").then(|| raw_url.clone());
+                                        let opts = PhotoStickerSendOptions {
+                                            ori_url: raw_url.clone(),
+                                            hd_url: raw_url.clone(),
+                                            thumb_url: raw_url,
+                                            webp_url,
+                                            content_id: Some(content_id.clone()),
+                                            p_sticker_type: Some(1),
+                                            src_str: Some(String::new()),
+                                            src_type: Some(-1),
+                                            width: w,
+                                            height: h,
+                                            thumb_width: Some(w),
+                                            thumb_height: Some(h),
+                                            ttl,
+                                            client_id: Some(cid),
+                                            ..Default::default()
+                                        };
+                                        client
+                                            .send_photo_by_url(
+                                                &opts,
+                                                &thread.thread_id,
+                                                thread.thread_type,
+                                            )
+                                            .await
+                                            .map(|send_res| {
+                                                let msg_id = if send_res.msg_id > 0 {
+                                                    send_res.msg_id.to_string()
+                                                } else {
+                                                    cid.to_string()
+                                                };
+                                                let mut params = serde_json::Map::new();
+                                                params.insert(
+                                                    "hd".into(),
+                                                    serde_json::json!(opts.hd_url),
+                                                );
+                                                params.insert(
+                                                    "fileSize".into(),
+                                                    serde_json::json!(raw_len),
+                                                );
+                                                params
+                                                    .insert("width".into(), serde_json::json!(w));
+                                                params
+                                                    .insert("height".into(), serde_json::json!(h));
+                                                params.insert(
+                                                    "thumb_width".into(),
+                                                    serde_json::json!(w),
+                                                );
+                                                params.insert(
+                                                    "thumb_height".into(),
+                                                    serde_json::json!(h),
+                                                );
+                                                params.insert(
+                                                    "contentId".into(),
+                                                    serde_json::json!(content_id),
+                                                );
+                                                params.insert(
+                                                    "pStickerType".into(),
+                                                    serde_json::json!(1),
+                                                );
+                                                if let Some(ref wurl) = opts.webp_url {
+                                                    params.insert(
+                                                        "webp".into(),
+                                                        serde_json::json!({
+                                                            "width": w,
+                                                            "height": h,
+                                                            "url": wurl,
+                                                            "thumb": "",
+                                                        }),
+                                                    );
+                                                }
+                                                let content_json = serde_json::json!({
+                                                    "title": "",
+                                                    "description": "",
+                                                    "href": opts.ori_url,
+                                                    "thumb": opts.thumb_url,
+                                                    "params": serde_json::Value::Object(params).to_string(),
+                                                })
+                                                .to_string();
+                                                (msg_id, content_json, base_extra)
+                                            })
+                                    }
+                                }
+                                Some(_) => Err(ZaloError::InvalidArgument(
+                                    "Máy chủ không trả về tệp tải lên cho nhãn dán".into(),
+                                )),
+                                None => Err(ZaloError::InvalidArgument(
+                                    "Tải lên sticker không trả về kết quả".into(),
+                                )),
+                            },
+                            Err(err) => Err(err),
+                        }
                     };
-                    match client
-                        .send_message(&out, &thread.thread_id, thread.thread_type)
-                        .await
-                    {
-                        Ok(resp) => {
-                            let now = Utc::now().timestamp_millis();
-                            if let Some(att_res) = resp.attachment.first() {
-                                let mut dbm = DbMessage {
-                                    id: 0,
-                                    msg_id: att_res.msg_id.clone(),
-                                    cli_msg_id: cid.to_string(),
-                                    thread_id: thread.thread_id.clone(),
-                                    thread_type: thread.db_type(),
-                                    uid_from: client.uid().to_string(),
-                                    sender_name: "Bạn".to_string(),
-                                    msg_type: "chat.photo".to_string(),
-                                    content_text: "[Hình ảnh]".to_string(),
-                                    content_json: String::new(),
-                                    quote: None,
-                                    reactions: Vec::new(),
-                                    ts: now,
-                                    is_self: true,
-                                    is_recalled: false,
-                                    is_deleted: false,
-                                    delivery_state: delivery_state::SENT,
-                                    raw_cmd: 0,
-                                    raw_st: 0,
-                                    raw_at: 0,
-                                    extra_json: String::new(),
-                                    ttl: ttl_i64,
-                                    is_starred: false,
-                                };
-                                confirm_uploaded_att_msg(
-                                    &db_clone,
-                                    &client,
-                                    &thread,
-                                    &mut dbm,
-                                    att_res,
-                                    &fname,
-                                    "",
-                                    &[],
-                                    0,
-                                    now,
-                                );
-                            }
-                            refresh_thread_and_convs(
-                                &ThreadRefreshCtx {
-                                    db: &db_clone,
-                                    client: &client,
-                                    cloud_cursors: &cloud_cursors,
-                                    user_page_limits: &user_page_limits,
-                                    event_tx: &tx_clone,
-                                    egui_ctx: &ctx_clone,
-                                },
-                                &thread,
-                                true,
-                            )
-                            .await;
-                        }
-                        Err(err) => {
-                            let _ = tx_clone.send(AppEvent::Toast {
-                                text: friendly_error_text("Không gửi được sticker cá nhân", &err),
-                                is_error: true,
-                            });
-                        }
+
+                match send_outcome {
+                    Ok((msg_id, content_json, extra_json)) => {
+                        let now = Utc::now().timestamp_millis();
+                        let dbm = DbMessage {
+                            id: 0,
+                            msg_id: msg_id.clone(),
+                            cli_msg_id: cid.to_string(),
+                            thread_id: thread.thread_id.clone(),
+                            thread_type: thread.db_type(),
+                            uid_from: client.uid().to_string(),
+                            sender_name: "Bạn".to_string(),
+                            msg_type: "chat.photo".to_string(),
+                            content_text: "[Sticker]".to_string(),
+                            content_json,
+                            quote: None,
+                            reactions: Vec::new(),
+                            ts: now,
+                            is_self: true,
+                            is_recalled: false,
+                            is_deleted: false,
+                            delivery_state: delivery_state::SENT,
+                            raw_cmd: 0,
+                            raw_st: 0,
+                            raw_at: 0,
+                            extra_json,
+                            ttl: ttl_i64,
+                            is_starred: false,
+                        };
+                        log_db_err(db_clone.upsert_message(&dbm), "send custom sticker upsert");
+                        let pid = if msg_id.is_empty() {
+                            cid.to_string()
+                        } else {
+                            msg_id
+                        };
+                        log_db_err(
+                            db_clone.update_conversation_preview_if_newer(
+                                &thread.thread_id,
+                                thread.db_type(),
+                                &pid,
+                                "[Sticker]",
+                                "Bạn",
+                                now,
+                            ),
+                            "send custom sticker preview",
+                        );
+                        refresh_thread_and_convs(
+                            &ThreadRefreshCtx {
+                                db: &db_clone,
+                                client: &client,
+                                cloud_cursors: &cloud_cursors,
+                                user_page_limits: &user_page_limits,
+                                event_tx: &tx_clone,
+                                egui_ctx: &ctx_clone,
+                            },
+                            &thread,
+                            true,
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        let _ = tx_clone.send(AppEvent::Toast {
+                            text: friendly_error_text("Không gửi được sticker cá nhân", &err),
+                            is_error: true,
+                        });
                     }
                 }
                 ctx_clone.request_repaint();
@@ -34907,97 +35694,46 @@ async fn handle_authenticated_cmd(
             });
         }
         UiCommand::RequestMobileMessageSync => {
-            let client = sess.client.clone();
-            let ws = sess.ws.clone();
-            let db_clone = db.clone();
-            let mobile_sync_arc = Arc::clone(&sess.mobile_sync_state);
+            let mobile_sync = sess.mobile_sync.clone();
             let tx_clone = event_tx.clone();
             let ctx_clone = egui_ctx.clone();
             tokio::spawn(async move {
-                let pc_name = desktop_computer_name();
-                let public_key = client.secret_key().to_string();
-                let temp_key = client.secret_key().to_string();
-                let from_seq_id = db_clone
-                    .get_kv("ws_q_510_action")
-                    .ok()
-                    .flatten()
-                    .and_then(|s| s.trim().parse::<i64>().ok())
-                    .unwrap_or(0);
-                let sync_id = format!("sync_{}", Utc::now().timestamp_millis());
-                *mobile_sync_arc.lock().await = Some((sync_id.clone(), public_key.clone()));
-                let _ = tx_clone.send(AppEvent::MobileSyncStatusUpdated(Some(
-                    "Đang gửi yêu cầu đồng bộ tin nhắn từ điện thoại...".to_string(),
-                )));
-                let ws_res = ws
-                    .send_mobile_sync_request(serde_json::json!({
-                        "syncId": sync_id,
-                        "pcName": pc_name,
-                        "publicKey": public_key,
-                        "fromSeqId": from_seq_id,
-                    }))
-                    .await;
-                if let Ok(ref resp) = ws_res
-                    && let Some(returned_id) = resp
-                        .get("syncId")
-                        .or_else(|| resp.get("sync_id"))
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                {
-                    *mobile_sync_arc.lock().await =
-                        Some((returned_id.to_string(), public_key.clone()));
+                if let Err(err) = mobile_sync.start_full_sync().await {
+                    emit_mobile_sync_cmd_err(&mobile_sync, &tx_clone, err);
                 }
-                match client
-                    .pull_mobile_msg(&pc_name, &public_key, from_seq_id, 0, false, &temp_key)
-                    .await
-                {
-                    Ok(_) => {
-                        let _ = tx_clone.send(AppEvent::MobileSyncStatusUpdated(Some(
-                            "Đang chờ thiết bị di động phản hồi đồng bộ...".to_string(),
-                        )));
-                    }
-                    Err(err) => {
-                        if ws_res.is_err() {
-                            *mobile_sync_arc.lock().await = None;
-                            let _ = tx_clone.send(AppEvent::MobileSyncStatusUpdated(None));
-                            let _ = tx_clone.send(AppEvent::Toast {
-                                text: friendly_error_text(
-                                    "Không gửi được yêu cầu đồng bộ từ điện thoại",
-                                    &err,
-                                ),
-                                is_error: true,
-                            });
-                        }
-                    }
+                ctx_clone.request_repaint();
+            });
+        }
+        UiCommand::RequestConversationMobileSync(thread) => {
+            let mobile_sync = sess.mobile_sync.clone();
+            let tx_clone = event_tx.clone();
+            let ctx_clone = egui_ctx.clone();
+            tokio::spawn(async move {
+                if let Err(err) = mobile_sync.start_conversation_sync(thread).await {
+                    emit_mobile_sync_cmd_err(&mobile_sync, &tx_clone, err);
+                }
+                ctx_clone.request_repaint();
+            });
+        }
+        UiCommand::WakeMobileForSync => {
+            let mobile_sync = sess.mobile_sync.clone();
+            let tx_clone = event_tx.clone();
+            let ctx_clone = egui_ctx.clone();
+            tokio::spawn(async move {
+                if let Err(err) = mobile_sync.wake_mobile().await {
+                    emit_mobile_sync_cmd_err(&mobile_sync, &tx_clone, err);
                 }
                 ctx_clone.request_repaint();
             });
         }
         UiCommand::CancelMobileMessageSync => {
-            let client = sess.client.clone();
-            let ws = sess.ws.clone();
-            let mobile_sync_arc = Arc::clone(&sess.mobile_sync_state);
+            let mobile_sync = sess.mobile_sync.clone();
             let tx_clone = event_tx.clone();
             let ctx_clone = egui_ctx.clone();
             tokio::spawn(async move {
-                let pc_name = desktop_computer_name();
-                let saved = mobile_sync_arc.lock().await.take();
-                let public_key = saved
-                    .as_ref()
-                    .map(|(_, pk)| pk.clone())
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| client.secret_key().to_string());
-                if let Some((sync_id, _)) = saved
-                    && !sync_id.trim().is_empty()
-                {
-                    let _ = ws.ack_delete_sync_session(&sync_id, 2, 1).await;
+                if let Err(err) = mobile_sync.cancel().await {
+                    emit_mobile_sync_cmd_err(&mobile_sync, &tx_clone, err);
                 }
-                let _ = client.cancel_pull_mobile_msg(&pc_name, &public_key).await;
-                let _ = tx_clone.send(AppEvent::MobileSyncStatusUpdated(None));
-                let _ = tx_clone.send(AppEvent::Toast {
-                    text: "Đã hủy đồng bộ tin nhắn từ điện thoại.".into(),
-                    is_error: false,
-                });
                 ctx_clone.request_repaint();
             });
         }
@@ -36019,6 +36755,7 @@ async fn handle_authenticated_cmd(
         | UiCommand::Logout
         | UiCommand::ReconnectWs
         | UiCommand::LoadImage { .. }
+        | UiCommand::LoadLocalImage { .. }
         | UiCommand::DownloadAndOpenFile { .. }
         | UiCommand::PickImagesForComposer(_)
         | UiCommand::PickFilesForComposer(_)
@@ -36079,6 +36816,7 @@ async fn handle_authenticated_cmd(
         | UiCommand::ResumeTransfer(_)
         | UiCommand::CancelTransfer { .. }
         | UiCommand::WindowVisibilityChanged { .. }
+        | UiCommand::EnterBackgroundLowRam
         | UiCommand::PickGroupAvatarForCreate
         | UiCommand::SetAppLock { .. }
         | UiCommand::DisableAppLock { .. }
@@ -36107,6 +36845,7 @@ async fn handle_authenticated_cmd(
         | UiCommand::CaptureWebcamPhoto { .. }
         | UiCommand::StartWebcamRecording
         | UiCommand::StopWebcamRecording { .. }
+        | UiCommand::EnsureStickerAiModel
         | UiCommand::PickAndCreateCustomSticker { .. }
         | UiCommand::DeleteCustomSticker(_)
         | UiCommand::CheckComposerSpelling { .. }
@@ -37007,6 +37746,19 @@ async fn send_e2ee_message_flow(
         } else {
             format!("[Tệp] {upload_name}")
         };
+        let content_json = if matches!(mtype, "chat.photo" | "chat.gif") {
+            serde_json::json!({
+                "title": "",
+                "description": "",
+                "params": serde_json::json!({ "fileSize": raw_bytes.len() }).to_string(),
+            })
+        } else {
+            serde_json::json!({
+                "title": upload_name,
+                "params": serde_json::json!({ "fileSize": raw_bytes.len() }).to_string(),
+            })
+        }
+        .to_string();
         let mut dbm = DbMessage {
             id: 0,
             msg_id: String::new(),
@@ -37017,11 +37769,7 @@ async fn send_e2ee_message_flow(
             sender_name: "Bạn".to_string(),
             msg_type: mtype.to_string(),
             content_text: preview.clone(),
-            content_json: serde_json::json!({
-                "title": upload_name,
-                "params": serde_json::json!({ "fileSize": raw_bytes.len() }).to_string(),
-            })
-            .to_string(),
+            content_json,
             quote: None,
             reactions: Vec::new(),
             ts: now,
@@ -38114,6 +38862,47 @@ type MediaRenewContext = (
     Option<E2eeService>,
 );
 
+/// Selects the maximum decode dimension for a texture cache key prefix to bound RAM/VRAM usage.
+fn max_decode_dim_for_image_key(key: &str) -> u32 {
+    match key.split_once(':') {
+        Some(("msg_hd", _)) => 2048,
+        Some(("avt", _)) => 160,
+        Some(("stk" | "custom_sticker", _)) => 256,
+        Some(("msg_img" | "vid_th" | "ecard_img", _)) => 512,
+        _ => 768,
+    }
+}
+
+const MAX_LOCAL_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+
+fn decode_image_bytes_to_event(key: String, bytes: &[u8], max_dim: u32) -> Option<AppEvent> {
+    let is_anim = match image::guess_format(bytes) {
+        Ok(ImageFormat::Gif) => true,
+        Ok(ImageFormat::WebP) => image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))
+            .is_ok_and(|d| d.has_animation()),
+        _ => false,
+    };
+    if is_anim
+        && let Some((width, height, frames)) = decode_animated_image(bytes, max_dim)
+        && frames.len() > 1
+    {
+        return Some(AppEvent::AnimatedImageDecoded {
+            key,
+            width,
+            height,
+            frames,
+        });
+    }
+    decode_rgba_image(bytes, max_dim).map(|(width, height, rgba)| {
+        AppEvent::ImageDecoded(LoadedImage {
+            key,
+            width,
+            height,
+            rgba,
+        })
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_load_image(
     key: String,
@@ -38130,11 +38919,7 @@ fn spawn_load_image(
         .ok()
         .and_then(|guard| guard.get(&url).copied());
     tokio::spawn(async move {
-        let max_dim = if key.starts_with("msg_hd:") {
-            4096
-        } else {
-            1024
-        };
+        let max_dim = max_decode_dim_for_image_key(&key);
         match fetch_or_cached_with_renew(
             &cache,
             &url,
@@ -38178,33 +38963,7 @@ fn spawn_load_image(
                         }
                     }
 
-                    let is_anim = match image::guess_format(&bytes) {
-                        Ok(ImageFormat::Gif) => true,
-                        Ok(ImageFormat::WebP) => {
-                            image::codecs::webp::WebPDecoder::new(Cursor::new(&bytes))
-                                .is_ok_and(|d| d.has_animation())
-                        }
-                        _ => false,
-                    };
-                    if is_anim
-                        && let Some((width, height, frames)) = decode_animated_image(&bytes, max_dim)
-                        && frames.len() > 1
-                    {
-                        return Some(AppEvent::AnimatedImageDecoded {
-                            key: key_c,
-                            width,
-                            height,
-                            frames,
-                        });
-                    }
-                    decode_rgba_image(&bytes, max_dim).map(|(width, height, rgba)| {
-                        AppEvent::ImageDecoded(LoadedImage {
-                            key: key_c,
-                            width,
-                            height,
-                            rgba,
-                        })
-                    })
+                    decode_image_bytes_to_event(key_c, &bytes, max_dim)
                 })
                 .await
                 .ok()
@@ -38220,6 +38979,46 @@ fn spawn_load_image(
                 }
             }
             Err(_) => {
+                let _ = event_tx.send(AppEvent::ImageFailed { key });
+            }
+        }
+        egui_ctx.request_repaint();
+    });
+}
+
+fn spawn_load_local_image(
+    key: String,
+    path: PathBuf,
+    event_tx: mpsc::UnboundedSender<AppEvent>,
+    egui_ctx: egui::Context,
+) {
+    tokio::spawn(async move {
+        let max_dim = max_decode_dim_for_image_key(&key);
+        let bytes = match tokio::fs::metadata(&path).await {
+            Ok(meta)
+                if meta.is_file() && meta.len() > 0 && meta.len() <= MAX_LOCAL_IMAGE_BYTES =>
+            {
+                tokio::fs::read(&path).await.ok()
+            }
+            _ => None,
+        };
+        let ev = match bytes {
+            Some(raw) => {
+                let key_c = key.clone();
+                tokio::task::spawn_blocking(move || {
+                    decode_image_bytes_to_event(key_c, &raw, max_dim)
+                })
+                .await
+                .ok()
+                .flatten()
+            }
+            None => None,
+        };
+        match ev {
+            Some(app_ev) => {
+                let _ = event_tx.send(app_ev);
+            }
+            None => {
                 let _ = event_tx.send(AppEvent::ImageFailed { key });
             }
         }
@@ -39980,6 +40779,8 @@ fn proto_user_to_db(u: &User, is_friend: bool, now: i64) -> DbUser {
             .as_ref()
             .and_then(|v| serde_json::to_string(v).ok())
             .unwrap_or_default(),
+        username: u.username.clone(),
+        bgavatar: u.bgavatar.clone(),
         ..Default::default()
     }
 }
@@ -40010,8 +40811,246 @@ fn db_user_to_proto(u: DbUser) -> User {
         biz_pkg: (!u.biz_pkg_json.trim().is_empty())
             .then(|| serde_json::from_str(&u.biz_pkg_json).ok())
             .flatten(),
+        username: u.username,
+        bgavatar: u.bgavatar,
         ..Default::default()
     }
+}
+
+fn emit_mobile_sync_cmd_err(
+    mobile_sync: &MobileSyncCoordinator,
+    tx: &mpsc::UnboundedSender<AppEvent>,
+    err: anyhow::Error,
+) {
+    let err_msg = err.to_string();
+    let prog = mobile_sync.current_progress();
+    let already_toasted = prog.phase == MobileSyncPhase::Failed
+        && prog.error_message.as_deref() == Some(err_msg.as_str());
+    if !already_toasted {
+        let _ = tx.send(AppEvent::Toast {
+            text: err_msg,
+            is_error: true,
+        });
+    }
+}
+
+fn fill_non_empty_field(dst: &mut String, src: &str) {
+    if dst.trim().is_empty() && !src.trim().is_empty() {
+        *dst = src.to_string();
+    }
+}
+
+fn merge_self_profile_user(
+    account_info: Option<&User>,
+    user_info: Option<&User>,
+    self_uid: &str,
+    now: i64,
+) -> Option<DbUser> {
+    let mut merged = match (account_info, user_info) {
+        (Some(me), Some(extra)) => {
+            let mut out = me.clone();
+            fill_non_empty_field(&mut out.display_name, &extra.display_name);
+            fill_non_empty_field(&mut out.zalo_name, &extra.zalo_name);
+            fill_non_empty_field(&mut out.avatar, &extra.avatar);
+            fill_non_empty_field(&mut out.cover, &extra.cover);
+            fill_non_empty_field(&mut out.phone_number, &extra.phone_number);
+            fill_non_empty_field(&mut out.sdob, &extra.sdob);
+            fill_non_empty_field(&mut out.username, &extra.username);
+            fill_non_empty_field(&mut out.bgavatar, &extra.bgavatar);
+            if out.dob <= 0 && extra.dob > 0 {
+                out.dob = extra.dob;
+            }
+            if out.oa_info.is_none() {
+                out.oa_info = extra.oa_info.clone();
+            }
+            if out.biz_pkg.is_none() {
+                out.biz_pkg = extra.biz_pkg.clone();
+            }
+            if out.user_type == 0 && extra.user_type != 0 {
+                out.user_type = extra.user_type;
+            }
+            if out.is_active_pc == 0 && extra.is_active_pc != 0 {
+                out.is_active_pc = extra.is_active_pc;
+            }
+            if out.is_active_web == 0 && extra.is_active_web != 0 {
+                out.is_active_web = extra.is_active_web;
+            }
+            if out.account_status == 0 && extra.account_status != 0 {
+                out.account_status = extra.account_status;
+            }
+            if out.user_mode == 0 && extra.user_mode != 0 {
+                out.user_mode = extra.user_mode;
+            }
+            if out.last_action_time <= 0 && extra.last_action_time > 0 {
+                out.last_action_time = extra.last_action_time;
+            }
+            out
+        }
+        (Some(me), None) => me.clone(),
+        (None, Some(extra)) => extra.clone(),
+        (None, None) => return None,
+    };
+    if merged.user_id.trim().is_empty() {
+        merged.user_id = self_uid.to_string();
+    }
+    let mut db_me = proto_user_to_db(&merged, false, now);
+    db_me.uid = self_uid.to_string();
+    Some(db_me)
+}
+
+fn evict_avatar_caches_for_urls(
+    cache: &MediaCache,
+    tx: &mpsc::UnboundedSender<AppEvent>,
+    urls: &[&str],
+) {
+    let mut seen = HashSet::new();
+    let mut evict = Vec::new();
+    for raw in urls {
+        let url = raw.trim();
+        if url.is_empty() || !seen.insert(url.to_string()) {
+            continue;
+        }
+        let _ = std::fs::remove_file(cache.cached_path(url));
+        evict.push(format!("avt:{url}"));
+        evict.push(format!("scan_avt:{url}"));
+    }
+    if !evict.is_empty() {
+        let _ = tx.send(AppEvent::EvictTextureKeys(evict));
+    }
+}
+
+async fn fetch_and_save_self_profile(
+    client: &ZaloClient,
+    db: &ZaloDb,
+    media_cache: Option<&MediaCache>,
+    old_avatar: Option<&str>,
+    status_override: Option<&str>,
+    user_mode_override: Option<i32>,
+    tx: &mpsc::UnboundedSender<AppEvent>,
+) -> anyhow::Result<DbUser> {
+    let uid = client.uid().to_string();
+    let uid_slice = [uid.as_str()];
+    let (acct_res, info_res) = tokio::join!(
+        client.fetch_account_info(),
+        client.get_user_info(&uid_slice, AvatarSize::Large),
+    );
+    let acct = acct_res?;
+    if let Err(ref err) = info_res {
+        tracing::debug!(
+            uid = %uid,
+            error = %err,
+            "get_user_info failed while refreshing self profile"
+        );
+    }
+    let extra = info_res.as_ref().ok().and_then(|info| info.find_profile(&uid));
+    let mut db_me = merge_self_profile_user(
+        Some(&acct),
+        extra,
+        &uid,
+        Utc::now().timestamp_millis(),
+    )
+    .ok_or_else(|| anyhow::anyhow!("Không tạo được dữ liệu hồ sơ cá nhân"))?;
+    if let Some(desired_status) = status_override {
+        db_me.status = desired_status.to_string();
+    }
+    if let Some(desired_mode) = user_mode_override {
+        db_me.user_mode = desired_mode;
+    }
+    log_db_err(
+        db.upsert_authoritative_profile(&db_me),
+        "upsert authoritative self profile",
+    );
+    let saved = db.get_user(&uid).ok().flatten().unwrap_or(db_me);
+    if let Some(cache) = media_cache {
+        let old_url = old_avatar.unwrap_or_default();
+        evict_avatar_caches_for_urls(cache, tx, &[old_url, &saved.avatar]);
+    }
+    let _ = tx.send(AppEvent::SelfProfileUpdated(saved.clone()));
+    Ok(saved)
+}
+
+async fn fetch_and_emit_profile_extra(
+    client: &ZaloClient,
+    uid: &str,
+    tx: &mpsc::UnboundedSender<AppEvent>,
+    ctx: &egui::Context,
+) {
+    match client.get_profile_extra(uid).await {
+        Ok(info) => {
+            let extra = ProfileExtraCache::from_proto(info, Utc::now().timestamp_millis());
+            let _ = tx.send(AppEvent::ProfileExtraLoaded {
+                uid: uid.to_string(),
+                extra,
+            });
+            ctx.request_repaint();
+        }
+        Err(err) => {
+            tracing::debug!(uid = %uid, error = %err, "get_profile_extra failed");
+        }
+    }
+}
+
+async fn fetch_and_emit_full_avatar(
+    client: &ZaloClient,
+    uid: &str,
+    tx: &mpsc::UnboundedSender<AppEvent>,
+    ctx: &egui::Context,
+) {
+    match client.get_full_avatar(uid).await {
+        Ok(info) => {
+            let _ = tx.send(AppEvent::FullAvatarLoaded {
+                uid: uid.to_string(),
+                info,
+            });
+            ctx.request_repaint();
+        }
+        Err(err) => {
+            tracing::debug!(uid = %uid, error = %err, "get_full_avatar failed");
+        }
+    }
+}
+
+async fn fetch_user_qr_code_impl(
+    client: &ZaloClient,
+    qr_cache: &Arc<Mutex<HashMap<String, String>>>,
+    uid: &str,
+    tx: &mpsc::UnboundedSender<AppEvent>,
+    ctx: &egui::Context,
+    show_feedback: bool,
+) {
+    match client.get_user_qr_codes(&[uid]).await {
+        Ok(map) => {
+            if let Some(qr_url) = map
+                .get(uid)
+                .or_else(|| map.values().next())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                let qr = qr_url.to_string();
+                qr_cache.lock().await.insert(uid.to_string(), qr.clone());
+                let _ = tx.send(AppEvent::UserQrCodeLoaded {
+                    uid: uid.to_string(),
+                    qr_url: qr,
+                });
+            } else if show_feedback {
+                let _ = tx.send(AppEvent::Toast {
+                    text: "Không tìm thấy mã QR cho tài khoản này.".into(),
+                    is_error: false,
+                });
+            }
+        }
+        Err(err) => {
+            if show_feedback {
+                let _ = tx.send(AppEvent::Toast {
+                    text: friendly_error_text("Không lấy được mã QR", &err),
+                    is_error: true,
+                });
+            } else {
+                tracing::debug!(uid = %uid, error = %err, "silent fetch user qr failed");
+            }
+        }
+    }
+    ctx.request_repaint();
 }
 
 fn proto_group_to_db(g: &GroupInfo, db: &ZaloDb, now: i64) -> DbGroup {
@@ -40382,6 +41421,9 @@ fn message_preview(msg: &zalo_proto::models::ZaloMessage) -> String {
         "chat.undo" => "Tin nhắn đã được thu hồi".to_string(),
         "chat.delete" | "chat.delete.everyone" => "[Tin nhắn đã bị xóa]".to_string(),
         "chat.photo" => {
+            if is_borderless_photo_sticker(msg.property_ext.as_ref(), Some(&params)) {
+                return "[Sticker]".to_string();
+            }
             let cap = preview_json_first_clean_str(&parsed, &["title"])
                 .or_else(|| preview_json_first_clean_str(&params, &["title"]))
                 .filter(|t| t != "[Hình ảnh]");
@@ -40770,66 +41812,58 @@ fn check_due_reminders_pass(
     audio: &AudioEngine,
     emit: &(dyn Fn(AppEvent) + Send + Sync),
 ) {
-    let Ok(convs) = db.list_conversations() else {
+    let now_ms = Utc::now().timestamp_millis();
+    let Ok(due) = db.list_due_reminders(now_ms - 60_000, now_ms + 30_000) else {
         return;
     };
-    let now_ms = Utc::now().timestamp_millis();
+    if due.is_empty() {
+        return;
+    }
     let local_hour = chrono::Local::now().hour() as u8;
     let dnd_active = settings.is_in_dnd_window(local_hour);
     let redact_preview = hide_locked || settings.hide_notification_preview;
 
-    for conv in convs {
-        if conv.is_muted || (conv.is_hidden && hidden_chats_locked) {
+    for (conv, item) in due {
+        if conv.is_muted || (conv.is_hidden && hidden_chats_locked) || item.start_time <= 0 {
             continue;
         }
-        let Ok(items) = db.list_board_items(&conv.thread_id, conv.thread_type) else {
+        let fire_key = format!("{}:{}", item.id, item.start_time);
+        let first_fire = fired_ids
+            .lock()
+            .ok()
+            .is_some_and(|mut g| g.insert(fire_key));
+        if !first_fire {
             continue;
-        };
-        for item in items {
-            if item.board_type != 1 || item.start_time <= 0 {
-                continue;
-            }
-            if item.start_time < now_ms - 60_000 || item.start_time > now_ms + 30_000 {
-                continue;
-            }
-            let fire_key = format!("{}:{}", item.id, item.start_time);
-            let first_fire = fired_ids
-                .lock()
-                .ok()
-                .is_some_and(|mut g| g.insert(fire_key));
-            if !first_fire {
-                continue;
-            }
-            if !hide_locked && settings.notifications_enabled && !dnd_active {
-                play_chime_with_settings(audio, settings);
-                let redact_item = redact_preview || conv.is_hidden;
-                let title = if redact_item {
-                    "Zalo".to_string()
-                } else if conv.title.trim().is_empty() {
-                    "Nhắc hẹn Zalo".to_string()
-                } else {
-                    format!("Nhắc hẹn · {}", conv.title)
-                };
-                let body = if redact_item {
-                    "Bạn có nhắc hẹn mới".to_string()
-                } else if item.title.trim().is_empty() {
-                    "Đã đến giờ nhắc hẹn".to_string()
-                } else {
-                    item.title.clone()
-                };
-                let avt_path = if redact_item {
-                    None
-                } else {
-                    (!conv.avatar.trim().is_empty())
-                        .then(|| media_cache.cached_path(&conv.avatar))
-                        .filter(|p| p.is_file())
-                };
-                if !platform::show_winrt_toast(&title, &body, avt_path.as_deref(), None) {
-                    emit(AppEvent::Toast {
-                        text: format!("{title}: {body}"),
-                        is_error: false,
-                    });
-                }
+        }
+        if !hide_locked && settings.notifications_enabled && !dnd_active {
+            play_chime_with_settings(audio, settings);
+            let redact_item = redact_preview || conv.is_hidden;
+            let title = if redact_item {
+                "Zalo".to_string()
+            } else if conv.title.trim().is_empty() {
+                "Nhắc hẹn Zalo".to_string()
+            } else {
+                format!("Nhắc hẹn · {}", conv.title)
+            };
+            let body = if redact_item {
+                "Bạn có nhắc hẹn mới".to_string()
+            } else if item.title.trim().is_empty() {
+                "Đã đến giờ nhắc hẹn".to_string()
+            } else {
+                item.title.clone()
+            };
+            let avt_path = if redact_item {
+                None
+            } else {
+                (!conv.avatar.trim().is_empty())
+                    .then(|| media_cache.cached_path(&conv.avatar))
+                    .filter(|p| p.is_file())
+            };
+            if !platform::show_winrt_toast(&title, &body, avt_path.as_deref(), None) {
+                emit(AppEvent::Toast {
+                    text: format!("{title}: {body}"),
+                    is_error: false,
+                });
             }
         }
     }
@@ -44179,6 +45213,8 @@ mod tests {
             user_id: "u_42".into(),
             display_name: "Minh".into(),
             zalo_name: "Minh Z".into(),
+            username: "minh_z".into(),
+            bgavatar: "https://cdn.example/bg.jpg".into(),
             is_fr: 1,
             is_blocked: 1,
             is_active_pc: 1,
@@ -44194,6 +45230,8 @@ mod tests {
         assert!(!db_user.is_active_web);
         assert_eq!(db_user.account_status, 2);
         assert_eq!(db_user.user_mode, 3);
+        assert_eq!(db_user.username, "minh_z");
+        assert_eq!(db_user.bgavatar, "https://cdn.example/bg.jpg");
 
         let roundtrip = db_user_to_proto(db_user);
         assert_eq!(roundtrip.is_fr, 1);
@@ -44202,6 +45240,42 @@ mod tests {
         assert_eq!(roundtrip.is_active_web, 0);
         assert_eq!(roundtrip.account_status, 2);
         assert_eq!(roundtrip.user_mode, 3);
+        assert_eq!(roundtrip.username, "minh_z");
+        assert_eq!(roundtrip.bgavatar, "https://cdn.example/bg.jpg");
+    }
+
+    #[test]
+    fn merge_self_profile_user_keeps_cleared_status_and_enriches_missing_fields() {
+        let account_info = User {
+            user_id: "u_self".into(),
+            display_name: "Hien".into(),
+            status: String::new(),
+            gender: 1,
+            ..Default::default()
+        };
+        let user_info = User {
+            user_id: "u_self".into(),
+            display_name: "Hien Old".into(),
+            status: "Old bio".into(),
+            cover: "https://cdn.example/cover.jpg".into(),
+            username: "hien_dev".into(),
+            bgavatar: "https://cdn.example/bgavt.jpg".into(),
+            is_active_pc: 1,
+            ..Default::default()
+        };
+        let merged = merge_self_profile_user(
+            Some(&account_info),
+            Some(&user_info),
+            "u_self",
+            1_700_000_000_000,
+        )
+        .expect("merged self profile");
+        assert_eq!(merged.display_name, "Hien");
+        assert_eq!(merged.status, "");
+        assert_eq!(merged.cover, "https://cdn.example/cover.jpg");
+        assert_eq!(merged.username, "hien_dev");
+        assert_eq!(merged.bgavatar, "https://cdn.example/bgavt.jpg");
+        assert!(merged.is_active_pc);
     }
 
     #[test]
@@ -44509,5 +45583,307 @@ mod tests {
         assert_eq!(resolve_peer_conv_type(&db, "friend"), 1);
         assert_eq!(resolve_peer_conv_type(&db, "oa_type"), 2);
         assert_eq!(resolve_peer_conv_type(&db, "oa_json"), 2);
+    }
+
+    #[test]
+    fn max_decode_dim_for_image_key_maps_prefixes() {
+        let cases = [
+            ("msg_hd:https://example.com/a.jpg", 2048),
+            ("avt:https://example.com/u.jpg", 160),
+            ("stk:https://example.com/s.webp", 256),
+            ("custom_sticker:cs_1", 256),
+            ("msg_img:https://example.com/p.jpg", 512),
+            ("vid_th:https://example.com/v.jpg", 512),
+            ("ecard_img:https://example.com/e.jpg", 512),
+            ("cov:https://example.com/c.jpg", 768),
+            ("msg_gif:https://example.com/g.gif", 768),
+            ("other:https://example.com/x.png", 768),
+            ("unprefixed", 768),
+        ];
+        for (key, expected) in cases {
+            assert_eq!(max_decode_dim_for_image_key(key), expected, "key={key}");
+        }
+    }
+
+    fn test_client_for_att_tests(uid: &str) -> ZaloClient {
+        let session = ZaloSession {
+            uid: uid.to_string(),
+            imei: "test-imei".to_string(),
+            secret_key: "MDEyMzQ1Njc4OWFiY2RlZg==".to_string(),
+            user_agent: "ZaloTest/1.0".to_string(),
+            language: "vi".to_string(),
+            api_version: zalo_proto::version::ApiVersionInfo::default(),
+            computer_name: "TEST-PC".to_string(),
+            cookies: Vec::new(),
+            login_info: zalo_proto::models::LoginInfo::default(),
+            server_info: zalo_proto::models::ServerInfo::default(),
+            zpw_chts_new: Vec::new(),
+            zpw_ctrs_new: Vec::new(),
+        };
+        ZaloClient::from_session(session).expect("test ZaloClient")
+    }
+
+    #[test]
+    fn photo_or_gif_preview_text_formats_blank_and_captioned_values() {
+        assert_eq!(photo_or_gif_preview_text("chat.photo", ""), "[Hình ảnh]");
+        assert_eq!(
+            photo_or_gif_preview_text("chat.photo", "   \n\t "),
+            "[Hình ảnh]"
+        );
+        assert_eq!(photo_or_gif_preview_text("chat.gif", ""), "[GIF]");
+        assert_eq!(photo_or_gif_preview_text("chat.gif", "   "), "[GIF]");
+        assert_eq!(
+            photo_or_gif_preview_text("chat.photo", "  Xin chào  "),
+            "[Hình ảnh] Xin chào"
+        );
+        assert_eq!(
+            photo_or_gif_preview_text("chat.gif", "  Xin chào  "),
+            "[GIF] Xin chào"
+        );
+    }
+
+    #[test]
+    fn confirm_uploaded_att_msg_with_styles_maps_photo_caption_and_file_title() {
+        let db = ZaloDb::open_in_memory().expect("in-memory db");
+        let client = test_client_for_att_tests("self_1");
+        let thread = ThreadKey::user("peer_1");
+        let make_dbm = |cid: &str, ts: i64| DbMessage {
+            cli_msg_id: cid.into(),
+            thread_id: thread.thread_id.clone(),
+            thread_type: thread.db_type(),
+            ts,
+            is_self: true,
+            delivery_state: delivery_state::SENDING,
+            ..Default::default()
+        };
+
+        let captioned_photo = UploadedAttachmentResult {
+            client_id: 101,
+            msg_id: "m_photo_cap".into(),
+            href: "https://cdn.test/p1.jpg".into(),
+            thumb: "https://cdn.test/p1_thumb.jpg".into(),
+            hd_url: "https://cdn.test/p1_hd.jpg".into(),
+            file_size: 2048,
+            width: Some(800),
+            height: Some(600),
+            file_name: "clipboard_123.png".into(),
+            is_image: true,
+            group_layout_id: None,
+            total_item_in_group: None,
+        };
+        let mut dbm_cap = make_dbm("101", 1_000);
+        confirm_uploaded_att_msg_with_styles(
+            &db,
+            &client,
+            &thread,
+            &mut dbm_cap,
+            &captioned_photo,
+            "clipboard_123.png",
+            "Chụp màn hình",
+            &[],
+            0,
+            &[],
+            1_000,
+        );
+        assert_eq!(dbm_cap.msg_type, "chat.photo");
+        assert_eq!(dbm_cap.content_text, "[Hình ảnh] Chụp màn hình");
+        assert!(!dbm_cap.content_json.contains("clipboard_123.png"));
+        let json_cap: serde_json::Value =
+            serde_json::from_str(&dbm_cap.content_json).expect("captioned photo json");
+        assert_eq!(json_cap["title"], "Chụp màn hình");
+        assert_eq!(json_cap["description"], "");
+        let stored_cap = db
+            .get_message(&thread.thread_id, thread.db_type(), "m_photo_cap", "")
+            .expect("get captioned photo")
+            .expect("captioned photo persisted");
+        assert_eq!(stored_cap.content_text, "[Hình ảnh] Chụp màn hình");
+        assert_eq!(stored_cap.content_json, dbm_cap.content_json);
+        let conv_cap = db
+            .get_conversation(&thread.thread_id, thread.db_type())
+            .expect("get conv after captioned photo")
+            .expect("conv exists");
+        assert_eq!(conv_cap.last_msg_preview, "[Hình ảnh] Chụp màn hình");
+
+        let bare_photo = UploadedAttachmentResult {
+            client_id: 102,
+            msg_id: "m_photo_bare".into(),
+            href: "https://cdn.test/p2.jpg".into(),
+            thumb: "https://cdn.test/p2_thumb.jpg".into(),
+            hd_url: "https://cdn.test/p2_hd.jpg".into(),
+            file_size: 1024,
+            width: Some(640),
+            height: Some(480),
+            file_name: "clipboard_123.png".into(),
+            is_image: true,
+            group_layout_id: None,
+            total_item_in_group: None,
+        };
+        let mut dbm_bare = make_dbm("102", 2_000);
+        confirm_uploaded_att_msg_with_styles(
+            &db,
+            &client,
+            &thread,
+            &mut dbm_bare,
+            &bare_photo,
+            "clipboard_123.png",
+            "",
+            &[],
+            0,
+            &[],
+            2_000,
+        );
+        assert_eq!(dbm_bare.msg_type, "chat.photo");
+        assert_eq!(dbm_bare.content_text, "[Hình ảnh]");
+        assert!(!dbm_bare.content_json.contains("clipboard_123.png"));
+        let json_bare: serde_json::Value =
+            serde_json::from_str(&dbm_bare.content_json).expect("bare photo json");
+        assert_eq!(json_bare["title"], "");
+        assert_eq!(json_bare["description"], "");
+        let conv_bare = db
+            .get_conversation(&thread.thread_id, thread.db_type())
+            .expect("get conv after bare photo")
+            .expect("conv exists");
+        assert_eq!(conv_bare.last_msg_preview, "[Hình ảnh]");
+
+        let file_att = UploadedAttachmentResult {
+            client_id: 103,
+            msg_id: "m_file_1".into(),
+            href: "https://cdn.test/report.pdf".into(),
+            thumb: String::new(),
+            hd_url: String::new(),
+            file_size: 4096,
+            width: None,
+            height: None,
+            file_name: "report.pdf".into(),
+            is_image: false,
+            group_layout_id: None,
+            total_item_in_group: None,
+        };
+        let mut dbm_file = make_dbm("103", 3_000);
+        confirm_uploaded_att_msg_with_styles(
+            &db,
+            &client,
+            &thread,
+            &mut dbm_file,
+            &file_att,
+            "report.pdf",
+            "",
+            &[],
+            0,
+            &[],
+            3_000,
+        );
+        assert_eq!(dbm_file.msg_type, "share.file");
+        assert_eq!(dbm_file.content_text, "[Tệp] report.pdf");
+        let json_file: serde_json::Value =
+            serde_json::from_str(&dbm_file.content_json).expect("file json");
+        assert_eq!(json_file["title"], "report.pdf");
+        assert_eq!(json_file["description"], "");
+        let conv_file = db
+            .get_conversation(&thread.thread_id, thread.db_type())
+            .expect("get conv after file")
+            .expect("conv exists");
+        assert_eq!(conv_file.last_msg_preview, "[Tệp] report.pdf");
+    }
+
+    #[test]
+    fn message_preview_marks_borderless_photo_sticker_as_sticker() {
+        let raw_content = serde_json::json!({
+            "title": "",
+            "description": "",
+            "href": "https://cdn.test/sticker.webp",
+            "thumb": "https://cdn.test/sticker_thumb.webp",
+            "params": r#"{"width":256,"height":256}"#
+        });
+        let mut msg = zalo_proto::models::ZaloMessage {
+            action_id: "1".into(),
+            msg_id: "10".into(),
+            cli_msg_id: "10".into(),
+            msg_type: "chat.photo".into(),
+            uid_from: "200".into(),
+            id_to: "100".into(),
+            thread_id: "200".into(),
+            thread_type: ThreadType::User,
+            d_name: "Peer".into(),
+            ts: 1_700_000_000_000,
+            status: 0,
+            content: zalo_proto::models::MessageContent::from_raw_value(
+                raw_content.clone(),
+                "chat.photo",
+            ),
+            raw_content,
+            notify: String::new(),
+            property_ext: Some(serde_json::json!({
+                "type": 3,
+                "subType": 0,
+                "color": -1,
+                "size": -1
+            })),
+            params_ext: None,
+            text_properties: None,
+            quote: None,
+            mentions: Vec::new(),
+            is_self: false,
+            cmd: 501,
+            st: 0,
+            at: 0,
+            ttl: 0,
+            real_msg_id: "10".into(),
+        };
+        assert_eq!(message_preview(&msg), "[Sticker]");
+
+        msg.property_ext = None;
+        assert_eq!(message_preview(&msg), "[Hình ảnh]");
+    }
+
+    #[tokio::test]
+    async fn spawn_load_local_image_decodes_webp_and_reports_missing_file() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "zalo_rust_local_img_test_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp test dir");
+        let webp_path = tmp_dir.join("cs_test.webp");
+
+        let img = image::RgbaImage::from_pixel(12, 8, image::Rgba([24, 180, 240, 255]));
+        let mut encoded = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut encoded), ImageFormat::WebP)
+            .expect("encode test webp");
+        std::fs::write(&webp_path, &encoded).expect("write test webp");
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let egui_ctx = egui::Context::default();
+        spawn_load_local_image(
+            "custom_sticker:cs_test".to_string(),
+            webp_path.clone(),
+            tx.clone(),
+            egui_ctx.clone(),
+        );
+        match rx.recv().await.expect("decoded event") {
+            AppEvent::ImageDecoded(loaded) => {
+                assert_eq!(loaded.key, "custom_sticker:cs_test");
+                assert_eq!(loaded.width, 12);
+                assert_eq!(loaded.height, 8);
+                assert_eq!(loaded.rgba.len(), 12 * 8 * 4);
+            }
+            other => panic!("expected ImageDecoded, got {:?}", std::mem::discriminant(&other)),
+        }
+
+        let missing_path = tmp_dir.join("does_not_exist.webp");
+        spawn_load_local_image(
+            "custom_sticker:missing".to_string(),
+            missing_path,
+            tx,
+            egui_ctx,
+        );
+        match rx.recv().await.expect("failed event") {
+            AppEvent::ImageFailed { key } => {
+                assert_eq!(key, "custom_sticker:missing");
+            }
+            other => panic!("expected ImageFailed, got {:?}", std::mem::discriminant(&other)),
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -17,7 +17,7 @@ use crate::error::{Result, StoreError};
 use crate::paths::ensure_parent_dir;
 use crate::session::{pbkdf2_hmac_sha256, write_atomic};
 
-const CURRENT_SCHEMA_VERSION: &str = "11";
+const CURRENT_SCHEMA_VERSION: &str = "12";
 const MAX_E2EE_SIGNED_PREKEYS: i64 = 20;
 const MAX_CUSTOM_STICKER_ASSET_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SEARCH_SCAN: i64 = 50_000;
@@ -80,15 +80,18 @@ pub mod delivery_state {
     pub const SEEN: i32 = 3;
 }
 
-const USER_COLUMNS: &str = "uid, display_name, zalo_name, avatar, phone, status, gender, dob, is_friend, last_action_time, updated_at, alias, is_blocked, cover, sdob, is_close_friend, account_type, oa_info_json, biz_pkg_json, is_active_pc, is_active_web, account_status, user_mode";
+const USER_COLUMNS: &str = "uid, display_name, zalo_name, avatar, phone, status, gender, dob, is_friend, last_action_time, updated_at, alias, is_blocked, cover, sdob, is_close_friend, account_type, oa_info_json, biz_pkg_json, is_active_pc, is_active_web, account_status, user_mode, username, bgavatar";
 const GROUP_COLUMNS: &str = "group_id, name, avatar, description, creator_id, total_member, admin_ids_json, member_ids_json, members_json, version, updated_at, setting_json, pending_approve_json, invite_link, group_type, created_time";
+const CONVERSATION_COLUMN_COUNT: usize = 19;
 const CONVERSATION_COLUMNS: &str = "thread_id, thread_type, title, avatar, last_msg_id, last_msg_preview, last_msg_sender, last_msg_ts, unread_count, is_pinned, is_muted, is_cloud, labels_json, updated_at, is_hidden, is_archived, auto_delete_ttl, unread_mentions, last_msg_sender_uid";
+const CONVERSATION_COLUMNS_C: &str = "c.thread_id, c.thread_type, c.title, c.avatar, c.last_msg_id, c.last_msg_preview, c.last_msg_sender, c.last_msg_ts, c.unread_count, c.is_pinned, c.is_muted, c.is_cloud, c.labels_json, c.updated_at, c.is_hidden, c.is_archived, c.auto_delete_ttl, c.unread_mentions, c.last_msg_sender_uid";
 const MESSAGE_COLUMNS: &str = "id, msg_id, cli_msg_id, thread_id, thread_type, uid_from, sender_name, msg_type, content_text, content_json, quote_json, reactions_json, ts, is_self, is_recalled, is_deleted, delivery_state, raw_cmd, raw_st, raw_at, extra_json, ttl, is_starred";
 const MESSAGE_COLUMNS_M: &str = "m.id, m.msg_id, m.cli_msg_id, m.thread_id, m.thread_type, m.uid_from, m.sender_name, m.msg_type, m.content_text, m.content_json, m.quote_json, m.reactions_json, m.ts, m.is_self, m.is_recalled, m.is_deleted, m.delivery_state, m.raw_cmd, m.raw_st, m.raw_at, m.extra_json, m.ttl, m.is_starred";
 const STICKER_CACHE_COLUMNS: &str = "sticker_id, cate_id, url, sprite_url, webp_url, total_frames, duration, width, height, updated_at, sticker_type";
 const MEDIA_STORE_COLUMNS: &str = "thread_id, thread_type, item_id, media_type, sub_type, url, thumb_url, title, file_size, duration, width, height, ts";
 const QUICK_MESSAGE_COLUMNS: &str = "id, keyword, message, msg_type, updated_at, media_json";
 const BOARD_ITEM_COLUMNS: &str = "id, thread_id, thread_type, board_type, creator_id, title, params_json, start_time, duration, repeat_mode, is_pinned, updated_at";
+const BOARD_ITEM_COLUMNS_B: &str = "b.id, b.thread_id, b.thread_type, b.board_type, b.creator_id, b.title, b.params_json, b.start_time, b.duration, b.repeat_mode, b.is_pinned, b.updated_at";
 const SCHEDULED_MESSAGE_COLUMNS: &str = "id, thread_id, thread_type, text, attachment_paths_json, send_at_ms, status, error_text, created_at_ms";
 const ZCLOUD_ITEM_COLUMNS: &str = "noise_id, z_key, thread_id, thread_type, msg_type, action, action_type, cli_msg_id, glb_msg_id, src_id, dest_id, media_size, checksum, encrypt_info_json, media_info_json, msg_info_json, ts, cli_ts";
 
@@ -98,8 +101,9 @@ const UPSERT_USER_SQL: &str = "
         gender, dob, is_friend, last_action_time, updated_at,
         alias, is_blocked, cover, sdob, is_close_friend,
         account_type, oa_info_json, biz_pkg_json,
-        is_active_pc, is_active_web, account_status, user_mode
-    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+        is_active_pc, is_active_web, account_status, user_mode,
+        username, bgavatar
+    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
     ON CONFLICT(uid) DO UPDATE SET
         display_name = excluded.display_name,
         zalo_name = excluded.zalo_name,
@@ -158,6 +162,14 @@ const UPSERT_USER_SQL: &str = "
         user_mode = CASE
             WHEN excluded.user_mode != 0 THEN excluded.user_mode
             ELSE users.user_mode
+        END,
+        username = CASE
+            WHEN excluded.username != '' THEN excluded.username
+            ELSE users.username
+        END,
+        bgavatar = CASE
+            WHEN excluded.bgavatar != '' THEN excluded.bgavatar
+            ELSE users.bgavatar
         END
 ";
 
@@ -167,8 +179,9 @@ const UPSERT_USER_LOOKUP_PRESERVE_FRIENDSHIP_SQL: &str = "
         gender, dob, is_friend, last_action_time, updated_at,
         alias, is_blocked, cover, sdob, is_close_friend,
         account_type, oa_info_json, biz_pkg_json,
-        is_active_pc, is_active_web, account_status, user_mode
-    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+        is_active_pc, is_active_web, account_status, user_mode,
+        username, bgavatar
+    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
     ON CONFLICT(uid) DO UPDATE SET
         display_name = CASE
             WHEN excluded.display_name != '' THEN excluded.display_name
@@ -233,6 +246,62 @@ const UPSERT_USER_LOOKUP_PRESERVE_FRIENDSHIP_SQL: &str = "
         user_mode = CASE
             WHEN excluded.user_mode != 0 THEN excluded.user_mode
             ELSE users.user_mode
+        END,
+        username = CASE
+            WHEN excluded.username != '' THEN excluded.username
+            ELSE users.username
+        END,
+        bgavatar = CASE
+            WHEN excluded.bgavatar != '' THEN excluded.bgavatar
+            ELSE users.bgavatar
+        END
+";
+
+const UPSERT_AUTHORITATIVE_USER_SQL: &str = "
+    INSERT INTO users (
+        uid, display_name, zalo_name, avatar, phone, status,
+        gender, dob, is_friend, last_action_time, updated_at,
+        alias, is_blocked, cover, sdob, is_close_friend,
+        account_type, oa_info_json, biz_pkg_json,
+        is_active_pc, is_active_web, account_status, user_mode,
+        username, bgavatar
+    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
+    ON CONFLICT(uid) DO UPDATE SET
+        display_name = excluded.display_name,
+        zalo_name = excluded.zalo_name,
+        avatar = excluded.avatar,
+        phone = CASE
+            WHEN excluded.phone != '' THEN excluded.phone
+            ELSE users.phone
+        END,
+        status = excluded.status,
+        gender = excluded.gender,
+        dob = excluded.dob,
+        is_friend = excluded.is_friend,
+        last_action_time = CASE
+            WHEN excluded.last_action_time != 0 THEN excluded.last_action_time
+            ELSE users.last_action_time
+        END,
+        updated_at = excluded.updated_at,
+        alias = users.alias,
+        is_blocked = MAX(users.is_blocked, excluded.is_blocked),
+        cover = excluded.cover,
+        sdob = excluded.sdob,
+        is_close_friend = MAX(users.is_close_friend, excluded.is_close_friend),
+        account_type = excluded.account_type,
+        oa_info_json = excluded.oa_info_json,
+        biz_pkg_json = excluded.biz_pkg_json,
+        is_active_pc = excluded.is_active_pc,
+        is_active_web = excluded.is_active_web,
+        account_status = excluded.account_status,
+        user_mode = excluded.user_mode,
+        username = CASE
+            WHEN excluded.username != '' THEN excluded.username
+            ELSE users.username
+        END,
+        bgavatar = CASE
+            WHEN excluded.bgavatar != '' THEN excluded.bgavatar
+            ELSE users.bgavatar
         END
 ";
 
@@ -345,6 +414,15 @@ const BACKUP_UPSERT_CONVERSATION_SQL: &str = "
             WHEN excluded.last_msg_sender_uid != '' THEN excluded.last_msg_sender_uid
             ELSE conversations.last_msg_sender_uid
         END
+";
+
+const INSERT_CONVERSATION_IF_MISSING_SQL: &str = "
+    INSERT OR IGNORE INTO conversations (
+        thread_id, thread_type, title, avatar,
+        last_msg_id, last_msg_preview, last_msg_sender, last_msg_ts,
+        unread_count, is_pinned, is_muted, is_cloud, labels_json, updated_at,
+        is_hidden, is_archived, auto_delete_ttl, unread_mentions, last_msg_sender_uid
+    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
 ";
 
 const UPSERT_QUICK_MESSAGE_SQL: &str = "
@@ -600,6 +678,10 @@ pub struct DbUser {
     pub account_status: i32,
     #[serde(default)]
     pub user_mode: i32,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub bgavatar: String,
 }
 
 /// Group member profile serialized inside `groups.members_json`.
@@ -1172,12 +1254,21 @@ impl ZaloDb {
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
             PRAGMA busy_timeout = 5000;
+            PRAGMA cache_size = -2048;
+            PRAGMA wal_autocheckpoint = 250;
             ",
         )?;
         init_schema(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    /// Passively checkpoints the WAL and asks SQLite to release unused cached pages.
+    pub fn trim_memory(&self) {
+        if let Ok(conn) = self.lock() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA shrink_memory;");
+        }
     }
 
     /// Repairs legacy message previews and removes hidden synthetic group events idempotently.
@@ -1237,6 +1328,18 @@ impl ZaloDb {
             }
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Authoritatively updates a user profile so cleared status, gender flips, and reset mode/status
+    /// overwrite stale cached values while preserving local `alias`, `is_close_friend`, and `is_blocked`.
+    pub fn upsert_authoritative_profile(&self, user: &DbUser) -> Result<()> {
+        if user.uid.trim().is_empty() {
+            return Ok(());
+        }
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(UPSERT_AUTHORITATIVE_USER_SQL)?;
+        execute_user_upsert(&mut stmt, user)?;
         Ok(())
     }
 
@@ -1648,6 +1751,18 @@ impl ZaloDb {
         let mut stmt = conn.prepare(UPSERT_CONVERSATION_SQL)?;
         execute_conversation_upsert(&mut stmt, conv)?;
         Ok(())
+    }
+
+    /// Inserts a newly discovered conversation only when `(thread_id, thread_type)` does not yet exist,
+    /// returning `true` if inserted and leaving existing rows untouched.
+    pub fn upsert_conversation_if_missing(&self, conv: &DbConversation) -> Result<bool> {
+        if conv.thread_id.trim().is_empty() {
+            return Ok(false);
+        }
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(INSERT_CONVERSATION_IF_MISSING_SQL)?;
+        let changed = execute_conversation_stmt(&mut stmt, conv, false)?;
+        Ok(changed > 0)
     }
 
     /// Ensures a conversation row exists without clobbering existing title or local flags.
@@ -4799,6 +4914,34 @@ impl ZaloDb {
         collect_rows(rows)
     }
 
+    /// Lists cached reminder board items (`board_type = 1`) whose `start_time` falls within
+    /// `[min_start_ms, max_start_ms]`, joined with their unmuted conversation.
+    pub fn list_due_reminders(
+        &self,
+        min_start_ms: i64,
+        max_start_ms: i64,
+    ) -> Result<Vec<(DbConversation, DbBoardItem)>> {
+        let conn = self.lock()?;
+        let sql = format!(
+            "SELECT {CONVERSATION_COLUMNS_C}, {BOARD_ITEM_COLUMNS_B} \
+             FROM board_items_cache b \
+             JOIN conversations c \
+               ON b.thread_id = c.thread_id AND b.thread_type = c.thread_type \
+             WHERE b.board_type = 1 \
+               AND b.start_time >= ?1 \
+               AND b.start_time <= ?2 \
+               AND c.is_muted = 0 \
+             ORDER BY b.start_time ASC, b.id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![min_start_ms, max_start_ms], |row| {
+            let conv = map_conversation_row(row)?;
+            let item = map_board_item_row_offset(row, CONVERSATION_COLUMN_COUNT)?;
+            Ok((conv, item))
+        })?;
+        collect_rows(rows)
+    }
+
     /// Deletes a cached board item by `(thread_id, thread_type, id)`, returning `true` if removed.
     pub fn delete_board_item(
         &self,
@@ -7048,7 +7191,9 @@ fn init_schema(conn: &Connection) -> Result<()> {
             is_active_pc INTEGER NOT NULL DEFAULT 0,
             is_active_web INTEGER NOT NULL DEFAULT 0,
             account_status INTEGER NOT NULL DEFAULT 0,
-            user_mode INTEGER NOT NULL DEFAULT 0
+            user_mode INTEGER NOT NULL DEFAULT 0,
+            username TEXT NOT NULL DEFAULT '',
+            bgavatar TEXT NOT NULL DEFAULT ''
         );
 
         CREATE TABLE IF NOT EXISTS groups (
@@ -7349,6 +7494,8 @@ fn init_schema(conn: &Connection) -> Result<()> {
     ensure_column(&tx, "users", "is_active_web", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column(&tx, "users", "account_status", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column(&tx, "users", "user_mode", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(&tx, "users", "username", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(&tx, "users", "bgavatar", "TEXT NOT NULL DEFAULT ''")?;
 
     ensure_column(&tx, "conversations", "last_msg_sender_uid", "TEXT NOT NULL DEFAULT ''")?;
 
@@ -7412,6 +7559,9 @@ fn init_schema(conn: &Connection) -> Result<()> {
 
         CREATE INDEX IF NOT EXISTS idx_e2ee_sender_key_group
             ON e2ee_sender_key(group_id);
+
+        CREATE INDEX IF NOT EXISTS idx_board_items_reminder_time
+            ON board_items_cache(board_type, start_time);
         ",
     )?;
 
@@ -7431,7 +7581,7 @@ fn init_schema(conn: &Connection) -> Result<()> {
         migrate_v10_to_v11(&tx)?;
     }
 
-    if existing_version.is_none_or(|v| v < 11) {
+    if existing_version.is_none_or(|v| v < 12) {
         tx.execute(
             "INSERT INTO kv_meta (key, value) VALUES ('schema_version', ?1) \
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -8327,8 +8477,8 @@ fn sync_message_fts_entry_tx(
 ) -> Result<()> {
     let msg_key = make_msg_key(&msg.thread_id, msg.thread_type, &msg.msg_id, &msg.cli_msg_id);
     tx.execute(
-        "DELETE FROM messages_fts WHERE rowid = ?1 OR msg_key = ?2",
-        params![msg.id, msg_key],
+        "DELETE FROM messages_fts WHERE rowid = ?1",
+        params![msg.id],
     )?;
     if msg.is_deleted
         || msg.is_recalled
@@ -9568,6 +9718,8 @@ fn execute_user_upsert(stmt: &mut rusqlite::Statement<'_>, user: &DbUser) -> Res
         i32::from(user.is_active_web),
         user.account_status,
         user.user_mode,
+        user.username,
+        user.bgavatar,
     ])?;
     Ok(())
 }
@@ -9614,9 +9766,10 @@ fn upsert_groups_tx(tx: &Transaction<'_>, groups: &[DbGroup]) -> Result<()> {
     Ok(())
 }
 
-fn execute_conversation_upsert(
+fn execute_conversation_stmt(
     stmt: &mut rusqlite::Statement<'_>,
     conv: &DbConversation,
+    include_labels_check_param: bool,
 ) -> Result<usize> {
     let trimmed_labels = conv.labels_json.trim();
     let labels_insert = if trimmed_labels.is_empty() {
@@ -9624,29 +9777,47 @@ fn execute_conversation_upsert(
     } else {
         trimmed_labels
     };
-    let changed = stmt.execute(params![
-        conv.thread_id,
-        conv.thread_type,
-        conv.title,
-        conv.avatar,
-        conv.last_msg_id,
-        conv.last_msg_preview,
-        conv.last_msg_sender,
-        conv.last_msg_ts,
-        conv.unread_count,
-        i32::from(conv.is_pinned),
-        i32::from(conv.is_muted),
-        i32::from(conv.is_cloud),
-        labels_insert,
-        conv.updated_at,
-        i32::from(conv.is_hidden),
-        i32::from(conv.is_archived),
-        conv.auto_delete_ttl.max(0),
-        conv.unread_mentions.max(0),
-        conv.last_msg_sender_uid,
-        trimmed_labels,
-    ])?;
+    let is_pinned = i32::from(conv.is_pinned);
+    let is_muted = i32::from(conv.is_muted);
+    let is_cloud = i32::from(conv.is_cloud);
+    let is_hidden = i32::from(conv.is_hidden);
+    let is_archived = i32::from(conv.is_archived);
+    let auto_delete_ttl = conv.auto_delete_ttl.max(0);
+    let unread_mentions = conv.unread_mentions.max(0);
+
+    let mut param_values: Vec<&dyn rusqlite::ToSql> = vec![
+        &conv.thread_id,
+        &conv.thread_type,
+        &conv.title,
+        &conv.avatar,
+        &conv.last_msg_id,
+        &conv.last_msg_preview,
+        &conv.last_msg_sender,
+        &conv.last_msg_ts,
+        &conv.unread_count,
+        &is_pinned,
+        &is_muted,
+        &is_cloud,
+        &labels_insert,
+        &conv.updated_at,
+        &is_hidden,
+        &is_archived,
+        &auto_delete_ttl,
+        &unread_mentions,
+        &conv.last_msg_sender_uid,
+    ];
+    if include_labels_check_param {
+        param_values.push(&trimmed_labels);
+    }
+    let changed = stmt.execute(params_from_iter(param_values))?;
     Ok(changed)
+}
+
+fn execute_conversation_upsert(
+    stmt: &mut rusqlite::Statement<'_>,
+    conv: &DbConversation,
+) -> Result<usize> {
+    execute_conversation_stmt(stmt, conv, true)
 }
 
 fn execute_quick_message_upsert(
@@ -10234,6 +10405,8 @@ fn map_user_row(row: &Row<'_>) -> rusqlite::Result<DbUser> {
         is_active_web: row.get::<_, i32>(20)? != 0,
         account_status: row.get(21)?,
         user_mode: row.get(22)?,
+        username: row.get(23)?,
+        bgavatar: row.get(24)?,
     })
 }
 
@@ -10378,21 +10551,25 @@ fn map_quick_message_row(row: &Row<'_>) -> rusqlite::Result<DbQuickMessage> {
     })
 }
 
-fn map_board_item_row(row: &Row<'_>) -> rusqlite::Result<DbBoardItem> {
+fn map_board_item_row_offset(row: &Row<'_>, offset: usize) -> rusqlite::Result<DbBoardItem> {
     Ok(DbBoardItem {
-        id: row.get(0)?,
-        thread_id: row.get(1)?,
-        thread_type: row.get(2)?,
-        board_type: row.get(3)?,
-        creator_id: row.get(4)?,
-        title: row.get(5)?,
-        params_json: row.get(6)?,
-        start_time: row.get(7)?,
-        duration: row.get(8)?,
-        repeat_mode: row.get(9)?,
-        is_pinned: row.get::<_, i32>(10)? != 0,
-        updated_at: row.get(11)?,
+        id: row.get(offset)?,
+        thread_id: row.get(offset + 1)?,
+        thread_type: row.get(offset + 2)?,
+        board_type: row.get(offset + 3)?,
+        creator_id: row.get(offset + 4)?,
+        title: row.get(offset + 5)?,
+        params_json: row.get(offset + 6)?,
+        start_time: row.get(offset + 7)?,
+        duration: row.get(offset + 8)?,
+        repeat_mode: row.get(offset + 9)?,
+        is_pinned: row.get::<_, i32>(offset + 10)? != 0,
+        updated_at: row.get(offset + 11)?,
     })
+}
+
+fn map_board_item_row(row: &Row<'_>) -> rusqlite::Result<DbBoardItem> {
+    map_board_item_row_offset(row, 0)
 }
 
 fn map_scheduled_message_row(row: &Row<'_>) -> rusqlite::Result<DbScheduledMessage> {
@@ -16505,7 +16682,7 @@ mod tests {
                 db.get_kv("schema_version").unwrap().as_deref(),
                 Some(CURRENT_SCHEMA_VERSION)
             );
-            assert_eq!(CURRENT_SCHEMA_VERSION, "11");
+            assert_eq!(CURRENT_SCHEMA_VERSION, "12");
             assert_eq!(db.get_user("u9").unwrap().unwrap().display_name, "User Nine");
 
             let conn = db.lock().unwrap();
@@ -16606,7 +16783,7 @@ mod tests {
             let db = ZaloDb::open(&db_file).expect("migrate v10 to v11");
             assert_eq!(
                 db.get_kv("schema_version").unwrap().as_deref(),
-                Some("11")
+                Some(CURRENT_SCHEMA_VERSION)
             );
             assert_eq!(db.get_user("u10").unwrap().unwrap().display_name, "User Ten");
             assert_eq!(db.get_e2ee_metadata("u10").unwrap().unwrap().status, 1);
@@ -19123,5 +19300,615 @@ mod tests {
             .unwrap();
         let extra_m2: serde_json::Value = serde_json::from_str(&got_m2.extra_json).unwrap();
         assert_eq!(extra_m2["deliverUids"], serde_json::json!(["u9"]));
+    }
+
+    #[test]
+    fn list_due_reminders_filters_by_window_board_type_and_muted() {
+        let db = ZaloDb::open_in_memory().expect("open memory db");
+
+        {
+            let conn = db.lock().unwrap();
+            let cache_size: i64 = conn
+                .query_row("PRAGMA cache_size", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(cache_size, -2048);
+            let autocheckpoint: i64 = conn
+                .query_row("PRAGMA wal_autocheckpoint", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(autocheckpoint, 250);
+            let idx_exists: Option<i32> = conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_board_items_reminder_time' LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .unwrap();
+            assert!(idx_exists.is_some());
+        }
+
+        let conv_user = DbConversation {
+            thread_id: "u_due".to_string(),
+            thread_type: thread_type::USER,
+            title: "Alice".to_string(),
+            avatar: "https://example.com/a.jpg".to_string(),
+            last_msg_id: "m1".to_string(),
+            last_msg_preview: "hi".to_string(),
+            last_msg_sender: "Alice".to_string(),
+            last_msg_ts: 9_000,
+            unread_count: 2,
+            is_pinned: true,
+            is_muted: false,
+            is_cloud: false,
+            labels_json: r#"["work"]"#.to_string(),
+            updated_at: 9_500,
+            is_hidden: false,
+            is_archived: false,
+            auto_delete_ttl: 3_600,
+            unread_mentions: 1,
+            last_msg_sender_uid: "u_due".to_string(),
+        };
+        let conv_group = DbConversation {
+            thread_id: "g_due".to_string(),
+            thread_type: thread_type::GROUP,
+            title: "Project Sync".to_string(),
+            is_muted: false,
+            updated_at: 8_500,
+            ..Default::default()
+        };
+        let conv_muted = DbConversation {
+            thread_id: "g_muted".to_string(),
+            thread_type: thread_type::GROUP,
+            title: "Muted Group".to_string(),
+            is_muted: true,
+            updated_at: 8_000,
+            ..Default::default()
+        };
+        db.upsert_conversation(&conv_user).unwrap();
+        db.upsert_conversation(&conv_group).unwrap();
+        db.upsert_conversation(&conv_muted).unwrap();
+
+        let rem_edge_low = DbBoardItem {
+            id: "rem_low".to_string(),
+            thread_id: conv_user.thread_id.clone(),
+            thread_type: conv_user.thread_type,
+            board_type: 1,
+            creator_id: "u_due".to_string(),
+            title: "Lower boundary".to_string(),
+            params_json: r#"{"repeat":0}"#.to_string(),
+            start_time: 10_000,
+            duration: 600,
+            repeat_mode: 0,
+            is_pinned: true,
+            updated_at: 9_900,
+        };
+        let rem_edge_high = DbBoardItem {
+            id: "rem_high".to_string(),
+            thread_id: conv_group.thread_id.clone(),
+            thread_type: conv_group.thread_type,
+            board_type: 1,
+            creator_id: "u_owner".to_string(),
+            title: "Upper boundary".to_string(),
+            params_json: r#"{"repeat":1}"#.to_string(),
+            start_time: 20_000,
+            duration: -1,
+            repeat_mode: 1,
+            is_pinned: false,
+            updated_at: 19_000,
+        };
+        let rem_before = DbBoardItem {
+            id: "rem_before".to_string(),
+            thread_id: conv_user.thread_id.clone(),
+            thread_type: conv_user.thread_type,
+            board_type: 1,
+            title: "Too early".to_string(),
+            start_time: 9_999,
+            ..Default::default()
+        };
+        let rem_after = DbBoardItem {
+            id: "rem_after".to_string(),
+            thread_id: conv_user.thread_id.clone(),
+            thread_type: conv_user.thread_type,
+            board_type: 1,
+            title: "Too late".to_string(),
+            start_time: 20_001,
+            ..Default::default()
+        };
+        let non_reminder_topic = DbBoardItem {
+            id: "topic_in_window".to_string(),
+            thread_id: conv_group.thread_id.clone(),
+            thread_type: conv_group.thread_type,
+            board_type: 4,
+            title: "Note/Topic".to_string(),
+            start_time: 15_000,
+            ..Default::default()
+        };
+        let muted_reminder = DbBoardItem {
+            id: "rem_muted".to_string(),
+            thread_id: conv_muted.thread_id.clone(),
+            thread_type: conv_muted.thread_type,
+            board_type: 1,
+            title: "Muted".to_string(),
+            start_time: 15_000,
+            ..Default::default()
+        };
+        let orphan_reminder = DbBoardItem {
+            id: "rem_orphan".to_string(),
+            thread_id: "missing_conv".to_string(),
+            thread_type: thread_type::USER,
+            board_type: 1,
+            title: "Orphan".to_string(),
+            start_time: 15_000,
+            ..Default::default()
+        };
+
+        db.replace_board_items(
+            &conv_user.thread_id,
+            conv_user.thread_type,
+            &[rem_edge_low.clone(), rem_before, rem_after],
+        )
+        .unwrap();
+        db.replace_board_items(
+            &conv_group.thread_id,
+            conv_group.thread_type,
+            &[rem_edge_high.clone(), non_reminder_topic],
+        )
+        .unwrap();
+        db.replace_board_items(
+            &conv_muted.thread_id,
+            conv_muted.thread_type,
+            &[muted_reminder],
+        )
+        .unwrap();
+        db.replace_board_items("missing_conv", thread_type::USER, &[orphan_reminder])
+            .unwrap();
+
+        let due = db.list_due_reminders(10_000, 20_000).unwrap();
+        assert_eq!(due, vec![(conv_user, rem_edge_low), (conv_group, rem_edge_high)]);
+    }
+
+    #[test]
+    fn trim_memory_checkpoints_wal_and_shrinks_without_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "zalorust_trim_memory_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_file = dir.join("zalo.db");
+
+        {
+            let db = ZaloDb::open(&db_file).expect("open file db");
+            db.upsert_users(&[sample_user("u1", "Alice", true)])
+                .unwrap();
+            db.trim_memory();
+            let got = db.get_user("u1").unwrap().unwrap();
+            assert_eq!(got.display_name, "Alice");
+        }
+
+        let mem_db = ZaloDb::open_in_memory().expect("open memory db");
+        mem_db.trim_memory();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema_v11_migrates_to_v12_and_preserves_existing_rows() {
+        let dir = std::env::temp_dir().join(format!(
+            "zalorust_v11_to_v12_migration_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_file = dir.join("zalo.db");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        {
+            let conn = Connection::open(&db_file).expect("seed v11 db");
+            conn.execute_batch(
+                "
+                CREATE TABLE users (
+                    uid TEXT PRIMARY KEY,
+                    display_name TEXT NOT NULL,
+                    zalo_name TEXT NOT NULL,
+                    avatar TEXT NOT NULL,
+                    phone TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT '',
+                    gender INTEGER NOT NULL DEFAULT 0,
+                    dob INTEGER NOT NULL DEFAULT 0,
+                    is_friend INTEGER NOT NULL DEFAULT 0,
+                    last_action_time INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL,
+                    alias TEXT NOT NULL DEFAULT '',
+                    is_blocked INTEGER NOT NULL DEFAULT 0,
+                    cover TEXT NOT NULL DEFAULT '',
+                    sdob TEXT NOT NULL DEFAULT '',
+                    is_close_friend INTEGER NOT NULL DEFAULT 0,
+                    account_type INTEGER NOT NULL DEFAULT 0,
+                    oa_info_json TEXT NOT NULL DEFAULT '',
+                    biz_pkg_json TEXT NOT NULL DEFAULT '',
+                    is_active_pc INTEGER NOT NULL DEFAULT 0,
+                    is_active_web INTEGER NOT NULL DEFAULT 0,
+                    account_status INTEGER NOT NULL DEFAULT 0,
+                    user_mode INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE kv_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                INSERT INTO kv_meta (key, value) VALUES ('schema_version', '11');
+                INSERT INTO users (uid, display_name, zalo_name, avatar, updated_at)
+                    VALUES ('u11', 'User Eleven', 'u11_z', 'https://u11.jpg', 1100);
+                ",
+            )
+            .expect("seed v11 schema");
+        }
+
+        {
+            let db = ZaloDb::open(&db_file).expect("migrate v11 to v12");
+            assert_eq!(
+                db.get_kv("schema_version").unwrap().as_deref(),
+                Some("12")
+            );
+            let existing = db.get_user("u11").unwrap().expect("u11 preserved");
+            assert_eq!(existing.display_name, "User Eleven");
+            assert_eq!(existing.username, "");
+            assert_eq!(existing.bgavatar, "");
+
+            let mut updated = existing.clone();
+            updated.username = "user_eleven".to_string();
+            updated.bgavatar = "https://cdn.example/bg11.jpg".to_string();
+            updated.updated_at = 1200;
+            db.upsert_users(&[updated]).unwrap();
+
+            let partial = DbUser {
+                uid: "u11".to_string(),
+                display_name: "User Eleven Renamed".to_string(),
+                updated_at: 1300,
+                ..Default::default()
+            };
+            db.upsert_user_lookup_preserve_friendship(&partial).unwrap();
+
+            let after = db.get_user("u11").unwrap().unwrap();
+            assert_eq!(after.display_name, "User Eleven Renamed");
+            assert_eq!(after.username, "user_eleven");
+            assert_eq!(after.bgavatar, "https://cdn.example/bg11.jpg");
+
+            db.set_kv("schema_version", "99").unwrap();
+        }
+
+        {
+            let db = ZaloDb::open(&db_file).expect("reopen higher schema version");
+            assert_eq!(db.get_kv("schema_version").unwrap().as_deref(), Some("99"));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upsert_authoritative_profile_overwrites_cleared_fields_and_preserves_local_state() {
+        let db = ZaloDb::open_in_memory().expect("open memory db");
+
+        db.upsert_authoritative_profile(&DbUser::default()).unwrap();
+        assert!(db.list_all_users().unwrap().is_empty());
+
+        let initial = DbUser {
+            uid: "u_auth".to_string(),
+            display_name: "Old Name".to_string(),
+            zalo_name: "old_zalo".to_string(),
+            avatar: "https://cdn.example/old_avt.jpg".to_string(),
+            phone: "0909123456".to_string(),
+            status: "hi".to_string(),
+            gender: 1,
+            dob: 19950101,
+            is_friend: true,
+            last_action_time: 50_000,
+            updated_at: 1_000,
+            alias: "Local Bestie".to_string(),
+            is_blocked: true,
+            cover: "https://cdn.example/old_cover.jpg".to_string(),
+            sdob: "01/01/1995".to_string(),
+            is_close_friend: true,
+            account_type: 2,
+            oa_info_json: r#"{"oa":1}"#.to_string(),
+            biz_pkg_json: r#"{"pkg":1}"#.to_string(),
+            is_active_pc: true,
+            is_active_web: true,
+            account_status: 1,
+            user_mode: 2,
+            username: "alice_vn".to_string(),
+            bgavatar: "https://cdn.example/old_bg.jpg".to_string(),
+        };
+        db.upsert_users(&[initial]).unwrap();
+
+        let cleared = DbUser {
+            uid: "u_auth".to_string(),
+            display_name: "New Name".to_string(),
+            zalo_name: "new_zalo".to_string(),
+            avatar: String::new(),
+            phone: String::new(),
+            status: String::new(),
+            gender: 0,
+            dob: 0,
+            is_friend: false,
+            last_action_time: 0,
+            updated_at: 2_000,
+            alias: "ShouldNotOverwrite".to_string(),
+            is_blocked: false,
+            cover: String::new(),
+            sdob: String::new(),
+            is_close_friend: false,
+            account_type: 0,
+            oa_info_json: String::new(),
+            biz_pkg_json: String::new(),
+            is_active_pc: false,
+            is_active_web: false,
+            account_status: 0,
+            user_mode: 0,
+            username: String::new(),
+            bgavatar: String::new(),
+        };
+        db.upsert_authoritative_profile(&cleared).unwrap();
+
+        let got = db.get_user("u_auth").unwrap().unwrap();
+        assert_eq!(got.display_name, "New Name");
+        assert_eq!(got.zalo_name, "new_zalo");
+        assert_eq!(got.avatar, "");
+        assert_eq!(got.status, "");
+        assert_eq!(got.gender, 0);
+        assert_eq!(got.dob, 0);
+        assert_eq!(got.sdob, "");
+        assert_eq!(got.cover, "");
+        assert_eq!(got.user_mode, 0);
+        assert_eq!(got.account_status, 0);
+        assert!(!got.is_active_pc);
+        assert!(!got.is_active_web);
+        assert_eq!(got.account_type, 0);
+        assert_eq!(got.oa_info_json, "");
+        assert_eq!(got.biz_pkg_json, "");
+        assert!(!got.is_friend);
+        assert_eq!(got.updated_at, 2_000);
+        assert_eq!(got.phone, "0909123456");
+        assert_eq!(got.username, "alice_vn");
+        assert_eq!(got.bgavatar, "https://cdn.example/old_bg.jpg");
+        assert_eq!(got.last_action_time, 50_000);
+        assert_eq!(got.alias, "Local Bestie");
+        assert!(got.is_close_friend);
+        assert!(got.is_blocked);
+
+        let updated = DbUser {
+            uid: "u_auth".to_string(),
+            display_name: "New Name".to_string(),
+            zalo_name: "new_zalo".to_string(),
+            avatar: "https://cdn.example/new_avt.jpg".to_string(),
+            phone: "0988777666".to_string(),
+            username: "alice_updated".to_string(),
+            bgavatar: "https://cdn.example/new_bg.jpg".to_string(),
+            last_action_time: 80_000,
+            is_friend: true,
+            updated_at: 3_000,
+            ..Default::default()
+        };
+        db.upsert_authoritative_profile(&updated).unwrap();
+
+        let got2 = db.get_user("u_auth").unwrap().unwrap();
+        assert_eq!(got2.phone, "0988777666");
+        assert_eq!(got2.username, "alice_updated");
+        assert_eq!(got2.bgavatar, "https://cdn.example/new_bg.jpg");
+        assert_eq!(got2.last_action_time, 80_000);
+        assert!(got2.is_friend);
+        assert_eq!(got2.alias, "Local Bestie");
+
+        let backup_json = db.export_full_backup_json().unwrap();
+        let restored_db = ZaloDb::open_in_memory().expect("open restore target");
+        restored_db.import_backup_json(&backup_json).unwrap();
+        let restored = restored_db.get_user("u_auth").unwrap().unwrap();
+        assert_eq!(restored.username, "alice_updated");
+        assert_eq!(restored.bgavatar, "https://cdn.example/new_bg.jpg");
+
+        let legacy_backup = r#"{
+            "version": 1,
+            "users": [{
+                "uid": "u_legacy",
+                "display_name": "Legacy",
+                "zalo_name": "legacy_z",
+                "avatar": "",
+                "phone": "",
+                "status": "",
+                "gender": 0,
+                "dob": 0,
+                "is_friend": false,
+                "last_action_time": 0,
+                "updated_at": 100
+            }]
+        }"#;
+        restored_db.import_backup_json(legacy_backup).unwrap();
+        let legacy_user = restored_db.get_user("u_legacy").unwrap().unwrap();
+        assert_eq!(legacy_user.username, "");
+        assert_eq!(legacy_user.bgavatar, "");
+    }
+
+    #[test]
+    fn upsert_conversation_if_missing_inserts_new_and_preserves_existing() {
+        let db = ZaloDb::open_in_memory().expect("open memory db");
+
+        let blank = DbConversation {
+            thread_id: "   ".to_string(),
+            ..Default::default()
+        };
+        assert!(!db.upsert_conversation_if_missing(&blank).unwrap());
+
+        let initial = DbConversation {
+            thread_id: "u_conv".to_string(),
+            thread_type: thread_type::USER,
+            title: "Alice".to_string(),
+            avatar: "https://cdn.example/a.jpg".to_string(),
+            last_msg_id: "m_100".to_string(),
+            last_msg_preview: "Local preview".to_string(),
+            last_msg_sender: "Alice".to_string(),
+            last_msg_ts: 10_000,
+            unread_count: 5,
+            is_pinned: true,
+            is_muted: true,
+            is_cloud: false,
+            labels_json: r#"["vip"]"#.to_string(),
+            updated_at: 10_500,
+            is_hidden: true,
+            is_archived: true,
+            auto_delete_ttl: 3_600,
+            unread_mentions: 2,
+            last_msg_sender_uid: "u_conv".to_string(),
+        };
+        assert!(db.upsert_conversation_if_missing(&initial).unwrap());
+        db.upsert_draft("u_conv", thread_type::USER, "Unsent local draft", 10_600)
+            .unwrap();
+
+        let incoming_overwrite_attempt = DbConversation {
+            thread_id: "u_conv".to_string(),
+            thread_type: thread_type::USER,
+            title: "Changed Title".to_string(),
+            avatar: "https://cdn.example/other.jpg".to_string(),
+            last_msg_id: "m_200".to_string(),
+            last_msg_preview: "Synced preview".to_string(),
+            last_msg_sender: "Other".to_string(),
+            last_msg_ts: 20_000,
+            unread_count: 0,
+            is_pinned: false,
+            is_muted: false,
+            is_cloud: true,
+            labels_json: "[]".to_string(),
+            updated_at: 20_500,
+            is_hidden: false,
+            is_archived: false,
+            auto_delete_ttl: 0,
+            unread_mentions: 0,
+            last_msg_sender_uid: "u_other".to_string(),
+        };
+        assert!(
+            !db.upsert_conversation_if_missing(&incoming_overwrite_attempt)
+                .unwrap()
+        );
+
+        let stored = db
+            .get_conversation("u_conv", thread_type::USER)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored, initial);
+        assert_eq!(
+            db.load_all_drafts().unwrap(),
+            vec![(
+                "u_conv".to_string(),
+                thread_type::USER,
+                "Unsent local draft".to_string()
+            )]
+        );
+
+        let same_id_group = DbConversation {
+            thread_id: "u_conv".to_string(),
+            thread_type: thread_type::GROUP,
+            title: "Group With Same Id".to_string(),
+            updated_at: 30_000,
+            ..Default::default()
+        };
+        assert!(db.upsert_conversation_if_missing(&same_id_group).unwrap());
+        assert_eq!(
+            db.get_conversation("u_conv", thread_type::GROUP)
+                .unwrap()
+                .unwrap()
+                .title,
+            "Group With Same Id"
+        );
+    }
+
+    #[test]
+    fn sync_message_fts_uses_rowid_index_and_replaces_updated_text() {
+        let db = ZaloDb::open_in_memory().expect("open memory db");
+
+        {
+            let conn = db.lock().unwrap();
+            let mut explain_stmt = conn
+                .prepare("EXPLAIN QUERY PLAN DELETE FROM messages_fts WHERE rowid = ?1")
+                .unwrap();
+            let plan_details = collect_rows(
+                explain_stmt
+                    .query_map([1_i64], |row| row.get::<_, String>(3))
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(plan_details.len(), 1);
+            let detail_upper = plan_details[0].to_ascii_uppercase();
+            assert!(
+                detail_upper.contains("VIRTUAL TABLE INDEX") && detail_upper.ends_with(":="),
+                "expected FTS5 rowid equality index lookup, got: {}",
+                plan_details[0]
+            );
+
+            let mut scan_stmt = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN DELETE FROM messages_fts WHERE rowid = ?1 OR msg_key = ?2",
+                )
+                .unwrap();
+            let scan_details = collect_rows(
+                scan_stmt
+                    .query_map(params![1_i64, "u1:0:cli-fts-update"], |row| {
+                        row.get::<_, String>(3)
+                    })
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(
+                scan_details.iter().all(|d| !d.ends_with(":=")),
+                "expected OR msg_key query to degrade to unindexed scan: {scan_details:?}"
+            );
+        }
+
+        let mut msg = sample_msg("cli-fts-update", "m-fts-update", 1_000, "Original alpha payload");
+        msg.content_json = "{}".to_string();
+        db.upsert_message(&msg).unwrap();
+
+        msg.content_text = "Updated omega payload".to_string();
+        db.upsert_message(&msg).unwrap();
+
+        let expected_key = make_msg_key(
+            &msg.thread_id,
+            msg.thread_type,
+            &msg.msg_id,
+            &msg.cli_msg_id,
+        );
+        {
+            let conn = db.lock().unwrap();
+            let fts_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(1) FROM messages_fts WHERE msg_key = ?1",
+                    [expected_key.as_str()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(fts_count, 1);
+        }
+
+        let new_hits = db
+            .search_messages_fts(
+                None,
+                &MessageSearchFilter {
+                    query: "omega",
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(new_hits.len(), 1);
+        assert_eq!(new_hits[0].msg_id, "m-fts-update");
+        assert_eq!(new_hits[0].content_text, "Updated omega payload");
+
+        let old_hits = db
+            .search_messages_fts(
+                None,
+                &MessageSearchFilter {
+                    query: "alpha",
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(old_hits.is_empty());
     }
 }

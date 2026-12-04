@@ -1218,6 +1218,26 @@ pub struct LastOnlineResponse {
     pub last_online: i64,
 }
 
+/// Full-resolution avatar URLs returned by `/api/social/profile/avatar`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FullAvatarInfo {
+    #[serde(default, alias = "fullAvatar", deserialize_with = "de_string_from_any")]
+    pub full_avatar: String,
+    #[serde(default, alias = "bkFullAvatar", deserialize_with = "de_string_from_any")]
+    pub bk_full_avatar: String,
+}
+
+/// Extra profile photos and shared group IDs returned by `/api/social/profile/extra`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProfileExtraInfo {
+    #[serde(default, deserialize_with = "de_string_vec_default")]
+    pub photos: Vec<String>,
+    #[serde(default, alias = "bkPhotos", deserialize_with = "de_string_vec_default")]
+    pub bk_photos: Vec<String>,
+    #[serde(default, alias = "groupIds", deserialize_with = "de_string_vec_default")]
+    pub group_ids: Vec<String>,
+}
+
 /// Metadata for a sent friend request.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct FriendRequestInfo {
@@ -4312,6 +4332,113 @@ pub struct SendMessageResult {
 pub struct SendMessageResponse {
     pub message: Option<SendMessageResult>,
     pub attachment: Vec<UploadedAttachmentResult>,
+}
+
+/// Bubble layout type indicating a borderless photo-sticker message.
+pub const MSG_BUBBLE_LAYOUT_TYPE_NO_BORDER: i32 = 3;
+
+/// Options for sending a borderless photo-sticker by CDN URL (`/api/{message|group}/photo_url`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PhotoStickerSendOptions {
+    pub ori_url: String,
+    pub hd_url: String,
+    pub thumb_url: String,
+    pub webp_url: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub thumb_width: Option<u32>,
+    pub thumb_height: Option<u32>,
+    pub content_id: Option<String>,
+    pub p_sticker_type: Option<i32>,
+    pub src_str: Option<String>,
+    pub src_type: Option<i32>,
+    pub ttl: u64,
+    pub client_id: Option<i64>,
+    pub quote: Option<QuoteInput>,
+    pub urgency: Option<Urgency>,
+}
+
+/// Builds the `properties` JSON object for a borderless photo-sticker payload.
+pub fn build_no_border_sticker_properties(
+    src_str: Option<&str>,
+    src_type: Option<i32>,
+) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    map.insert("subType".into(), serde_json::json!(0));
+    map.insert("color".into(), serde_json::json!(-1));
+    map.insert("size".into(), serde_json::json!(-1));
+    map.insert(
+        "type".into(),
+        serde_json::json!(MSG_BUBBLE_LAYOUT_TYPE_NO_BORDER),
+    );
+    if src_str.is_some() || src_type.is_some() {
+        let ext = serde_json::json!({
+            "sSrcStr": src_str.unwrap_or(""),
+            "sSrcType": src_type.unwrap_or(0),
+        });
+        map.insert("ext".into(), serde_json::Value::String(ext.to_string()));
+    }
+    serde_json::Value::Object(map)
+}
+
+fn parse_lenient_json_value(
+    val: Option<&serde_json::Value>,
+) -> Option<std::borrow::Cow<'_, serde_json::Value>> {
+    match val? {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                serde_json::from_str::<serde_json::Value>(trimmed)
+                    .ok()
+                    .map(std::borrow::Cow::Owned)
+            }
+        }
+        other => Some(std::borrow::Cow::Borrowed(other)),
+    }
+}
+
+fn json_as_i64(val: &serde_json::Value) -> Option<i64> {
+    val.as_i64()
+        .or_else(|| val.as_u64().and_then(|u| i64::try_from(u).ok()))
+        .or_else(|| val.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+}
+
+fn is_non_empty_json_str(val: &serde_json::Value) -> bool {
+    val.as_str().is_some_and(|s| !s.trim().is_empty())
+}
+
+/// Returns `true` when `property_ext` or `params` identifies a borderless photo-sticker message.
+pub fn is_borderless_photo_sticker(
+    property_ext: Option<&serde_json::Value>,
+    params: Option<&serde_json::Value>,
+) -> bool {
+    let target_layout = i64::from(MSG_BUBBLE_LAYOUT_TYPE_NO_BORDER);
+    if let Some(prop) = parse_lenient_json_value(property_ext)
+        && (prop.get("type").and_then(json_as_i64) == Some(target_layout)
+            || prop.get("msgBubbleLayoutType").and_then(json_as_i64) == Some(target_layout))
+    {
+        return true;
+    }
+
+    if let Some(p) = parse_lenient_json_value(params) {
+        if p.get("pStickerType")
+            .and_then(json_as_i64)
+            .is_some_and(|v| v > 0)
+        {
+            return true;
+        }
+        let has_content_id = p.get("contentId").is_some_and(is_non_empty_json_str);
+        let has_webp_url = parse_lenient_json_value(p.get("webp"))
+            .is_some_and(|w| w.get("url").is_some_and(is_non_empty_json_str));
+        if has_content_id && has_webp_url {
+            return true;
+        }
+    }
+
+    false
 }
 
 /// Generic `{ status: i32 }` response.
@@ -8565,5 +8692,47 @@ mod tests {
         );
         assert!(params_str_one.should_count_unread());
         assert!(params_str_one.should_notify());
+    }
+
+    #[test]
+    fn no_border_sticker_properties_and_detection() {
+        let bare = build_no_border_sticker_properties(None, None);
+        assert_eq!(bare["subType"], 0);
+        assert_eq!(bare["color"], -1);
+        assert_eq!(bare["size"], -1);
+        assert_eq!(bare["type"], MSG_BUBBLE_LAYOUT_TYPE_NO_BORDER);
+        assert!(bare.get("ext").is_none());
+
+        let with_ext = build_no_border_sticker_properties(Some("@STICKER"), Some(0));
+        assert_eq!(with_ext["type"], 3);
+        let ext_val: serde_json::Value =
+            serde_json::from_str(with_ext["ext"].as_str().unwrap()).unwrap();
+        assert_eq!(ext_val["sSrcStr"], "@STICKER");
+        assert_eq!(ext_val["sSrcType"], 0);
+
+        let obj_prop = serde_json::json!({ "type": 3, "subType": 0 });
+        assert!(is_borderless_photo_sticker(Some(&obj_prop), None));
+
+        let layout_prop = serde_json::json!({ "msgBubbleLayoutType": "3" });
+        assert!(is_borderless_photo_sticker(Some(&layout_prop), None));
+
+        let str_prop = serde_json::Value::String(r#"{"type":3,"color":-1}"#.into());
+        assert!(is_borderless_photo_sticker(Some(&str_prop), None));
+
+        let pst_params = serde_json::json!({ "pStickerType": 1 });
+        assert!(is_borderless_photo_sticker(None, Some(&pst_params)));
+
+        let webp_params = serde_json::json!({
+            "contentId": "stk_42",
+            "webp": { "width": 256, "height": 256, "url": "https://cdn/s.webp" }
+        });
+        assert!(is_borderless_photo_sticker(None, Some(&webp_params)));
+
+        let regular_prop = serde_json::json!({ "type": 0 });
+        let regular_params = serde_json::json!({ "hdSize": 10240, "pStickerType": 0 });
+        assert!(!is_borderless_photo_sticker(
+            Some(&regular_prop),
+            Some(&regular_params)
+        ));
     }
 }

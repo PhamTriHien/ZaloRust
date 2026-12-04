@@ -1,4 +1,6 @@
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use egui::{
     Color32, CornerRadius, CursorIcon, FontFamily, FontId, Margin, RichText, Shadow, Stroke,
@@ -396,11 +398,53 @@ pub fn high_contrast_palette(dark: bool) -> ZaloPalette {
     }
 }
 
+const OS_QUERY_CACHE_TTL: Duration = Duration::from_secs(2);
+
+static OS_DARK_MODE_CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+static OS_HIGH_CONTRAST_CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+
+fn cached_ttl_bool_at(
+    cache: &Mutex<Option<(Instant, bool)>>,
+    now: Instant,
+    ttl: Duration,
+    query: impl FnOnce() -> bool,
+) -> bool {
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cached_at, value)) = *guard
+        && now.saturating_duration_since(cached_at) < ttl
+    {
+        return value;
+    }
+    let fresh = query();
+    *guard = Some((now, fresh));
+    fresh
+}
+
+/// Returns whether OS dark mode is active, cached for 2 seconds.
+pub fn cached_os_dark_mode() -> bool {
+    cached_ttl_bool_at(
+        &OS_DARK_MODE_CACHE,
+        Instant::now(),
+        OS_QUERY_CACHE_TTL,
+        crate::platform::is_system_dark_mode,
+    )
+}
+
+/// Returns whether OS high-contrast mode is active, cached for 2 seconds.
+pub fn cached_os_high_contrast() -> bool {
+    cached_ttl_bool_at(
+        &OS_HIGH_CONTRAST_CACHE,
+        Instant::now(),
+        OS_QUERY_CACHE_TTL,
+        crate::platform::is_windows_high_contrast,
+    )
+}
+
 pub fn resolve_dark_mode(mode: ThemeMode) -> bool {
     match mode {
         ThemeMode::Light | ThemeMode::GlassLight => false,
         ThemeMode::Dark | ThemeMode::GlassDark => true,
-        ThemeMode::System => crate::platform::is_system_dark_mode(),
+        ThemeMode::System => cached_os_dark_mode(),
     }
 }
 
@@ -601,8 +645,7 @@ pub fn resolve_palette(
     high_contrast_override: Option<bool>,
 ) -> ZaloPalette {
     let dark = resolve_dark_mode(mode);
-    let high_contrast =
-        high_contrast_override.unwrap_or_else(crate::platform::is_windows_high_contrast);
+    let high_contrast = high_contrast_override.unwrap_or_else(cached_os_high_contrast);
     if high_contrast {
         return high_contrast_palette(dark);
     }
@@ -814,7 +857,6 @@ pub fn apply_theme_full(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
     static FONT_SCALE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -1258,5 +1300,55 @@ mod tests {
         for pal in [base_dark, indigo_dark, teal_dark, violet_dark] {
             assert!(contrast_ratio(Color32::WHITE, pal.nav_rail_bg) >= 7.0);
         }
+    }
+
+    #[test]
+    fn os_theme_ttl_cache_returns_consistent_values_and_expires_after_ttl() {
+        let dark_first = cached_os_dark_mode();
+        let dark_second = cached_os_dark_mode();
+        assert_eq!(dark_first, dark_second);
+        assert_eq!(resolve_dark_mode(ThemeMode::System), dark_first);
+
+        let hc_first = cached_os_high_contrast();
+        let hc_second = cached_os_high_contrast();
+        assert_eq!(hc_first, hc_second);
+
+        let sys_pal = resolve_palette(ThemeMode::System, AccentPreset::ZaloBlue, None);
+        let expected_hc_pal = high_contrast_palette(dark_first);
+        if hc_first {
+            assert_eq!(sys_pal.text_primary, expected_hc_pal.text_primary);
+        }
+
+        let local_cache: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+        let mut calls = 0usize;
+        let t0 = Instant::now();
+
+        let v1 = cached_ttl_bool_at(&local_cache, t0, OS_QUERY_CACHE_TTL, || {
+            calls += 1;
+            true
+        });
+        let v2 = cached_ttl_bool_at(
+            &local_cache,
+            t0 + Duration::from_secs(1),
+            OS_QUERY_CACHE_TTL,
+            || {
+                calls += 1;
+                false
+            },
+        );
+        let v3 = cached_ttl_bool_at(
+            &local_cache,
+            t0 + Duration::from_secs(2),
+            OS_QUERY_CACHE_TTL,
+            || {
+                calls += 1;
+                false
+            },
+        );
+
+        assert!(v1);
+        assert!(v2);
+        assert!(!v3);
+        assert_eq!(calls, 2);
     }
 }

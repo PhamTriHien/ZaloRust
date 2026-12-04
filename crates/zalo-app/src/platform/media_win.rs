@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -29,9 +30,9 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
-    DWriteCreateFactory, IDWriteFactory,
+    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -76,8 +77,9 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, CO_MTA_USAGE_COOKIE, COINIT_MULTITHREADED, CoCreateInstance,
-    CoDecrementMTAUsage, CoIncrementMTAUsage, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    CLSCTX_INPROC_SERVER, CO_MTA_USAGE_COOKIE, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
+    CoCreateInstance, CoDecrementMTAUsage, CoIncrementMTAUsage, CoInitializeEx, CoTaskMemFree,
+    CoUninitialize,
 };
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
@@ -1484,9 +1486,19 @@ impl ComGuard {
                 should_uninit: true,
             })
         } else if hr == RPC_E_CHANGED_MODE {
-            Ok(Self {
-                should_uninit: false,
-            })
+            // Thread is already STA (e.g. UI/OLE thread); take an STA ref so COM stays
+            // initialized for the full lifetime of this guard (including thread-local caches).
+            let sta_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            if sta_hr == S_OK || sta_hr == S_FALSE {
+                Ok(Self {
+                    should_uninit: true,
+                })
+            } else {
+                Err(format!(
+                    "Không khởi tạo được COM STA (HRESULT 0x{:08X})",
+                    sta_hr.0 as u32
+                ))
+            }
         } else {
             Err(format!("Không khởi tạo được COM (HRESULT 0x{:08X})", hr.0 as u32))
         }
@@ -2690,6 +2702,53 @@ fn read_unpremultiplied_rgba_from_wic_bitmap(
     Some((rgba, has_visible))
 }
 
+struct D2dFactories {
+    wic: IWICImagingFactory,
+    d2d: ID2D1Factory,
+    dwrite: IDWriteFactory,
+    // Declared last so COM factories Release() before CoUninitialize() runs on thread exit.
+    _com: ComGuard,
+}
+
+impl D2dFactories {
+    fn init() -> Option<Self> {
+        let com = ComGuard::init().ok()?;
+        let wic: IWICImagingFactory =
+            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+                .ok()?;
+        let d2d: ID2D1Factory =
+            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }.ok()?;
+        let dwrite: IDWriteFactory =
+            unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }.ok()?;
+        Some(Self {
+            wic,
+            d2d,
+            dwrite,
+            _com: com,
+        })
+    }
+}
+
+thread_local! {
+    static D2D_FACTORIES: RefCell<Option<D2dFactories>> = const { RefCell::new(None) };
+}
+
+fn with_thread_local_d2d_factories<R>(
+    f: impl FnOnce(&IWICImagingFactory, &ID2D1Factory, &IDWriteFactory) -> Option<R>,
+) -> Option<R> {
+    D2D_FACTORIES
+        .try_with(|cell| {
+            let mut slot = cell.try_borrow_mut().ok()?;
+            if slot.is_none() {
+                *slot = Some(D2dFactories::init()?);
+            }
+            let factories = slot.as_ref()?;
+            f(&factories.wic, &factories.d2d, &factories.dwrite)
+        })
+        .ok()
+        .flatten()
+}
+
 /// Rasterizes a Unicode emoji using Windows Direct2D + DirectWrite color font (`Segoe UI Emoji`)
 /// into an unpremultiplied RGBA8 buffer `(width, height, rgba)`.
 pub fn rasterize_color_emoji_rgba(emoji: &str, px_size: u32) -> Option<(u32, u32, Vec<u8>)> {
@@ -2697,89 +2756,84 @@ pub fn rasterize_color_emoji_rgba(emoji: &str, px_size: u32) -> Option<(u32, u32
         return None;
     }
     let side = px_size.clamp(8, 512);
-    let _com = ComGuard::init().ok()?;
 
-    let wic: IWICImagingFactory =
-        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.ok()?;
-    let d2d: ID2D1Factory =
-        unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }.ok()?;
-    let dwrite: IDWriteFactory =
-        unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }.ok()?;
+    with_thread_local_d2d_factories(|wic, d2d, dwrite| {
+        let (bitmap, rt, is_bgra) = create_d2d_wic_render_target(wic, d2d, side, side)?;
 
-    let (bitmap, rt, is_bgra) = create_d2d_wic_render_target(&wic, &d2d, side, side)?;
+        let utf16: Vec<u16> = emoji.encode_utf16().collect();
+        let side_f = side as f32;
+        let create_layout =
+            |font_size: f32| -> Option<windows::Win32::Graphics::DirectWrite::IDWriteTextLayout> {
+                let fmt = unsafe {
+                    dwrite.CreateTextFormat(
+                        w!("Segoe UI Emoji"),
+                        None,
+                        DWRITE_FONT_WEIGHT_NORMAL,
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        font_size,
+                        w!("en-US"),
+                    )
+                }
+                .ok()?;
+                let _ = unsafe { fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER) };
+                let _ = unsafe { fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER) };
+                let _ = unsafe { fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP) };
+                unsafe { dwrite.CreateTextLayout(&utf16, &fmt, side_f, side_f) }.ok()
+            };
 
-    let utf16: Vec<u16> = emoji.encode_utf16().collect();
-    let side_f = side as f32;
-    let create_layout = |font_size: f32| -> Option<windows::Win32::Graphics::DirectWrite::IDWriteTextLayout> {
-        let fmt = unsafe {
-            dwrite.CreateTextFormat(
-                w!("Segoe UI Emoji"),
+        let initial_font_size = (side_f * 0.78).max(6.0);
+        let mut text_layout = create_layout(initial_font_size)?;
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        if unsafe { text_layout.GetMetrics(&mut metrics) }.is_ok() {
+            let max_dim = metrics.width.max(metrics.height);
+            if max_dim > side_f * 0.96 && max_dim.is_finite() {
+                let scaled_font = (initial_font_size * (side_f * 0.92 / max_dim)).max(4.0);
+                if let Some(shrunk) = create_layout(scaled_font) {
+                    text_layout = shrunk;
+                }
+            }
+        }
+
+        let brush = unsafe {
+            rt.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
                 None,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                font_size,
-                w!("en-US"),
             )
         }
         .ok()?;
-        let _ = unsafe { fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER) };
-        let _ = unsafe { fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER) };
-        let _ = unsafe { fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP) };
-        unsafe { dwrite.CreateTextLayout(&utf16, &fmt, side_f, side_f) }.ok()
-    };
 
-    let initial_font_size = (side_f * 0.78).max(6.0);
-    let mut text_layout = create_layout(initial_font_size)?;
-    let mut metrics = DWRITE_TEXT_METRICS::default();
-    if unsafe { text_layout.GetMetrics(&mut metrics) }.is_ok() {
-        let max_dim = metrics.width.max(metrics.height);
-        if max_dim > side_f * 0.96 && max_dim.is_finite() {
-            let scaled_font = (initial_font_size * (side_f * 0.92 / max_dim)).max(4.0);
-            if let Some(shrunk) = create_layout(scaled_font) {
-                text_layout = shrunk;
-            }
-        }
-    }
-
-    let brush = unsafe {
-        rt.CreateSolidColorBrush(
-            &D2D1_COLOR_F {
+        unsafe {
+            rt.BeginDraw();
+            rt.Clear(Some(&D2D1_COLOR_F {
                 r: 0.0,
                 g: 0.0,
                 b: 0.0,
-                a: 1.0,
-            },
-            None,
-        )
-    }
-    .ok()?;
+                a: 0.0,
+            }));
+            rt.DrawTextLayout(
+                Default::default(),
+                &text_layout,
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+            );
+            rt.EndDraw(None, None).ok()?;
+        }
+        drop(brush);
+        drop(rt);
 
-    unsafe {
-        rt.BeginDraw();
-        rt.Clear(Some(&D2D1_COLOR_F {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 0.0,
-        }));
-        rt.DrawTextLayout(
-            Default::default(),
-            &text_layout,
-            &brush,
-            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-        );
-        rt.EndDraw(None, None).ok()?;
-    }
-    drop(brush);
-    drop(rt);
-
-    let (rgba, has_visible) =
-        read_unpremultiplied_rgba_from_wic_bitmap(&bitmap, side, side, is_bgra)?;
-    if !has_visible {
-        return None;
-    }
-    Some((side, side, rgba))
+        let (rgba, has_visible) =
+            read_unpremultiplied_rgba_from_wic_bitmap(&bitmap, side, side, is_bgra)?;
+        if !has_visible {
+            return None;
+        }
+        Some((side, side, rgba))
+    })
 }
 
 /// Rasterizes Vietnamese/Unicode text using Direct2D + DirectWrite (`Segoe UI`, `vi-VN`)
@@ -2789,6 +2843,28 @@ pub fn rasterize_text_rgba(
     px_size: f32,
     rgba: [u8; 4],
     max_width: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    rasterize_text_rgba_inner(text, px_size, rgba, max_width, false, false)
+}
+
+/// Rasterizes bold centered Vietnamese/Unicode text using Direct2D + DirectWrite (`Segoe UI`, `vi-VN`)
+/// into a tight unpremultiplied RGBA8 buffer `(width, height, rgba)`.
+pub fn rasterize_bold_text_rgba(
+    text: &str,
+    px_size: f32,
+    rgba: [u8; 4],
+    max_width: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    rasterize_text_rgba_inner(text, px_size, rgba, max_width, true, true)
+}
+
+fn rasterize_text_rgba_inner(
+    text: &str,
+    px_size: f32,
+    rgba: [u8; 4],
+    max_width: u32,
+    bold: bool,
+    centered: bool,
 ) -> Option<(u32, u32, Vec<u8>)> {
     if text.trim().is_empty() || rgba[3] == 0 {
         return None;
@@ -2800,101 +2876,119 @@ pub fn rasterize_text_rgba(
     };
     let layout_max_w = max_width.max(64) as f32;
     let layout_max_h = (font_px * 32.0).max(4096.0);
+    let weight = if bold {
+        DWRITE_FONT_WEIGHT_BOLD
+    } else {
+        DWRITE_FONT_WEIGHT_NORMAL
+    };
 
-    let _com = ComGuard::init().ok()?;
-    let wic: IWICImagingFactory =
-        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.ok()?;
-    let d2d: ID2D1Factory =
-        unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }.ok()?;
-    let dwrite: IDWriteFactory =
-        unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }.ok()?;
+    with_thread_local_d2d_factories(|wic, d2d, dwrite| {
+        let fmt = unsafe {
+            dwrite.CreateTextFormat(
+                w!("Segoe UI"),
+                None,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                font_px,
+                w!("vi-VN"),
+            )
+        }
+        .ok()?;
+        if centered {
+            let _ = unsafe { fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER) };
+        }
+        let _ = unsafe { fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP) };
 
-    let fmt = unsafe {
-        dwrite.CreateTextFormat(
-            w!("Segoe UI"),
-            None,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            font_px,
-            w!("vi-VN"),
-        )
-    }
-    .ok()?;
-    let _ = unsafe { fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP) };
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        let text_layout =
+            unsafe { dwrite.CreateTextLayout(&utf16, &fmt, layout_max_w, layout_max_h) }.ok()?;
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        unsafe { text_layout.GetMetrics(&mut metrics) }.ok()?;
 
-    let utf16: Vec<u16> = text.encode_utf16().collect();
-    let text_layout =
-        unsafe { dwrite.CreateTextLayout(&utf16, &fmt, layout_max_w, layout_max_h) }.ok()?;
-    let mut metrics = DWRITE_TEXT_METRICS::default();
-    unsafe { text_layout.GetMetrics(&mut metrics) }.ok()?;
+        let content_w = metrics.width.max(metrics.widthIncludingTrailingWhitespace);
+        if !content_w.is_finite()
+            || !metrics.width.is_finite()
+            || !metrics.height.is_finite()
+            || content_w <= 0.0
+            || metrics.height <= 0.0
+            || (centered && metrics.width <= 0.0)
+        {
+            return None;
+        }
 
-    let content_w = metrics.width.max(metrics.widthIncludingTrailingWhitespace);
-    if !content_w.is_finite() || !metrics.height.is_finite() || content_w <= 0.0 || metrics.height <= 0.0 {
-        return None;
-    }
+        let pad_x = if bold {
+            (font_px * 0.15).ceil().max(6.0)
+        } else {
+            4.0_f32
+        };
+        let pad_y = (font_px * 0.2).ceil().max(4.0);
+        let (min_x, max_x) = if centered {
+            (metrics.left, metrics.left + metrics.width)
+        } else {
+            (
+                metrics.left.min(0.0),
+                (metrics.left + content_w).max(content_w),
+            )
+        };
+        let min_y = metrics.top.min(0.0);
+        let max_y = (metrics.top + metrics.height).max(metrics.height);
 
-    let pad_x = 4.0_f32;
-    let pad_y = (font_px * 0.2).ceil().max(4.0);
-    let min_x = metrics.left.min(0.0);
-    let min_y = metrics.top.min(0.0);
-    let max_x = (metrics.left + content_w).max(content_w);
-    let max_y = (metrics.top + metrics.height).max(metrics.height);
+        let origin_x = pad_x - min_x;
+        let origin_y = pad_y - min_y;
+        let bmp_w = (max_x - min_x + pad_x * 2.0).ceil().clamp(1.0, 4096.0) as u32;
+        let bmp_h = (max_y - min_y + pad_y * 2.0).ceil().clamp(1.0, 4096.0) as u32;
 
-    let origin_x = pad_x - min_x;
-    let origin_y = pad_y - min_y;
-    let bmp_w = (max_x - min_x + pad_x * 2.0).ceil().clamp(1.0, 4096.0) as u32;
-    let bmp_h = (max_y - min_y + pad_y * 2.0).ceil().clamp(1.0, 4096.0) as u32;
+        let (bitmap, rt, is_bgra) = create_d2d_wic_render_target(wic, d2d, bmp_w, bmp_h)?;
+        let brush = unsafe {
+            rt.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: f32::from(rgba[0]) / 255.0,
+                    g: f32::from(rgba[1]) / 255.0,
+                    b: f32::from(rgba[2]) / 255.0,
+                    a: f32::from(rgba[3]) / 255.0,
+                },
+                None,
+            )
+        }
+        .ok()?;
 
-    let (bitmap, rt, is_bgra) = create_d2d_wic_render_target(&wic, &d2d, bmp_w, bmp_h)?;
-    let brush = unsafe {
-        rt.CreateSolidColorBrush(
-            &D2D1_COLOR_F {
-                r: f32::from(rgba[0]) / 255.0,
-                g: f32::from(rgba[1]) / 255.0,
-                b: f32::from(rgba[2]) / 255.0,
-                a: f32::from(rgba[3]) / 255.0,
-            },
-            None,
-        )
-    }
-    .ok()?;
+        let mut transform = Default::default();
+        unsafe {
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            rt.GetTransform(&mut transform);
+            transform.M11 = 1.0;
+            transform.M12 = 0.0;
+            transform.M21 = 0.0;
+            transform.M22 = 1.0;
+            transform.M31 = origin_x;
+            transform.M32 = origin_y;
+            rt.BeginDraw();
+            rt.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+            rt.SetTransform(&transform);
+            rt.DrawTextLayout(
+                Default::default(),
+                &text_layout,
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+            rt.EndDraw(None, None).ok()?;
+        }
+        drop(brush);
+        drop(rt);
 
-    let mut transform = Default::default();
-    unsafe {
-        rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-        rt.GetTransform(&mut transform);
-        transform.M11 = 1.0;
-        transform.M12 = 0.0;
-        transform.M21 = 0.0;
-        transform.M22 = 1.0;
-        transform.M31 = origin_x;
-        transform.M32 = origin_y;
-        rt.BeginDraw();
-        rt.Clear(Some(&D2D1_COLOR_F {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 0.0,
-        }));
-        rt.SetTransform(&transform);
-        rt.DrawTextLayout(
-            Default::default(),
-            &text_layout,
-            &brush,
-            D2D1_DRAW_TEXT_OPTIONS_NONE,
-        );
-        rt.EndDraw(None, None).ok()?;
-    }
-    drop(brush);
-    drop(rt);
-
-    let (pixels, has_visible) =
-        read_unpremultiplied_rgba_from_wic_bitmap(&bitmap, bmp_w, bmp_h, is_bgra)?;
-    if !has_visible {
-        return None;
-    }
-    Some((bmp_w, bmp_h, pixels))
+        let (pixels, has_visible) =
+            read_unpremultiplied_rgba_from_wic_bitmap(&bitmap, bmp_w, bmp_h, is_bgra)?;
+        if !has_visible {
+            return None;
+        }
+        Some((bmp_w, bmp_h, pixels))
+    })
 }
 
 /// Runs offline Windows WinRT OCR (`Windows.Media.Ocr.OcrEngine`) on an RGBA8 pixel buffer.
@@ -3351,7 +3445,6 @@ pub fn decode_qr_from_image_bytes(bytes: &[u8]) -> Option<String> {
 const MAX_PDF_BYTES: usize = 64 * 1024 * 1024;
 const PDF_MIN_TARGET_WIDTH: u32 = 240;
 const PDF_MAX_TARGET_WIDTH: u32 = 3600;
-const CUSTOM_STICKER_MAX_DIM: u32 = 512;
 const MAX_WEBCAM_RECORD_DURATION_MS: u64 = 120_000;
 const MAX_WEBCAM_RECORD_BYTES: usize = 512 * 1024 * 1024;
 
@@ -4940,48 +5033,6 @@ fn encode_nv12_frames_to_h264_mp4(
     Ok(out_path)
 }
 
-/// Builds a crisp RGBA PNG custom sticker preserving aspect ratio within `512x512`.
-pub fn build_custom_sticker_png(src_path: &Path, out_path: &Path) -> anyhow::Result<(u32, u32)> {
-    if !src_path.is_file() {
-        return Err(anyhow::anyhow!(
-            "Không tìm thấy tệp ảnh nguồn: {}",
-            src_path.display()
-        ));
-    }
-    let img = image::open(src_path)
-        .map_err(|e| anyhow::anyhow!("Không mở được ảnh tạo sticker: {e}"))?;
-    let (src_w, src_h) = (img.width(), img.height());
-    if src_w == 0 || src_h == 0 {
-        return Err(anyhow::anyhow!("Ảnh sticker nguồn có kích thước bằng 0"));
-    }
-
-    let resized = if src_w > CUSTOM_STICKER_MAX_DIM || src_h > CUSTOM_STICKER_MAX_DIM {
-        img.resize(
-            CUSTOM_STICKER_MAX_DIM,
-            CUSTOM_STICKER_MAX_DIM,
-            FilterType::Lanczos3,
-        )
-    } else {
-        img
-    };
-
-    let rgba = resized.to_rgba8();
-    let (out_w, out_h) = rgba.dimensions();
-    if out_w == 0 || out_h == 0 {
-        return Err(anyhow::anyhow!("Kích thước ảnh sticker sau xử lý không hợp lệ"));
-    }
-
-    let png_bytes =
-        encode_rgba_to_png(rgba.as_raw(), out_w, out_h).map_err(|e| anyhow::anyhow!(e))?;
-    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| anyhow::anyhow!("Không tạo được thư mục lưu sticker: {e}"))?;
-    }
-    std::fs::write(out_path, &png_bytes)
-        .map_err(|e| anyhow::anyhow!("Không ghi được tệp sticker PNG: {e}"))?;
-    Ok((out_w, out_h))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5418,61 +5469,6 @@ mod tests {
     }
 
     #[test]
-    fn build_custom_sticker_png_resizes_1024x512_to_512x256_and_preserves_small() {
-        struct TempDirGuard(PathBuf);
-        impl Drop for TempDirGuard {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-
-        let work_dir = make_unique_temp_path("zalorust_sticker_test", "dir");
-        std::fs::create_dir_all(&work_dir).expect("create temp sticker dir");
-        let _dir_guard = TempDirGuard(work_dir.clone());
-
-        // 1024x512 RGBA image with semi-transparent border and solid center
-        let mut src_rgba = vec![0u8; 1024 * 512 * 4];
-        for y in 0..512u32 {
-            for x in 0..1024u32 {
-                let idx = ((y * 1024 + x) * 4) as usize;
-                src_rgba[idx] = ((x * 255) / 1023) as u8;
-                src_rgba[idx + 1] = ((y * 255) / 511) as u8;
-                src_rgba[idx + 2] = 200;
-                src_rgba[idx + 3] = if x < 16 { 128 } else { 255 };
-            }
-        }
-        let src_png = encode_rgba_to_png(&src_rgba, 1024, 512).expect("encode 1024x512 png");
-        let src_path = work_dir.join("source_1024x512.png");
-        std::fs::write(&src_path, &src_png).expect("write source png");
-
-        let out_path = work_dir.join("nested").join("custom_sticker.png");
-        let (out_w, out_h) =
-            build_custom_sticker_png(&src_path, &out_path).expect("build 512x256 sticker");
-        assert_eq!((out_w, out_h), (512, 256));
-
-        let out_bytes = std::fs::read(&out_path).expect("read generated sticker png");
-        assert!(out_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
-        let decoded = image::load_from_memory_with_format(&out_bytes, ImageFormat::Png)
-            .expect("decode sticker png")
-            .to_rgba8();
-        assert_eq!(decoded.dimensions(), (512, 256));
-        assert_eq!(decoded.get_pixel(256, 128).0[3], 255);
-        assert!(decoded.get_pixel(2, 128).0[3] < 200);
-
-        // Small 128x64 image must NOT be upscaled
-        let small_rgba = vec![240u8; 128 * 64 * 4];
-        let small_png = encode_rgba_to_png(&small_rgba, 128, 64).expect("encode 128x64 png");
-        let small_src = work_dir.join("small_128x64.png");
-        let small_out = work_dir.join("small_out.png");
-        std::fs::write(&small_src, &small_png).expect("write small png");
-        let (sw, sh) =
-            build_custom_sticker_png(&small_src, &small_out).expect("build small sticker");
-        assert_eq!((sw, sh), (128, 64));
-
-        assert!(build_custom_sticker_png(&work_dir.join("missing.png"), &small_out).is_err());
-    }
-
-    #[test]
     fn direct2d_vietnamese_text_rasterizer_renders_crisp_opaque_rgba_pixels() {
         let (w, h, px) = rasterize_text_rgba("Tiếng Việt có dấu", 24.0, [255, 255, 255, 255], 400)
             .expect("Direct2D Vietnamese text rasterization must succeed");
@@ -5499,6 +5495,104 @@ mod tests {
 
         assert!(rasterize_text_rgba("   ", 24.0, [255, 255, 255, 255], 400).is_none());
         assert!(rasterize_text_rgba("abc", 24.0, [255, 255, 255, 0], 400).is_none());
+    }
+
+    #[test]
+    fn direct2d_bold_centered_text_rasterizer_tightly_crops_wide_layout() {
+        let (w, h, px) = rasterize_bold_text_rgba("OK", 32.0, [255, 255, 255, 255], 500)
+            .expect("bold centered text rasterization must succeed");
+        assert!(
+            w > 20 && w < 120,
+            "centered short text must stay tightly cropped regardless of max_width=500, got w={w}"
+        );
+        assert!(h >= 32);
+        assert_eq!(px.len(), (w as usize) * (h as usize) * 4);
+
+        let opaque_white_count = px
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] == 255 && p[0] > 200 && p[1] > 200 && p[2] > 200)
+            .count();
+        assert!(
+            opaque_white_count > 50,
+            "expected opaque bold text pixels, got {opaque_white_count}"
+        );
+
+        let (mw, mh, mpx) = rasterize_bold_text_rgba(
+            "Dòng một dài\nẮ Ệ",
+            28.0,
+            [255, 240, 120, 255],
+            420,
+        )
+        .expect("multi-line centered Vietnamese bold text must rasterize");
+        assert!(mw > 40 && mw < 350);
+        assert!(mh >= 56);
+        assert!(mpx.as_chunks::<4>().0.iter().any(|p| p[3] > 200));
+
+        assert!(rasterize_bold_text_rgba("  \t ", 32.0, [255, 255, 255, 255], 400).is_none());
+        assert!(rasterize_bold_text_rgba("OK", 32.0, [255, 255, 255, 0], 400).is_none());
+    }
+
+    #[test]
+    fn thread_local_d2d_factories_reuse_across_calls_and_respect_sta_and_mta_lifetimes() {
+        use windows::core::Interface;
+
+        fn run_reuse_checks(expected_should_uninit: bool) {
+            D2D_FACTORIES.with(|cell| {
+                assert!(cell.borrow().is_none());
+            });
+
+            let (ew, eh, epx) =
+                rasterize_color_emoji_rgba("😀", 32).expect("emoji rasterization succeeds");
+            assert_eq!((ew, eh), (32, 32));
+            assert_eq!(epx.len(), 32 * 32 * 4);
+
+            let first_ptrs = D2D_FACTORIES.with(|cell| {
+                let guard = cell.borrow();
+                let factories = guard.as_ref().expect("factories initialized in TLS");
+                assert_eq!(factories._com.should_uninit, expected_should_uninit);
+                (
+                    factories.wic.as_raw(),
+                    factories.d2d.as_raw(),
+                    factories.dwrite.as_raw(),
+                )
+            });
+
+            let (tw, th, tpx) = rasterize_text_rgba("Xin chào", 20.0, [255, 255, 255, 255], 300)
+                .expect("text rasterization succeeds");
+            assert!(tw > 0 && th >= 20);
+            assert_eq!(tpx.len(), (tw as usize) * (th as usize) * 4);
+
+            let second_ptrs = D2D_FACTORIES.with(|cell| {
+                let guard = cell.borrow();
+                let factories = guard.as_ref().expect("factories retained in TLS");
+                (
+                    factories.wic.as_raw(),
+                    factories.d2d.as_raw(),
+                    factories.dwrite.as_raw(),
+                )
+            });
+            assert_eq!(first_ptrs, second_ptrs);
+        }
+
+        // Pre-initialized STA thread (matches UI/OLE thread): ComGuard takes an STA ref
+        // so COM stays alive even after the caller calls CoUninitialize().
+        std::thread::spawn(|| {
+            let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            assert!(hr == S_OK || hr == S_FALSE);
+            run_reuse_checks(true);
+            unsafe { CoUninitialize() };
+        })
+        .join()
+        .expect("STA D2D factory reuse thread panicked");
+
+        // Fresh thread (MTA): ComGuard initializes MTA and cleans up after factories drop.
+        std::thread::spawn(|| {
+            run_reuse_checks(true);
+        })
+        .join()
+        .expect("MTA D2D factory reuse thread panicked");
     }
 
     #[test]

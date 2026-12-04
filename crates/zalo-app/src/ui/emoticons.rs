@@ -767,14 +767,30 @@ pub fn slice_sprite_sheet_frames(
         return None;
     }
 
-    let frame_delay_ms =
+    let base_delay_ms =
         (duration_ms.max(total_frames.saturating_mul(40)) / total_frames).clamp(25, 400);
     let img_stride = (img_w as usize) * 4;
     let frame_stride = (frame_w as usize) * 4;
     let frame_bytes = frame_stride.checked_mul(frame_h as usize)?;
 
-    let mut frames = Vec::with_capacity(total_frames as usize);
-    for idx in 0..total_frames {
+    let max_frames_by_bytes = (crate::state::MAX_ANIMATION_RGBA_BYTES / frame_bytes).max(1);
+    let max_allowed_frames = crate::state::MAX_ANIMATION_FRAMES.min(max_frames_by_bytes);
+    let keep_count = (total_frames as usize).min(max_allowed_frames).max(1);
+    let frame_delay_ms = if keep_count < total_frames as usize {
+        let keep_u64 = keep_count as u64;
+        let total_loop_ms = u64::from(base_delay_ms).saturating_mul(u64::from(total_frames));
+        ((total_loop_ms + keep_u64 / 2) / keep_u64).clamp(25, u64::from(u32::MAX)) as u32
+    } else {
+        base_delay_ms
+    };
+
+    let mut frames = Vec::with_capacity(keep_count);
+    for out_idx in 0..keep_count {
+        let idx = if keep_count == total_frames as usize {
+            out_idx as u32
+        } else {
+            (((out_idx as u64) * u64::from(total_frames)) / (keep_count as u64)) as u32
+        };
         let col = idx % cols;
         let row = idx / cols;
         let x_offset = (col as usize) * frame_stride;
@@ -904,7 +920,12 @@ mod tests {
         for r in 0..rows {
             for c in 0..cols {
                 let idx = (r * cols + c) as u8;
-                let color = [idx.saturating_mul(20).wrapping_add(10), r as u8 * 40, c as u8 * 40, 255];
+                let color = [
+                    idx.wrapping_mul(20).wrapping_add(10),
+                    (r as u8).wrapping_mul(40),
+                    (c as u8).wrapping_mul(40),
+                    255,
+                ];
                 for dy in 0..frame_h {
                     for dx in 0..frame_w {
                         let x = c * frame_w + dx;
@@ -954,5 +975,29 @@ mod tests {
         assert!(slice_sprite_sheet_frames(&h_rgba, hw, hh, 1, 200).is_none());
         assert!(slice_sprite_sheet_frames(&h_rgba, 0, hh, 4, 200).is_none());
         assert!(slice_sprite_sheet_frames(&[0u8; 16], hw, hh, 4, 200).is_none());
+    }
+
+    #[test]
+    fn slice_sprite_sheet_bounds_frame_count_and_rgba_bytes_with_proportional_delay() {
+        // 80 frames (10x8 of 8x8) -> capped at MAX_ANIMATION_FRAMES (60) with loop duration preserved.
+        let (w80, h80, rgba80) = build_colored_grid_rgba(10, 8, 8, 8);
+        let frames80 = slice_sprite_sheet_frames(&rgba80, w80, h80, 80, 4000).expect("80 frames");
+        assert!(frames80.len() <= crate::state::MAX_ANIMATION_FRAMES);
+        assert_eq!(frames80.len(), crate::state::MAX_ANIMATION_FRAMES);
+        assert_eq!(frames80[0].0.pixels[0].r(), 10);
+        let total_bytes_80: usize = frames80.iter().map(|(img, _)| img.pixels.len() * 4).sum();
+        assert!(total_bytes_80 <= crate::state::MAX_ANIMATION_RGBA_BYTES);
+        let total_dur_80: u64 = frames80.iter().map(|(_, d)| u64::from(*d)).sum();
+        assert!((3800..=4200).contains(&total_dur_80));
+
+        // 16 frames of 400x400 (10.24 MiB total > 6 MiB) -> capped to <= 6 MiB RGBA bytes.
+        let (wb, hb, rgbab) = build_colored_grid_rgba(4, 4, 400, 400);
+        let frames_big = slice_sprite_sheet_frames(&rgbab, wb, hb, 16, 1600).expect("byte cap");
+        assert!(frames_big.len() < 16);
+        assert!(frames_big.len() <= crate::state::MAX_ANIMATION_FRAMES);
+        let total_bytes_big: usize = frames_big.iter().map(|(img, _)| img.pixels.len() * 4).sum();
+        assert!(total_bytes_big <= crate::state::MAX_ANIMATION_RGBA_BYTES);
+        let total_dur_big: u64 = frames_big.iter().map(|(_, d)| u64::from(*d)).sum();
+        assert!((1500..=1700).contains(&total_dur_big));
     }
 }

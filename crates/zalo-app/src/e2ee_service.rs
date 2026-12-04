@@ -141,6 +141,7 @@ enum CachedSendKind {
         desc: String,
         e2esession_b64: Option<String>,
         ttl: u64,
+        properties: Option<serde_json::Value>,
     },
     File {
         uploaded: UploadedFile,
@@ -234,6 +235,7 @@ enum CachedGroupSendKind {
         desc: String,
         e2esession_b64: Option<String>,
         ttl: u64,
+        properties: Option<serde_json::Value>,
     },
     File {
         uploaded: UploadedFile,
@@ -286,6 +288,7 @@ impl E2eeMemoryCache {
     fn clear_for_account_switch(&mut self) {
         self.last_sync_state = None;
         self.reset_after_restore();
+        self.shrink_to_fit();
     }
 
     fn reset_after_restore(&mut self) {
@@ -295,6 +298,14 @@ impl E2eeMemoryCache {
         self.sent_group_order.clear();
         self.next_opk_offset = 0;
         self.offline_cursors.clear();
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.sent_messages.shrink_to_fit();
+        self.sent_order.shrink_to_fit();
+        self.sent_group_messages.shrink_to_fit();
+        self.sent_group_order.shrink_to_fit();
+        self.offline_cursors.shrink_to_fit();
     }
 
     fn insert_sent(&mut self, entry: CachedSentMessage, now_ms: i64) {
@@ -379,7 +390,7 @@ struct E2eeInner {
     transport: Arc<RwLock<E2eeTransport>>,
     db: ZaloDb,
     cache: Mutex<E2eeMemoryCache>,
-    ratchet_locks: std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<()>>>>,
+    ratchet_locks: std::sync::Mutex<HashMap<String, std::sync::Weak<std::sync::Mutex<()>>>>,
 }
 
 /// Manages Signal Protocol 1-1 (`chat_e2e`) keys, sessions, control frames, and encryption.
@@ -434,6 +445,34 @@ impl E2eeService {
             let mut cache = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
             cache.clear_for_account_switch();
         }
+        let mut locks = self
+            .inner
+            .ratchet_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if account_switched {
+            locks.clear();
+        } else {
+            locks.retain(|_, weak| weak.strong_count() > 0);
+        }
+        locks.shrink_to_fit();
+    }
+
+    /// Prunes expired resend caches and dead ratchet locks, shrinking heap allocations.
+    pub fn trim_memory(&self) {
+        let now_ms = Utc::now().timestamp_millis();
+        {
+            let mut cache = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.prune_expired(now_ms);
+            cache.shrink_to_fit();
+        }
+        let mut locks = self
+            .inner
+            .ratchet_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        locks.shrink_to_fit();
     }
 
     /// Returns the authenticated user's UID.
@@ -490,11 +529,15 @@ impl E2eeService {
             .ratchet_locks
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        Arc::clone(
-            locks
-                .entry(addr.to_string())
-                .or_insert_with(|| Arc::new(std::sync::Mutex::new(()))),
-        )
+        if let Some(existing) = locks.get(addr).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        let lock = Arc::new(std::sync::Mutex::new(()));
+        locks.insert(addr.to_string(), Arc::downgrade(&lock));
+        if locks.len() > 64 {
+            locks.retain(|_, weak| weak.strong_count() > 0);
+        }
+        lock
     }
 
     fn uid_and_device(&self) -> (String, i32) {
@@ -689,7 +732,18 @@ impl E2eeService {
         });
         let ws = self.ws();
         for &(cmd, sub_cmd) in &selected {
-            ws.request_offline_queue(cmd, sub_cmd, true, None)?;
+            if matches!(cmd, 518 | 519) {
+                ws.request_offline_queue(cmd, sub_cmd, true, None)?;
+            } else {
+                let cursor = self
+                    .inner
+                    .db
+                    .get_kv(&format!("ws_q_{cmd}_{sub_cmd}"))
+                    .ok()
+                    .flatten()
+                    .filter(|s| !s.trim().is_empty());
+                ws.request_offline_queue(cmd, sub_cmd, cursor.is_none(), cursor.as_deref())?;
+            }
         }
         Ok(selected.len())
     }
@@ -719,12 +773,18 @@ impl E2eeService {
         more: bool,
         last_action_id: Option<&str>,
     ) -> Result<bool> {
+        let trimmed_cursor = last_action_id.map(str::trim).filter(|s| !s.is_empty());
+        if !matches!(cmd, 518 | 519)
+            && let Some(cursor) = trimmed_cursor
+        {
+            let _ = self.inner.db.set_kv(&format!("ws_q_{cmd}_{sub_cmd}"), cursor);
+        }
         if !more {
             let mut cache = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
             cache.offline_cursors.remove(&cmd);
             return Ok(false);
         }
-        let Some(cursor) = last_action_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        let Some(cursor) = trimmed_cursor else {
             let mut cache = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
             cache.offline_cursors.remove(&cmd);
             return Ok(false);
@@ -1748,7 +1808,7 @@ impl E2eeService {
     }
 
     /// Processes incoming WebSocket E2EE control items (`543`, `544`, `545`, `547`, `548`, `549`,
-    /// `550`, `580`, `581`) and acknowledges processed items via `cmd = 545`.
+    /// `550`, `580`, `581`) and acknowledges processed items via `cmd = 545, subCmd = 1`.
     pub async fn handle_control_sessions(
         &self,
         items: &[E2eeSessionControlItem],
@@ -1760,6 +1820,9 @@ impl E2eeService {
 
         for item in items {
             if item.ignore {
+                if let Some(info) = build_done_process_session_info(item) {
+                    ack_infos.push(info);
+                }
                 continue;
             }
 
@@ -1768,13 +1831,8 @@ impl E2eeService {
                     if let Some(update) = update_opt {
                         updates.push(update);
                     }
-                    if !item.msg_id.trim().is_empty() {
-                        ack_infos.push(serde_json::json!({
-                            "msgId": item.msg_id,
-                            "cmd": item.cmd,
-                            "uidFrom": item.uid_from,
-                            "deviceId": item.device_id,
-                        }));
+                    if let Some(info) = build_done_process_session_info(item) {
+                        ack_infos.push(info);
                     }
                 }
                 Err(err) => {
@@ -1788,10 +1846,13 @@ impl E2eeService {
             }
         }
 
-        if !ack_infos.is_empty()
-            && let Err(err) = self.ws().e2ee_done_process_session(ack_infos).await
-        {
-            tracing::debug!(error = %err, "e2ee_done_process_session failed");
+        if !ack_infos.is_empty() {
+            let ws = self.ws();
+            for chunk in ack_infos.chunks(ACK_DELETE_CHUNK_SIZE) {
+                if let Err(err) = ws.e2ee_done_process_session(chunk.to_vec()).await {
+                    tracing::debug!(error = %err, "e2ee_done_process_session failed");
+                }
+            }
         }
 
         Ok(updates)
@@ -3715,6 +3776,53 @@ impl E2eeService {
         ttl: u64,
         client_id: Option<i64>,
     ) -> Result<E2eeSendOutcome> {
+        self.send_uploaded_photo_inner(
+            peer_uid,
+            uploaded,
+            desc,
+            e2esession_b64,
+            ttl,
+            client_id,
+            None,
+        )
+        .await
+    }
+
+    /// Sends an E2EE 1-1 uploaded photo with optional `properties` metadata (`/api/e2ee/pc/message/photo`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_uploaded_photo_with_properties(
+        &self,
+        peer_uid: &str,
+        uploaded: &UploadedImage,
+        desc: &str,
+        e2esession_b64: Option<&str>,
+        ttl: u64,
+        client_id: Option<i64>,
+        properties: Option<serde_json::Value>,
+    ) -> Result<E2eeSendOutcome> {
+        self.send_uploaded_photo_inner(
+            peer_uid,
+            uploaded,
+            desc,
+            e2esession_b64,
+            ttl,
+            client_id,
+            properties,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_uploaded_photo_inner(
+        &self,
+        peer_uid: &str,
+        uploaded: &UploadedImage,
+        desc: &str,
+        e2esession_b64: Option<&str>,
+        ttl: u64,
+        client_id: Option<i64>,
+        properties: Option<serde_json::Value>,
+    ) -> Result<E2eeSendOutcome> {
         let peer = peer_uid.trim();
         if peer.is_empty() {
             return Err(anyhow!(
@@ -3726,6 +3834,7 @@ impl E2eeService {
             desc: desc.to_string(),
             e2esession_b64: e2esession_b64.map(str::to_string),
             ttl,
+            properties,
         };
         self.dispatch_send_with_retry(peer, client_id, kind).await
     }
@@ -4020,12 +4129,14 @@ impl E2eeService {
                 desc,
                 e2esession_b64,
                 ttl,
+                properties,
             } => self.build_photo_list_params(
                 targets,
                 uploaded,
                 desc,
                 e2esession_b64.as_deref(),
                 *ttl,
+                properties.as_ref(),
             ),
             CachedSendKind::File {
                 uploaded,
@@ -4342,6 +4453,53 @@ impl E2eeService {
         ttl: u64,
         client_id: Option<i64>,
     ) -> Result<E2eeSendOutcome> {
+        self.send_group_photo_inner(
+            group_id,
+            uploaded,
+            desc,
+            e2esession_b64,
+            ttl,
+            client_id,
+            None,
+        )
+        .await
+    }
+
+    /// Sends an E2EE group uploaded photo with optional `properties` metadata (`/api/e2ee/pc/group/photo`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_group_photo_with_properties(
+        &self,
+        group_id: &str,
+        uploaded: &UploadedImage,
+        desc: &str,
+        e2esession_b64: Option<&str>,
+        ttl: u64,
+        client_id: Option<i64>,
+        properties: Option<serde_json::Value>,
+    ) -> Result<E2eeSendOutcome> {
+        self.send_group_photo_inner(
+            group_id,
+            uploaded,
+            desc,
+            e2esession_b64,
+            ttl,
+            client_id,
+            properties,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_group_photo_inner(
+        &self,
+        group_id: &str,
+        uploaded: &UploadedImage,
+        desc: &str,
+        e2esession_b64: Option<&str>,
+        ttl: u64,
+        client_id: Option<i64>,
+        properties: Option<serde_json::Value>,
+    ) -> Result<E2eeSendOutcome> {
         let clean_gid = clean_group_id_str(group_id);
         if clean_gid.is_empty() {
             return Err(anyhow!("group_id cannot be empty for send_group_photo"));
@@ -4351,6 +4509,7 @@ impl E2eeService {
             desc: desc.to_string(),
             e2esession_b64: e2esession_b64.map(str::to_string),
             ttl,
+            properties,
         };
         self.dispatch_group_send(&clean_gid, client_id, kind, "photo")
             .await
@@ -4622,6 +4781,7 @@ impl E2eeService {
                 desc,
                 e2esession_b64,
                 ttl,
+                properties,
             } => {
                 let normal_url = self.encrypt_url_session_for_group(
                     clean_gid,
@@ -4643,19 +4803,16 @@ impl E2eeService {
                 } else {
                     self.encrypt_for_group(clean_gid, desc.as_bytes())?
                 };
-                Ok(serde_json::json!({
-                    "photoId": uploaded.photo_id,
-                    "width": uploaded.width,
-                    "height": uploaded.height,
-                    "normalUrl": normal_url,
-                    "hdUrl": hd_url,
-                    "thumbUrl": thumb_url,
-                    "hdSize": uploaded.total_size.to_string(),
-                    "desc": enc_desc,
-                    "zsource": -1,
-                    "ttl": ttl,
-                    "jcp": "{\"convertible\":\"jxl\"}",
-                }))
+                let payload = build_photo_payload_object(
+                    uploaded,
+                    normal_url,
+                    hd_url,
+                    thumb_url,
+                    enc_desc,
+                    *ttl,
+                    properties.as_ref(),
+                )?;
+                Ok(serde_json::Value::Object(payload))
             }
             CachedGroupSendKind::File {
                 uploaded,
@@ -5580,6 +5737,7 @@ impl E2eeService {
         desc: &str,
         e2esession_b64: Option<&str>,
         ttl: u64,
+        properties: Option<&serde_json::Value>,
     ) -> Result<Vec<serde_json::Value>> {
         let (our_ik, our_reg_id) = self.load_our_identity();
         let now_ms = Utc::now().timestamp_millis();
@@ -5633,23 +5791,20 @@ impl E2eeService {
                 String::new()
             };
 
-            list_params.push(serde_json::json!({
-                "uid": uid,
-                "deviceId": dev,
-                "e2eeType": final_wt,
-                "registrationId": final_reg,
-                "photoId": uploaded.photo_id,
-                "width": uploaded.width,
-                "height": uploaded.height,
-                "normalUrl": normal_url,
-                "hdUrl": hd_url,
-                "thumbUrl": thumb_url,
-                "hdSize": uploaded.total_size.to_string(),
-                "desc": enc_desc,
-                "zsource": -1,
-                "ttl": ttl,
-                "jcp": "{\"convertible\":\"jxl\"}",
-            }));
+            let mut item = build_photo_payload_object(
+                uploaded,
+                normal_url,
+                hd_url,
+                thumb_url,
+                enc_desc,
+                ttl,
+                properties,
+            )?;
+            item.insert("uid".to_string(), serde_json::json!(uid));
+            item.insert("deviceId".to_string(), serde_json::json!(dev));
+            item.insert("e2eeType".to_string(), serde_json::json!(final_wt));
+            item.insert("registrationId".to_string(), serde_json::json!(final_reg));
+            list_params.push(serde_json::Value::Object(item));
         }
         Ok(list_params)
     }
@@ -7157,6 +7312,41 @@ fn decode_url_display_segments(url_str: &str) -> String {
     out
 }
 
+fn build_photo_payload_object(
+    uploaded: &UploadedImage,
+    normal_url: String,
+    hd_url: String,
+    thumb_url: String,
+    enc_desc: String,
+    ttl: u64,
+    properties: Option<&serde_json::Value>,
+) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let mut map = serde_json::Map::new();
+    map.insert("photoId".to_string(), serde_json::json!(uploaded.photo_id));
+    map.insert("width".to_string(), serde_json::json!(uploaded.width));
+    map.insert("height".to_string(), serde_json::json!(uploaded.height));
+    map.insert("normalUrl".to_string(), serde_json::Value::String(normal_url));
+    map.insert("hdUrl".to_string(), serde_json::Value::String(hd_url));
+    map.insert("thumbUrl".to_string(), serde_json::Value::String(thumb_url));
+    map.insert(
+        "hdSize".to_string(),
+        serde_json::Value::String(uploaded.total_size.to_string()),
+    );
+    map.insert("desc".to_string(), serde_json::Value::String(enc_desc));
+    map.insert("zsource".to_string(), serde_json::json!(-1));
+    map.insert("ttl".to_string(), serde_json::json!(ttl));
+    if let Some(props) = properties.filter(|v| !v.is_null()) {
+        let props_str = serde_json::to_string(props)?;
+        map.insert("properties".to_string(), serde_json::Value::String(props_str));
+    } else {
+        map.insert(
+            "jcp".to_string(),
+            serde_json::Value::String("{\"convertible\":\"jxl\"}".to_string()),
+        );
+    }
+    Ok(map)
+}
+
 fn build_quote_attach_value(quote: &SendMessageQuote) -> Option<serde_json::Value> {
     if quote.content.is_string() {
         return quote.property_ext.clone();
@@ -7586,6 +7776,20 @@ fn extract_group_ack_reader_uids(
     }
 
     uids
+}
+
+fn build_done_process_session_info(item: &E2eeSessionControlItem) -> Option<serde_json::Value> {
+    let gid = item.msg_id.trim();
+    if gid.is_empty() {
+        return None;
+    }
+    Some(serde_json::json!({
+        "gid": gid,
+        "cmd": item.cmd,
+        "subCmd": 0,
+        "sid": item.uid_from.trim(),
+        "deviceId": item.device_id.max(0),
+    }))
 }
 
 fn resolve_control_peer_uid(my_uid: &str, item: &E2eeSessionControlItem) -> String {
@@ -8461,6 +8665,7 @@ mod tests {
                 "Ảnh E2EE",
                 Some(&media_sess_b64),
                 0,
+                None,
             )
             .unwrap();
 
@@ -9769,7 +9974,7 @@ mod tests {
             {
                 let mut guard = acked_ref.lock().unwrap();
                 for entry in arr {
-                    if let Some(mid) = entry["msgId"].as_str() {
+                    if let Some(mid) = entry["gid"].as_str() {
                         guard.push(mid.to_string());
                     }
                 }
@@ -9835,7 +10040,7 @@ mod tests {
             .unwrap();
 
         let batch = vec![
-            // Ignored item must NOT be pushed into ack_infos
+            // Ignored item must still be pushed into ack_infos (to drain queue) without mutating 333333
             E2eeSessionControlItem {
                 cmd: 580,
                 msg_id: "ignored-msg".to_string(),
@@ -9900,9 +10105,9 @@ mod tests {
         assert_eq!(u550.status, 0);
         assert_eq!(db.get_e2ee_metadata("444444").unwrap().unwrap().status, 0);
 
-        // 545 ack_infos must exclude ignored-msg and include processed items
+        // 545 ack_infos must include ignored-msg (to drain server queue) and processed items
         let acked = acked_msg_ids.lock().unwrap().clone();
-        assert!(!acked.contains(&"ignored-msg".to_string()));
+        assert!(acked.contains(&"ignored-msg".to_string()));
         assert!(acked.contains(&"ctrl-543".to_string()));
         assert!(acked.contains(&"ctrl-550".to_string()));
 
@@ -10374,7 +10579,7 @@ mod tests {
                 if let Some(arr) = req["data"]["info"].as_array() {
                     let mut guard = acked_ref.lock().unwrap();
                     for entry in arr {
-                        if let Some(mid) = entry["msgId"].as_str() {
+                        if let Some(mid) = entry["gid"].as_str() {
                             guard.push(mid.to_string());
                         }
                     }
@@ -11914,5 +12119,444 @@ mod tests {
         assert_eq!(msg2_extra["seenUids"], serde_json::json!(["555555"]));
 
         ws.stop();
+    }
+
+    #[tokio::test]
+    async fn control_session_545_official_schema_and_offline_cursor_persistence() {
+        let db = ZaloDb::open_in_memory().unwrap();
+        let web_client = test_client_for_uid("111111", "http://127.0.0.1:1", DEFAULT_API_TYPE);
+        let sk = web_client.secret_key().to_string();
+
+        let captured_545 = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let captured_ref = Arc::clone(&captured_545);
+        let (ws_url, ws_srv) = spawn_mock_ws_server(sk, move |cmd, req| {
+            if cmd == 545
+                && let Some(arr) = req["data"]["info"].as_array()
+            {
+                captured_ref.lock().unwrap().extend(arr.iter().cloned());
+            }
+            serde_json::json!({ "error_code": 0, "data": { "err": 0 } })
+        })
+        .await;
+
+        let ws = test_ws_handle_with_url(&web_client, &ws_url);
+        let svc = E2eeService::new(db.clone(), web_client.clone(), ws.clone());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let batch = vec![
+            E2eeSessionControlItem {
+                cmd: 580,
+                msg_id: "gid-ignore-1".to_string(),
+                uid_from: "222222".to_string(),
+                device_id: -1,
+                ignore: true,
+                ..Default::default()
+            },
+            E2eeSessionControlItem {
+                cmd: 543,
+                msg_id: "gid-fail-543".to_string(),
+                uid_from: "3953613380057007210".to_string(),
+                uid_to: "111111".to_string(),
+                device_id: 0,
+                session_type: 1,
+                data: serde_json::json!([{ "deviceId": 1, "data": "not-valid-base64!" }]),
+                ..Default::default()
+            },
+        ];
+        let updates = svc.handle_control_sessions(&batch).await.unwrap();
+        assert!(updates.iter().any(|u| u.reason == "init_session_decrypt_failed"));
+
+        let acks = captured_545.lock().unwrap().clone();
+        assert_eq!(acks.len(), 2);
+        assert_eq!(
+            acks[0],
+            serde_json::json!({
+                "gid": "gid-ignore-1",
+                "cmd": 580,
+                "subCmd": 0,
+                "sid": "222222",
+                "deviceId": 0,
+            })
+        );
+        assert_eq!(
+            acks[1],
+            serde_json::json!({
+                "gid": "gid-fail-543",
+                "cmd": 543,
+                "subCmd": 0,
+                "sid": "3953613380057007210",
+                "deviceId": 0,
+            })
+        );
+
+        ws.stop();
+        let _ = ws_srv.await;
+
+        // Verify E2EE offline cursor loading (ws_q_515_0, ws_q_517_0) vs cursorless 518.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_q = Arc::new(Mutex::new(Vec::<(u16, u8, serde_json::Value)>::new()));
+        let captured_q_srv = Arc::clone(&captured_q);
+
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 4096];
+            let n = sock.read(&mut req_buf).await.unwrap();
+            let req = String::from_utf8_lossy(&req_buf[..n]).to_string();
+            let ws_key = req
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_string())
+                })
+                .unwrap();
+            let accept = sha1_ws_accept(&ws_key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+
+            let key_frame =
+                zalo_proto::ws::encode_ws_frame(1, 1, 1, &serde_json::json!({ "key": "k" }))
+                    .unwrap();
+            write_mock_ws_binary(&mut sock, &key_frame).await;
+
+            loop {
+                let Some((opcode, payload)) = read_mock_ws_frame(&mut sock).await else {
+                    break;
+                };
+                if opcode == 0x8 {
+                    break;
+                }
+                if opcode == 0x2 && payload.len() >= 4 {
+                    let cmd = u16::from_le_bytes([payload[1], payload[2]]);
+                    let sub_cmd = payload[3];
+                    if cmd != 2 {
+                        let body: serde_json::Value =
+                            serde_json::from_slice(&payload[4..]).unwrap_or_default();
+                        captured_q_srv.lock().unwrap().push((cmd, sub_cmd, body));
+                    }
+                    if captured_q_srv.lock().unwrap().len() >= 4 {
+                        break;
+                    }
+                }
+            }
+        });
+
+        db.set_kv("ws_q_515_0", "cur-515-a").unwrap();
+        let ws2 = test_ws_handle_with_url(&web_client, &format!("ws://{addr}/ws"));
+        let svc2 = E2eeService::new(db.clone(), web_client, ws2.clone());
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        let more = svc2
+            .request_next_offline_page(517, 0, true, Some("cur-517-b"))
+            .unwrap();
+        assert!(more);
+        assert_eq!(db.get_kv("ws_q_517_0").unwrap().as_deref(), Some("cur-517-b"));
+        let more_518 = svc2
+            .request_next_offline_page(518, 0, false, Some("cur-518-ignore"))
+            .unwrap();
+        assert!(!more_518);
+        assert!(db.get_kv("ws_q_518_0").unwrap().is_none());
+
+        let count = svc2
+            .sync_advertised_offline_queues(&[(515, 0), (517, 0), (518, 0)])
+            .unwrap();
+        assert_eq!(count, 3);
+
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), srv).await;
+        ws2.stop();
+
+        let frames = captured_q.lock().unwrap().clone();
+        assert_eq!(frames.len(), 4);
+        assert_eq!(frames[1].0, 515);
+        assert_eq!(frames[1].1, 0);
+        assert_eq!(frames[1].2["first"], false);
+        assert_eq!(frames[1].2["lastId"], "cur-515-a");
+        assert_eq!(frames[2].0, 517);
+        assert_eq!(frames[2].1, 0);
+        assert_eq!(frames[2].2["first"], false);
+        assert_eq!(frames[2].2["lastId"], "cur-517-b");
+        assert_eq!(frames[3].0, 518);
+        assert_eq!(frames[3].1, 0);
+        assert_eq!(frames[3].2["first"], true);
+        assert_eq!(frames[3].2["lastId"], 1);
+    }
+
+    #[tokio::test]
+    async fn trim_memory_prunes_expired_caches_and_dead_ratchet_locks() {
+        let db = ZaloDb::open_in_memory().unwrap();
+        let client = test_client_for_uid("111111", "http://127.0.0.1:1", DESKTOP_WIN_API_TYPE);
+        let ws = test_ws_handle(&client);
+        let svc = E2eeService::new(db, client, ws.clone());
+
+        let now_ms = Utc::now().timestamp_millis();
+        {
+            let mut cache = svc.inner.cache.lock().unwrap();
+            cache.sent_messages.reserve(512);
+            cache.sent_order.reserve(512);
+            cache.sent_group_messages.reserve(512);
+            cache.sent_group_order.reserve(512);
+            cache.offline_cursors.reserve(128);
+
+            cache.sent_order.push_back(1);
+            cache.sent_messages.insert(
+                1,
+                CachedSentMessage {
+                    peer_uid: "222222".to_string(),
+                    client_id: 1,
+                    created_at_ms: now_ms - RESEND_TTL_MS - 10_000,
+                    resend_attempts: 0,
+                    kind: CachedSendKind::Text {
+                        text: "expired".to_string(),
+                        ttl: 0,
+                    },
+                },
+            );
+            cache.sent_order.push_back(2);
+            cache.sent_messages.insert(
+                2,
+                CachedSentMessage {
+                    peer_uid: "222222".to_string(),
+                    client_id: 2,
+                    created_at_ms: now_ms,
+                    resend_attempts: 0,
+                    kind: CachedSendKind::Text {
+                        text: "fresh".to_string(),
+                        ttl: 0,
+                    },
+                },
+            );
+
+            let expired_key = ("9001".to_string(), 10);
+            cache.sent_group_order.push_back(expired_key.clone());
+            cache.sent_group_messages.insert(
+                expired_key,
+                CachedGroupSentMessage {
+                    group_id: "9001".to_string(),
+                    client_id: 10,
+                    created_at_ms: now_ms - RESEND_TTL_MS - 10_000,
+                    resend_attempts: 0,
+                    kind: CachedGroupSendKind::Text {
+                        text: "expired group".to_string(),
+                        ttl: 0,
+                    },
+                },
+            );
+            let fresh_key = ("9001".to_string(), 11);
+            cache.sent_group_order.push_back(fresh_key.clone());
+            cache.sent_group_messages.insert(
+                fresh_key,
+                CachedGroupSentMessage {
+                    group_id: "9001".to_string(),
+                    client_id: 11,
+                    created_at_ms: now_ms,
+                    resend_attempts: 0,
+                    kind: CachedGroupSendKind::Text {
+                        text: "fresh group".to_string(),
+                        ttl: 0,
+                    },
+                },
+            );
+        }
+
+        let live_lock_a = svc.acquire_ratchet_lock("peer_live.2");
+        let live_lock_b = svc.acquire_ratchet_lock("peer_live.2");
+        assert!(Arc::ptr_eq(&live_lock_a, &live_lock_b));
+        drop(live_lock_b);
+
+        // Exceed 64 entries with ephemeral locks to exercise inline weak pruning.
+        for i in 0..80 {
+            let tmp = svc.acquire_ratchet_lock(&format!("peer_tmp_{i}.2"));
+            drop(tmp);
+        }
+        {
+            let locks = svc.inner.ratchet_locks.lock().unwrap();
+            assert!(locks.len() <= 64);
+            assert!(locks.contains_key("peer_live.2"));
+        }
+
+        let dead_lock = svc.acquire_ratchet_lock("peer_dead.2");
+        drop(dead_lock);
+
+        let before_cap = svc.inner.cache.lock().unwrap().sent_messages.capacity();
+        svc.trim_memory();
+
+        {
+            let cache = svc.inner.cache.lock().unwrap();
+            assert!(!cache.sent_messages.contains_key(&1));
+            assert!(cache.sent_messages.contains_key(&2));
+            assert_eq!(cache.sent_order.len(), 1);
+            assert!(!cache.sent_group_messages.contains_key(&("9001".to_string(), 10)));
+            assert!(cache.sent_group_messages.contains_key(&("9001".to_string(), 11)));
+            assert_eq!(cache.sent_group_order.len(), 1);
+            assert!(cache.sent_messages.capacity() < before_cap);
+            assert_eq!(cache.offline_cursors.capacity(), 0);
+        }
+        {
+            let locks = svc.inner.ratchet_locks.lock().unwrap();
+            assert_eq!(locks.len(), 1);
+            assert!(locks.contains_key("peer_live.2"));
+            assert!(!locks.contains_key("peer_dead.2"));
+        }
+
+        drop(live_lock_a);
+        svc.trim_memory();
+        {
+            let locks = svc.inner.ratchet_locks.lock().unwrap();
+            assert!(locks.is_empty());
+            assert_eq!(locks.capacity(), 0);
+        }
+
+        ws.stop();
+    }
+
+    #[tokio::test]
+    async fn photo_payload_properties_serializes_and_omits_jcp_for_pairwise_and_group() {
+        let (_alice_db, _bob_db, alice_svc, _bob_svc, alice_ws, bob_ws) =
+            setup_alice_and_bob("http://127.0.0.1:1");
+        alice_svc.load_or_create_own_sender_key("9001", false).unwrap();
+
+        let (cipher_bytes, media_sess_b64) =
+            E2eeService::encrypt_media_linear(b"sticker-webp-bytes").unwrap();
+        let uploaded = UploadedImage {
+            normal_url: "https://cdn.zalo.me/img/sticker_n.webp".to_string(),
+            hd_url: "https://cdn.zalo.me/img/sticker_hd.webp".to_string(),
+            thumb_url: "https://cdn.zalo.me/img/sticker_t.webp".to_string(),
+            photo_id: "ph_sticker_1".to_string(),
+            client_file_id: 9001,
+            chunk_id: 1,
+            width: 512,
+            height: 512,
+            total_size: cipher_bytes.len() as u64,
+            hd_size: cipher_bytes.len() as u64,
+        };
+        let targets = [("222222".to_string(), DEVICE_PC)];
+        let props =
+            zalo_proto::models::build_no_border_sticker_properties(Some("@STICKER"), Some(0));
+
+        let lp_none = alice_svc
+            .build_photo_list_params(&targets, &uploaded, "", Some(&media_sess_b64), 0, None)
+            .unwrap();
+        assert_eq!(lp_none.len(), 1);
+        assert!(lp_none[0].get("properties").is_none());
+        assert_eq!(lp_none[0]["jcp"], "{\"convertible\":\"jxl\"}");
+
+        let lp_null = alice_svc
+            .build_photo_list_params(
+                &targets,
+                &uploaded,
+                "",
+                Some(&media_sess_b64),
+                0,
+                Some(&serde_json::Value::Null),
+            )
+            .unwrap();
+        assert!(lp_null[0].get("properties").is_none());
+        assert_eq!(lp_null[0]["jcp"], "{\"convertible\":\"jxl\"}");
+
+        let lp_props = alice_svc
+            .build_photo_list_params(
+                &targets,
+                &uploaded,
+                "",
+                Some(&media_sess_b64),
+                0,
+                Some(&props),
+            )
+            .unwrap();
+        assert!(lp_props[0].get("jcp").is_none());
+        let parsed_pw_props: serde_json::Value =
+            serde_json::from_str(lp_props[0]["properties"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed_pw_props, props);
+
+        let kind_pw_props = CachedSendKind::Photo {
+            uploaded: uploaded.clone(),
+            desc: String::new(),
+            e2esession_b64: Some(media_sess_b64.clone()),
+            ttl: 0,
+            properties: Some(props.clone()),
+        };
+        let lp_kind_props = alice_svc
+            .build_list_params_for_kind(&targets, &kind_pw_props)
+            .unwrap();
+        assert!(lp_kind_props[0].get("jcp").is_none());
+        let parsed_kind_props: serde_json::Value =
+            serde_json::from_str(lp_kind_props[0]["properties"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed_kind_props, props);
+
+        let grp_none = alice_svc
+            .build_group_payload_for_kind(
+                "9001",
+                &CachedGroupSendKind::Photo {
+                    uploaded: uploaded.clone(),
+                    desc: String::new(),
+                    e2esession_b64: Some(media_sess_b64.clone()),
+                    ttl: 0,
+                    properties: None,
+                },
+            )
+            .unwrap();
+        assert!(grp_none.get("properties").is_none());
+        assert_eq!(grp_none["jcp"], "{\"convertible\":\"jxl\"}");
+
+        let grp_null = alice_svc
+            .build_group_payload_for_kind(
+                "9001",
+                &CachedGroupSendKind::Photo {
+                    uploaded: uploaded.clone(),
+                    desc: String::new(),
+                    e2esession_b64: Some(media_sess_b64.clone()),
+                    ttl: 0,
+                    properties: Some(serde_json::Value::Null),
+                },
+            )
+            .unwrap();
+        assert!(grp_null.get("properties").is_none());
+        assert_eq!(grp_null["jcp"], "{\"convertible\":\"jxl\"}");
+
+        let grp_props = alice_svc
+            .build_group_payload_for_kind(
+                "9001",
+                &CachedGroupSendKind::Photo {
+                    uploaded: uploaded.clone(),
+                    desc: String::new(),
+                    e2esession_b64: Some(media_sess_b64),
+                    ttl: 0,
+                    properties: Some(props.clone()),
+                },
+            )
+            .unwrap();
+        assert!(grp_props.get("jcp").is_none());
+        let parsed_grp_props: serde_json::Value =
+            serde_json::from_str(grp_props["properties"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed_grp_props, props);
+
+        assert!(
+            alice_svc
+                .send_uploaded_photo_with_properties(
+                    "   ",
+                    &uploaded,
+                    "",
+                    None,
+                    0,
+                    None,
+                    Some(props.clone()),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            alice_svc
+                .send_group_photo_with_properties("   ", &uploaded, "", None, 0, None, Some(props))
+                .await
+                .is_err()
+        );
+
+        alice_ws.stop();
+        bob_ws.stop();
     }
 }

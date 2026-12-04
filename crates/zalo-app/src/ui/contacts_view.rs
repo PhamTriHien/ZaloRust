@@ -1675,6 +1675,7 @@ fn draw_friend_actions_menu(
             uid: friend.uid.clone(),
             current_name: real_name,
             alias_input: friend.alias.clone(),
+            return_to_profile: false,
         };
         ui.close();
     }
@@ -4250,10 +4251,19 @@ fn draw_cloud_pending_bar(
                     if primary_button(ui, pal, tr(&lang, "Tải lên ngay")).clicked()
                         && let Some(draft) = state.drafts.get_mut(cloud_key)
                     {
+                        let note_id = egui::Id::unique(("cloud_quick_note", &cloud_key.thread_id));
+                        let trimmed_note = ui
+                            .ctx()
+                            .data(|d| d.get_temp::<String>(note_id).unwrap_or_default())
+                            .trim()
+                            .to_string();
+                        if !trimmed_note.is_empty() {
+                            ui.ctx().data_mut(|d| d.insert_temp(note_id, String::new()));
+                        }
                         let attachments = std::mem::take(&mut draft.attachments);
                         runtime.send(UiCommand::SendMessage {
                             thread: cloud_key.clone(),
-                            text: String::new(),
+                            text: trimmed_note,
                             mentions: Vec::new(),
                             reply_to: Box::new(None),
                             attachments,
@@ -4276,7 +4286,7 @@ fn draw_cloud_quick_note_bar(
     cloud_key: &ThreadKey,
 ) {
     let lang = state.settings.ui_language.clone();
-    let note_id = ui.make_persistent_id(("cloud_quick_note", &cloud_key.thread_id));
+    let note_id = egui::Id::unique(("cloud_quick_note", &cloud_key.thread_id));
     let mut note_text = ui
         .ctx()
         .data(|d| d.get_temp::<String>(note_id).unwrap_or_default());
@@ -4335,12 +4345,17 @@ fn draw_cloud_quick_note_bar(
                 });
                 if do_save {
                     let trimmed = note_text.trim().to_string();
+                    let attachments = state
+                        .drafts
+                        .get_mut(cloud_key)
+                        .map(|draft| std::mem::take(&mut draft.attachments))
+                        .unwrap_or_default();
                     runtime.send(UiCommand::SendMessage {
                         thread: cloud_key.clone(),
                         text: trimmed,
                         mentions: Vec::new(),
                         reply_to: Box::new(None),
-                        attachments: Vec::new(),
+                        attachments,
                         urgency: 0,
                         styles: Vec::new(),
                         parsed_link: Box::new(None),

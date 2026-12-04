@@ -16,9 +16,13 @@ pub use db::{
 pub use error::{Result, StoreError};
 pub use media_cache::{
     CacheCategory, CacheCategoryStats, DownloadControl, DownloadOutcome, DownloadProgressInfo,
-    MediaCache, build_media_client, build_streaming_media_client, url_cache_key,
+    MediaCache, build_media_client, build_streaming_media_client, download_verified_model_file,
+    url_cache_key, verify_file_sha256,
 };
-pub use paths::{account_custom_stickers_dir, account_media_cache_dir};
+pub use paths::{
+    account_custom_stickers_dir, account_media_cache_dir, models_dir,
+    peek_account_media_cache_dir, peek_media_cache_dir, peek_models_dir,
+};
 pub use session::{
     AccountIndex, AccountProfileSummary, AccountStore, ActiveAccountPaths, AppLockConfig,
     AppLockVault, PCloudKeyRecord, PCloudKeyVault, SessionCredentials, SessionVault,

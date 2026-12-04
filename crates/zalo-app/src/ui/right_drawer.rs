@@ -1124,50 +1124,53 @@ fn draw_peer_details_section(
                             uid: uid.clone(),
                             current_name: real_name.clone(),
                             alias_input: alias_text.clone(),
+                            return_to_profile: false,
                         };
                     }
                 });
             });
 
-            let mut is_close_friend = state.close_friend_uids.contains(uid);
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-                icons::paint_icon(
-                    ui.painter(),
-                    ic_r.center(),
-                    15.0,
-                    IconKind::Sparkles,
-                    if is_close_friend {
-                        pal.pin_amber
-                    } else {
-                        pal.text_secondary
-                    },
-                );
-                if ui
-                    .checkbox(
-                        &mut is_close_friend,
-                        RichText::new(tr(&lang, "Bạn thân"))
-                            .size(theme::scaled_size(13.0))
-                            .color(pal.text_primary),
-                    )
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .changed()
-                {
-                    if is_close_friend {
-                        state.close_friend_uids.insert(uid.clone());
-                    } else {
-                        state.close_friend_uids.remove(uid);
+            if user_opt.as_ref().is_some_and(|u| u.is_friend) {
+                let mut is_close_friend = state.close_friend_uids.contains(uid);
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                    icons::paint_icon(
+                        ui.painter(),
+                        ic_r.center(),
+                        15.0,
+                        IconKind::Sparkles,
+                        if is_close_friend {
+                            pal.pin_amber
+                        } else {
+                            pal.text_secondary
+                        },
+                    );
+                    if ui
+                        .checkbox(
+                            &mut is_close_friend,
+                            RichText::new(tr(&lang, "Bạn thân"))
+                                .size(theme::scaled_size(13.0))
+                                .color(pal.text_primary),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .changed()
+                    {
+                        if is_close_friend {
+                            state.close_friend_uids.insert(uid.clone());
+                        } else {
+                            state.close_friend_uids.remove(uid);
+                        }
+                        if let Some(u) = state.users.get_mut(uid) {
+                            u.is_close_friend = is_close_friend;
+                        }
+                        runtime.send(UiCommand::SetCloseFriend {
+                            uid: uid.clone(),
+                            is_close: is_close_friend,
+                        });
                     }
-                    if let Some(u) = state.users.get_mut(uid) {
-                        u.is_close_friend = is_close_friend;
-                    }
-                    runtime.send(UiCommand::SetCloseFriend {
-                        uid: uid.clone(),
-                        is_close: is_close_friend,
-                    });
-                }
-            });
+                });
+            }
 
             if thread.thread_type == ThreadType::User && uid != &state.self_uid {
                 ui.add_space(10.0);
@@ -1355,12 +1358,7 @@ fn draw_peer_details_section(
                             } else {
                                 tr(&lang, "Nhóm").to_string()
                             };
-                            let tiles = if gavt.trim().is_empty() {
-                                ensure_group_collage_textures(state, runtime, gid);
-                                Some(state.group_member_tiles(gid))
-                            } else {
-                                None
-                            };
+                            let collage_gid = gavt.trim().is_empty().then_some(gid.as_str());
                             if draw_compact_group_row(
                                 ui,
                                 state,
@@ -1368,7 +1366,7 @@ fn draw_peer_details_section(
                                 &gavt,
                                 &gname,
                                 &sub,
-                                tiles.as_deref(),
+                                collage_gid,
                             )
                             .clicked()
                             {
@@ -4726,9 +4724,10 @@ pub(crate) fn collect_thread_voice_items_cached(
         message_slice_fingerprint(thread_msgs, &mut h);
         h.finish()
     };
-    let cache_id = egui::Id::unique(("voice_items_cache", &tmap_key));
-    if let Some((cached_fp, cached_arc)) =
-        ctx.data(|d| d.get_temp::<(u64, Arc<Vec<DbMessage>>)>(cache_id))
+    let cache_id = egui::Id::unique("voice_items_cache");
+    if let Some((cached_key, cached_fp, cached_arc)) =
+        ctx.data(|d| d.get_temp::<(String, u64, Arc<Vec<DbMessage>>)>(cache_id))
+        && cached_key == tmap_key
         && cached_fp == fp
     {
         return cached_arc;
@@ -4752,7 +4751,7 @@ pub(crate) fn collect_thread_voice_items_cached(
     let res = Arc::new(build_thread_voice_items(&voice_list, &thread_msgs, |idx, _| {
         (*parsed[idx]).clone()
     }));
-    ctx.data_mut(|d| d.insert_temp(cache_id, (fp, Arc::clone(&res))));
+    ctx.data_mut(|d| d.insert_temp(cache_id, (tmap_key, fp, Arc::clone(&res))));
     res
 }
 
@@ -5481,9 +5480,10 @@ pub(crate) fn collect_thread_shared_items_cached(
         lang.hash(&mut h);
         h.finish()
     };
-    let cache_id = egui::Id::unique(("shared_items_cache", &tmap_key));
-    if let Some((cached_fp, cached_arc)) =
-        ctx.data(|d| d.get_temp::<(u64, Arc<SharedItemsTuple>)>(cache_id))
+    let cache_id = egui::Id::unique("shared_items_cache");
+    if let Some((cached_key, cached_fp, cached_arc)) =
+        ctx.data(|d| d.get_temp::<(String, u64, Arc<SharedItemsTuple>)>(cache_id))
+        && cached_key == tmap_key
         && cached_fp == fp
     {
         return cached_arc;
@@ -5510,7 +5510,7 @@ pub(crate) fn collect_thread_shared_items_cached(
         &lang,
         |idx, _| (*parsed_atts[idx]).clone(),
     ));
-    ctx.data_mut(|d| d.insert_temp(cache_id, (fp, Arc::clone(&res))));
+    ctx.data_mut(|d| d.insert_temp(cache_id, (tmap_key, fp, Arc::clone(&res))));
     res
 }
 
@@ -6107,29 +6107,6 @@ pub(crate) fn normalize_open_url(raw: &str) -> Option<String> {
     }
 }
 
-fn cached_local_file_path(state: &AppState, url: &str) -> Option<std::path::PathBuf> {
-    let clean = url.trim();
-    if clean.is_empty() {
-        return None;
-    }
-    let cache_key = zalo_store::url_cache_key(clean);
-    if !state.self_uid.is_empty()
-        && let Ok(dir) = zalo_store::account_media_cache_dir(&state.self_uid)
-    {
-        let candidate = dir.join(&cache_key);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    if let Ok(dir) = zalo_store::paths::media_cache_dir() {
-        let candidate = dir.join(&cache_key);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
 fn is_thread_share_blocked(state: &AppState, thread: &ThreadKey) -> bool {
     state.block_sharing_threads.contains(&thread.thread_id)
         || thread
@@ -6179,14 +6156,20 @@ fn draw_images_grid(
             ui.spacing_mut().item_spacing.x = gap;
             for (col_idx, item) in chunk.iter().enumerate() {
                 ui.push_id(("img_cell", row_idx, col_idx), |ui| {
-                    let thumb_key = avatar::image_key_for_url("msg_img", &item.thumb_url);
-                    let _ =
-                        avatar::ensure_image_texture(state, runtime, &thumb_key, &item.thumb_url);
-
                     let (cell_rect, resp) =
                         ui.allocate_exact_size(Vec2::splat(cell), Sense::click());
+                    let thumb_key = avatar::image_key_for_url("msg_img", &item.thumb_url);
+                    if !ui.is_sizing_pass() && ui.is_rect_visible(cell_rect.expand(160.0)) {
+                        let _ = avatar::ensure_image_texture(
+                            state,
+                            runtime,
+                            &thumb_key,
+                            &item.thumb_url,
+                        );
+                    }
+
                     if ui.is_rect_visible(cell_rect) {
-                        if let Some(tex) = state.textures.get(&thumb_key).cloned() {
+                        if let Some(tex) = state.get_texture_touch(&thumb_key) {
                             let uv = avatar::square_center_uv(tex.size_vec2());
                             egui::Image::new(&tex)
                                 .uv(uv)
@@ -6480,10 +6463,12 @@ fn draw_files_list(
                 parts.push(date_str);
             }
             let meta_line = parts.join(" • ");
-            let cached_path = cached_local_file_path(state, &item.url);
 
             let (resp, preview_clicked) =
                 draw_file_row_card(ui, pal, &ext, &item.name, &meta_line, &preview_label);
+            let cached_path = (!ui.is_sizing_pass() && ui.is_rect_visible(resp.rect))
+                .then(|| state.resolve_cached_media_path(&item.url))
+                .flatten();
             if preview_clicked {
                 runtime.send(UiCommand::OpenDocumentPreview {
                     url: item.url.clone(),
@@ -6736,11 +6721,6 @@ fn draw_links_list(
                 .as_ref()
                 .map(|p| p.data.thumb.trim().to_string())
                 .filter(|u| !u.is_empty());
-            let thumb_tex = thumb_url.as_deref().and_then(|u| {
-                let key = avatar::image_key_for_url("og_thumb", u);
-                avatar::ensure_image_texture(state, runtime, &key, u);
-                state.textures.get(&key).cloned()
-            });
 
             let mut meta_parts: Vec<String> = Vec::new();
             let sender = resolve_media_sender_label(state, &item.uid_from);
@@ -6759,8 +6739,10 @@ fn draw_links_list(
 
             let resp = draw_link_row_card(
                 ui,
+                state,
+                runtime,
                 pal,
-                thumb_tex.as_ref(),
+                thumb_url.as_deref(),
                 &display_title,
                 &subtitle,
             );
@@ -6827,15 +6809,32 @@ fn draw_links_list(
 
 fn draw_link_row_card(
     ui: &mut egui::Ui,
+    state: &mut AppState,
+    runtime: &RuntimeHandle,
     pal: &ZaloPalette,
-    thumb_tex: Option<&egui::TextureHandle>,
+    thumb_url: Option<&str>,
     title: &str,
     subtitle: &str,
 ) -> egui::Response {
     let avail_w = ui.available_width();
     let (row_rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, 54.0), Sense::click());
+    let on_screen = ui.is_rect_visible(row_rect);
+    let near_vp = !ui.is_sizing_pass() && ui.is_rect_visible(row_rect.expand(160.0));
+    let thumb_key = if on_screen || near_vp {
+        thumb_url.map(|u| avatar::image_key_for_url("og_thumb", u))
+    } else {
+        None
+    };
+    if near_vp
+        && let (Some(u), Some(key)) = (thumb_url, thumb_key.as_deref())
+    {
+        let _ = avatar::ensure_image_texture(state, runtime, key, u);
+    }
 
-    if ui.is_rect_visible(row_rect) {
+    if on_screen {
+        let thumb_tex = thumb_key
+            .as_deref()
+            .and_then(|key| state.get_texture_touch(key));
         let bg = if resp.hovered() {
             pal.hover_bg
         } else {
@@ -6857,7 +6856,7 @@ fn draw_link_row_card(
         );
 
         let (icon_rect, _) = row_ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
-        if let Some(tex) = thumb_tex {
+        if let Some(tex) = thumb_tex.as_ref() {
             let uv = avatar::square_center_uv(tex.size_vec2());
             egui::Image::new(tex)
                 .uv(uv)
@@ -7342,6 +7341,48 @@ fn draw_privacy_and_safety_section(
 
             ui.add_space(8.0);
 
+            let sync_active = state.mobile_sync.is_active();
+            let sync_this_thread =
+                sync_active && state.mobile_sync.target_thread.as_ref() == Some(thread);
+            let sync_lbl = if sync_this_thread {
+                state
+                    .mobile_sync
+                    .display_text()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        tr(&lang, "Đang đồng bộ tin nhắn cuộc trò chuyện...").to_string()
+                    })
+            } else if sync_active {
+                tr(&lang, "Đang đồng bộ từ điện thoại...").to_string()
+            } else {
+                tr(&lang, "Đồng bộ lịch sử từ điện thoại").to_string()
+            };
+            let sync_resp = theme::action_button(
+                ui,
+                !sync_active,
+                Button::new(
+                    RichText::new(&sync_lbl)
+                        .size(theme::scaled_size(13.0))
+                        .color(if sync_active {
+                            pal.text_muted
+                        } else {
+                            pal.accent_blue
+                        }),
+                )
+                .fill(pal.input_bg)
+                .stroke(Stroke::new(1.0, pal.border))
+                .corner_radius(CornerRadius::same(8))
+                .min_size(Vec2::new(avail_w, 34.0)),
+            );
+            sync_resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, !sync_active, &sync_lbl)
+            });
+            if !sync_active && sync_resp.clicked() {
+                runtime.send(UiCommand::RequestConversationMobileSync(thread.clone()));
+            }
+
+            ui.add_space(8.0);
+
             let export_lbl = tr(&lang, "Xuất lịch sử trò chuyện");
             let export_resp = ui
                 .add_sized(
@@ -7658,7 +7699,7 @@ fn draw_compact_group_row(
     avatar_url: &str,
     title: &str,
     subtitle: &str,
-    collage_tiles: Option<&[(Option<egui::TextureHandle>, String)]>,
+    collage_group_id: Option<&str>,
 ) -> egui::Response {
     let pal = &theme::resolve_palette(
         state.theme,
@@ -7667,8 +7708,13 @@ fn draw_compact_group_row(
     );
     let avail_w = ui.available_width();
     let (row_rect, mut resp) = ui.allocate_exact_size(Vec2::new(avail_w, 46.0), Sense::click());
+    let on_screen = ui.is_rect_visible(row_rect);
+    let near_vp = !ui.is_sizing_pass() && ui.is_rect_visible(row_rect.expand(160.0));
+    if near_vp && let Some(gid) = collage_group_id {
+        ensure_group_collage_textures(state, runtime, gid);
+    }
 
-    if ui.is_rect_visible(row_rect) {
+    if on_screen {
         let hovered = ui.rect_contains_pointer(row_rect);
         let fill = if hovered { pal.hover_bg } else { pal.card_bg };
         ui.painter().rect(
@@ -7685,8 +7731,9 @@ fn draw_compact_group_row(
                 .max_rect(inner)
                 .layout(Layout::left_to_right(Align::Center)),
         );
-        let av_resp = if let Some(tiles) = collage_tiles {
-            avatar::draw_group_collage_avatar(&mut row_ui, 32.0, tiles, title)
+        let av_resp = if let Some(gid) = collage_group_id {
+            let tiles = state.group_member_tiles(gid);
+            avatar::draw_group_collage_avatar(&mut row_ui, 32.0, &tiles, title)
         } else {
             avatar::draw_avatar_on(
                 &mut row_ui,

@@ -14,7 +14,7 @@ use zalo_store::{DbMessage, ZaloDb, thread_type};
 use crate::platform::{self, ToastAction, TrayEvent, WindowGeometry};
 use crate::runtime::RuntimeHandle;
 use crate::state::{
-    ActiveVoiceRecording, AnimatedImageFrames, AppEvent, AppSettings, AppState,
+    ActiveVoiceRecording, AnimatedFrameRgba, AnimatedImageFrames, AppEvent, AppSettings, AppState,
     AttachmentRenderKind, AuthPhase, CallSignalingAction, ContactsSubTab, ConvFilter,
     DocumentPreviewState, ExcelPasteMode, ExcelPastePromptState, LoginMethod, ModalKind, NavTab,
     QuickMessageEditorState, RightDrawerMediaTab, ScreenshotAnnotation, ScreenshotCropState,
@@ -30,11 +30,56 @@ const RESPONSIVE_DRAWER_THRESHOLD_WIDTH: f32 = 1160.0;
 
 type DraftSnapshot = (String, Vec<OutgoingStyle>, Vec<OutgoingMention>, i32);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackgroundTrimStage {
+    Active,
+    FlushTextures,
+    WaitGpuAndTrim,
+    Sleeping,
+}
+
+fn should_poll_gpu_and_trim_in_logic(
+    has_popout_threads: bool,
+    hidden_to_tray: bool,
+    minimized_now: bool,
+    stage: BackgroundTrimStage,
+) -> bool {
+    !has_popout_threads
+        && ((hidden_to_tray
+            && matches!(
+                stage,
+                BackgroundTrimStage::FlushTextures | BackgroundTrimStage::WaitGpuAndTrim
+            ))
+            || (!hidden_to_tray
+                && minimized_now
+                && stage == BackgroundTrimStage::WaitGpuAndTrim))
+}
+
+fn poll_window_visibility_change(
+    last_visible: &mut bool,
+    last_active: &mut bool,
+    win_visible: bool,
+    focused: bool,
+) -> Option<UiCommand> {
+    let win_active = win_visible && focused;
+    if win_visible == *last_visible && win_active == *last_active {
+        return None;
+    }
+    *last_visible = win_visible;
+    *last_active = win_active;
+    Some(UiCommand::WindowVisibilityChanged {
+        visible: win_visible,
+        focused: win_active,
+    })
+}
+
 pub struct ZaloApp {
     state: AppState,
     runtime: RuntimeHandle,
     event_rx: tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
     hidden_to_tray: bool,
+    background_trim_stage: BackgroundTrimStage,
+    minimized_since_ms: Option<i64>,
     allow_exit: bool,
     last_title_unread: i32,
     last_taskbar_unread: i32,
@@ -63,6 +108,7 @@ pub struct ZaloApp {
     popout_draft_pending: HashMap<ThreadKey, i64>,
     last_persisted_drafts: HashMap<ThreadKey, DraftSnapshot>,
     last_viewport_width: f32,
+    last_window_visible: bool,
     last_window_active: bool,
     main_window_active: bool,
     last_ping_active_foreground: Option<bool>,
@@ -87,6 +133,40 @@ fn load_window_icon() -> Option<std::sync::Arc<egui::IconData>> {
         width,
         height,
     }))
+}
+
+fn insert_decoded_animated_frames(
+    ctx: &egui::Context,
+    state: &mut AppState,
+    key: String,
+    width: usize,
+    height: usize,
+    frames: Vec<AnimatedFrameRgba>,
+) {
+    let mut tex_frames = Vec::with_capacity(frames.len());
+    let mut total_duration_ms = 0u64;
+    let mut first_handle: Option<egui::TextureHandle> = None;
+    for (idx, (rgba, delay_ms)) in frames.into_iter().enumerate() {
+        let delay = delay_ms.max(20);
+        let color_img = color_image_from_rgba(width, height, &rgba);
+        let handle = ctx.load_texture(format!("{key}#f{idx}"), color_img, TextureOptions::LINEAR);
+        if idx == 0 {
+            first_handle = Some(handle.clone());
+        }
+        total_duration_ms = total_duration_ms.saturating_add(delay);
+        tex_frames.push((handle, delay));
+    }
+    if let Some(first) = first_handle {
+        state.insert_texture(key.clone(), first);
+    }
+    state.insert_animated_image(
+        key.clone(),
+        AnimatedImageFrames {
+            key,
+            frames: tex_frames,
+            total_duration_ms: total_duration_ms.max(20),
+        },
+    );
 }
 
 impl ZaloApp {
@@ -150,6 +230,12 @@ impl ZaloApp {
             runtime,
             event_rx,
             hidden_to_tray: initial_hidden_to_tray,
+            background_trim_stage: if initial_hidden_to_tray {
+                BackgroundTrimStage::FlushTextures
+            } else {
+                BackgroundTrimStage::Active
+            },
+            minimized_since_ms: None,
             allow_exit: false,
             last_title_unread: 0,
             last_taskbar_unread: 0,
@@ -178,6 +264,7 @@ impl ZaloApp {
             popout_draft_pending: HashMap::new(),
             last_persisted_drafts: HashMap::new(),
             last_viewport_width: 1240.0,
+            last_window_visible: !start_minimized,
             last_window_active: !start_minimized,
             main_window_active: false,
             last_ping_active_foreground: None,
@@ -291,6 +378,30 @@ impl ZaloApp {
         if self.last_saved_geometry.as_ref() != Some(&geom) {
             self.last_saved_geometry = Some(geom);
             self.runtime.send(UiCommand::SaveWindowGeometry(geom));
+        }
+    }
+
+    fn evict_texture_key(state: &mut AppState, key: &str) {
+        if key.is_empty() {
+            return;
+        }
+        state.remove_texture_entry(key);
+        state.animated_images.remove(key);
+        state.animated_image_lru.remove(key);
+        state.animated_image_last_frame.remove(key);
+        state.pending_image_requests.remove(key);
+        state.failed_image_timestamps.remove(key);
+    }
+
+    fn evict_profile_media_urls(state: &mut AppState, prefixes: &[&str], urls: &[&str]) {
+        for &url in urls {
+            let clean = url.trim();
+            if clean.is_empty() {
+                continue;
+            }
+            for &prefix in prefixes {
+                Self::evict_texture_key(state, &format!("{prefix}:{clean}"));
+            }
         }
     }
 
@@ -643,6 +754,9 @@ impl ZaloApp {
                 self.state.doc_preview_meta = Default::default();
                 self.doc_preview_runtime_gen = None;
             }
+            ModalKind::ImageLightbox { .. } => {
+                self.state.evict_textures_with_prefix("msg_hd:");
+            }
             ModalKind::OcrResult => {
                 self.state.ocr_state.loading = false;
             }
@@ -702,6 +816,8 @@ impl ZaloApp {
                     if phase == AuthPhase::Authenticated {
                         self.state.password_login.clear_sensitive();
                         self.state.login_proxy_open = false;
+                        self.state.qr_texture = None;
+                        self.state.password_login.captcha_texture = None;
                     }
                     self.state.auth_phase = phase;
                 }
@@ -873,7 +989,13 @@ impl ZaloApp {
                         && unread_anchor.is_none()
                         && !messages.is_empty()
                         && !is_loading_older;
-                    if self.state.thread_viewing_history.contains(&thread)
+                    let ui_hidden_only =
+                        self.hidden_to_tray && self.state.popout_threads.is_empty();
+                    if ui_hidden_only {
+                        self.state.sync_failed_send_ids_for_thread(&messages);
+                        self.state.invalidate_thread_attachment_cache(&thread.thread_id);
+                        self.state.loading_history_thread = None;
+                    } else if self.state.thread_viewing_history.contains(&thread)
                         && is_background_live_refresh
                     {
                         self.state.sync_failed_send_ids_for_thread(&messages);
@@ -1198,6 +1320,7 @@ impl ZaloApp {
                 }
                 AppEvent::CacheSizeUpdated(bytes) => {
                     self.state.cache_size_bytes = bytes;
+                    self.state.invalidate_cached_media_path(None);
                 }
                 AppEvent::ComposerFilesPicked { thread, paths } => {
                     ctx.data_mut(|d| {
@@ -1209,14 +1332,32 @@ impl ZaloApp {
                             false,
                         );
                     });
+                    let before_count = self
+                        .state
+                        .drafts
+                        .get(&thread)
+                        .map_or(0, |d| d.attachments.len());
                     self.state.add_pending_files_for_thread(&thread, paths);
+                    let after_count = self
+                        .state
+                        .drafts
+                        .get(&thread)
+                        .map_or(0, |d| d.attachments.len());
+                    if after_count > before_count {
+                        self.focus_main_composer_if_active(ctx, &thread);
+                    }
                 }
                 AppEvent::ImageDecoded(img) => {
                     self.state.pending_image_requests.remove(&img.key);
                     self.state.failed_image_timestamps.remove(&img.key);
-                    let color_img = color_image_from_rgba(img.width, img.height, &img.rgba);
-                    let handle = ctx.load_texture(&img.key, color_img, TextureOptions::LINEAR);
-                    self.state.insert_texture(img.key, handle);
+                    if !self.state.cached_media_file_paths.is_empty() {
+                        self.state.invalidate_negative_cached_media_paths();
+                    }
+                    if !(self.hidden_to_tray && self.state.popout_threads.is_empty()) {
+                        let color_img = color_image_from_rgba(img.width, img.height, &img.rgba);
+                        let handle = ctx.load_texture(&img.key, color_img, TextureOptions::LINEAR);
+                        self.state.insert_texture(img.key, handle);
+                    }
                 }
                 AppEvent::AnimatedImageDecoded {
                     key,
@@ -1226,34 +1367,19 @@ impl ZaloApp {
                 } => {
                     self.state.pending_image_requests.remove(&key);
                     self.state.failed_image_timestamps.remove(&key);
-                    let mut tex_frames = Vec::with_capacity(frames.len());
-                    let mut total_duration_ms = 0u64;
-                    let mut first_handle: Option<egui::TextureHandle> = None;
-                    for (idx, (rgba, delay_ms)) in frames.into_iter().enumerate() {
-                        let delay = delay_ms.max(20);
-                        let color_img = color_image_from_rgba(width, height, &rgba);
-                        let handle = ctx.load_texture(
-                            format!("{key}#f{idx}"),
-                            color_img,
-                            TextureOptions::LINEAR,
-                        );
-                        if idx == 0 {
-                            first_handle = Some(handle.clone());
-                        }
-                        total_duration_ms = total_duration_ms.saturating_add(delay);
-                        tex_frames.push((handle, delay));
+                    if !self.state.cached_media_file_paths.is_empty() {
+                        self.state.invalidate_negative_cached_media_paths();
                     }
-                    if let Some(first) = first_handle {
-                        self.state.insert_texture(key.clone(), first);
-                    }
-                    self.state.insert_animated_image(
-                        key.clone(),
-                        AnimatedImageFrames {
+                    if !(self.hidden_to_tray && self.state.popout_threads.is_empty()) {
+                        insert_decoded_animated_frames(
+                            ctx,
+                            &mut self.state,
                             key,
-                            frames: tex_frames,
-                            total_duration_ms: total_duration_ms.max(20),
-                        },
-                    );
+                            width,
+                            height,
+                            frames,
+                        );
+                    }
                 }
                 AppEvent::ImageFailed { key } => {
                     self.state.pending_image_requests.remove(&key);
@@ -1380,6 +1506,9 @@ impl ZaloApp {
                 }
                 AppEvent::VoiceWaveformReady { url, peaks } => {
                     self.state.voice_waveforms.insert(url, peaks);
+                    if !self.state.cached_media_file_paths.is_empty() {
+                        self.state.invalidate_negative_cached_media_paths();
+                    }
                 }
                 AppEvent::VoiceRecorderStarted(thread) => {
                     self.state.active_voice_recording = Some(ActiveVoiceRecording {
@@ -1441,6 +1570,7 @@ impl ZaloApp {
                 } => {
                     self.state
                         .add_pending_bytes_for_thread(&thread, filename, png_bytes);
+                    self.focus_main_composer_if_active(ctx, &thread);
                 }
                 AppEvent::BoardLoaded {
                     thread,
@@ -1585,25 +1715,72 @@ impl ZaloApp {
                     }
                 }
                 AppEvent::SelfProfileUpdated(db_user) => {
-                    if let Some(me) = &mut self.state.self_user {
-                        me.display_name = db_user.display_name.clone();
-                        me.zalo_name = db_user.zalo_name.clone();
-                        if !db_user.avatar.is_empty() {
-                            me.avatar = db_user.avatar.clone();
-                        }
-                        if !db_user.cover.is_empty() {
-                            me.cover = db_user.cover.clone();
-                        }
-                        if !db_user.phone.is_empty() {
-                            me.phone_number = db_user.phone.clone();
-                        }
-                        me.gender = db_user.gender;
-                        me.dob = db_user.dob;
-                        me.sdob = db_user.sdob.clone();
-                        if !db_user.status.is_empty() {
-                            me.status = db_user.status.clone();
-                        }
+                    let prev_avatar = self
+                        .state
+                        .self_user
+                        .as_ref()
+                        .map(|m| m.avatar.clone())
+                        .or_else(|| {
+                            self.state
+                                .users
+                                .get(&db_user.uid)
+                                .map(|u| u.avatar.clone())
+                        })
+                        .unwrap_or_default();
+                    let prev_cover = self
+                        .state
+                        .self_user
+                        .as_ref()
+                        .map(|m| m.cover.clone())
+                        .or_else(|| {
+                            self.state
+                                .users
+                                .get(&db_user.uid)
+                                .map(|u| u.cover.clone())
+                        })
+                        .unwrap_or_default();
+
+                    let mut next_me = self.state.self_user.take().unwrap_or_default();
+                    next_me.user_id = db_user.uid.clone();
+                    next_me.username = db_user.username.clone();
+                    next_me.display_name = db_user.display_name.clone();
+                    next_me.zalo_name = db_user.zalo_name.clone();
+                    next_me.avatar = db_user.avatar.clone();
+                    next_me.bgavatar = db_user.bgavatar.clone();
+                    next_me.cover = db_user.cover.clone();
+                    next_me.status = db_user.status.clone();
+                    next_me.gender = db_user.gender;
+                    next_me.dob = db_user.dob;
+                    next_me.sdob = db_user.sdob.clone();
+                    next_me.phone_number = db_user.phone.clone();
+                    next_me.user_mode = db_user.user_mode;
+                    next_me.account_status = db_user.account_status;
+                    next_me.is_active_pc = i32::from(db_user.is_active_pc);
+                    next_me.is_active_web = i32::from(db_user.is_active_web);
+                    next_me.oa_info = (!db_user.oa_info_json.trim().is_empty())
+                        .then(|| serde_json::from_str(&db_user.oa_info_json).ok())
+                        .flatten();
+                    next_me.biz_pkg = (!db_user.biz_pkg_json.trim().is_empty())
+                        .then(|| serde_json::from_str(&db_user.biz_pkg_json).ok())
+                        .flatten();
+                    next_me.user_type = db_user.account_type;
+                    self.state.self_user = Some(next_me);
+
+                    if prev_avatar != db_user.avatar {
+                        Self::evict_profile_media_urls(
+                            &mut self.state,
+                            &["avt", "scan_avt"],
+                            &[&prev_avatar, &db_user.avatar],
+                        );
                     }
+                    if prev_cover != db_user.cover {
+                        Self::evict_profile_media_urls(
+                            &mut self.state,
+                            &["cov"],
+                            &[&prev_cover, &db_user.cover],
+                        );
+                    }
+
                     if !db_user.avatar.is_empty() {
                         for conv in &mut self.state.conversations {
                             if conv.is_cloud
@@ -1616,14 +1793,29 @@ impl ZaloApp {
                         }
                     }
                     self.state.users.insert(db_user.uid.clone(), db_user);
-                    if matches!(self.state.modal, ModalKind::EditSelfProfile { .. }) {
+                    if matches!(
+                        self.state.modal,
+                        ModalKind::EditSelfProfile { saving: true, .. }
+                    ) {
                         self.state.modal = ModalKind::None;
                     }
                 }
-                AppEvent::SelfProfileUpdateFailed => {
+                AppEvent::SelfProfileUpdateFailed(err) => {
                     if let ModalKind::EditSelfProfile { saving, .. } = &mut self.state.modal {
                         *saving = false;
                     }
+                    if !err.trim().is_empty() {
+                        self.state.show_toast(err, true);
+                    }
+                }
+                AppEvent::UserProfileFetchFinished(uid) => {
+                    self.state.profile_loading_uids.remove(&uid);
+                }
+                AppEvent::ProfileExtraLoaded { uid, extra } => {
+                    self.state.profile_extra_by_uid.insert(uid, extra);
+                }
+                AppEvent::FullAvatarLoaded { uid, info } => {
+                    self.state.full_avatar_by_uid.insert(uid, info);
                 }
                 AppEvent::AccountSettingsLoaded(settings) => {
                     self.state.settings.archived_chat_status = settings.archived_chat_status != 0;
@@ -1655,12 +1847,16 @@ impl ZaloApp {
                     }
                     self.state.sync_failed_send_ids_for_thread(&messages);
                     self.state.invalidate_thread_attachment_cache(&thread.thread_id);
+                    let ui_hidden_only =
+                        self.hidden_to_tray && self.state.popout_threads.is_empty();
                     let viewing_history = self.state.thread_viewing_history.contains(&thread);
                     let is_open = self.state.selected_thread.as_ref() == Some(&thread);
                     if viewing_history {
                         let mut new_non_self = 0i32;
                         let mut has_new_unmatched = false;
-                        if let Some(list) = self.state.messages_by_thread.get_mut(&key) {
+                        if !ui_hidden_only
+                            && let Some(list) = self.state.messages_by_thread.get_mut(&key)
+                        {
                             for msg in messages {
                                 if let Some(pos) = list.iter().position(|existing| {
                                     (!msg.msg_id.is_empty() && existing.msg_id == msg.msg_id)
@@ -1690,7 +1886,9 @@ impl ZaloApp {
                             *self.state.thread_pending_unreads.entry(key).or_insert(0) +=
                                 new_non_self;
                         }
-                    } else if is_open || self.state.messages_by_thread.contains_key(&key) {
+                    } else if !ui_hidden_only
+                        && (is_open || self.state.messages_by_thread.contains_key(&key))
+                    {
                         let list = self.state.messages_by_thread.entry(key.clone()).or_default();
                         let mut new_non_self = 0i32;
                         for msg in messages {
@@ -1738,11 +1936,14 @@ impl ZaloApp {
                 }
                 AppEvent::EvictTextureKeys(keys) => {
                     for key in keys {
-                        self.state.textures.remove(&key);
-                        self.state.texture_lru.retain(|k| k != &key);
-                        self.state.animated_images.remove(&key);
-                        self.state.animated_image_lru.remove(&key);
-                        self.state.failed_image_timestamps.remove(&key);
+                        Self::evict_texture_key(&mut self.state, &key);
+                        if !self.state.cached_media_file_paths.is_empty() {
+                            let raw_url = key
+                                .strip_prefix("avt:")
+                                .or_else(|| key.strip_prefix("scan_avt:"))
+                                .unwrap_or(&key);
+                            self.state.invalidate_cached_media_path(Some(raw_url));
+                        }
                     }
                 }
                 AppEvent::OpenConversationThread(thread) => {
@@ -1795,6 +1996,9 @@ impl ZaloApp {
                 }
                 AppEvent::TransferFinished(key) => {
                     self.state.transfer_progress.remove(&key);
+                    if !self.state.cached_media_file_paths.is_empty() {
+                        self.state.invalidate_negative_cached_media_paths();
+                    }
                 }
                 AppEvent::UserQrCodeLoaded { uid, qr_url } => {
                     self.state.user_qr_codes.insert(uid, qr_url);
@@ -1921,6 +2125,9 @@ impl ZaloApp {
                     width,
                     height,
                 } => {
+                    if !self.state.cached_media_file_paths.is_empty() {
+                        self.state.invalidate_negative_cached_media_paths();
+                    }
                     let now_ms = Utc::now().timestamp_millis();
                     let hidden_locked = self.state.selected_thread.as_ref().is_some_and(|t| {
                         self.is_thread_locked_hidden(t, now_ms)
@@ -2009,6 +2216,9 @@ impl ZaloApp {
                     is_binary,
                     local_path,
                 } => {
+                    if !self.state.cached_media_file_paths.is_empty() {
+                        self.state.invalidate_negative_cached_media_paths();
+                    }
                     let now_ms = Utc::now().timestamp_millis();
                     let opened_hidden = self
                         .state
@@ -2334,6 +2544,7 @@ impl ZaloApp {
                         + stats.voice_bytes
                         + stats.other_bytes;
                     self.state.cache_category_stats = stats;
+                    self.state.invalidate_cached_media_path(None);
                 }
                 AppEvent::IncomingVoipCall(call) => {
                     if !self.state.voip.sidecar_active {
@@ -2700,6 +2911,7 @@ impl ZaloApp {
                         self.state.app_lock.unlock_input.clear();
                         self.state.app_lock.unlock_error = None;
                         self.state.app_lock.last_activity_ms = Utc::now().timestamp_millis();
+                        self.reload_active_thread_if_evicted();
                     } else {
                         self.state.app_lock.unlock_error = error.or_else(|| {
                             Some(
@@ -3020,18 +3232,7 @@ impl ZaloApp {
                     self.runtime.send(UiCommand::StopWebcamSession);
                 }
                 AppEvent::CustomStickersLoaded(items) => {
-                    for item in &items {
-                        let tex_key = format!("custom_sticker:{}", item.id);
-                        if !self.state.textures.contains_key(&tex_key)
-                            && let Ok(bytes) = std::fs::read(&item.file_path)
-                            && let Some((w, h, rgba)) = decode_rgba_image(&bytes, 512)
-                        {
-                            let img = color_image_from_rgba(w, h, &rgba);
-                            let handle = ctx.load_texture(&tex_key, img, TextureOptions::LINEAR);
-                            self.state.textures.insert(tex_key, handle);
-                        }
-                    }
-                    self.state.custom_stickers = items;
+                    self.state.reconcile_custom_stickers(items);
                 }
                 AppEvent::SpellCheckResult {
                     thread,
@@ -3105,6 +3306,12 @@ impl ZaloApp {
                     let key = item.key.clone();
                     if item.finished || item.error.is_some() {
                         self.state.transfer_progress.remove(&key);
+                        if item.finished
+                            && item.error.is_none()
+                            && !self.state.cached_media_file_paths.is_empty()
+                        {
+                            self.state.invalidate_negative_cached_media_paths();
+                        }
                     } else {
                         self.state.transfer_progress.insert(
                             key.clone(),
@@ -3623,8 +3830,34 @@ impl ZaloApp {
                 AppEvent::AuthOtpFinished => {
                     self.state.password_login.submitting = false;
                 }
-                AppEvent::MobileSyncStatusUpdated(msg) => {
-                    self.state.mobile_sync_status = msg;
+                AppEvent::MobileSyncProgressUpdated(progress) => {
+                    self.state.mobile_sync = progress;
+                }
+                AppEvent::MobileSyncBatchImported {
+                    has_new_conversations,
+                    thread_key,
+                    new_messages_count,
+                } => {
+                    if has_new_conversations {
+                        self.state.conv_label_ids_cache.clear();
+                        ctx.request_repaint();
+                    }
+                    if let Some(tk) = thread_key
+                        && new_messages_count > 0
+                    {
+                        self.state.invalidate_thread_attachment_cache(&tk.thread_id);
+                        let is_visible_thread = self.state.selected_thread.as_ref() == Some(&tk)
+                            || self.state.popout_threads.contains(&tk);
+                        if is_visible_thread {
+                            self.runtime.send(UiCommand::ReloadLatestMessages(tk));
+                        } else {
+                            let map_key =
+                                AppState::thread_map_key(&tk.thread_id, tk.thread_type);
+                            self.state.messages_by_thread.remove(&map_key);
+                            self.state.thread_has_more.remove(&map_key);
+                        }
+                        ctx.request_repaint();
+                    }
                 }
                 AppEvent::MessageStatusRefreshed { thread } => {
                     if matches!(self.state.modal, ModalKind::MessageInfo)
@@ -4382,18 +4615,16 @@ impl ZaloApp {
         if matches!(self.state.nav_tab, NavTab::Messages | NavTab::Cloud)
             && matches!(self.state.modal, ModalKind::None)
         {
-            let paste_target = self.state.selected_thread.clone().or_else(|| {
-                if self.state.nav_tab == NavTab::Cloud {
-                    let cloud_id = if !self.state.send2me_id.is_empty() {
-                        &self.state.send2me_id
-                    } else {
-                        &self.state.self_uid
-                    };
-                    (!cloud_id.is_empty()).then(|| ThreadKey::user(cloud_id.clone()))
+            let paste_target = if self.state.nav_tab == NavTab::Cloud {
+                let cloud_id = if !self.state.send2me_id.is_empty() {
+                    &self.state.send2me_id
                 } else {
-                    None
-                }
-            });
+                    &self.state.self_uid
+                };
+                (!cloud_id.is_empty()).then(|| ThreadKey::user(cloud_id.clone()))
+            } else {
+                self.state.selected_thread.clone()
+            };
             if let Some(target) = paste_target {
                 let active_search_focused = {
                     let global_id = egui::Id::unique("zalo_global_search");
@@ -4508,12 +4739,41 @@ impl ZaloApp {
         synthesize_standard_clipboard_events(ctx, allow_copy_shortcut);
     }
 
+    fn hide_main_window_to_tray(&mut self, ctx: &egui::Context) {
+        self.hidden_to_tray = true;
+        self.minimized_since_ms = None;
+        self.state.enter_background_low_ram_mode(ctx);
+        self.runtime.send(UiCommand::EnterBackgroundLowRam);
+        self.background_trim_stage = BackgroundTrimStage::FlushTextures;
+        platform::set_main_window_visible(false);
+        ctx.request_repaint();
+    }
+
+    fn reload_active_thread_if_evicted(&mut self) {
+        if self.state.auth_phase == AuthPhase::Authenticated
+            && !self.state.app_lock.locked
+            && let Some(ref tk) = self.state.selected_thread
+            && !self.is_thread_locked_hidden(tk, Utc::now().timestamp_millis())
+            && !self
+                .state
+                .messages_by_thread
+                .contains_key(&AppState::thread_map_key(&tk.thread_id, tk.thread_type))
+        {
+            self.runtime
+                .send(UiCommand::SelectConversation(tk.clone()));
+        }
+    }
+
     fn restore_and_focus_main_window(&mut self, ctx: &egui::Context) {
         self.startup_minimize_pending = false;
         self.hidden_to_tray = false;
-        platform::set_main_window_visible(true);
+        self.minimized_since_ms = None;
+        self.background_trim_stage = BackgroundTrimStage::Active;
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        platform::set_main_window_visible(true);
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        self.reload_active_thread_if_evicted();
+        ctx.request_repaint();
     }
 
     fn lock_app(&mut self, ctx: &egui::Context) {
@@ -4816,17 +5076,23 @@ impl ZaloApp {
         }
     }
 
+    fn focus_main_composer_if_active(&self, ctx: &egui::Context, thread: &ThreadKey) {
+        if self.state.nav_tab == NavTab::Messages
+            && matches!(self.state.modal, ModalKind::None)
+            && self.state.selected_thread.as_ref() == Some(thread)
+        {
+            focus_composer_for_thread(ctx, thread);
+        }
+    }
+
     fn execute_clipboard_paste_for_thread(
         &mut self,
         ctx: &egui::Context,
         target: &ThreadKey,
         composer_focused: bool,
+        pasted_egui_image: Option<&egui::ColorImage>,
     ) -> bool {
-        let editor_id = egui::Id::unique((
-            "composer_text_edit",
-            &target.thread_id,
-            target.db_type(),
-        ));
+        let editor_id = composer_editor_id(target);
 
         if let Some(excel) = platform::read_clipboard_excel_payload() {
             match self.state.settings.excel_paste_mode {
@@ -4836,7 +5102,7 @@ impl ZaloApp {
                         "bang_du_lieu.png".to_string(),
                         excel.png_bytes,
                     );
-                    ctx.memory_mut(|m| m.request_focus(editor_id));
+                    focus_composer_for_thread(ctx, target);
                 }
                 ExcelPasteMode::Text => {
                     insert_rich_text_into_draft(
@@ -4865,14 +5131,24 @@ impl ZaloApp {
         let paths = platform::read_clipboard_paths_with_dirs();
         if !paths.is_empty() {
             self.state.add_pending_files_for_thread(target, paths);
-            ctx.memory_mut(|m| m.request_focus(editor_id));
+            focus_composer_for_thread(ctx, target);
             return true;
         }
 
         if let Some((filename, png_bytes)) = platform::read_clipboard_image_png() {
             self.state
                 .add_pending_bytes_for_thread(target, filename, png_bytes);
-            ctx.memory_mut(|m| m.request_focus(editor_id));
+            focus_composer_for_thread(ctx, target);
+            return true;
+        }
+
+        if let Some(color_img) = pasted_egui_image
+            && let Some(png_bytes) = encode_color_image_to_png(color_img)
+        {
+            let filename = format!("clipboard_{}.png", Utc::now().timestamp_millis());
+            self.state
+                .add_pending_bytes_for_thread(target, filename, png_bytes);
+            focus_composer_for_thread(ctx, target);
             return true;
         }
 
@@ -4893,7 +5169,7 @@ impl ZaloApp {
         }
 
         if !composer_focused
-            && ctx.memory(|m| m.focused().is_none())
+            && !ctx.text_edit_focused()
             && let Some(plain_text) = read_clipboard_normalized_plain_text()
         {
             insert_rich_text_into_draft(
@@ -4917,14 +5193,10 @@ impl ZaloApp {
         target: &ThreadKey,
         block_paste: bool,
     ) {
-        let editor_id = egui::Id::unique((
-            "composer_text_edit",
-            &target.thread_id,
-            target.db_type(),
-        ));
+        let editor_id = composer_editor_id(target);
         if self.state.pending_composer_paste_thread.as_ref() == Some(target) {
             self.state.pending_composer_paste_thread = None;
-            if !self.execute_clipboard_paste_for_thread(ctx, target, true) {
+            if !self.execute_clipboard_paste_for_thread(ctx, target, true, None) {
                 if let Some(txt) = read_clipboard_normalized_plain_text() {
                     insert_rich_text_into_draft(
                         ctx,
@@ -4946,33 +5218,35 @@ impl ZaloApp {
             return;
         }
         let composer_focused = ctx.memory(|m| m.has_focus(editor_id));
-        if !composer_focused && ctx.egui_wants_keyboard_input() {
+        if !composer_focused && ctx.text_edit_focused() {
             return;
         }
 
-        let (rich_paste_triggered, plain_paste_triggered) = ctx.input(|i| {
-            let ctrl_v = i.key_pressed(Key::V)
-                && i.modifiers.command
-                && !i.modifiers.shift
-                && !i.modifiers.alt;
-            let ctrl_shift_v = i.key_pressed(Key::V)
-                && i.modifiers.command
-                && i.modifiers.shift
-                && !i.modifiers.alt;
-            let shift_insert = i.key_pressed(Key::Insert)
-                && i.modifiers.shift
-                && !i.modifiers.command
-                && !i.modifiers.alt;
-            let paste_image = i
-                .events
-                .iter()
-                .any(|e| matches!(e, egui::Event::PasteImage(_)));
-            (ctrl_v || shift_insert || paste_image, ctrl_shift_v)
+        let (rich_paste_triggered, plain_paste_triggered, pasted_egui_image) = ctx.input(|i| {
+            let ctrl_v =
+                has_exact_key_press(&i.events, Key::V, |m| m.command && !m.shift && !m.alt);
+            let ctrl_shift_v =
+                has_exact_key_press(&i.events, Key::V, |m| m.command && m.shift && !m.alt);
+            let shift_insert =
+                has_exact_key_press(&i.events, Key::Insert, |m| m.shift && !m.command && !m.alt);
+            let pasted_egui_image = i.events.iter().find_map(|e| {
+                if let egui::Event::PasteImage(img) = e {
+                    Some(std::sync::Arc::clone(img))
+                } else {
+                    None
+                }
+            });
+            let paste_image = pasted_egui_image.is_some();
+            (
+                ctrl_v || shift_insert || paste_image,
+                ctrl_shift_v,
+                pasted_egui_image,
+            )
         });
 
         if plain_paste_triggered
             && !composer_focused
-            && ctx.memory(|m| m.focused().is_none())
+            && !ctx.text_edit_focused()
             && let Some(plain_text) = read_clipboard_normalized_plain_text()
         {
             insert_rich_text_into_draft(
@@ -4992,7 +5266,12 @@ impl ZaloApp {
             return;
         }
 
-        if self.execute_clipboard_paste_for_thread(ctx, target, composer_focused) {
+        if self.execute_clipboard_paste_for_thread(
+            ctx,
+            target,
+            composer_focused,
+            pasted_egui_image.as_deref(),
+        ) {
             consume_paste_input(ctx);
         }
     }
@@ -5054,15 +5333,20 @@ impl ZaloApp {
         &mut self,
         target: &ThreadKey,
         dropped: Vec<egui::DroppedFileHandle>,
-    ) {
+    ) -> bool {
         if !self.can_send_message_to_thread(target) {
             let lang = self.state.settings.ui_language.clone();
             self.state.show_toast(
                 crate::i18n::tr(&lang, "Chỉ trưởng/phó nhóm được gửi tin nhắn"),
                 true,
             );
-            return;
+            return false;
         }
+        let before_count = self
+            .state
+            .drafts
+            .get(target)
+            .map_or(0, |d| d.attachments.len());
         let mut paths = Vec::new();
         for file in dropped {
             let path = file.path().to_path_buf();
@@ -5080,6 +5364,11 @@ impl ZaloApp {
         if !paths.is_empty() {
             self.state.add_pending_files_for_thread(target, paths);
         }
+        self.state
+            .drafts
+            .get(target)
+            .map_or(0, |d| d.attachments.len())
+            > before_count
     }
 
     fn draft_snapshot(&self, thread: &ThreadKey) -> DraftSnapshot {
@@ -5727,6 +6016,56 @@ fn aggregate_transfer_progress(state: &AppState) -> (u64, u64, bool, bool) {
     (done, total, any_active, any_paused)
 }
 
+fn composer_editor_id(thread: &ThreadKey) -> egui::Id {
+    egui::Id::unique(("composer_text_edit", &thread.thread_id, thread.db_type()))
+}
+
+fn focus_composer_for_thread(ctx: &egui::Context, thread: &ThreadKey) {
+    ctx.memory_mut(|m| m.request_focus(composer_editor_id(thread)));
+    ctx.request_repaint();
+}
+
+fn has_exact_key_press(
+    events: &[egui::Event],
+    target_key: Key,
+    match_mods: impl Fn(egui::Modifiers) -> bool,
+) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            event,
+            egui::Event::Key {
+                key,
+                modifiers,
+                pressed: true,
+                ..
+            } if *key == target_key && match_mods(*modifiers)
+        )
+    })
+}
+
+fn encode_color_image_to_png(img: &egui::ColorImage) -> Option<Vec<u8>> {
+    let w = u32::try_from(img.size[0]).ok()?;
+    let h = u32::try_from(img.size[1]).ok()?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let expected_pixels = img.size[0].checked_mul(img.size[1])?;
+    if img.pixels.len() != expected_pixels {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity(expected_pixels.checked_mul(4)?);
+    for px in &img.pixels {
+        rgba.extend_from_slice(&px.to_srgba_unmultiplied());
+    }
+    let rgba_img = image::RgbaImage::from_raw(w, h, rgba)?;
+    let mut png_bytes = Vec::new();
+    let mut cursor = std::io::Cursor::new(&mut png_bytes);
+    rgba_img
+        .write_to(&mut cursor, image::ImageFormat::Png)
+        .ok()?;
+    Some(png_bytes)
+}
+
 fn consume_exact_key(
     i: &mut egui::InputState,
     target_key: Key,
@@ -6151,7 +6490,7 @@ impl eframe::App for ZaloApp {
         }
     }
 
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let modal_was_none = matches!(self.state.modal, ModalKind::None);
         self.drain_events(ctx);
         if modal_was_none
@@ -6163,6 +6502,19 @@ impl eframe::App for ZaloApp {
                 || ctx.input(|i| i.viewport().minimized.unwrap_or(false)))
         {
             self.restore_and_focus_main_window(ctx);
+        }
+        let minimized_now = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if should_poll_gpu_and_trim_in_logic(
+            !self.state.popout_threads.is_empty(),
+            self.hidden_to_tray,
+            minimized_now,
+            self.background_trim_stage,
+        ) {
+            if let Some(rs) = frame.wgpu_render_state() {
+                let _ = rs.device.poll(eframe::wgpu::PollType::wait_indefinitely());
+            }
+            platform::trim_process_memory();
+            self.background_trim_stage = BackgroundTrimStage::Sleeping;
         }
         let now_ms = Utc::now().timestamp_millis();
         self.state.prune_expired(now_ms);
@@ -6193,8 +6545,7 @@ impl eframe::App for ZaloApp {
         if self.startup_minimize_pending {
             self.startup_minimize_pending = false;
             if self.state.settings.close_to_tray {
-                self.hidden_to_tray = true;
-                platform::set_main_window_visible(false);
+                self.hide_main_window_to_tray(ctx);
             } else {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
@@ -6290,8 +6641,7 @@ impl eframe::App for ZaloApp {
                 self.restore_and_focus_main_window(ctx);
             } else if self.state.settings.close_to_tray {
                 self.save_current_geometry(ctx);
-                self.hidden_to_tray = true;
-                platform::set_main_window_visible(false);
+                self.hide_main_window_to_tray(ctx);
             } else {
                 self.save_current_geometry(ctx);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
@@ -6310,8 +6660,7 @@ impl eframe::App for ZaloApp {
                         self.restore_and_focus_main_window(ctx);
                     } else {
                         self.save_current_geometry(ctx);
-                        self.hidden_to_tray = true;
-                        platform::set_main_window_visible(false);
+                        self.hide_main_window_to_tray(ctx);
                     }
                 }
                 TrayEvent::FocusThread(tid, ttype_u8) => {
@@ -6375,32 +6724,54 @@ impl eframe::App for ZaloApp {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.save_current_geometry(ctx);
-            self.hidden_to_tray = true;
-            platform::set_main_window_visible(false);
+            self.hide_main_window_to_tray(ctx);
         } else if close_requested {
             self.save_current_geometry(ctx);
         }
 
+        let (focused, minimized) = ctx.input(|i| {
+            (
+                i.focused && i.viewport().focused.unwrap_or(i.focused),
+                i.viewport().minimized.unwrap_or(false),
+            )
+        });
+        if !self.hidden_to_tray && minimized && self.state.popout_threads.is_empty() {
+            let since = *self.minimized_since_ms.get_or_insert(now_ms);
+            if now_ms.saturating_sub(since) >= 15_000
+                && self.background_trim_stage == BackgroundTrimStage::Active
+            {
+                self.state.enter_background_low_ram_mode(ctx);
+                self.runtime.send(UiCommand::EnterBackgroundLowRam);
+                self.background_trim_stage = BackgroundTrimStage::FlushTextures;
+                ctx.request_repaint();
+            }
+        } else if !self.hidden_to_tray && !minimized {
+            self.minimized_since_ms = None;
+            if self.background_trim_stage != BackgroundTrimStage::Active {
+                self.background_trim_stage = BackgroundTrimStage::Active;
+                self.reload_active_thread_if_evicted();
+                ctx.request_repaint();
+            }
+        } else if !self.hidden_to_tray {
+            self.minimized_since_ms = None;
+        }
+
+        let win_visible = !self.hidden_to_tray && !minimized;
+        let win_active = win_visible && focused;
+        if let Some(cmd) = poll_window_visibility_change(
+            &mut self.last_window_visible,
+            &mut self.last_window_active,
+            win_visible,
+            focused,
+        ) {
+            self.runtime.send(cmd);
+        }
+
         if self.state.auth_phase == AuthPhase::Authenticated {
-            let (focused, minimized) = ctx.input(|i| {
-                (
-                    i.focused && i.viewport().focused.unwrap_or(i.focused),
-                    i.viewport().minimized.unwrap_or(false),
-                )
-            });
-            let win_visible = !self.hidden_to_tray && !minimized;
-            let win_active = win_visible && focused;
             self.main_window_active = win_active;
             if win_active && self.focused_popout_thread.is_some() {
                 self.focused_popout_thread = None;
                 self.sync_popout_focus();
-            }
-            if win_active != self.last_window_active {
-                self.last_window_active = win_active;
-                self.runtime.send(UiCommand::WindowVisibilityChanged {
-                    visible: win_visible,
-                    focused,
-                });
             }
             if self.state.app_lock.locked
                 || ((self.hidden_to_tray || minimized) && self.state.popout_threads.is_empty())
@@ -6502,17 +6873,24 @@ impl eframe::App for ZaloApp {
             self.last_jump_list_sig = Some(jump_list_sig);
         }
 
-        self.update_debounced_spell_check(ctx, now_ms);
+        if !(self.hidden_to_tray && self.state.popout_threads.is_empty()) {
+            self.update_debounced_spell_check(ctx, now_ms);
 
-        if now_ms - self.last_geometry_check_ms >= 1_500 {
-            self.last_geometry_check_ms = now_ms;
-            self.save_current_geometry(ctx);
+            if now_ms - self.last_geometry_check_ms >= 1_500 {
+                self.last_geometry_check_ms = now_ms;
+                self.save_current_geometry(ctx);
+            }
         }
 
         if self.state.active_voice_recording.is_some() {
             ctx.request_repaint_after(Duration::from_millis(60));
-        } else if self.hidden_to_tray {
-            ctx.request_repaint_after(Duration::from_millis(1_000));
+        } else if self.hidden_to_tray && self.state.popout_threads.is_empty() {
+            if matches!(
+                self.background_trim_stage,
+                BackgroundTrimStage::FlushTextures | BackgroundTrimStage::WaitGpuAndTrim
+            ) {
+                ctx.request_repaint();
+            }
         } else {
             let auth_needs_tick = self.state.auth_phase != AuthPhase::Authenticated
                 && ((self.state.password_login.method == LoginMethod::Qr
@@ -6537,23 +6915,43 @@ impl eframe::App for ZaloApp {
                 || self.state.incoming_call.is_some();
             if needs_periodic_tick {
                 ctx.request_repaint_after(Duration::from_millis(200));
-            } else if self.state.auth_phase == AuthPhase::Authenticated {
+            } else {
                 let mut wake_after: Option<Duration> = None;
-                if self.state.app_lock.enabled
-                    && !self.state.app_lock.locked
-                    && self.state.app_lock.timeout_mins > 0
-                {
-                    wake_after = Some(Duration::from_secs(2));
+                if self.state.auth_phase == AuthPhase::Authenticated {
+                    if self.state.app_lock.enabled
+                        && !self.state.app_lock.locked
+                        && self.state.app_lock.timeout_mins > 0
+                    {
+                        wake_after = Some(Duration::from_secs(2));
+                    }
+                    if self.state.hidden_pin_md5.is_some()
+                        && self.state.hidden_unlocked_until_ms > now_ms
+                    {
+                        let rem_ms = (self.state.hidden_unlocked_until_ms - now_ms).max(50) as u64;
+                        let hidden_wake = Duration::from_millis(rem_ms.min(2_000));
+                        wake_after = Some(match wake_after {
+                            Some(cur) => cur.min(hidden_wake),
+                            None => hidden_wake,
+                        });
+                    }
                 }
-                if self.state.hidden_pin_md5.is_some()
-                    && self.state.hidden_unlocked_until_ms > now_ms
-                {
-                    let rem_ms = (self.state.hidden_unlocked_until_ms - now_ms).max(50) as u64;
-                    let hidden_wake = Duration::from_millis(rem_ms.min(2_000));
-                    wake_after = Some(match wake_after {
-                        Some(cur) => cur.min(hidden_wake),
-                        None => hidden_wake,
-                    });
+                if !self.hidden_to_tray && minimized && self.state.popout_threads.is_empty() {
+                    if matches!(
+                        self.background_trim_stage,
+                        BackgroundTrimStage::FlushTextures | BackgroundTrimStage::WaitGpuAndTrim
+                    ) {
+                        ctx.request_repaint();
+                    } else if self.background_trim_stage == BackgroundTrimStage::Active
+                        && let Some(since) = self.minimized_since_ms
+                    {
+                        let rem_ms =
+                            15_000i64.saturating_sub(now_ms.saturating_sub(since)).max(50) as u64;
+                        let trim_wake = Duration::from_millis(rem_ms);
+                        wake_after = Some(match wake_after {
+                            Some(cur) => cur.min(trim_wake),
+                            None => trim_wake,
+                        });
+                    }
                 }
                 if let Some(dur) = wake_after {
                     ctx.request_repaint_after(dur);
@@ -6564,6 +6962,16 @@ impl eframe::App for ZaloApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if (self.hidden_to_tray || self.background_trim_stage != BackgroundTrimStage::Active)
+            && self.state.popout_threads.is_empty()
+        {
+            if self.background_trim_stage == BackgroundTrimStage::FlushTextures {
+                self.background_trim_stage = BackgroundTrimStage::WaitGpuAndTrim;
+                ui.ctx().request_repaint();
+            }
+            return;
+        }
+        self.state.advance_ui_frame();
         if self.state.app_lock.locked {
             if !self.state.popout_threads.is_empty()
                 || !self.tracked_popout_threads.is_empty()
@@ -6604,7 +7012,9 @@ impl eframe::App for ZaloApp {
                         self.runtime
                             .send(UiCommand::SelectConversation(target.clone()));
                     }
-                    self.handle_dropped_files_for_thread(&target, dropped);
+                    if self.handle_dropped_files_for_thread(&target, dropped) {
+                        self.focus_main_composer_if_active(ui.ctx(), &target);
+                    }
                 }
             }
 
@@ -6951,8 +7361,10 @@ impl eframe::App for ZaloApp {
                                 i.raw.hovered_files.clone(),
                             )
                         });
-                        if !pop_dropped.is_empty() {
-                            self.handle_dropped_files_for_thread(&thread, pop_dropped);
+                        if !pop_dropped.is_empty()
+                            && self.handle_dropped_files_for_thread(&thread, pop_dropped)
+                        {
+                            focus_composer_for_thread(&pop_ctx, &thread);
                         }
                         self.handle_clipboard_paste_for_thread(&pop_ctx, &thread, false);
                         let pop_allow_copy = pop_ctx.egui_wants_keyboard_input()
@@ -7264,5 +7676,137 @@ mod tests {
             });
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn visibility_change_emits_when_unfocused_window_hides_and_gpu_trim_transitions_cleanly() {
+        let mut last_visible = true;
+        let mut last_active = true;
+
+        assert!(matches!(
+            poll_window_visibility_change(&mut last_visible, &mut last_active, true, false),
+            Some(UiCommand::WindowVisibilityChanged {
+                visible: true,
+                focused: false
+            })
+        ));
+        assert!(
+            poll_window_visibility_change(&mut last_visible, &mut last_active, true, false)
+                .is_none()
+        );
+        assert!(matches!(
+            poll_window_visibility_change(&mut last_visible, &mut last_active, false, false),
+            Some(UiCommand::WindowVisibilityChanged {
+                visible: false,
+                focused: false
+            })
+        ));
+        assert!(!last_visible);
+        assert!(!last_active);
+
+        assert!(should_poll_gpu_and_trim_in_logic(
+            false,
+            true,
+            false,
+            BackgroundTrimStage::FlushTextures
+        ));
+        assert!(should_poll_gpu_and_trim_in_logic(
+            false,
+            true,
+            false,
+            BackgroundTrimStage::WaitGpuAndTrim
+        ));
+        assert!(!should_poll_gpu_and_trim_in_logic(
+            false,
+            true,
+            false,
+            BackgroundTrimStage::Sleeping
+        ));
+        assert!(!should_poll_gpu_and_trim_in_logic(
+            false,
+            false,
+            true,
+            BackgroundTrimStage::FlushTextures
+        ));
+        assert!(should_poll_gpu_and_trim_in_logic(
+            false,
+            false,
+            true,
+            BackgroundTrimStage::WaitGpuAndTrim
+        ));
+        assert!(!should_poll_gpu_and_trim_in_logic(
+            true,
+            true,
+            false,
+            BackgroundTrimStage::WaitGpuAndTrim
+        ));
+    }
+
+    #[test]
+    fn has_exact_key_press_matches_exact_modifiers_and_pressed_only() {
+        let key_event = |modifiers, pressed| egui::Event::Key {
+            key: Key::V,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        let match_cmd_v = |m: egui::Modifiers| m.command && !m.shift && !m.alt;
+
+        assert!(has_exact_key_press(
+            &[key_event(egui::Modifiers::COMMAND, true)],
+            Key::V,
+            match_cmd_v,
+        ));
+        assert!(!has_exact_key_press(
+            &[key_event(
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                true,
+            )],
+            Key::V,
+            match_cmd_v,
+        ));
+        assert!(!has_exact_key_press(
+            &[key_event(
+                egui::Modifiers::COMMAND | egui::Modifiers::ALT,
+                true,
+            )],
+            Key::V,
+            match_cmd_v,
+        ));
+        assert!(!has_exact_key_press(
+            &[key_event(egui::Modifiers::COMMAND, false)],
+            Key::V,
+            match_cmd_v,
+        ));
+    }
+
+    #[test]
+    fn encode_color_image_to_png_roundtrips_opaque_and_semitransparent_pixels() {
+        let p00 = Color32::from_rgba_unmultiplied(12, 34, 56, 255);
+        let p10 = Color32::from_rgba_premultiplied(60, 40, 20, 85);
+        let p01 = Color32::from_rgba_unmultiplied(240, 15, 90, 255);
+        let p11 = Color32::TRANSPARENT;
+        let color_img = egui::ColorImage::new([2, 2], vec![p00, p10, p01, p11]);
+
+        let png_bytes = encode_color_image_to_png(&color_img).expect("png bytes");
+        let decoded = image::load_from_memory(&png_bytes)
+            .expect("decode png")
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), (2, 2));
+        assert_eq!(decoded.get_pixel(0, 0).0, [12, 34, 56, 255]);
+        assert_eq!(decoded.get_pixel(1, 0).0, [180, 120, 60, 85]);
+        assert_eq!(decoded.get_pixel(0, 1).0, [240, 15, 90, 255]);
+        assert_eq!(decoded.get_pixel(1, 1).0, [0, 0, 0, 0]);
+
+        let empty_w = egui::ColorImage::new([0, 2], Vec::new());
+        assert!(encode_color_image_to_png(&empty_w).is_none());
+
+        let mismatched = egui::ColorImage {
+            size: [2, 2],
+            source_size: egui::Vec2::new(2.0, 2.0),
+            pixels: vec![Color32::WHITE; 3],
+        };
+        assert!(encode_color_image_to_png(&mismatched).is_none());
     }
 }

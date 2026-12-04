@@ -9,6 +9,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use md5::{Digest, Md5};
+use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
@@ -94,7 +95,10 @@ pub enum DownloadOutcome {
 /// HTTP, HTTPS, or SOCKS proxy URL (ignoring `None` or whitespace-only strings).
 pub fn build_media_client(proxy_url: Option<&str>) -> Result<reqwest::Client> {
     zalo_proto::http::ensure_rustls_provider();
-    let mut builder = reqwest::Client::builder().timeout(DEFAULT_FETCH_TIMEOUT);
+    let mut builder = reqwest::Client::builder()
+        .timeout(DEFAULT_FETCH_TIMEOUT)
+        .pool_idle_timeout(Duration::from_secs(15))
+        .pool_max_idle_per_host(2);
     if let Some(raw) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
         builder = builder.proxy(reqwest::Proxy::all(raw)?);
     }
@@ -107,7 +111,9 @@ pub fn build_streaming_media_client(proxy_url: Option<&str>) -> Result<reqwest::
     zalo_proto::http::ensure_rustls_provider();
     let mut builder = reqwest::Client::builder()
         .connect_timeout(STREAM_CONNECT_TIMEOUT)
-        .read_timeout(STREAM_READ_TIMEOUT);
+        .read_timeout(STREAM_READ_TIMEOUT)
+        .pool_idle_timeout(Duration::from_secs(15))
+        .pool_max_idle_per_host(2);
     if let Some(raw) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
         builder = builder.proxy(reqwest::Proxy::all(raw)?);
     }
@@ -937,6 +943,14 @@ impl MediaCache {
         Ok(removed_bytes)
     }
 
+    /// Prunes expired in-flight lock entries and shrinks the tracking map's allocation.
+    pub fn trim_memory(&self) {
+        if let Ok(mut map) = self.in_flight.try_lock() {
+            map.retain(|_, w| w.strong_count() > 0);
+            map.shrink_to_fit();
+        }
+    }
+
     async fn acquire_key_lock(&self, key: &str) -> Arc<Mutex<()>> {
         let mut map = self.in_flight.lock().await;
         if map.len() > INFLIGHT_PRUNE_THRESHOLD {
@@ -1287,6 +1301,172 @@ fn validate_http_url(url: &str) -> Result<()> {
     } else {
         Err(StoreError::InvalidUrl(url.to_string()))
     }
+}
+
+static MODEL_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn format_sha256_hex(digest: &[u8]) -> String {
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn unique_sibling_temp_path(dest: &Path) -> PathBuf {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("model");
+    let seq = MODEL_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ts = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    parent.join(format!(
+        ".{file_name}.{}.{seq}.{ts}.tmp",
+        std::process::id()
+    ))
+}
+
+/// Streams `path` in 64 KiB chunks and returns whether its SHA-256 hex digest matches `expected_hex`.
+pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<bool> {
+    let expected = expected_hex.trim().to_ascii_lowercase();
+    if expected.is_empty() {
+        return Ok(false);
+    }
+
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    let digest = hasher.finalize();
+    Ok(format_sha256_hex(&digest) == expected)
+}
+
+/// Downloads a model asset from `url` to `dest_path`, verifying byte length (when non-zero)
+/// and SHA-256 digest before atomically moving it into place.
+pub async fn download_verified_model_file<F>(
+    url: &str,
+    dest_path: &Path,
+    expected_len: u64,
+    expected_sha256: &str,
+    on_progress: F,
+) -> Result<PathBuf>
+where
+    F: Fn(u64, u64) + Send + Sync + 'static,
+{
+    let url = url.trim();
+    validate_http_url(url)?;
+
+    let expected_sha = expected_sha256.trim().to_ascii_lowercase();
+    if expected_sha.is_empty() {
+        return Err(StoreError::InvalidInput(
+            "Expected SHA-256 hex digest must not be empty".to_string(),
+        ));
+    }
+
+    if dest_path.is_file()
+        && let Ok(meta) = std::fs::metadata(dest_path)
+    {
+        let actual_len = meta.len();
+        if (expected_len == 0 || actual_len == expected_len)
+            && verify_file_sha256(dest_path, &expected_sha).unwrap_or(false)
+        {
+            on_progress(actual_len, actual_len);
+            return Ok(dest_path.to_path_buf());
+        }
+    }
+
+    ensure_parent_dir(dest_path)?;
+
+    zalo_proto::http::ensure_rustls_provider();
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(120))
+        .user_agent("ZaloRust/1.0")
+        .build()?;
+
+    let mut resp = client.get(url).send().await?.error_for_status()?;
+    let total = if expected_len > 0 {
+        expected_len
+    } else {
+        resp.content_length().unwrap_or(0)
+    };
+
+    let tmp_path = unique_sibling_temp_path(dest_path);
+    let mut file = tokio::fs::File::create(&tmp_path).await?;
+    let stream_res: Result<(u64, String)> = async {
+        let mut hasher = Sha256::new();
+        let mut downloaded: u64 = 0;
+        while let Some(chunk) = resp.chunk().await? {
+            file.write_all(&chunk).await?;
+            hasher.update(&chunk);
+            downloaded = downloaded.saturating_add(chunk.len() as u64);
+            on_progress(downloaded, total);
+        }
+        file.flush().await?;
+        file.shutdown().await?;
+        let digest = hasher.finalize();
+        Ok((downloaded, format_sha256_hex(&digest)))
+    }
+    .await;
+
+    drop(file.into_std().await);
+
+    let (downloaded, actual_sha) = match stream_res {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(err);
+        }
+    };
+
+    if expected_len > 0 && downloaded != expected_len {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(StoreError::Io(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "Downloaded model size mismatch for {}: expected {expected_len} bytes, got {downloaded} bytes",
+                dest_path.display()
+            ),
+        )));
+    }
+    if actual_sha != expected_sha {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(StoreError::Io(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "Downloaded model SHA-256 mismatch for {}: expected {expected_sha}, got {actual_sha}",
+                dest_path.display()
+            ),
+        )));
+    }
+
+    if dest_path.exists()
+        && let Err(err) = tokio::fs::remove_file(dest_path).await
+        && err.kind() != ErrorKind::NotFound
+    {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(err.into());
+    }
+    if let Err(err) = tokio::fs::rename(&tmp_path, dest_path).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(err.into());
+    }
+
+    Ok(dest_path.to_path_buf())
 }
 
 #[cfg(test)]
@@ -2293,6 +2473,180 @@ mod tests {
         });
 
         server.join().expect("server thread");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trim_memory_prunes_stale_entries_and_shrinks_capacity() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        let dir = temp_dir_for("trim_memory");
+        let cache = MediaCache::new(&dir).expect("init media cache");
+
+        let live_lock = Arc::new(Mutex::new(()));
+        let cap_before = {
+            let mut map = cache.in_flight.try_lock().expect("lock in_flight");
+            for idx in 0..200 {
+                let expired = Arc::new(Mutex::new(()));
+                map.insert(format!("expired_{idx}"), Arc::downgrade(&expired));
+            }
+            map.insert("live".to_string(), Arc::downgrade(&live_lock));
+            map.capacity()
+        };
+        assert!(cap_before >= 201);
+
+        cache.trim_memory();
+        {
+            let map = cache.in_flight.try_lock().expect("lock after trim");
+            assert_eq!(map.len(), 1);
+            assert!(map.contains_key("live"));
+            assert!(
+                map.capacity() < cap_before,
+                "expected capacity to shrink below {cap_before}, got {}",
+                map.capacity()
+            );
+        }
+
+        drop(live_lock);
+        rt.block_on(async {
+            cache.trim_memory();
+        });
+        let map = cache.in_flight.try_lock().expect("lock after final trim");
+        assert!(map.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn download_verified_model_file_validates_sha256_caches_and_rejects_corrupt() {
+        use tokio::io::AsyncReadExt;
+
+        let dir = temp_dir_for("verified_model");
+        let payload = b"GGML-VERIFIED-MODEL-PAYLOAD-1234567890".to_vec();
+        let expected_len = payload.len() as u64;
+        let expected_sha = format_sha256_hex(&Sha256::digest(&payload));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let payload_srv = payload.clone();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut req_buf = Vec::with_capacity(1024);
+                let mut tmp = [0u8; 512];
+                while req_buf.len() < 4096 {
+                    match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&tmp[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_text = String::from_utf8_lossy(&req_buf);
+                let req_lower = req_text.to_ascii_lowercase();
+                assert!(
+                    !req_lower.contains("referer:"),
+                    "model downloader must not send Referer header: {req_text}"
+                );
+                assert!(
+                    req_lower.contains("user-agent: zalorust/1.0"),
+                    "expected ZaloRust/1.0 user-agent: {req_text}"
+                );
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload_srv.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(&payload_srv).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let dest = dir.join("nested").join("model.bin");
+        let url = format!("http://{addr}/model.bin");
+        let events = Arc::new(std::sync::Mutex::new(Vec::<(u64, u64)>::new()));
+        let events_cb = Arc::clone(&events);
+
+        let downloaded_path = download_verified_model_file(
+            &url,
+            &dest,
+            expected_len,
+            &expected_sha,
+            move |done, total| {
+                events_cb.lock().expect("lock").push((done, total));
+            },
+        )
+        .await
+        .expect("valid model download succeeds");
+
+        assert_eq!(downloaded_path, dest);
+        assert_eq!(std::fs::read(&dest).expect("read model"), payload);
+        assert!(verify_file_sha256(&dest, &expected_sha.to_ascii_uppercase()).expect("verify sha"));
+        assert!(!verify_file_sha256(&dest, "   ").expect("blank sha returns false"));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        {
+            let recorded = events.lock().expect("lock");
+            assert!(!recorded.is_empty());
+            assert_eq!(recorded.last().copied(), Some((expected_len, expected_len)));
+            assert!(recorded.windows(2).all(|w| w[0].0 <= w[1].0));
+        }
+
+        let cached_events = Arc::new(std::sync::Mutex::new(Vec::<(u64, u64)>::new()));
+        let cached_cb = Arc::clone(&cached_events);
+        let cached_path = download_verified_model_file(
+            &url,
+            &dest,
+            expected_len,
+            &expected_sha,
+            move |done, total| {
+                cached_cb.lock().expect("lock").push((done, total));
+            },
+        )
+        .await
+        .expect("cached hit succeeds without HTTP request");
+        assert_eq!(cached_path, dest);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *cached_events.lock().expect("lock"),
+            vec![(expected_len, expected_len)]
+        );
+
+        let bad_dest = dir.join("corrupt").join("bad_model.bin");
+        let bad_sha = "0".repeat(64);
+        let err = download_verified_model_file(&url, &bad_dest, expected_len, &bad_sha, |_, _| {})
+            .await
+            .expect_err("wrong SHA-256 must fail");
+        assert!(
+            matches!(err, StoreError::Io(ref io_err) if io_err.kind() == ErrorKind::InvalidData),
+            "expected InvalidData error, got: {err:?}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(!bad_dest.exists());
+
+        let leftovers: Vec<_> = std::fs::read_dir(bad_dest.parent().expect("corrupt parent"))
+            .expect("read corrupt parent")
+            .filter_map(|e| e.ok())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "expected no leftover dest or .tmp files, found: {leftovers:?}"
+        );
+
+        server.await.expect("server task");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

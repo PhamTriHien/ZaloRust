@@ -28,8 +28,9 @@ pub fn ensure_image_texture(
     if url.trim().is_empty() {
         return None;
     }
-    if let Some(tex) = state.textures.get(key) {
-        return Some(tex.id());
+    if state.textures.contains_key(key) {
+        state.touch_texture(key);
+        return state.textures.get(key).map(|t| t.id());
     }
     let now_ms = chrono::Utc::now().timestamp_millis();
     if !state.pending_image_requests.contains(key) && !state.is_image_failed(key, now_ms) {
@@ -165,13 +166,28 @@ fn draw_avatar_impl(
     sense: Sense,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(diameter), sense);
-    let key = image_key_for_url("avt", url);
+    let on_screen = ui.is_rect_visible(rect);
+    let near_vp = !ui.is_sizing_pass() && ui.is_rect_visible(rect.expand(240.0));
+    if !on_screen && !near_vp {
+        return response;
+    }
     let tex_opt = if is_cloud || url.trim().is_empty() {
         None
     } else {
-        let _ = ensure_image_texture(state, runtime, &key, url);
-        state.textures.get(&key).cloned()
+        let key = image_key_for_url("avt", url);
+        if near_vp {
+            let _ = ensure_image_texture(state, runtime, &key, url);
+        }
+        if on_screen {
+            state.get_texture_touch(&key)
+        } else {
+            None
+        }
     };
+
+    if !on_screen {
+        return response;
+    }
 
     if is_cloud {
         ui.painter()

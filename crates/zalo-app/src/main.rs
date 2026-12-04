@@ -96,8 +96,7 @@ fn main() -> eframe::Result {
     let mut wgpu_setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
     #[cfg(windows)]
     {
-        wgpu_setup.instance_descriptor.backends =
-            eframe::wgpu::Backends::DX12 | eframe::wgpu::Backends::VULKAN;
+        wgpu_setup.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
         wgpu_setup
             .instance_descriptor
             .backend_options
@@ -113,10 +112,11 @@ fn main() -> eframe::Result {
         wgpu_setup.instance_descriptor.backends =
             eframe::wgpu::Backends::VULKAN | eframe::wgpu::Backends::GL;
     }
+    wgpu_setup.power_preference = eframe::wgpu::PowerPreference::LowPower;
     wgpu_setup.native_adapter_selector = Some(Arc::new(|adapters, surface| {
         let device_rank = |device_type: eframe::wgpu::DeviceType| match device_type {
-            eframe::wgpu::DeviceType::DiscreteGpu => 0,
-            eframe::wgpu::DeviceType::IntegratedGpu => 1,
+            eframe::wgpu::DeviceType::IntegratedGpu => 0,
+            eframe::wgpu::DeviceType::DiscreteGpu => 1,
             eframe::wgpu::DeviceType::VirtualGpu => 2,
             eframe::wgpu::DeviceType::Other => 3,
             eframe::wgpu::DeviceType::Cpu => 4,
@@ -164,6 +164,23 @@ fn main() -> eframe::Result {
         );
         Ok(selected)
     }));
+    wgpu_setup.device_descriptor = Arc::new(|adapter| {
+        let base_limits = if adapter.get_info().backend == eframe::wgpu::Backend::Gl {
+            eframe::wgpu::Limits::downlevel_webgl2_defaults()
+        } else {
+            eframe::wgpu::Limits::default()
+        };
+
+        eframe::wgpu::DeviceDescriptor {
+            label: Some("egui wgpu device"),
+            required_limits: eframe::wgpu::Limits {
+                max_texture_dimension_2d: 8192,
+                ..base_limits
+            },
+            memory_hints: eframe::wgpu::MemoryHints::MemoryUsage,
+            ..Default::default()
+        }
+    });
 
     let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default()
         .with_surface_config(eframe::egui_wgpu::SurfaceConfig::LOW_LATENCY);

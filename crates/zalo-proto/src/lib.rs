@@ -7,6 +7,7 @@ pub mod error;
 pub mod http;
 pub mod models;
 pub mod signal;
+pub mod sync2;
 pub mod version;
 pub mod ws;
 

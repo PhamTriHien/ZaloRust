@@ -937,13 +937,12 @@ fn copy_selected_messages_to_clipboard(
     true
 }
 
-fn open_user_profile_modal(state: &mut AppState, runtime: &RuntimeHandle, uid: &str) {
+fn open_user_profile_modal(state: &mut AppState, uid: &str) {
     let clean = uid.trim();
     if clean.is_empty() {
         return;
     }
     state.modal = ModalKind::UserProfile(clean.to_string());
-    runtime.send(UiCommand::FetchUserProfile(clean.to_string()));
 }
 
 fn jump_to_thread_message(
@@ -1228,7 +1227,6 @@ fn draw_typing_bubble_row(
         return;
     };
 
-    ui.ctx().request_repaint_after(Duration::from_millis(33));
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
@@ -1262,7 +1260,8 @@ fn draw_typing_bubble_row(
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let (dots_rect, _) =
                         ui.allocate_exact_size(Vec2::new(34.0, 14.0), Sense::hover());
-                    if ui.is_rect_visible(dots_rect) {
+                    if !ui.is_sizing_pass() && ui.is_rect_visible(dots_rect) {
+                        ui.ctx().request_repaint_after(Duration::from_millis(33));
                         let phase = ((now_ms % 1_200) as f32) / 1_200.0;
                         for dot_idx in 0..3 {
                             let angle = (phase * 3.0 - dot_idx as f32) * std::f32::consts::PI;
@@ -1419,6 +1418,55 @@ pub fn draw_popout_thread(
     }
 }
 
+fn composer_extra_strips_height(
+    has_attachments: bool,
+    has_reply: bool,
+    has_link_preview: bool,
+    show_format_bar: bool,
+    has_spellcheck: bool,
+    has_translate_suggest: bool,
+    has_other_voice_pill: bool,
+) -> f32 {
+    let mut h = 0.0;
+    if has_attachments {
+        h += 96.0;
+    }
+    if has_reply {
+        h += 52.0;
+    }
+    if has_link_preview {
+        h += 56.0;
+    }
+    if show_format_bar {
+        h += 36.0;
+    }
+    if has_spellcheck {
+        h += 34.0;
+    }
+    if has_translate_suggest {
+        h += 52.0;
+    }
+    if has_other_voice_pill {
+        h += 36.0;
+    }
+    h
+}
+
+fn composer_panel_bounds(
+    avail_h: f32,
+    base_height: f32,
+    extra_strips_h: f32,
+    multi_select_or_locked: bool,
+) -> (f32, f32, f32) {
+    if multi_select_or_locked {
+        return (64.0, 64.0, 280.0);
+    }
+    let max_h = (avail_h * 0.58).clamp(280.0, 460.0);
+    let min_h = (104.0 + extra_strips_h).min(max_h);
+    let default_h = (base_height.clamp(96.0, 280.0) + extra_strips_h).clamp(min_h, max_h);
+    (default_h, min_h, max_h)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_thread_surface(
     ui: &mut egui::Ui,
@@ -1508,6 +1556,48 @@ fn draw_thread_surface(
             }
         });
 
+    let avail_h = ui.available_height();
+    let recording_here = state
+        .active_voice_recording
+        .as_ref()
+        .is_some_and(|r| &r.thread == thread);
+    let has_other_voice_pill = state
+        .active_voice_recording
+        .as_ref()
+        .is_some_and(|r| &r.thread != thread);
+    let perms = resolve_group_permissions(state, thread);
+    let multi_select_or_locked =
+        (!is_popout && state.multi_select_mode) || !perms.can_send_msg || recording_here;
+    let draft = state.draft_for(thread);
+    let has_attachments = draft.is_some_and(|d| !d.attachments.is_empty());
+    let has_reply = draft.is_some_and(|d| d.reply_to.is_some());
+    let has_link_preview = draft
+        .is_some_and(|d| d.parsed_link.is_some() && extract_first_url(&d.text).is_some());
+    let e2ee_active = is_e2ee_thread_active(state, thread);
+    let show_format_bar = !e2ee_active && state.show_format_bar;
+    let has_spellcheck = !collect_spellcheck_strip_items(state, thread).is_empty();
+    let has_translate_suggest = active_translate_suggestion(state, thread).is_some();
+    let has_suggestions = has_active_suggestions_strip(ui.ctx(), state, thread_map_key, draft);
+    let extra_strips_h = if multi_select_or_locked {
+        0.0
+    } else {
+        composer_extra_strips_height(
+            has_attachments,
+            has_reply,
+            has_link_preview,
+            show_format_bar,
+            has_spellcheck,
+            has_translate_suggest,
+            has_other_voice_pill,
+        ) + if has_suggestions { 54.0 } else { 0.0 }
+    };
+    let (default_h, min_h, max_h) = composer_panel_bounds(
+        avail_h,
+        state.composer_panel_height,
+        extra_strips_h,
+        multi_select_or_locked,
+    );
+
     let composer_panel_id = if is_popout {
         Id::unique(("popout_chat_composer", thread_map_key))
     } else {
@@ -1515,9 +1605,9 @@ fn draw_thread_surface(
     };
     let composer_resp = egui::Panel::bottom(composer_panel_id)
         .resizable(true)
-        .default_size(state.composer_panel_height.clamp(64.0, 280.0))
-        .min_size(64.0)
-        .max_size(280.0)
+        .default_size(default_h)
+        .min_size(min_h)
+        .max_size(max_h)
         .show_separator_line(true)
         .frame(
             Frame::new()
@@ -1535,13 +1625,9 @@ fn draw_thread_surface(
 
     let (editor_id, mention_query) = composer_resp.inner;
     let composer_rect = composer_resp.response.rect;
-    if (is_popout || !state.multi_select_mode) && composer_rect.height() >= 64.0 {
-        state.composer_panel_height = composer_rect.height().clamp(64.0, 280.0);
+    if !multi_select_or_locked && composer_rect.height() >= 64.0 {
+        state.composer_panel_height = (composer_rect.height() - extra_strips_h).clamp(64.0, 280.0);
     }
-    let recording_here = state
-        .active_voice_recording
-        .as_ref()
-        .is_some_and(|r| &r.thread == thread);
 
     let mut autocomplete_open = false;
     if (is_popout || !state.multi_select_mode) && !recording_here {
@@ -4943,15 +5029,21 @@ fn cached_thread_messages_snapshot(
         }
     }
     let fingerprint = hasher.finish();
-    let cache_id = Id::unique(("thread_msg_snapshot_cache", thread_map_key));
-    if let Some((cached_fp, cached_arc)) =
-        ctx.data(|d| d.get_temp::<(u64, Arc<Vec<DbMessage>>)>(cache_id))
+    let cache_id = Id::unique("thread_msg_snapshot_cache");
+    if let Some((cached_key, cached_fp, cached_arc)) =
+        ctx.data(|d| d.get_temp::<(String, u64, Arc<Vec<DbMessage>>)>(cache_id))
+        && cached_key == thread_map_key
         && cached_fp == fingerprint
     {
         return cached_arc;
     }
     let next = Arc::new(raw.to_vec());
-    ctx.data_mut(|d| d.insert_temp(cache_id, (fingerprint, Arc::clone(&next))));
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            cache_id,
+            (thread_map_key.to_string(), fingerprint, Arc::clone(&next)),
+        )
+    });
     next
 }
 
@@ -6524,6 +6616,28 @@ fn is_bubble_placeholder_text(s: &str) -> bool {
         || (t.starts_with("[{") && t.ends_with("}]"))
 }
 
+fn resolve_photo_caption(att: &ParsedMessageAttachment) -> Option<&str> {
+    let d = att.description.trim();
+    if !d.is_empty()
+        && d != "[Hình ảnh]"
+        && d != "[GIF]"
+        && d != "[Video]"
+        && !is_bubble_placeholder_text(d)
+    {
+        return Some(att.description.as_str());
+    }
+    let t = att.title.trim();
+    if !t.is_empty()
+        && t != "[Hình ảnh]"
+        && t != "[GIF]"
+        && t != "[Video]"
+        && !is_bubble_placeholder_text(t)
+    {
+        return Some(att.title.as_str());
+    }
+    None
+}
+
 fn draw_centered_system_row(
     ui: &mut egui::Ui,
     pal: &ZaloPalette,
@@ -7312,7 +7426,7 @@ fn draw_message_row(
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .clicked()
                 {
-                    open_user_profile_modal(state, runtime, &msg.uid_from);
+                    open_user_profile_modal(state, &msg.uid_from);
                 }
             });
         } else if let Some(role_lbl) = admin_role_label {
@@ -7434,7 +7548,7 @@ fn draw_message_row(
                         .on_hover_text("Xem hồ sơ")
                         .clicked()
                 {
-                    open_user_profile_modal(state, runtime, &msg.uid_from);
+                    open_user_profile_modal(state, &msg.uid_from);
                 }
             } else {
                 ui.allocate_exact_size(Vec2::new(32.0, 1.0), Sense::hover());
@@ -7750,7 +7864,7 @@ fn draw_album_row(
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .clicked()
                 {
-                    open_user_profile_modal(state, runtime, &first.uid_from);
+                    open_user_profile_modal(state, &first.uid_from);
                 }
             });
         } else if let Some(role_lbl) = admin_role_label {
@@ -7830,7 +7944,7 @@ fn draw_album_row(
                     && !first.uid_from.is_empty()
                     && av_resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
                 {
-                    open_user_profile_modal(state, runtime, &first.uid_from);
+                    open_user_profile_modal(state, &first.uid_from);
                 }
             } else {
                 ui.allocate_exact_size(Vec2::new(32.0, 1.0), Sense::hover());
@@ -8027,11 +8141,10 @@ fn draw_album_row(
                                 }
                             }
 
-                            let caption = items.iter().zip(item_atts.iter()).find_map(|(m, a)| {
-                                let d = a.description.trim();
-                                (!d.is_empty() && d != "[Hình ảnh]" && d != "[Video]")
-                                    .then_some((m, &a.description))
-                            });
+                            let caption = items
+                                .iter()
+                                .zip(item_atts.iter())
+                                .find_map(|(m, a)| resolve_photo_caption(a).map(|cap| (m, cap)));
                             if let Some((cap_msg, desc)) = caption {
                                 draw_styled_text_block(ui, state, pal, thread, cap_msg, desc);
                                 ui.add_space(2.0);
@@ -8273,7 +8386,9 @@ fn draw_album_tile(
     let full_url = preferred_full_url(att);
     let vid_msg_id = best_msg_jump_id(item.msg);
     let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
-    let tile_hovered = resp.hovered() || ui.rect_contains_pointer(rect);
+    let near_vp = is_media_near_viewport(ui, rect);
+    let on_screen = !ui.is_sizing_pass() && ui.is_rect_visible(rect);
+    let tile_hovered = on_screen && (resp.hovered() || ui.rect_contains_pointer(rect));
     if state.multi_select_mode {
         resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     }
@@ -8289,151 +8404,177 @@ fn draw_album_tile(
                 rk,
                 att.thumb_url.trim(),
                 now_ms,
-                ui.is_sizing_pass(),
+                !near_vp,
             );
         }
-        let mut tex_opt = remote_key
+        let local_key = (!vid_msg_id.is_empty()).then(|| format!("vid_local:{vid_msg_id}"));
+        let has_remote_tex = remote_key
             .as_deref()
-            .and_then(|k| current_animated_or_static_tex(ui.ctx(), state, k, now_ms));
-        if tex_opt.is_none() && !vid_msg_id.is_empty() {
-            let local_key = format!("vid_local:{vid_msg_id}");
-            tex_opt = current_animated_or_static_tex(ui.ctx(), state, &local_key, now_ms);
-            let remote_failed = remote_key
-                .as_deref()
-                .is_some_and(|k| state.is_image_failed(k, now_ms));
-            if tex_opt.is_none()
-                && (att.thumb_url.trim().is_empty() || remote_failed)
-                && !att.url.trim().is_empty()
-                && !state.is_image_failed(&local_key, now_ms)
-                && !ui.is_sizing_pass()
-            {
-                let req_id = Id::unique(("vid_local_req", vid_msg_id.as_str(), att.url.as_str()));
-                if !ui.ctx().data(|d| d.get_temp::<bool>(req_id).unwrap_or(false)) {
-                    ui.ctx().data_mut(|d| d.insert_temp(req_id, true));
-                    runtime.send(UiCommand::RequestVideoLocalThumb {
-                        msg_id: vid_msg_id.clone(),
-                        url: att.url.clone(),
-                    });
-                }
+            .is_some_and(|k| peek_media_tex_dim(state, k).is_some());
+        let has_local_tex = local_key
+            .as_deref()
+            .is_some_and(|k| peek_media_tex_dim(state, k).is_some());
+        let remote_failed = remote_key
+            .as_deref()
+            .is_some_and(|k| state.is_image_failed(k, now_ms));
+        if near_vp
+            && !has_remote_tex
+            && !has_local_tex
+            && let Some(ref lk) = local_key
+            && (att.thumb_url.trim().is_empty() || remote_failed)
+            && !att.url.trim().is_empty()
+            && !state.is_image_failed(lk, now_ms)
+        {
+            let req_id = Id::unique(("vid_local_req", vid_msg_id.as_str(), att.url.as_str()));
+            if !ui.ctx().data(|d| d.get_temp::<bool>(req_id).unwrap_or(false)) {
+                ui.ctx().data_mut(|d| d.insert_temp(req_id, true));
+                runtime.send(UiCommand::RequestVideoLocalThumb {
+                    msg_id: vid_msg_id.clone(),
+                    url: att.url.clone(),
+                });
             }
         }
-        if let Some(tex) = tex_opt {
-            let uv = avatar::aspect_fill_uv(tex.size_vec2(), size);
-            egui::Image::new(&tex)
-                .uv(uv)
-                .fit_to_exact_size(size)
-                .corner_radius(CornerRadius::same(8))
-                .paint_at(ui, rect);
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(8), Color32::from_black_alpha(64));
-        } else {
-            let vid_bg = if theme::is_glass_theme(state.theme) {
-                Color32::from_rgba_unmultiplied(0x1E, 0x29, 0x3B, 210)
+        if on_screen {
+            let tex_opt = remote_key
+                .as_deref()
+                .and_then(|k| current_animated_or_static_tex(ui.ctx(), state, k, now_ms, true))
+                .or_else(|| {
+                    local_key.as_deref().and_then(|k| {
+                        current_animated_or_static_tex(ui.ctx(), state, k, now_ms, true)
+                    })
+                });
+            if let Some(tex) = tex_opt {
+                let uv = avatar::aspect_fill_uv(tex.size_vec2(), size);
+                egui::Image::new(&tex)
+                    .uv(uv)
+                    .fit_to_exact_size(size)
+                    .corner_radius(CornerRadius::same(8))
+                    .paint_at(ui, rect);
+                ui.painter()
+                    .rect_filled(rect, CornerRadius::same(8), Color32::from_black_alpha(64));
             } else {
-                Color32::from_rgb(0x1E, 0x29, 0x3B)
-            };
+                let vid_bg = if theme::is_glass_theme(state.theme) {
+                    Color32::from_rgba_unmultiplied(0x1E, 0x29, 0x3B, 210)
+                } else {
+                    Color32::from_rgb(0x1E, 0x29, 0x3B)
+                };
+                ui.painter()
+                    .rect_filled(rect, CornerRadius::same(8), vid_bg);
+            }
+            let play_r = 16.0;
             ui.painter()
-                .rect_filled(rect, CornerRadius::same(8), vid_bg);
-        }
-        let play_r = 16.0;
-        ui.painter()
-            .circle_filled(rect.center(), play_r, Color32::from_black_alpha(135));
-        ui.painter().circle_stroke(
-            rect.center(),
-            play_r,
-            Stroke::new(1.2, Color32::from_white_alpha(200)),
-        );
-        icons::paint_icon(
-            ui.painter(),
-            pos2(rect.center().x + 1.0, rect.center().y),
-            13.0,
-            IconKind::Play,
-            Color32::WHITE,
-        );
-        if att.duration_ms > 0 {
-            let dur_label = format_duration_secs((att.duration_ms as f32) / 1000.0);
-            let galley = ui.painter().layout_no_wrap(
-                dur_label,
-                FontId::proportional(theme::scaled_size(10.0)),
+                .circle_filled(rect.center(), play_r, Color32::from_black_alpha(135));
+            ui.painter().circle_stroke(
+                rect.center(),
+                play_r,
+                Stroke::new(1.2, Color32::from_white_alpha(200)),
+            );
+            icons::paint_icon(
+                ui.painter(),
+                pos2(rect.center().x + 1.0, rect.center().y),
+                13.0,
+                IconKind::Play,
                 Color32::WHITE,
             );
-            let pill_rect = Rect::from_min_size(
-                pos2(rect.left() + 5.0, rect.bottom() - 21.0),
-                Vec2::new(galley.size().x + 10.0, 16.0),
-            );
-            ui.painter()
-                .rect_filled(pill_rect, CornerRadius::same(8), Color32::from_black_alpha(150));
-            ui.painter().galley(
-                pos2(
-                    pill_rect.left() + 5.0,
-                    pill_rect.center().y - galley.size().y * 0.5,
-                ),
-                galley,
-                Color32::WHITE,
-            );
-        }
-        resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-        if resp.clicked() {
-            if state.multi_select_mode {
-                clicked_multi = true;
-            } else if !att.url.trim().is_empty() && !ui.is_sizing_pass() {
-                emit_sync_media_download_if_incoming(runtime, item.thread, item.msg);
-                let fname = resolve_video_filename(item.msg, att);
-                open_in_app_video_player(state, runtime, vid_msg_id, att.url.clone(), fname);
+            if att.duration_ms > 0 {
+                let dur_label = format_duration_secs((att.duration_ms as f32) / 1000.0);
+                let galley = ui.painter().layout_no_wrap(
+                    dur_label,
+                    FontId::proportional(theme::scaled_size(10.0)),
+                    Color32::WHITE,
+                );
+                let pill_rect = Rect::from_min_size(
+                    pos2(rect.left() + 5.0, rect.bottom() - 21.0),
+                    Vec2::new(galley.size().x + 10.0, 16.0),
+                );
+                ui.painter()
+                    .rect_filled(pill_rect, CornerRadius::same(8), Color32::from_black_alpha(150));
+                ui.painter().galley(
+                    pos2(
+                        pill_rect.left() + 5.0,
+                        pill_rect.center().y - galley.size().y * 0.5,
+                    ),
+                    galley,
+                    Color32::WHITE,
+                );
+            }
+            resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+            if resp.clicked() {
+                if state.multi_select_mode {
+                    clicked_multi = true;
+                } else if !att.url.trim().is_empty() {
+                    emit_sync_media_download_if_incoming(runtime, item.thread, item.msg);
+                    let fname = resolve_video_filename(item.msg, att);
+                    open_in_app_video_player(state, runtime, vid_msg_id, att.url.clone(), fname);
+                }
+            }
+        } else if near_vp {
+            if let Some(ref rk) = remote_key {
+                touch_media_cache(state, rk);
+            }
+            if let Some(ref lk) = local_key {
+                touch_media_cache(state, lk);
             }
         }
     } else if thumb_url.is_empty() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(8), pal.hover_bg);
-        clicked_multi = state.multi_select_mode && resp.clicked();
+        if on_screen {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(8), pal.hover_bg);
+            clicked_multi = state.multi_select_mode && resp.clicked();
+        }
     } else {
         let key = avatar::image_key_for_url("msg_img", thumb_url);
-        request_media_texture_if_needed(state, runtime, &key, thumb_url, now_ms, ui.is_sizing_pass());
+        request_media_texture_if_needed(state, runtime, &key, thumb_url, now_ms, !near_vp);
 
-        if let Some(tex) = current_animated_or_static_tex(ui.ctx(), state, &key, now_ms) {
-            let uv = avatar::aspect_fill_uv(tex.size_vec2(), size);
-            egui::Image::new(&tex)
-                .uv(uv)
-                .fit_to_exact_size(size)
-                .corner_radius(CornerRadius::same(8))
-                .paint_at(ui, rect);
-            resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-            if resp.clicked() {
-                if state.multi_select_mode {
+        if on_screen {
+            if let Some(tex) = current_animated_or_static_tex(ui.ctx(), state, &key, now_ms, true)
+            {
+                let uv = avatar::aspect_fill_uv(tex.size_vec2(), size);
+                egui::Image::new(&tex)
+                    .uv(uv)
+                    .fit_to_exact_size(size)
+                    .corner_radius(CornerRadius::same(8))
+                    .paint_at(ui, rect);
+                resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                if resp.clicked() {
+                    if state.multi_select_mode {
+                        clicked_multi = true;
+                    } else {
+                        open_image_lightbox(state, runtime, item, &key, full_url, thumb_url);
+                    }
+                }
+            } else if state.is_image_failed(&key, now_ms) {
+                ui.painter()
+                    .rect_filled(rect, CornerRadius::same(8), pal.hover_bg);
+                icons::paint_icon(
+                    ui.painter(),
+                    rect.center(),
+                    20.0,
+                    IconKind::Image,
+                    pal.text_muted,
+                );
+                resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                if resp.clicked() {
+                    if state.multi_select_mode {
+                        clicked_multi = true;
+                    } else {
+                        retry_media_texture(state, runtime, &key, thumb_url);
+                    }
+                }
+            } else {
+                ui.painter()
+                    .rect_filled(rect, CornerRadius::same(8), pal.hover_bg);
+                ui.put(rect, egui::Spinner::new().size(18.0));
+                if state.multi_select_mode && resp.clicked() {
                     clicked_multi = true;
-                } else {
-                    open_image_lightbox(state, runtime, item, &key, full_url, thumb_url);
                 }
             }
-        } else if state.is_image_failed(&key, now_ms) {
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(8), pal.hover_bg);
-            icons::paint_icon(
-                ui.painter(),
-                rect.center(),
-                20.0,
-                IconKind::Image,
-                pal.text_muted,
-            );
-            resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-            if resp.clicked() {
-                if state.multi_select_mode {
-                    clicked_multi = true;
-                } else {
-                    retry_media_texture(state, runtime, &key, thumb_url);
-                }
-            }
-        } else {
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(8), pal.hover_bg);
-            ui.put(rect, egui::Spinner::new().size(18.0));
-            if state.multi_select_mode && resp.clicked() {
-                clicked_multi = true;
-            }
+        } else if near_vp {
+            touch_media_cache(state, &key);
         }
     }
 
-    if overflow_count > 0 {
+    if on_screen && overflow_count > 0 {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(8), Color32::from_black_alpha(145));
         let g = ui.painter().layout_no_wrap(
@@ -8455,16 +8596,18 @@ fn draw_album_tile(
     }
 
     if state.multi_select_mode {
-        let tile_selected = state.selected_msg_ids.contains(&db_msg_key(item.msg));
-        let badge_c = pos2(rect.right() - 13.0, rect.top() + 13.0);
-        if tile_selected {
-            ui.painter().circle_filled(badge_c, 8.5, pal.primary_btn_bg);
-            icons::paint_icon(ui.painter(), badge_c, 10.0, IconKind::Check, Color32::WHITE);
-        } else {
-            ui.painter()
-                .circle_filled(badge_c, 8.5, Color32::from_black_alpha(110));
-            ui.painter()
-                .circle_stroke(badge_c, 8.5, Stroke::new(1.5, Color32::WHITE));
+        if on_screen {
+            let tile_selected = state.selected_msg_ids.contains(&db_msg_key(item.msg));
+            let badge_c = pos2(rect.right() - 13.0, rect.top() + 13.0);
+            if tile_selected {
+                ui.painter().circle_filled(badge_c, 8.5, pal.primary_btn_bg);
+                icons::paint_icon(ui.painter(), badge_c, 10.0, IconKind::Check, Color32::WHITE);
+            } else {
+                ui.painter()
+                    .circle_filled(badge_c, 8.5, Color32::from_black_alpha(110));
+                ui.painter()
+                    .circle_stroke(badge_c, 8.5, Stroke::new(1.5, Color32::WHITE));
+            }
         }
     } else {
         resp.context_menu(|ui| {
@@ -9735,8 +9878,7 @@ fn measure_self_bubble_width(
     style.max_bubble_w.to_bits().hash(&mut hasher);
     state.multi_select_mode.hash(&mut hasher);
     crate::theme::current_font_scale().to_bits().hash(&mut hasher);
-    state.textures.len().hash(&mut hasher);
-    state.animated_images.len().hash(&mut hasher);
+    hash_attachment_media_dims_if_needed(state, msg, att, ctx.now_ms, &mut hasher);
     if att.kind == AttachmentRenderKind::Voice {
         let playing_this = state.audio_snapshot.msg_id.as_deref() == Some(&db_msg_key(msg))
             || (!msg.msg_id.is_empty()
@@ -9854,6 +9996,160 @@ fn measure_self_bubble_width(
     ui.ctx()
         .data_mut(|d| d.insert_temp(width_id, (sig_hash, width)));
     width
+}
+
+fn hash_media_dim(state: &AppState, key: &str, hasher: &mut impl Hasher) {
+    peek_media_tex_dim(state, key)
+        .map(|d| (d.x.to_bits(), d.y.to_bits()))
+        .hash(hasher);
+}
+
+fn hash_attachment_media_dims_if_needed(
+    state: &AppState,
+    msg: &DbMessage,
+    att: &ParsedMessageAttachment,
+    now_ms: i64,
+    hasher: &mut impl Hasher,
+) {
+    let missing_dims = att.width == 0 || att.height == 0;
+
+    if att.kind == AttachmentRenderKind::Sticker {
+        let detail_url = (att.sticker_id > 0)
+            .then(|| {
+                state
+                    .resolve_sticker_detail(att.sticker_id)
+                    .map(crate::state::best_sticker_detail_url)
+                    .filter(|s| !s.is_empty())
+            })
+            .flatten();
+        let sticker_url = detail_url.unwrap_or(if !att.url.is_empty() {
+            att.url.as_str()
+        } else {
+            att.thumb_url.as_str()
+        });
+        if !sticker_url.is_empty() {
+            let key = avatar::image_key_for_url("stk", sticker_url);
+            hash_media_dim(state, &key, hasher);
+            state.is_image_failed(&key, now_ms).hash(hasher);
+        }
+        return;
+    }
+
+    if !missing_dims {
+        return;
+    }
+
+    if let Some(bank_card) = parse_bank_transfer_card_info(msg) {
+        if !bank_card.qr_url.is_empty() {
+            let key = avatar::image_key_for_url("bank_qr", &bank_card.qr_url);
+            state.textures.contains_key(&key).hash(hasher);
+        }
+        return;
+    }
+    if let Some(zcard) = parse_zinstant_card_info(msg) {
+        if zcard.carousel_items.len() <= 1 && !zcard.thumb_url.trim().is_empty() {
+            let key = avatar::image_key_for_url("zinst_img", zcard.thumb_url.trim());
+            hash_media_dim(state, &key, hasher);
+        }
+        return;
+    }
+
+    match att.kind {
+        AttachmentRenderKind::Image => {
+            let thumb_url = preferred_thumb_url(att);
+            if !thumb_url.is_empty() {
+                let key = avatar::image_key_for_url("msg_img", thumb_url);
+                hash_media_dim(state, &key, hasher);
+            }
+        }
+        AttachmentRenderKind::Gif => {
+            let gif_url = if !att.url.is_empty() {
+                att.url.as_str()
+            } else if !att.hd_url.is_empty() {
+                att.hd_url.as_str()
+            } else {
+                att.thumb_url.as_str()
+            };
+            if !gif_url.is_empty() {
+                let key = avatar::image_key_for_url("msg_gif", gif_url);
+                hash_media_dim(state, &key, hasher);
+            }
+        }
+        AttachmentRenderKind::Video => {
+            let thumb_url = att.thumb_url.trim();
+            let vid_msg_id = best_msg_jump_id(msg);
+            let dim = (!thumb_url.is_empty())
+                .then(|| avatar::image_key_for_url("vid_th", thumb_url))
+                .and_then(|k| peek_media_tex_dim(state, &k))
+                .or_else(|| {
+                    (!vid_msg_id.is_empty())
+                        .then(|| format!("vid_local:{vid_msg_id}"))
+                        .and_then(|k| peek_media_tex_dim(state, &k))
+                })
+                .map(|d| (d.x.to_bits(), d.y.to_bits()));
+            dim.hash(hasher);
+        }
+        AttachmentRenderKind::Ecard => {
+            let href_url = att.url.trim();
+            let thumb_url = att.thumb_url.trim();
+            let primary_banner = if !href_url.is_empty() {
+                href_url
+            } else if !thumb_url.is_empty() {
+                thumb_url
+            } else {
+                att.ecard_sticker_url.trim()
+            };
+            let banner_url = if !primary_banner.is_empty()
+                && primary_banner == href_url
+                && !thumb_url.is_empty()
+                && thumb_url != href_url
+                && state.is_image_failed(
+                    &avatar::image_key_for_url("ecard_img", primary_banner),
+                    now_ms,
+                ) {
+                thumb_url
+            } else {
+                primary_banner
+            };
+            if !banner_url.is_empty() {
+                let key = avatar::image_key_for_url("ecard_img", banner_url);
+                hash_media_dim(state, &key, hasher);
+            }
+            let stk_url = att.ecard_sticker_url.trim();
+            if !stk_url.is_empty() && stk_url != banner_url {
+                let stk_key = avatar::image_key_for_url("ecard_stk", stk_url);
+                hash_media_dim(state, &stk_key, hasher);
+            }
+        }
+        AttachmentRenderKind::Link => {
+            if !att.thumb_url.trim().is_empty() {
+                let key = avatar::image_key_for_url("lnk_img", &att.thumb_url);
+                hash_media_dim(state, &key, hasher);
+            }
+        }
+        AttachmentRenderKind::BankCard => {
+            let qr_url = if !att.thumb_url.trim().is_empty() {
+                att.thumb_url.trim()
+            } else {
+                att.url.trim()
+            };
+            if !qr_url.is_empty() {
+                let key = avatar::image_key_for_url("bank_qr", qr_url);
+                state.textures.contains_key(&key).hash(hasher);
+            }
+        }
+        AttachmentRenderKind::CatalogProduct => {
+            if !att.thumb_url.trim().is_empty() {
+                let key = avatar::image_key_for_url("prod_img", att.thumb_url.trim());
+                hash_media_dim(state, &key, hasher);
+            }
+        }
+        AttachmentRenderKind::OaZinstant if !att.thumb_url.trim().is_empty() => {
+            let key = avatar::image_key_for_url("zinst_img", att.thumb_url.trim());
+            hash_media_dim(state, &key, hasher);
+        }
+        _ => {}
+    }
 }
 
 fn delivery_status_info(
@@ -10051,9 +10347,7 @@ fn draw_bubble_box(
         )
         && msg.quote.is_none()
         && message_urgency(msg) == 0;
-    let has_caption = !att.description.trim().is_empty()
-        && att.description.trim() != "[Hình ảnh]"
-        && att.description.trim() != "[GIF]";
+    let has_caption = resolve_photo_caption(att).is_some();
 
     if is_edge_photo && !has_caption {
         let stroke = bubble_highlight_stroke(pal, style.highlight_alpha, Stroke::new(1.0, pal.border));
@@ -10308,26 +10602,16 @@ fn draw_bubble_content(
         }
         AttachmentRenderKind::Image => {
             draw_photo_content(ui, state, runtime, pal, item, false);
-            let desc = att.description.trim();
-            let caption = if !desc.is_empty() && desc != "[Hình ảnh]" && !is_bubble_placeholder_text(desc) {
-                Some(att.description.as_str())
-            } else if !preferred_thumb_url(att).is_empty() {
-                let t = att.title.trim();
-                (!t.is_empty() && t != "[Hình ảnh]" && !is_bubble_placeholder_text(t))
-                    .then_some(att.title.as_str())
-            } else {
-                None
-            };
-            if let Some(cap) = caption {
+            if let Some(cap) = resolve_photo_caption(att) {
                 ui.add_space(4.0);
                 draw_styled_text_block(ui, state, pal, thread, msg, cap);
             }
         }
         AttachmentRenderKind::Gif => {
             draw_gif_content(ui, state, runtime, pal, item, false);
-            if !att.description.trim().is_empty() && att.description.trim() != "[GIF]" {
+            if let Some(cap) = resolve_photo_caption(att) {
                 ui.add_space(4.0);
-                draw_styled_text_block(ui, state, pal, thread, msg, &att.description);
+                draw_styled_text_block(ui, state, pal, thread, msg, cap);
             }
         }
         AttachmentRenderKind::Sticker => {
@@ -10449,7 +10733,7 @@ fn draw_bubble_content(
                 ui.add_space(2.0);
                 if loading {
                     ui.horizontal(|ui| {
-                        ui.spinner();
+                        draw_spinner_if_visible(ui, ui.spacing().interact_size.y);
                         ui.label(theme::regular("Đang dịch...", 12.5, pal.text_muted));
                     });
                 } else if !translated_text.trim().is_empty() {
@@ -10523,24 +10807,30 @@ fn draw_reply_quote(
 
                 if let Some(t_url) = quote_thumb.as_deref().filter(|s| !s.is_empty()) {
                     let q_key = avatar::image_key_for_url("q_img", t_url);
+                    let (t_rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                    let near_vp = is_media_near_viewport(ui, t_rect);
+                    let on_screen = !ui.is_sizing_pass() && ui.is_rect_visible(t_rect);
                     request_media_texture_if_needed(
                         state,
                         runtime,
                         &q_key,
                         t_url,
                         now_ms,
-                        ui.is_sizing_pass(),
+                        !near_vp,
                     );
-                    let (t_rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
-                    if let Some(tex) = state.textures.get(&q_key) {
-                        egui::Image::new(tex)
-                            .uv(avatar::square_center_uv(tex.size_vec2()))
-                            .fit_to_exact_size(Vec2::splat(30.0))
-                            .corner_radius(CornerRadius::same(4))
-                            .paint_at(ui, t_rect);
-                    } else {
-                        ui.painter()
-                            .rect_filled(t_rect, CornerRadius::same(4), pal.hover_bg);
+                    if on_screen {
+                        if let Some(tex) = state.get_texture_touch(&q_key) {
+                            egui::Image::new(&tex)
+                                .uv(avatar::square_center_uv(tex.size_vec2()))
+                                .fit_to_exact_size(Vec2::splat(30.0))
+                                .corner_radius(CornerRadius::same(4))
+                                .paint_at(ui, t_rect);
+                        } else {
+                            ui.painter()
+                                .rect_filled(t_rect, CornerRadius::same(4), pal.hover_bg);
+                        }
+                    } else if near_vp {
+                        state.touch_texture(&q_key);
                     }
                 }
 
@@ -10769,14 +11059,18 @@ fn draw_photo_content(
     }
 
     let key = avatar::image_key_for_url("msg_img", thumb_url);
-    request_media_texture_if_needed(state, runtime, &key, thumb_url, now_ms, ui.is_sizing_pass());
-
-    let cached_drag_path = resolve_cached_media_path(state, full_url)
-        .or_else(|| resolve_cached_media_path(state, thumb_url));
-    let tex_opt = current_animated_or_static_tex(ui.ctx(), state, &key, now_ms);
-    let tex_dim = tex_opt.as_ref().map(|t| t.size_vec2());
+    let tex_dim = peek_media_tex_dim(state, &key);
     let max_w = ui.available_width().clamp(120.0, PHOTO_MAX_W);
     let box_size = compute_media_box_size(att.width, att.height, tex_dim, max_w, PHOTO_MAX_H);
+    let est_rect = Rect::from_min_size(ui.cursor().min, box_size);
+    let est_visible = !ui.is_sizing_pass() && ui.is_rect_visible(est_rect);
+    let cached_drag_path = if est_visible && !state.multi_select_mode {
+        state
+            .resolve_cached_media_path(full_url)
+            .or_else(|| state.resolve_cached_media_path(thumb_url))
+    } else {
+        None
+    };
     let sense = if state.multi_select_mode {
         Sense::hover()
     } else if cached_drag_path.is_some() {
@@ -10785,40 +11079,46 @@ fn draw_photo_content(
         Sense::click()
     };
     let (rect, mut resp) = ui.allocate_exact_size(box_size, sense);
+    let near_vp = is_media_near_viewport(ui, rect);
+    let on_screen = !ui.is_sizing_pass() && ui.is_rect_visible(rect);
+    request_media_texture_if_needed(state, runtime, &key, thumb_url, now_ms, !near_vp);
 
-    if let Some(tex) = tex_opt {
-        egui::Image::new(&tex)
-            .fit_to_exact_size(box_size)
-            .corner_radius(CornerRadius::same(10))
-            .paint_at(ui, rect);
-        if with_overlay_time {
-            draw_overlay_timestamp_pill(ui, pal, rect, msg.ts, is_starred);
-        }
-        if !state.multi_select_mode {
-            resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-            if resp.drag_started()
-                && !ui.is_sizing_pass()
-                && let Some(local_path) = cached_drag_path
-            {
-                state.pending_drag_out = Some(vec![local_path]);
+    if on_screen {
+        if let Some(tex) = current_animated_or_static_tex(ui.ctx(), state, &key, now_ms, true) {
+            egui::Image::new(&tex)
+                .fit_to_exact_size(box_size)
+                .corner_radius(CornerRadius::same(10))
+                .paint_at(ui, rect);
+            if with_overlay_time {
+                draw_overlay_timestamp_pill(ui, pal, rect, msg.ts, is_starred);
             }
-            if resp.clicked() && !ui.is_sizing_pass() {
-                open_image_lightbox(state, runtime, item, &key, full_url, thumb_url);
-            }
-        }
-    } else if state.is_image_failed(&key, now_ms) {
-        draw_failed_image_box(ui, pal, &lang, rect, resp, || {
             if !state.multi_select_mode {
-                retry_media_texture(state, runtime, &key, thumb_url);
+                resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                if resp.drag_started()
+                    && let Some(local_path) = cached_drag_path
+                {
+                    state.pending_drag_out = Some(vec![local_path]);
+                }
+                if resp.clicked() {
+                    open_image_lightbox(state, runtime, item, &key, full_url, thumb_url);
+                }
             }
-        });
-    } else {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(10), pal.hover_bg);
-        ui.put(rect, egui::Spinner::new().size(22.0));
-        if with_overlay_time {
-            draw_overlay_timestamp_pill(ui, pal, rect, msg.ts, is_starred);
+        } else if state.is_image_failed(&key, now_ms) {
+            draw_failed_image_box(ui, pal, &lang, rect, resp, || {
+                if !state.multi_select_mode {
+                    retry_media_texture(state, runtime, &key, thumb_url);
+                }
+            });
+        } else {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(10), pal.hover_bg);
+            ui.put(rect, egui::Spinner::new().size(22.0));
+            if with_overlay_time {
+                draw_overlay_timestamp_pill(ui, pal, rect, msg.ts, is_starred);
+            }
         }
+    } else if near_vp {
+        touch_media_cache(state, &key);
     }
 
     if let Some((up_id, stats)) = upload_entry {
@@ -10898,14 +11198,18 @@ fn draw_gif_content(
     }
 
     let key = avatar::image_key_for_url("msg_gif", gif_url);
-    request_media_texture_if_needed(state, runtime, &key, gif_url, now_ms, ui.is_sizing_pass());
-
-    let cached_drag_path = resolve_cached_media_path(state, full_url)
-        .or_else(|| resolve_cached_media_path(state, gif_url));
-    let tex_opt = current_animated_or_static_tex(ui.ctx(), state, &key, now_ms);
-    let tex_dim = tex_opt.as_ref().map(|t| t.size_vec2());
+    let tex_dim = peek_media_tex_dim(state, &key);
     let max_w = ui.available_width().clamp(120.0, 320.0);
     let box_size = compute_media_box_size(att.width, att.height, tex_dim, max_w, 280.0);
+    let est_rect = Rect::from_min_size(ui.cursor().min, box_size);
+    let est_visible = !ui.is_sizing_pass() && ui.is_rect_visible(est_rect);
+    let cached_drag_path = if est_visible && !state.multi_select_mode {
+        state
+            .resolve_cached_media_path(full_url)
+            .or_else(|| state.resolve_cached_media_path(gif_url))
+    } else {
+        None
+    };
     let sense = if state.multi_select_mode {
         Sense::hover()
     } else if cached_drag_path.is_some() {
@@ -10914,40 +11218,46 @@ fn draw_gif_content(
         Sense::click()
     };
     let (rect, mut resp) = ui.allocate_exact_size(box_size, sense);
+    let near_vp = is_media_near_viewport(ui, rect);
+    let on_screen = !ui.is_sizing_pass() && ui.is_rect_visible(rect);
+    request_media_texture_if_needed(state, runtime, &key, gif_url, now_ms, !near_vp);
 
-    if let Some(tex) = tex_opt {
-        egui::Image::new(&tex)
-            .fit_to_exact_size(box_size)
-            .corner_radius(CornerRadius::same(10))
-            .paint_at(ui, rect);
-        if with_overlay_time {
-            draw_overlay_timestamp_pill(ui, pal, rect, msg.ts, is_starred);
-        }
-        if !state.multi_select_mode {
-            resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-            if resp.drag_started()
-                && !ui.is_sizing_pass()
-                && let Some(local_path) = cached_drag_path
-            {
-                state.pending_drag_out = Some(vec![local_path]);
+    if on_screen {
+        if let Some(tex) = current_animated_or_static_tex(ui.ctx(), state, &key, now_ms, true) {
+            egui::Image::new(&tex)
+                .fit_to_exact_size(box_size)
+                .corner_radius(CornerRadius::same(10))
+                .paint_at(ui, rect);
+            if with_overlay_time {
+                draw_overlay_timestamp_pill(ui, pal, rect, msg.ts, is_starred);
             }
-            if resp.clicked() && !ui.is_sizing_pass() {
-                open_image_lightbox(state, runtime, item, &key, full_url, gif_url);
-            }
-        }
-    } else if state.is_image_failed(&key, now_ms) {
-        draw_failed_image_box(ui, pal, &lang, rect, resp, || {
             if !state.multi_select_mode {
-                retry_media_texture(state, runtime, &key, gif_url);
+                resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                if resp.drag_started()
+                    && let Some(local_path) = cached_drag_path
+                {
+                    state.pending_drag_out = Some(vec![local_path]);
+                }
+                if resp.clicked() {
+                    open_image_lightbox(state, runtime, item, &key, full_url, gif_url);
+                }
             }
-        });
-    } else {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(10), pal.hover_bg);
-        ui.put(rect, egui::Spinner::new().size(22.0));
-        if with_overlay_time {
-            draw_overlay_timestamp_pill(ui, pal, rect, msg.ts, is_starred);
+        } else if state.is_image_failed(&key, now_ms) {
+            draw_failed_image_box(ui, pal, &lang, rect, resp, || {
+                if !state.multi_select_mode {
+                    retry_media_texture(state, runtime, &key, gif_url);
+                }
+            });
+        } else {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(10), pal.hover_bg);
+            ui.put(rect, egui::Spinner::new().size(22.0));
+            if with_overlay_time {
+                draw_overlay_timestamp_pill(ui, pal, rect, msg.ts, is_starred);
+            }
         }
+    } else if near_vp {
+        touch_media_cache(state, &key);
     }
 
     if let Some((up_id, stats)) = upload_entry {
@@ -11004,8 +11314,11 @@ fn draw_sticker_content(
         None
     };
 
+    let est_rect = Rect::from_min_size(ui.cursor().min, Vec2::splat(STICKER_MAX_SIDE));
+    let est_near_vp = is_media_near_viewport(ui, est_rect);
+
     if att.sticker_id > 0
-        && !ui.is_sizing_pass()
+        && est_near_vp
         && detail_url.is_none()
         && !state.sticker_details_cache.contains_key(&att.sticker_id)
         && !failed_cooldown
@@ -11030,10 +11343,10 @@ fn draw_sticker_content(
 
     if awaiting_detail {
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(96.0), Sense::hover());
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(10), pal.hover_bg);
-        ui.put(rect, egui::Spinner::new().size(20.0));
-        if !ui.is_sizing_pass() {
+        if !ui.is_sizing_pass() && ui.is_rect_visible(rect) {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(10), pal.hover_bg);
+            ui.put(rect, egui::Spinner::new().size(20.0));
             ui.ctx().request_repaint_after(Duration::from_millis(200));
         }
         return;
@@ -11050,36 +11363,26 @@ fn draw_sticker_content(
     if sticker_url.is_empty() {
         let timed_out = att.sticker_id <= 0 || failed_cooldown || (now_ms - req_ts) > 6_000;
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(96.0), Sense::hover());
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(10), pal.hover_bg);
-        if timed_out {
-            icons::paint_icon(
-                ui.painter(),
-                rect.center(),
-                28.0,
-                IconKind::Sticker,
-                pal.text_muted,
-            );
-        } else {
-            ui.put(rect, egui::Spinner::new().size(20.0));
+        if !ui.is_sizing_pass() && ui.is_rect_visible(rect) {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(10), pal.hover_bg);
+            if timed_out {
+                icons::paint_icon(
+                    ui.painter(),
+                    rect.center(),
+                    28.0,
+                    IconKind::Sticker,
+                    pal.text_muted,
+                );
+            } else {
+                ui.put(rect, egui::Spinner::new().size(20.0));
+            }
         }
         return;
     }
 
     let key = avatar::image_key_for_url("stk", &sticker_url);
-    request_media_texture_if_needed(
-        state,
-        runtime,
-        &key,
-        &sticker_url,
-        now_ms,
-        ui.is_sizing_pass(),
-    );
-
-    let stk_hov_id = Id::unique(("stk_msg_hov", &key, att.sticker_id));
-    let stk_hovered = ui.ctx().data(|d| d.get_temp::<bool>(stk_hov_id).unwrap_or(false));
-    if let Some(tex) = current_sticker_tex(ui.ctx(), state, &key, now_ms, stk_hovered) {
-        let tex_sz = tex.size_vec2();
+    if let Some(tex_sz) = peek_media_tex_dim(state, &key) {
         let display_sz = if tex_sz.x > 0.0 && tex_sz.y > 0.0 {
             let scale = (STICKER_MAX_SIDE / tex_sz.x.max(tex_sz.y)).min(1.5);
             Vec2::new(
@@ -11097,7 +11400,8 @@ fn draw_sticker_content(
                 .map(|d| d.cate_id)
                 .unwrap_or(0)
         };
-        let can_inspect_pack = !state.multi_select_mode && (resolved_cate_id > 0 || att.sticker_id > 0);
+        let can_inspect_pack =
+            !state.multi_select_mode && (resolved_cate_id > 0 || att.sticker_id > 0);
         let (rect, mut resp) = ui.allocate_exact_size(
             display_sz,
             if can_inspect_pack {
@@ -11106,42 +11410,56 @@ fn draw_sticker_content(
                 Sense::hover()
             },
         );
-        ui.ctx().data_mut(|d| d.insert_temp(stk_hov_id, resp.hovered()));
-        egui::Image::new(&tex)
-            .fit_to_exact_size(display_sz)
-            .corner_radius(CornerRadius::same(8))
-            .paint_at(ui, rect);
-        if can_inspect_pack {
-            resp = resp
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text("Xem bộ sticker");
-            if resp.clicked() && !ui.is_sizing_pass() {
-                ensure_sticker_categories_loaded(state, runtime);
-                let pers_req_id = Id::unique("personal_stickers_requested");
-                if !ui.ctx().data(|d| d.get_temp::<bool>(pers_req_id).unwrap_or(false)) {
-                    ui.ctx().data_mut(|d| d.insert_temp(pers_req_id, true));
-                    runtime.send(UiCommand::LoadPersonalizedStickers);
+        let near_vp = is_media_near_viewport(ui, rect);
+        let on_screen = !ui.is_sizing_pass() && ui.is_rect_visible(rect);
+        request_media_texture_if_needed(state, runtime, &key, &sticker_url, now_ms, !near_vp);
+
+        if on_screen {
+            let stk_hov_id = Id::unique(("stk_msg_hov", &key, att.sticker_id));
+            let stk_hovered = ui.ctx().data(|d| d.get_temp::<bool>(stk_hov_id).unwrap_or(false));
+            if let Some(tex) =
+                current_sticker_tex(ui.ctx(), state, &key, now_ms, stk_hovered, true)
+            {
+                ui.ctx().data_mut(|d| d.insert_temp(stk_hov_id, resp.hovered()));
+                egui::Image::new(&tex)
+                    .fit_to_exact_size(display_sz)
+                    .corner_radius(CornerRadius::ZERO)
+                    .paint_at(ui, rect);
+                if can_inspect_pack {
+                    resp = resp
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("Xem bộ sticker");
+                    if resp.clicked() {
+                        ensure_sticker_categories_loaded(state, runtime);
+                        let pers_req_id = Id::unique("personal_stickers_requested");
+                        if !ui.ctx().data(|d| d.get_temp::<bool>(pers_req_id).unwrap_or(false)) {
+                            ui.ctx().data_mut(|d| d.insert_temp(pers_req_id, true));
+                            runtime.send(UiCommand::LoadPersonalizedStickers);
+                        }
+                        if resolved_cate_id > 0
+                            && !state
+                                .sticker_details_cache
+                                .values()
+                                .any(|s| s.cate_id == resolved_cate_id)
+                        {
+                            runtime.send(UiCommand::LoadStickerCategory(resolved_cate_id));
+                        }
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(
+                                Id::unique("chat_sticker_pack_popover"),
+                                Some(StickerPackPopoverState {
+                                    cate_id: resolved_cate_id,
+                                    sticker_id: att.sticker_id,
+                                    anchor: rect.center_top(),
+                                    just_opened: true,
+                                }),
+                            );
+                        });
+                    }
                 }
-                if resolved_cate_id > 0
-                    && !state
-                        .sticker_details_cache
-                        .values()
-                        .any(|s| s.cate_id == resolved_cate_id)
-                {
-                    runtime.send(UiCommand::LoadStickerCategory(resolved_cate_id));
-                }
-                ui.ctx().data_mut(|d| {
-                    d.insert_temp(
-                        Id::unique("chat_sticker_pack_popover"),
-                        Some(StickerPackPopoverState {
-                            cate_id: resolved_cate_id,
-                            sticker_id: att.sticker_id,
-                            anchor: rect.center_top(),
-                            just_opened: true,
-                        }),
-                    );
-                });
             }
+        } else if near_vp {
+            touch_media_cache(state, &key);
         }
     } else if state.is_image_failed(&key, now_ms) {
         let (rect, mut resp) = ui.allocate_exact_size(
@@ -11152,31 +11470,38 @@ fn draw_sticker_content(
                 Sense::click()
             },
         );
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(10), pal.hover_bg);
-        icons::paint_icon(
-            ui.painter(),
-            pos2(rect.center().x, rect.center().y - 10.0),
-            24.0,
-            IconKind::Sticker,
-            pal.text_muted,
-        );
-        ui.painter().text(
-            pos2(rect.center().x, rect.center().y + 18.0),
-            Align2::CENTER_CENTER,
-            "Tải lại",
-            FontId::proportional(theme::scaled_size(11.5)),
-            pal.accent_blue,
-        );
-        if !state.multi_select_mode {
-            resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-            if resp.clicked() && !ui.is_sizing_pass() {
-                retry_media_texture(state, runtime, &key, &sticker_url);
+        if !ui.is_sizing_pass() && ui.is_rect_visible(rect) {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(10), pal.hover_bg);
+            icons::paint_icon(
+                ui.painter(),
+                pos2(rect.center().x, rect.center().y - 10.0),
+                24.0,
+                IconKind::Sticker,
+                pal.text_muted,
+            );
+            ui.painter().text(
+                pos2(rect.center().x, rect.center().y + 18.0),
+                Align2::CENTER_CENTER,
+                "Tải lại",
+                FontId::proportional(theme::scaled_size(11.5)),
+                pal.accent_blue,
+            );
+            if !state.multi_select_mode {
+                resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                if resp.clicked() {
+                    retry_media_texture(state, runtime, &key, &sticker_url);
+                }
             }
         }
     } else {
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(STICKER_MAX_SIDE), Sense::hover());
-        ui.put(rect, egui::Spinner::new().size(20.0));
+        let near_vp = is_media_near_viewport(ui, rect);
+        let on_screen = !ui.is_sizing_pass() && ui.is_rect_visible(rect);
+        request_media_texture_if_needed(state, runtime, &key, &sticker_url, now_ms, !near_vp);
+        if on_screen {
+            ui.put(rect, egui::Spinner::new().size(20.0));
+        }
     }
 }
 
@@ -11317,7 +11642,10 @@ fn draw_sticker_pack_popover_if_open(
                                     let url = crate::state::best_sticker_detail_url(st);
                                     let (s_rect, s_resp) =
                                         ui.allocate_exact_size(Vec2::splat(52.0), Sense::click());
-                                    if s_resp.hovered() {
+                                    let near_vp = is_media_near_viewport(ui, s_rect);
+                                    let on_screen =
+                                        !ui.is_sizing_pass() && ui.is_rect_visible(s_rect);
+                                    if on_screen && s_resp.hovered() {
                                         ui.painter().rect_filled(
                                             s_rect,
                                             CornerRadius::same(8),
@@ -11332,19 +11660,24 @@ fn draw_sticker_pack_popover_if_open(
                                             &sk,
                                             url,
                                             now_ms,
-                                            false,
+                                            !near_vp,
                                         );
-                                        if let Some(tex) = current_sticker_tex(
-                                            ctx,
-                                            state,
-                                            &sk,
-                                            now_ms,
-                                            s_resp.hovered(),
-                                        ) {
-                                            egui::Image::new(&tex)
-                                                .fit_to_exact_size(Vec2::splat(46.0))
-                                                .corner_radius(CornerRadius::same(6))
-                                                .paint_at(ui, s_rect.shrink(3.0));
+                                        if on_screen {
+                                            if let Some(tex) = current_sticker_tex(
+                                                ctx,
+                                                state,
+                                                &sk,
+                                                now_ms,
+                                                s_resp.hovered(),
+                                                true,
+                                            ) {
+                                                egui::Image::new(&tex)
+                                                    .fit_to_exact_size(Vec2::splat(46.0))
+                                                    .corner_radius(CornerRadius::same(6))
+                                                    .paint_at(ui, s_rect.shrink(3.0));
+                                            }
+                                        } else if near_vp {
+                                            touch_media_cache(state, &sk);
                                         }
                                     }
                                     if s_resp
@@ -11552,30 +11885,43 @@ fn draw_video_card(
     let vid_msg_id = best_msg_jump_id(msg);
     let thumb_url = att.thumb_url.trim();
 
-    let remote_key = if !thumb_url.is_empty() {
-        let k = avatar::image_key_for_url("vid_th", thumb_url);
-        request_media_texture_if_needed(state, runtime, &k, thumb_url, now_ms, ui.is_sizing_pass());
-        Some(k)
-    } else {
-        None
-    };
-
-    let mut tex_opt = remote_key
+    let remote_key = (!thumb_url.is_empty()).then(|| avatar::image_key_for_url("vid_th", thumb_url));
+    let local_key = (!vid_msg_id.is_empty()).then(|| format!("vid_local:{vid_msg_id}"));
+    let tex_dim = remote_key
         .as_deref()
-        .and_then(|k| current_animated_or_static_tex(ui.ctx(), state, k, now_ms));
+        .and_then(|k| peek_media_tex_dim(state, k))
+        .or_else(|| local_key.as_deref().and_then(|k| peek_media_tex_dim(state, k)));
+    let max_w = ui.available_width().clamp(160.0, 290.0);
+    let box_size = compute_media_box_size(att.width, att.height, tex_dim, max_w, 210.0);
+    let sense = if state.multi_select_mode {
+        Sense::hover()
+    } else {
+        Sense::click()
+    };
+    let (rect, mut resp) = ui.allocate_exact_size(box_size, sense);
+    let near_vp = is_media_near_viewport(ui, rect);
+    let on_screen = !ui.is_sizing_pass() && ui.is_rect_visible(rect);
 
-    if tex_opt.is_none() && !vid_msg_id.is_empty() {
-        let local_key = format!("vid_local:{vid_msg_id}");
-        tex_opt = current_animated_or_static_tex(ui.ctx(), state, &local_key, now_ms);
-
+    if let Some(ref rk) = remote_key {
+        request_media_texture_if_needed(state, runtime, rk, thumb_url, now_ms, !near_vp);
+    }
+    let has_remote_tex = remote_key
+        .as_deref()
+        .is_some_and(|k| peek_media_tex_dim(state, k).is_some());
+    let has_local_tex = local_key
+        .as_deref()
+        .is_some_and(|k| peek_media_tex_dim(state, k).is_some());
+    if near_vp
+        && !has_remote_tex
+        && !has_local_tex
+        && let Some(ref lk) = local_key
+    {
         let remote_failed = remote_key
             .as_deref()
             .is_some_and(|k| state.is_image_failed(k, now_ms));
-        let should_request_local = tex_opt.is_none()
-            && (thumb_url.is_empty() || remote_failed)
+        let should_request_local = (thumb_url.is_empty() || remote_failed)
             && !att.url.trim().is_empty()
-            && !state.is_image_failed(&local_key, now_ms)
-            && !ui.is_sizing_pass();
+            && !state.is_image_failed(lk, now_ms);
         if should_request_local {
             let req_id = Id::unique(("vid_local_req", vid_msg_id.as_str(), att.url.as_str()));
             let requested = ui
@@ -11591,49 +11937,6 @@ fn draw_video_card(
         }
     }
 
-    let tex_dim = tex_opt.as_ref().map(|t| t.size_vec2());
-    let max_w = ui.available_width().clamp(160.0, 290.0);
-    let box_size = compute_media_box_size(att.width, att.height, tex_dim, max_w, 210.0);
-    let sense = if state.multi_select_mode {
-        Sense::hover()
-    } else {
-        Sense::click()
-    };
-    let (rect, mut resp) = ui.allocate_exact_size(box_size, sense);
-
-    if let Some(tex) = tex_opt {
-        egui::Image::new(&tex)
-            .fit_to_exact_size(box_size)
-            .corner_radius(CornerRadius::same(10))
-            .paint_at(ui, rect);
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(10), Color32::from_black_alpha(78));
-    } else {
-        let vid_bg = if theme::is_glass_theme(state.theme) {
-            Color32::from_rgba_unmultiplied(0x1E, 0x29, 0x3B, 210)
-        } else {
-            Color32::from_rgb(0x1E, 0x29, 0x3B)
-        };
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(10), vid_bg);
-    }
-
-    let play_circle_r = 22.0;
-    ui.painter()
-        .circle_filled(rect.center(), play_circle_r, Color32::from_black_alpha(130));
-    ui.painter().circle_stroke(
-        rect.center(),
-        play_circle_r,
-        Stroke::new(1.5, Color32::from_white_alpha(200)),
-    );
-    icons::paint_icon(
-        ui.painter(),
-        pos2(rect.center().x + 1.5, rect.center().y),
-        18.0,
-        IconKind::Play,
-        Color32::WHITE,
-    );
-
     let upload_entry = (msg.delivery_state == delivery_state::SENDING)
         .then(|| lookup_upload_progress(state, &thread.thread_id, msg))
         .flatten();
@@ -11641,73 +11944,129 @@ fn draw_video_card(
         .then(|| lookup_download_progress(state, &att.url))
         .flatten();
 
-    if msg.delivery_state == delivery_state::SENDING {
-        let badge_text = if let Some((_, (prog, done_b, total_b))) = upload_entry {
-            format!(
-                "Đang tải lên... {}%",
-                progress_percent(prog, done_b, total_b)
-            )
+    if on_screen {
+        let tex_opt = remote_key
+            .as_deref()
+            .and_then(|k| current_animated_or_static_tex(ui.ctx(), state, k, now_ms, true))
+            .or_else(|| {
+                local_key
+                    .as_deref()
+                    .and_then(|k| current_animated_or_static_tex(ui.ctx(), state, k, now_ms, true))
+            });
+        if let Some(tex) = tex_opt {
+            egui::Image::new(&tex)
+                .fit_to_exact_size(box_size)
+                .corner_radius(CornerRadius::same(10))
+                .paint_at(ui, rect);
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(10), Color32::from_black_alpha(78));
         } else {
-            "Đang tải lên...".to_string()
-        };
-        let upload_galley = ui.painter().layout_no_wrap(
-            badge_text,
-            FontId::proportional(theme::scaled_size(11.0)),
-            Color32::WHITE,
-        );
-        let badge_rect = Rect::from_min_size(
-            pos2(rect.left() + 8.0, rect.top() + 8.0),
-            Vec2::new(upload_galley.size().x + 12.0, 18.0),
-        );
-        ui.painter().rect_filled(
-            badge_rect,
-            CornerRadius::same(9),
-            Color32::from_black_alpha(165),
-        );
-        ui.painter().galley(
-            pos2(
-                badge_rect.left() + 6.0,
-                badge_rect.center().y - upload_galley.size().y * 0.5,
-            ),
-            upload_galley,
-            Color32::WHITE,
-        );
-    }
+            let vid_bg = if theme::is_glass_theme(state.theme) {
+                Color32::from_rgba_unmultiplied(0x1E, 0x29, 0x3B, 210)
+            } else {
+                Color32::from_rgb(0x1E, 0x29, 0x3B)
+            };
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(10), vid_bg);
+        }
 
-    let dur_ms = att.duration_ms;
-    if dur_ms > 0 {
-        let dur_label = format_duration_secs((dur_ms as f32) / 1000.0);
-        let galley = ui.painter().layout_no_wrap(
-            dur_label,
-            FontId::proportional(theme::scaled_size(11.0)),
+        let play_circle_r = 22.0;
+        ui.painter()
+            .circle_filled(rect.center(), play_circle_r, Color32::from_black_alpha(130));
+        ui.painter().circle_stroke(
+            rect.center(),
+            play_circle_r,
+            Stroke::new(1.5, Color32::from_white_alpha(200)),
+        );
+        icons::paint_icon(
+            ui.painter(),
+            pos2(rect.center().x + 1.5, rect.center().y),
+            18.0,
+            IconKind::Play,
             Color32::WHITE,
         );
-        let pill_rect = Rect::from_min_size(
-            pos2(rect.left() + 8.0, rect.bottom() - 26.0),
-            Vec2::new(galley.size().x + 12.0, 18.0),
-        );
-        ui.painter().rect_filled(
-            pill_rect,
-            CornerRadius::same(9),
-            Color32::from_black_alpha(150),
-        );
-        ui.painter().galley(
-            pos2(
-                pill_rect.left() + 6.0,
-                pill_rect.center().y - galley.size().y * 0.5,
-            ),
-            galley,
-            Color32::WHITE,
-        );
-    }
 
-    if !state.multi_select_mode && !att.url.is_empty() {
-        resp = resp
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(crate::i18n::tr(&state.settings.ui_language, "Phát video"));
-        if resp.clicked() && !ui.is_sizing_pass() {
-            emit_sync_media_download_if_incoming(runtime, thread, msg);
-            open_in_app_video_player(state, runtime, vid_msg_id, att.url.clone(), filename.clone());
+        if msg.delivery_state == delivery_state::SENDING {
+            let badge_text = if let Some((_, (prog, done_b, total_b))) = upload_entry {
+                format!(
+                    "Đang tải lên... {}%",
+                    progress_percent(prog, done_b, total_b)
+                )
+            } else {
+                "Đang tải lên...".to_string()
+            };
+            let upload_galley = ui.painter().layout_no_wrap(
+                badge_text,
+                FontId::proportional(theme::scaled_size(11.0)),
+                Color32::WHITE,
+            );
+            let badge_rect = Rect::from_min_size(
+                pos2(rect.left() + 8.0, rect.top() + 8.0),
+                Vec2::new(upload_galley.size().x + 12.0, 18.0),
+            );
+            ui.painter().rect_filled(
+                badge_rect,
+                CornerRadius::same(9),
+                Color32::from_black_alpha(165),
+            );
+            ui.painter().galley(
+                pos2(
+                    badge_rect.left() + 6.0,
+                    badge_rect.center().y - upload_galley.size().y * 0.5,
+                ),
+                upload_galley,
+                Color32::WHITE,
+            );
+        }
+
+        let dur_ms = att.duration_ms;
+        if dur_ms > 0 {
+            let dur_label = format_duration_secs((dur_ms as f32) / 1000.0);
+            let galley = ui.painter().layout_no_wrap(
+                dur_label,
+                FontId::proportional(theme::scaled_size(11.0)),
+                Color32::WHITE,
+            );
+            let pill_rect = Rect::from_min_size(
+                pos2(rect.left() + 8.0, rect.bottom() - 26.0),
+                Vec2::new(galley.size().x + 12.0, 18.0),
+            );
+            ui.painter().rect_filled(
+                pill_rect,
+                CornerRadius::same(9),
+                Color32::from_black_alpha(150),
+            );
+            ui.painter().galley(
+                pos2(
+                    pill_rect.left() + 6.0,
+                    pill_rect.center().y - galley.size().y * 0.5,
+                ),
+                galley,
+                Color32::WHITE,
+            );
+        }
+
+        if !state.multi_select_mode && !att.url.is_empty() {
+            resp = resp
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(crate::i18n::tr(&state.settings.ui_language, "Phát video"));
+            if resp.clicked() {
+                emit_sync_media_download_if_incoming(runtime, thread, msg);
+                open_in_app_video_player(
+                    state,
+                    runtime,
+                    vid_msg_id,
+                    att.url.clone(),
+                    filename.clone(),
+                );
+            }
+        }
+    } else if near_vp {
+        if let Some(ref rk) = remote_key {
+            touch_media_cache(state, rk);
+        }
+        if let Some(ref lk) = local_key {
+            touch_media_cache(state, lk);
         }
     }
 
@@ -11850,7 +12209,7 @@ fn draw_file_card(
                         if !meta.is_empty() {
                             ui.horizontal(|ui| {
                                 if is_sending {
-                                    ui.spinner();
+                                    draw_spinner_if_visible(ui, ui.spacing().interact_size.y);
                                 }
                                 ui.add(
                                     Label::new(theme::regular(meta, 11.5, pal.text_muted))
@@ -11863,7 +12222,10 @@ fn draw_file_card(
                 .response;
 
             if !multi_select && !is_sending && !att.url.is_empty() && !ui.is_sizing_pass() {
-                let cached_drag_path = resolve_cached_media_path(state, &att.url);
+                let cached_drag_path = ui
+                    .is_rect_visible(body_resp.rect)
+                    .then(|| state.resolve_cached_media_path(&att.url))
+                    .flatten();
                 let hit = ui
                     .interact(
                         body_resp.rect,
@@ -12394,7 +12756,7 @@ fn draw_voice_card(
                 });
                 if loading {
                     ui.horizontal(|ui| {
-                        ui.spinner();
+                        draw_spinner_if_visible(ui, ui.spacing().interact_size.y);
                         ui.label(theme::regular(
                             crate::i18n::tr(&lang, "Đang chuyển văn bản..."),
                             12.0,
@@ -12521,33 +12883,18 @@ fn draw_link_card(
         .inner_margin(Margin::same(10))
         .stroke(Stroke::new(1.0, pal.border))
         .show(ui, |ui| {
-            if !att.thumb_url.trim().is_empty() {
-                let key = avatar::image_key_for_url("lnk_img", &att.thumb_url);
-                request_media_texture_if_needed(
-                    state,
-                    runtime,
-                    &key,
-                    &att.thumb_url,
-                    now_ms,
-                    ui.is_sizing_pass(),
-                );
-                if let Some(tex) = state.textures.get(&key).cloned() {
-                    let banner_w = ui.available_width().clamp(160.0, 320.0);
-                    let sz = compute_media_box_size(
-                        tex.size()[0] as u32,
-                        tex.size()[1] as u32,
-                        Some(tex.size_vec2()),
-                        banner_w,
-                        150.0,
-                    );
-                    ui.add(
-                        egui::Image::new(&tex)
-                            .fit_to_exact_size(sz)
-                            .corner_radius(CornerRadius::same(6)),
-                    );
-                    ui.add_space(6.0);
-                }
-            }
+            draw_card_banner_image(
+                ui,
+                state,
+                runtime,
+                "lnk_img",
+                &att.thumb_url,
+                now_ms,
+                160.0,
+                320.0,
+                150.0,
+                6,
+            );
 
             ui.horizontal(|ui| {
                 let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
@@ -12800,7 +13147,7 @@ fn draw_contact_card(
                         && !multi_select
                         && !ui.is_sizing_pass()
                     {
-                        open_user_profile_modal(state, runtime, &contact_uid);
+                        open_user_profile_modal(state, &contact_uid);
                     }
                 });
             }
@@ -13297,29 +13644,40 @@ fn draw_ecard_card(
 
             if !banner_url.is_empty() {
                 let key = avatar::image_key_for_url("ecard_img", banner_url);
+                let banner_w = ui.available_width().clamp(160.0, 270.0);
+                let est_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(banner_w, 180.0));
+                let near_vp = is_media_near_viewport(ui, est_rect);
                 request_media_texture_if_needed(
                     state,
                     runtime,
                     &key,
                     banner_url,
                     now_ms,
-                    ui.is_sizing_pass(),
+                    !near_vp,
                 );
-                if let Some(tex) = current_animated_or_static_tex(ui.ctx(), state, &key, now_ms) {
-                    let banner_w = ui.available_width().clamp(160.0, 270.0);
+                if let Some(t_sz) = peek_media_tex_dim(state, &key) {
                     let sz = compute_media_box_size(
-                        tex.size()[0] as u32,
-                        tex.size()[1] as u32,
-                        Some(tex.size_vec2()),
+                        t_sz.x.round().max(1.0) as u32,
+                        t_sz.y.round().max(1.0) as u32,
+                        Some(t_sz),
                         banner_w,
                         180.0,
                     );
-                    let img_resp = ui.add(
-                        egui::Image::new(&tex)
-                            .fit_to_exact_size(sz)
-                            .corner_radius(CornerRadius::same(8)),
-                    );
-                    banner_rect = Some(img_resp.rect);
+                    let (r, _) = ui.allocate_exact_size(sz, Sense::hover());
+                    banner_rect = Some(r);
+                    let r_near = is_media_near_viewport(ui, r);
+                    if !ui.is_sizing_pass() && ui.is_rect_visible(r) {
+                        if let Some(tex) =
+                            current_animated_or_static_tex(ui.ctx(), state, &key, now_ms, true)
+                        {
+                            egui::Image::new(&tex)
+                                .fit_to_exact_size(sz)
+                                .corner_radius(CornerRadius::same(8))
+                                .paint_at(ui, r);
+                        }
+                    } else if r_near {
+                        touch_media_cache(state, &key);
+                    }
                     ui.add_space(6.0);
                 }
             }
@@ -13329,20 +13687,35 @@ fn draw_ecard_card(
             {
                 let stk_url = att.ecard_sticker_url.trim();
                 let stk_key = avatar::image_key_for_url("ecard_stk", stk_url);
+                let est_rect = Rect::from_min_size(ui.cursor().min, Vec2::splat(72.0));
+                let near_vp = is_media_near_viewport(ui, est_rect);
                 request_media_texture_if_needed(
                     state,
                     runtime,
                     &stk_key,
                     stk_url,
                     now_ms,
-                    ui.is_sizing_pass(),
+                    !near_vp,
                 );
-                if let Some(tex) = current_animated_or_static_tex(ui.ctx(), state, &stk_key, now_ms) {
-                    ui.add(
-                        egui::Image::new(&tex)
-                            .fit_to_exact_size(Vec2::splat(72.0))
-                            .corner_radius(CornerRadius::same(6)),
-                    );
+                if peek_media_tex_dim(state, &stk_key).is_some() {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(72.0), Sense::hover());
+                    let r_near = is_media_near_viewport(ui, r);
+                    if !ui.is_sizing_pass() && ui.is_rect_visible(r) {
+                        if let Some(tex) = current_animated_or_static_tex(
+                            ui.ctx(),
+                            state,
+                            &stk_key,
+                            now_ms,
+                            true,
+                        ) {
+                            egui::Image::new(&tex)
+                                .fit_to_exact_size(Vec2::splat(72.0))
+                                .corner_radius(CornerRadius::same(6))
+                                .paint_at(ui, r);
+                        }
+                    } else if r_near {
+                        touch_media_cache(state, &stk_key);
+                    }
                     ui.add_space(4.0);
                 }
             }
@@ -13655,19 +14028,19 @@ fn draw_sticker_pack_card(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 let (thumb_rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+                let near_vp = is_media_near_viewport(ui, thumb_rect);
+                let on_screen = !ui.is_sizing_pass() && ui.is_rect_visible(thumb_rect);
                 let thumb_url = att.thumb_url.trim();
-                let mut painted_tex = false;
-                if !thumb_url.is_empty() {
-                    let key = avatar::image_key_for_url("stk_pack", thumb_url);
-                    request_media_texture_if_needed(
-                        state,
-                        runtime,
-                        &key,
-                        thumb_url,
-                        now_ms,
-                        ui.is_sizing_pass(),
-                    );
-                    if let Some(tex) = current_animated_or_static_tex(ui.ctx(), state, &key, now_ms)
+                let key = (!thumb_url.is_empty())
+                    .then(|| avatar::image_key_for_url("stk_pack", thumb_url));
+                if let Some(ref k) = key {
+                    request_media_texture_if_needed(state, runtime, k, thumb_url, now_ms, !near_vp);
+                }
+                if on_screen {
+                    let mut painted_tex = false;
+                    if let Some(ref k) = key
+                        && let Some(tex) =
+                            current_animated_or_static_tex(ui.ctx(), state, k, now_ms, true)
                     {
                         egui::Image::new(&tex)
                             .fit_to_exact_size(Vec2::splat(44.0))
@@ -13675,17 +14048,21 @@ fn draw_sticker_pack_card(
                             .paint_at(ui, thumb_rect);
                         painted_tex = true;
                     }
-                }
-                if !painted_tex {
-                    ui.painter()
-                        .rect_filled(thumb_rect, CornerRadius::same(8), pal.hover_bg);
-                    icons::paint_icon(
-                        ui.painter(),
-                        thumb_rect.center(),
-                        22.0,
-                        IconKind::Sticker,
-                        pal.accent_blue,
-                    );
+                    if !painted_tex {
+                        ui.painter()
+                            .rect_filled(thumb_rect, CornerRadius::same(8), pal.hover_bg);
+                        icons::paint_icon(
+                            ui.painter(),
+                            thumb_rect.center(),
+                            22.0,
+                            IconKind::Sticker,
+                            pal.accent_blue,
+                        );
+                    }
+                } else if near_vp
+                    && let Some(ref k) = key
+                {
+                    touch_media_cache(state, k);
                 }
 
                 ui.vertical(|ui| {
@@ -14214,12 +14591,10 @@ fn draw_location_card(
         _ => att.url.clone(),
     };
     let thumb_url = att.thumb_url.trim();
-    let mut map_tex: Option<egui::TextureHandle> = None;
-    if !thumb_url.is_empty() {
-        let key = avatar::image_key_for_url("loc_map", thumb_url);
-        request_media_texture_if_needed(state, runtime, &key, thumb_url, now_ms, ui.is_sizing_pass());
-        map_tex = state.textures.get(&key).cloned();
-    }
+    let map_key = (!thumb_url.is_empty()).then(|| avatar::image_key_for_url("loc_map", thumb_url));
+    let has_map_tex = map_key
+        .as_deref()
+        .is_some_and(|k| state.textures.contains_key(k));
     let lang = state.settings.ui_language.clone();
     let multi_select = state.multi_select_mode;
 
@@ -14230,42 +14605,60 @@ fn draw_location_card(
         .stroke(Stroke::new(1.0, pal.border))
         .show(ui, |ui| {
             let banner_w = ui.available_width().clamp(180.0, 260.0);
-            let map_h = if map_tex.is_some() { 104.0 } else { 72.0 };
+            let map_h = if has_map_tex { 104.0 } else { 72.0 };
             let (map_rect, _) = ui.allocate_exact_size(Vec2::new(banner_w, map_h), Sense::hover());
-            if let Some(tex) = map_tex {
-                let uv = avatar::square_center_uv(tex.size_vec2());
-                egui::Image::new(&tex)
-                    .uv(uv)
-                    .fit_to_exact_size(map_rect.size())
-                    .corner_radius(CornerRadius::same(8))
-                    .paint_at(ui, map_rect);
-                ui.painter().circle_filled(map_rect.center(), 8.0, Color32::WHITE);
-                ui.painter().circle_filled(map_rect.center(), 5.5, pal.unread_red);
-            } else if ui.is_rect_visible(map_rect) {
-                ui.painter()
-                    .rect_filled(map_rect, CornerRadius::same(8), pal.selected_bg);
-                let grid_stroke = Stroke::new(1.0, pal.border.gamma_multiply(0.55));
-                for step in 1..4 {
-                    let y = map_rect.top() + map_rect.height() * (step as f32 / 4.0);
-                    ui.painter().hline(map_rect.x_range(), y, grid_stroke);
+            let near_vp = is_media_near_viewport(ui, map_rect);
+            let on_screen = !ui.is_sizing_pass() && ui.is_rect_visible(map_rect);
+            if let Some(ref key) = map_key {
+                request_media_texture_if_needed(
+                    state,
+                    runtime,
+                    key,
+                    thumb_url,
+                    now_ms,
+                    !near_vp,
+                );
+            }
+            if on_screen {
+                if let Some(tex) = map_key.as_deref().and_then(|k| state.get_texture_touch(k)) {
+                    let uv = avatar::square_center_uv(tex.size_vec2());
+                    egui::Image::new(&tex)
+                        .uv(uv)
+                        .fit_to_exact_size(map_rect.size())
+                        .corner_radius(CornerRadius::same(8))
+                        .paint_at(ui, map_rect);
+                    ui.painter().circle_filled(map_rect.center(), 8.0, Color32::WHITE);
+                    ui.painter().circle_filled(map_rect.center(), 5.5, pal.unread_red);
+                } else {
+                    ui.painter()
+                        .rect_filled(map_rect, CornerRadius::same(8), pal.selected_bg);
+                    let grid_stroke = Stroke::new(1.0, pal.border.gamma_multiply(0.55));
+                    for step in 1..4 {
+                        let y = map_rect.top() + map_rect.height() * (step as f32 / 4.0);
+                        ui.painter().hline(map_rect.x_range(), y, grid_stroke);
+                    }
+                    for step in 1..6 {
+                        let x = map_rect.left() + map_rect.width() * (step as f32 / 6.0);
+                        ui.painter().vline(x, map_rect.y_range(), grid_stroke);
+                    }
+                    let pin_center = pos2(map_rect.center().x, map_rect.center().y - 4.0);
+                    ui.painter().circle_filled(pin_center, 11.0, pal.unread_red);
+                    ui.painter().circle_filled(pin_center, 4.0, Color32::WHITE);
+                    let tip = vec![
+                        pos2(pin_center.x - 6.0, pin_center.y + 7.0),
+                        pos2(pin_center.x + 6.0, pin_center.y + 7.0),
+                        pos2(pin_center.x, pin_center.y + 18.0),
+                    ];
+                    ui.painter().add(egui::Shape::convex_polygon(
+                        tip,
+                        pal.unread_red,
+                        Stroke::NONE,
+                    ));
                 }
-                for step in 1..6 {
-                    let x = map_rect.left() + map_rect.width() * (step as f32 / 6.0);
-                    ui.painter().vline(x, map_rect.y_range(), grid_stroke);
-                }
-                let pin_center = pos2(map_rect.center().x, map_rect.center().y - 4.0);
-                ui.painter().circle_filled(pin_center, 11.0, pal.unread_red);
-                ui.painter().circle_filled(pin_center, 4.0, Color32::WHITE);
-                let tip = vec![
-                    pos2(pin_center.x - 6.0, pin_center.y + 7.0),
-                    pos2(pin_center.x + 6.0, pin_center.y + 7.0),
-                    pos2(pin_center.x, pin_center.y + 18.0),
-                ];
-                ui.painter().add(egui::Shape::convex_polygon(
-                    tip,
-                    pal.unread_red,
-                    Stroke::NONE,
-                ));
+            } else if near_vp
+                && let Some(ref key) = map_key
+            {
+                state.touch_texture(key);
             }
 
             ui.add_space(6.0);
@@ -14466,7 +14859,7 @@ fn draw_poll_card(
                         ));
                     } else {
                         ui.horizontal(|ui| {
-                            ui.spinner();
+                            draw_spinner_if_visible(ui, ui.spacing().interact_size.y);
                             ui.label(theme::regular(
                                 crate::i18n::tr(&lang, "Đang tải bình chọn..."),
                                 12.0,
@@ -15128,24 +15521,30 @@ fn draw_inline_link_preview_card(
                 ui.spacing_mut().item_spacing.x = 8.0;
                 if !data.thumb.trim().is_empty() {
                     let k = avatar::image_key_for_url("lnk_img", data.thumb.trim());
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+                    let near_vp = is_media_near_viewport(ui, r);
+                    let on_screen = !ui.is_sizing_pass() && ui.is_rect_visible(r);
                     request_media_texture_if_needed(
                         state,
                         runtime,
                         &k,
                         data.thumb.trim(),
                         now_ms,
-                        ui.is_sizing_pass(),
+                        !near_vp,
                     );
-                    let (r, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
-                    if let Some(tex) = state.textures.get(&k) {
-                        egui::Image::new(tex)
-                            .uv(avatar::aspect_fill_uv(tex.size_vec2(), Vec2::splat(44.0)))
-                            .fit_to_exact_size(Vec2::splat(44.0))
-                            .corner_radius(CornerRadius::same(6))
-                            .paint_at(ui, r);
-                    } else {
-                        ui.painter()
-                            .rect_filled(r, CornerRadius::same(6), pal.hover_bg);
+                    if on_screen {
+                        if let Some(tex) = state.get_texture_touch(&k) {
+                            egui::Image::new(&tex)
+                                .uv(avatar::aspect_fill_uv(tex.size_vec2(), Vec2::splat(44.0)))
+                                .fit_to_exact_size(Vec2::splat(44.0))
+                                .corner_radius(CornerRadius::same(6))
+                                .paint_at(ui, r);
+                        } else {
+                            ui.painter()
+                                .rect_filled(r, CornerRadius::same(6), pal.hover_bg);
+                        }
+                    } else if near_vp {
+                        state.touch_texture(&k);
                     }
                 }
                 ui.vertical(|ui| {
@@ -16477,7 +16876,7 @@ fn draw_message_context_menu(
                 .button(crate::i18n::tr(&ui_lang, "Mở trong trình soạn thảo"))
                 .clicked()
         {
-            if let Some(local_path) = resolve_cached_media_path(state, &att.url) {
+            if let Some(local_path) = state.resolve_cached_media_path(&att.url) {
                 match std::fs::read(&local_path) {
                     Ok(bytes) if bytes.len() <= 2_000_000 => {
                         let content = String::from_utf8_lossy(&bytes).into_owned();
@@ -16635,19 +17034,22 @@ fn draw_message_context_menu(
     }
 
     if !is_recalled && att.kind == AttachmentRenderKind::Image {
-        let ocr_path = resolve_cached_media_path(state, preferred_full_url(att))
-            .or_else(|| resolve_cached_media_path(state, preferred_thumb_url(att)));
+        let full_url = preferred_full_url(att);
+        let thumb_url = preferred_thumb_url(att);
         let fallback_url = {
-            let full = preferred_full_url(att).trim();
+            let full = full_url.trim();
             if !full.is_empty() {
                 full.to_string()
             } else {
-                preferred_thumb_url(att).trim().to_string()
+                thumb_url.trim().to_string()
             }
         };
-        if (ocr_path.is_some() || !fallback_url.is_empty())
+        if !fallback_url.is_empty()
             && ui.button(crate::i18n::tr(&ui_lang, "Nhận diện chữ")).clicked()
         {
+            let ocr_path = state
+                .resolve_cached_media_path(full_url)
+                .or_else(|| state.resolve_cached_media_path(thumb_url));
             let label = if !att.title.trim().is_empty() {
                 att.title.trim().to_string()
             } else {
@@ -16935,7 +17337,7 @@ fn draw_message_context_menu(
         state.catalog_mgr.form_existing_photos.clear();
         if att.kind == AttachmentRenderKind::Image {
             let img_url = preferred_full_url(att);
-            if let Some(local_p) = resolve_cached_media_path(state, img_url) {
+            if let Some(local_p) = state.resolve_cached_media_path(img_url) {
                 state.catalog_mgr.form_photo_paths.push(local_p);
             } else if !img_url.trim().is_empty() {
                 state
@@ -18165,24 +18567,18 @@ struct SpellStripItem {
     suggestions: Vec<String>,
 }
 
-fn draw_composer_spellcheck_strip(
-    ui: &mut egui::Ui,
-    state: &mut AppState,
-    pal: &ZaloPalette,
-    thread: &ThreadKey,
-    editor_id: Id,
-) {
+fn collect_spellcheck_strip_items(state: &AppState, thread: &ThreadKey) -> Vec<SpellStripItem> {
     if !state.settings.spellcheck_enabled
         || state.spell_check.checked_thread.as_ref() != Some(thread)
         || state.spell_check.spans.is_empty()
     {
-        return;
+        return Vec::new();
     }
-    let Some(draft) = state.active_draft() else {
-        return;
+    let Some(draft) = state.draft_for(thread) else {
+        return Vec::new();
     };
     if state.spell_check.checked_text != draft.text {
-        return;
+        return Vec::new();
     }
     let total_chars = draft.text.chars().count();
     let mut items = Vec::new();
@@ -18221,6 +18617,17 @@ fn draw_composer_spellcheck_strip(
             }
         }
     }
+    items
+}
+
+fn draw_composer_spellcheck_strip(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    pal: &ZaloPalette,
+    thread: &ThreadKey,
+    editor_id: Id,
+) {
+    let items = collect_spellcheck_strip_items(state, thread);
     if items.is_empty() {
         return;
     }
@@ -18293,6 +18700,14 @@ fn draw_composer_spellcheck_strip(
     }
 }
 
+fn active_translate_suggestion<'a>(state: &'a AppState, thread: &ThreadKey) -> Option<&'a str> {
+    if !state.settings.ai_translate_suggest_enabled || is_e2ee_thread_active(state, thread) {
+        return None;
+    }
+    let (sug_thread, _orig, suggested) = state.ai_compose_translation_suggestion.as_ref()?;
+    (sug_thread == thread && !suggested.trim().is_empty()).then_some(suggested.as_str())
+}
+
 fn draw_composer_translate_suggest_banner(
     ui: &mut egui::Ui,
     state: &mut AppState,
@@ -18300,16 +18715,9 @@ fn draw_composer_translate_suggest_banner(
     thread: &ThreadKey,
     editor_id: Id,
 ) {
-    if !state.settings.ai_translate_suggest_enabled || is_e2ee_thread_active(state, thread) {
-        return;
-    }
-    let Some((sug_thread, _orig, suggested)) = state.ai_compose_translation_suggestion.clone()
-    else {
+    let Some(suggested) = active_translate_suggestion(state, thread).map(str::to_string) else {
         return;
     };
-    if &sug_thread != thread || suggested.trim().is_empty() {
-        return;
-    }
 
     let mut apply_replace = false;
     let mut dismiss = false;
@@ -19197,24 +19605,30 @@ fn draw_composer_link_preview_strip(
                     ui.spacing_mut().item_spacing.x = 8.0;
                     if !link.thumb.trim().is_empty() {
                         let k = avatar::image_key_for_url("lnk_img", &link.thumb);
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(42.0), Sense::hover());
+                        let near_vp = is_media_near_viewport(ui, r);
+                        let on_screen = !ui.is_sizing_pass() && ui.is_rect_visible(r);
                         request_media_texture_if_needed(
                             state,
                             runtime,
                             &k,
                             &link.thumb,
                             now_ms,
-                            ui.is_sizing_pass(),
+                            !near_vp,
                         );
-                        let (r, _) = ui.allocate_exact_size(Vec2::splat(42.0), Sense::hover());
-                        if let Some(tex) = state.textures.get(&k) {
-                            egui::Image::new(tex)
-                                .uv(avatar::square_center_uv(tex.size_vec2()))
-                                .fit_to_exact_size(Vec2::splat(42.0))
-                                .corner_radius(CornerRadius::same(6))
-                                .paint_at(ui, r);
-                        } else {
-                            ui.painter()
-                                .rect_filled(r, CornerRadius::same(6), pal.hover_bg);
+                        if on_screen {
+                            if let Some(tex) = state.get_texture_touch(&k) {
+                                egui::Image::new(&tex)
+                                    .uv(avatar::square_center_uv(tex.size_vec2()))
+                                    .fit_to_exact_size(Vec2::splat(42.0))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .paint_at(ui, r);
+                            } else {
+                                ui.painter()
+                                    .rect_filled(r, CornerRadius::same(6), pal.hover_bg);
+                            }
+                        } else if near_vp {
+                            state.touch_texture(&k);
                         }
                     }
 
@@ -19292,6 +19706,45 @@ fn draw_composer_link_preview_strip(
     });
 }
 
+fn is_suggestion_text_eligible(state: &AppState, trimmed: &str) -> bool {
+    let word_count = trimmed.split_whitespace().count();
+    let kw_matched = state.sticker_suggest_keywords.is_empty()
+        || state
+            .sticker_suggest_keywords
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(trimmed));
+    !trimmed.is_empty()
+        && !trimmed.starts_with('/')
+        && !trimmed.starts_with('@')
+        && !trimmed.contains("http://")
+        && !trimmed.contains("https://")
+        && !trimmed.contains('\n')
+        && !trimmed.contains('\r')
+        && (1..=3).contains(&word_count)
+        && trimmed.chars().count() <= 32
+        && kw_matched
+}
+
+fn has_active_suggestions_strip(
+    ctx: &egui::Context,
+    state: &AppState,
+    thread_map_key: &str,
+    draft: Option<&crate::state::ThreadDraft>,
+) -> bool {
+    if !state.settings.sticker_suggestions_enabled
+        || (state.suggested_stickers.is_empty() && state.suggested_gifs.is_empty())
+    {
+        return false;
+    }
+    let trimmed = draft.map(|d| d.text.trim()).unwrap_or("");
+    if !is_suggestion_text_eligible(state, trimmed) {
+        return false;
+    }
+    let dismiss_id = Id::unique(("stk_sug_dismissed", thread_map_key));
+    let dismissed_kw = ctx.data(|d| d.get_temp::<Option<String>>(dismiss_id).flatten());
+    dismissed_kw.as_deref() != Some(trimmed)
+}
+
 fn draw_composer_suggestions_strip(
     ui: &mut egui::Ui,
     state: &mut AppState,
@@ -19310,22 +19763,7 @@ fn draw_composer_suggestions_strip(
         .map(|d| d.text.clone())
         .unwrap_or_default();
     let trimmed = raw.trim().to_string();
-    let word_count = trimmed.split_whitespace().count();
-    let kw_matched = state.sticker_suggest_keywords.is_empty()
-        || state
-            .sticker_suggest_keywords
-            .iter()
-            .any(|k| k.eq_ignore_ascii_case(&trimmed));
-    let eligible = !trimmed.is_empty()
-        && !trimmed.starts_with('/')
-        && !trimmed.starts_with('@')
-        && !trimmed.contains("http://")
-        && !trimmed.contains("https://")
-        && !trimmed.contains('\n')
-        && !trimmed.contains('\r')
-        && (1..=3).contains(&word_count)
-        && trimmed.chars().count() <= 32
-        && kw_matched;
+    let eligible = is_suggestion_text_eligible(state, &trimmed);
 
     let dismiss_id = Id::unique(("stk_sug_dismissed", thread_map_key));
     let dismissed_kw = ui
@@ -19404,44 +19842,51 @@ fn draw_composer_suggestions_strip(
                                     continue;
                                 }
                                 let key = avatar::image_key_for_url("stk", url);
-                                request_media_texture_if_needed(
-                                    state, runtime, &key, url, now_ms, false,
-                                );
                                 let (rect, mut resp) =
                                     ui.allocate_exact_size(Vec2::splat(46.0), Sense::click());
-                                ui.painter().rect(
-                                    rect,
-                                    CornerRadius::same(8),
-                                    if resp.hovered() {
-                                        pal.hover_bg
-                                    } else {
-                                        pal.input_bg
-                                    },
-                                    Stroke::new(1.0, pal.border),
-                                    StrokeKind::Inside,
+                                let near_vp = is_media_near_viewport(ui, rect);
+                                let on_screen = !ui.is_sizing_pass() && ui.is_rect_visible(rect);
+                                request_media_texture_if_needed(
+                                    state, runtime, &key, url, now_ms, !near_vp,
                                 );
-                                if let Some(tex) = current_sticker_tex(
-                                    ui.ctx(),
-                                    state,
-                                    &key,
-                                    now_ms,
-                                    resp.hovered(),
-                                ) {
-                                    egui::Image::new(&tex)
-                                        .fit_to_exact_size(Vec2::splat(40.0))
-                                        .corner_radius(CornerRadius::same(6))
-                                        .paint_at(ui, rect.shrink(3.0));
-                                    let hover_tex = tex.clone();
-                                    resp = resp.on_hover_ui(move |ui| {
-                                        ui.add(
-                                            egui::Image::new(&hover_tex)
-                                                .fit_to_exact_size(Vec2::splat(112.0))
-                                                .corner_radius(CornerRadius::same(8)),
-                                        );
-                                    });
-                                }
-                                if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                    chosen_sticker = Some(st.clone());
+                                if on_screen {
+                                    ui.painter().rect(
+                                        rect,
+                                        CornerRadius::same(8),
+                                        if resp.hovered() {
+                                            pal.hover_bg
+                                        } else {
+                                            pal.input_bg
+                                        },
+                                        Stroke::new(1.0, pal.border),
+                                        StrokeKind::Inside,
+                                    );
+                                    if let Some(tex) = current_sticker_tex(
+                                        ui.ctx(),
+                                        state,
+                                        &key,
+                                        now_ms,
+                                        resp.hovered(),
+                                        true,
+                                    ) {
+                                        egui::Image::new(&tex)
+                                            .fit_to_exact_size(Vec2::splat(40.0))
+                                            .corner_radius(CornerRadius::same(6))
+                                            .paint_at(ui, rect.shrink(3.0));
+                                        let hover_tex = tex.clone();
+                                        resp = resp.on_hover_ui(move |ui| {
+                                            ui.add(
+                                                egui::Image::new(&hover_tex)
+                                                    .fit_to_exact_size(Vec2::splat(112.0))
+                                                    .corner_radius(CornerRadius::same(8)),
+                                            );
+                                        });
+                                    }
+                                    if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                        chosen_sticker = Some(st.clone());
+                                    }
+                                } else if near_vp {
+                                    touch_media_cache(state, &key);
                                 }
                             }
 
@@ -19455,47 +19900,57 @@ fn draw_composer_suggestions_strip(
                                     continue;
                                 }
                                 let key = avatar::image_key_for_url("sug_gif", preview_url);
+                                let (rect, mut resp) =
+                                    ui.allocate_exact_size(Vec2::new(60.0, 46.0), Sense::click());
+                                let near_vp = is_media_near_viewport(ui, rect);
+                                let on_screen = !ui.is_sizing_pass() && ui.is_rect_visible(rect);
                                 request_media_texture_if_needed(
                                     state,
                                     runtime,
                                     &key,
                                     preview_url,
                                     now_ms,
-                                    false,
+                                    !near_vp,
                                 );
-                                let (rect, mut resp) =
-                                    ui.allocate_exact_size(Vec2::new(60.0, 46.0), Sense::click());
-                                ui.painter().rect(
-                                    rect,
-                                    CornerRadius::same(8),
-                                    if resp.hovered() {
-                                        pal.hover_bg
-                                    } else {
-                                        pal.input_bg
-                                    },
-                                    Stroke::new(1.0, pal.border),
-                                    StrokeKind::Inside,
-                                );
-                                if let Some(tex) =
-                                    current_animated_or_static_tex(ui.ctx(), state, &key, now_ms)
-                                {
-                                    let uv = avatar::square_center_uv(tex.size_vec2());
-                                    egui::Image::new(&tex)
-                                        .uv(uv)
-                                        .fit_to_exact_size(Vec2::new(56.0, 42.0))
-                                        .corner_radius(CornerRadius::same(6))
-                                        .paint_at(ui, rect.shrink(2.0));
-                                    let hover_tex = tex.clone();
-                                    resp = resp.on_hover_ui(move |ui| {
-                                        ui.add(
-                                            egui::Image::new(&hover_tex)
-                                                .fit_to_exact_size(Vec2::new(160.0, 120.0))
-                                                .corner_radius(CornerRadius::same(8)),
-                                        );
-                                    });
-                                }
-                                if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                    chosen_gif = Some(gif.clone());
+                                if on_screen {
+                                    ui.painter().rect(
+                                        rect,
+                                        CornerRadius::same(8),
+                                        if resp.hovered() {
+                                            pal.hover_bg
+                                        } else {
+                                            pal.input_bg
+                                        },
+                                        Stroke::new(1.0, pal.border),
+                                        StrokeKind::Inside,
+                                    );
+                                    if let Some(tex) = current_animated_or_static_tex(
+                                        ui.ctx(),
+                                        state,
+                                        &key,
+                                        now_ms,
+                                        true,
+                                    ) {
+                                        let uv = avatar::square_center_uv(tex.size_vec2());
+                                        egui::Image::new(&tex)
+                                            .uv(uv)
+                                            .fit_to_exact_size(Vec2::new(56.0, 42.0))
+                                            .corner_radius(CornerRadius::same(6))
+                                            .paint_at(ui, rect.shrink(2.0));
+                                        let hover_tex = tex.clone();
+                                        resp = resp.on_hover_ui(move |ui| {
+                                            ui.add(
+                                                egui::Image::new(&hover_tex)
+                                                    .fit_to_exact_size(Vec2::new(160.0, 120.0))
+                                                    .corner_radius(CornerRadius::same(8)),
+                                            );
+                                        });
+                                    }
+                                    if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                        chosen_gif = Some(gif.clone());
+                                    }
+                                } else if near_vp {
+                                    touch_media_cache(state, &key);
                                 }
                             }
                         });
@@ -20428,19 +20883,17 @@ fn draw_composer_reply_bar(
 
                 if let Some((ref t_url, fallback_icon)) = thumb_info {
                     let (t_rect, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
-                    let mut painted = false;
-                    if !t_url.is_empty() {
-                        let key = avatar::image_key_for_url("reply_th", t_url);
-                        request_media_texture_if_needed(
-                            state,
-                            runtime,
-                            &key,
-                            t_url,
-                            now_ms,
-                            ui.is_sizing_pass(),
-                        );
-                        if let Some(tex) =
-                            current_animated_or_static_tex(ui.ctx(), state, &key, now_ms)
+                    let near_vp = is_media_near_viewport(ui, t_rect);
+                    let on_screen = !ui.is_sizing_pass() && ui.is_rect_visible(t_rect);
+                    let key = (!t_url.is_empty()).then(|| avatar::image_key_for_url("reply_th", t_url));
+                    if let Some(ref k) = key {
+                        request_media_texture_if_needed(state, runtime, k, t_url, now_ms, !near_vp);
+                    }
+                    if on_screen {
+                        let mut painted = false;
+                        if let Some(ref k) = key
+                            && let Some(tex) =
+                                current_animated_or_static_tex(ui.ctx(), state, k, now_ms, true)
                         {
                             egui::Image::new(&tex)
                                 .uv(avatar::square_center_uv(tex.size_vec2()))
@@ -20449,17 +20902,21 @@ fn draw_composer_reply_bar(
                                 .paint_at(ui, t_rect);
                             painted = true;
                         }
-                    }
-                    if !painted {
-                        ui.painter()
-                            .rect_filled(t_rect, CornerRadius::same(4), pal.hover_bg);
-                        icons::paint_icon(
-                            ui.painter(),
-                            t_rect.center(),
-                            16.0,
-                            fallback_icon,
-                            pal.text_muted,
-                        );
+                        if !painted {
+                            ui.painter()
+                                .rect_filled(t_rect, CornerRadius::same(4), pal.hover_bg);
+                            icons::paint_icon(
+                                ui.painter(),
+                                t_rect.center(),
+                                16.0,
+                                fallback_icon,
+                                pal.text_muted,
+                            );
+                        }
+                    } else if near_vp
+                        && let Some(ref k) = key
+                    {
+                        touch_media_cache(state, k);
                     }
                 }
 
@@ -20631,6 +21088,8 @@ fn draw_composer_attachments_strip(
     });
     if clear_all && let Some(draft) = state.active_draft_mut() {
         draft.attachments.clear();
+        ui.ctx()
+            .memory_mut(|m| m.request_focus(composer_editor_id(thread)));
         return;
     }
     if toggle_global_hd {
@@ -20644,6 +21103,8 @@ fn draw_composer_attachments_strip(
             }
         }
         runtime.send(UiCommand::UpdateSettings(state.settings.clone()));
+        ui.ctx()
+            .memory_mut(|m| m.request_focus(composer_editor_id(thread)));
     }
     ui.add_space(4.0);
 
@@ -20893,11 +21354,15 @@ fn draw_composer_attachments_strip(
         && let Some(draft) = state.active_draft_mut()
     {
         draft.attachments.retain(|a| a.id != id);
+        ui.ctx()
+            .memory_mut(|m| m.request_focus(composer_editor_id(thread)));
     } else if let Some(id) = toggle_hd_id
         && let Some(draft) = state.active_draft_mut()
         && let Some(att) = draft.attachments.iter_mut().find(|a| a.id == id)
     {
         att.is_hd = !att.is_hd;
+        ui.ctx()
+            .memory_mut(|m| m.request_focus(composer_editor_id(thread)));
     } else if let Some(attachment_id) = edit_img_id {
         state.modal = ModalKind::PendingImageEdit {
             thread: thread.clone(),
@@ -20913,11 +21378,7 @@ fn ensure_draft_preview_texture(
     att: &crate::state::PendingAttachment,
 ) -> Option<egui::TextureHandle> {
     let edited_bytes_opt = att.edited_bytes.as_ref().filter(|b| !b.is_empty());
-    let edited_sig = edited_bytes_opt.map_or(0u64, |b| {
-        let mut h = DefaultHasher::new();
-        b.hash(&mut h);
-        h.finish()
-    });
+    let edited_sig = crate::state::draft_edited_bytes_sig(edited_bytes_opt.map(Vec::as_slice));
     let key = format!(
         "draft_att:{}:{}:{}:{:x}",
         att.id, att.filename, att.size_bytes, edited_sig
@@ -20946,14 +21407,6 @@ fn ensure_draft_preview_texture(
         att.size_bytes,
         edited_sig,
     ));
-    if let Some(Some(tex)) = ctx.data(|d| d.get_temp::<Option<egui::TextureHandle>>(temp_tex_id)) {
-        state.insert_texture(key, tex.clone());
-        if let Some(fkey) = file_cache_key {
-            state.insert_texture(fkey, tex.clone());
-        }
-        return Some(tex);
-    }
-
     let started_id = Id::unique((
         "draft_att_started",
         att.id,
@@ -20961,6 +21414,23 @@ fn ensure_draft_preview_texture(
         att.size_bytes,
         edited_sig,
     ));
+    if let Some(maybe_tex) = ctx.data_mut(|d| {
+        let res = d.remove_temp::<Option<egui::TextureHandle>>(temp_tex_id);
+        if matches!(res, Some(Some(_))) {
+            d.remove::<bool>(started_id);
+        }
+        res
+    }) {
+        if let Some(tex) = maybe_tex {
+            state.insert_texture(key, tex.clone());
+            if let Some(fkey) = file_cache_key {
+                state.insert_texture(fkey, tex.clone());
+            }
+            return Some(tex);
+        }
+        return None;
+    }
+
     if ctx.data(|d| d.get_temp::<bool>(started_id).unwrap_or(false)) {
         return None;
     }
@@ -23121,49 +23591,55 @@ fn draw_picker_sticker_tab(
                     let is_saved = personal_set.contains(&cat.id);
                     let tab_resp = if !cat.icon_url.trim().is_empty() {
                         let ckey = avatar::image_key_for_url("stk_cat", &cat.icon_url);
+                        let (rect, mut resp) =
+                            ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                        let near_vp = is_media_near_viewport(ui, rect);
+                        let on_screen = !ui.is_sizing_pass() && ui.is_rect_visible(rect);
                         request_media_texture_if_needed(
                             state,
                             runtime,
                             &ckey,
                             &cat.icon_url,
                             now_ms,
-                            false,
+                            !near_vp,
                         );
-                        let (rect, mut resp) =
-                            ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
-                        let bg = if selected {
-                            pal.selected_bg
-                        } else if resp.hovered() {
-                            pal.hover_bg
-                        } else {
-                            Color32::TRANSPARENT
-                        };
-                        ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
-                        if let Some(tex) = state.textures.get(&ckey) {
-                            egui::Image::new(tex)
-                                .fit_to_exact_size(Vec2::splat(22.0))
-                                .paint_at(ui, rect.shrink(3.0));
-                        } else {
-                            let short = cat
-                                .name
-                                .chars()
-                                .next()
-                                .map(|c| c.to_string())
-                                .unwrap_or_else(|| "S".to_string());
-                            ui.painter().text(
-                                rect.center(),
-                                Align2::CENTER_CENTER,
-                                short,
-                                FontId::proportional(theme::scaled_size(11.5)),
-                                pal.text_primary,
-                            );
-                        }
-                        if is_saved {
-                            ui.painter().circle_filled(
-                                pos2(rect.right() - 4.0, rect.top() + 4.0),
-                                2.8,
-                                pal.accent_blue,
-                            );
+                        if on_screen {
+                            let bg = if selected {
+                                pal.selected_bg
+                            } else if resp.hovered() {
+                                pal.hover_bg
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+                            if let Some(tex) = state.get_texture_touch(&ckey) {
+                                egui::Image::new(&tex)
+                                    .fit_to_exact_size(Vec2::splat(22.0))
+                                    .paint_at(ui, rect.shrink(3.0));
+                            } else {
+                                let short = cat
+                                    .name
+                                    .chars()
+                                    .next()
+                                    .map(|c| c.to_string())
+                                    .unwrap_or_else(|| "S".to_string());
+                                ui.painter().text(
+                                    rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    short,
+                                    FontId::proportional(theme::scaled_size(11.5)),
+                                    pal.text_primary,
+                                );
+                            }
+                            if is_saved {
+                                ui.painter().circle_filled(
+                                    pos2(rect.right() - 4.0, rect.top() + 4.0),
+                                    2.8,
+                                    pal.accent_blue,
+                                );
+                            }
+                        } else if near_vp {
+                            state.touch_texture(&ckey);
                         }
                         resp = resp.on_hover_cursor(CursorIcon::PointingHand);
                         if !cat.name.trim().is_empty() {
@@ -23227,38 +23703,56 @@ fn draw_picker_sticker_tab(
                 {
                     state.sticker_picker.open = false;
                     state.emoji_picker_open = false;
-                    state.modal = ModalKind::CustomStickerMaker {
-                        source_path: None,
-                        name: String::new(),
-                        error: None,
-                    };
+                    state.modal = ModalKind::new_custom_sticker_maker(None, String::new());
                 }
                 for st in state.custom_stickers.clone() {
                     let tex_key = format!("custom_sticker:{}", st.id);
                     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
-                    if resp.hovered() {
-                        ui.painter()
-                            .rect_filled(rect, CornerRadius::same(6), pal.hover_bg);
-                    }
-                    if let Some(tex) = state.textures.get(&tex_key) {
-                        egui::Image::new(tex)
-                            .fit_to_exact_size(Vec2::splat(24.0))
-                            .corner_radius(CornerRadius::same(4))
-                            .paint_at(ui, rect.shrink(2.0));
-                    } else {
-                        let short: String = st.name.chars().take(2).collect();
-                        let label = if short.is_empty() {
-                            "S".to_string()
+                    let near_vp = is_media_near_viewport(ui, rect);
+                    let on_screen = !ui.is_sizing_pass() && ui.is_rect_visible(rect);
+                    super::request_local_texture_if_needed(
+                        state,
+                        runtime,
+                        &tex_key,
+                        &st.file_path,
+                        now_ms,
+                        !near_vp,
+                    );
+                    if on_screen {
+                        if resp.hovered() {
+                            ui.painter()
+                                .rect_filled(rect, CornerRadius::same(6), pal.hover_bg);
+                        }
+                        if let Some(tex) = current_animated_or_static_tex(
+                            ui.ctx(),
+                            state,
+                            &tex_key,
+                            now_ms,
+                            true,
+                        ) {
+                            let ts = tex.size_vec2();
+                            let fitted = if ts.x > 0.0 && ts.y > 0.0 {
+                                let s = 24.0 / ts.x.max(ts.y);
+                                Vec2::new((ts.x * s).max(1.0), (ts.y * s).max(1.0))
+                            } else {
+                                Vec2::splat(24.0)
+                            };
+                            let img_rect = Rect::from_center_size(rect.center(), fitted);
+                            egui::Image::new(&tex)
+                                .fit_to_exact_size(fitted)
+                                .corner_radius(CornerRadius::ZERO)
+                                .paint_at(ui, img_rect);
                         } else {
-                            short
-                        };
-                        ui.painter().text(
-                            rect.center(),
-                            Align2::CENTER_CENTER,
-                            label,
-                            FontId::proportional(theme::scaled_size(10.5)),
-                            pal.text_primary,
-                        );
+                            icons::paint_icon(
+                                ui.painter(),
+                                rect.center(),
+                                16.0,
+                                IconKind::Sticker,
+                                pal.text_muted,
+                            );
+                        }
+                    } else if near_vp {
+                        touch_media_cache(state, &tex_key);
                     }
                     let tip = if st.name.trim().is_empty() {
                         "Sticker của tôi".to_string()
@@ -23326,15 +23820,25 @@ fn draw_picker_sticker_tab(
                         }
                         let is_fav = fav_ids.contains(&sticker.id);
                         let key = avatar::image_key_for_url("stk", url);
-                        request_media_texture_if_needed(state, runtime, &key, url, now_ms, false);
                         let tile_sz = Vec2::splat(60.0);
                         let (rect, mut resp) = ui.allocate_exact_size(tile_sz, Sense::click());
+                        let near_vp = is_media_near_viewport(ui, rect);
+                        let on_screen = !ui.is_sizing_pass() && ui.is_rect_visible(rect);
+                        request_media_texture_if_needed(
+                            state, runtime, &key, url, now_ms, !near_vp,
+                        );
+                        if !on_screen {
+                            if near_vp {
+                                touch_media_cache(state, &key);
+                            }
+                            continue;
+                        }
                         if resp.hovered() {
                             ui.painter()
                                 .rect_filled(rect, CornerRadius::same(8), pal.hover_bg);
                         }
                         if let Some(tex) =
-                            current_sticker_tex(ctx, state, &key, now_ms, resp.hovered())
+                            current_sticker_tex(ctx, state, &key, now_ms, resp.hovered(), true)
                         {
                             let ts = tex.size_vec2();
                             let fitted = if ts.x > 0.0 && ts.y > 0.0 {
@@ -23613,19 +24117,27 @@ fn draw_picker_gif_tab(
                         }
                         let is_fav = fav_urls.contains(&gif.url);
                         let key = avatar::image_key_for_url("msg_gif", preview_url);
+                        let (rect, mut resp) = ui.allocate_exact_size(tile_sz, Sense::click());
+                        let near_vp = is_media_near_viewport(ui, rect);
+                        let on_screen = !ui.is_sizing_pass() && ui.is_rect_visible(rect);
                         request_media_texture_if_needed(
                             state,
                             runtime,
                             &key,
                             preview_url,
                             now_ms,
-                            false,
+                            !near_vp,
                         );
-                        let (rect, mut resp) = ui.allocate_exact_size(tile_sz, Sense::click());
+                        if !on_screen {
+                            if near_vp {
+                                touch_media_cache(state, &key);
+                            }
+                            continue;
+                        }
                         ui.painter()
                             .rect_filled(rect, CornerRadius::same(8), pal.input_bg);
                         if let Some(tex) =
-                            current_animated_or_static_tex(ctx, state, &key, now_ms)
+                            current_animated_or_static_tex(ctx, state, &key, now_ms, true)
                         {
                             let uv = avatar::square_center_uv(tex.size_vec2());
                             egui::Image::new(&tex)
@@ -23654,9 +24166,13 @@ fn draw_picker_gif_tab(
                                         false,
                                     );
                                 }
-                                if let Some(ft) =
-                                    current_animated_or_static_tex(ctx, state, &full_key, now_ms)
-                                {
+                                if let Some(ft) = current_animated_or_static_tex(
+                                    ctx,
+                                    state,
+                                    &full_key,
+                                    now_ms,
+                                    resp.hovered(),
+                                ) {
                                     hover_tex = ft;
                                 }
                             }
@@ -24756,38 +25272,138 @@ fn preferred_full_url(att: &ParsedMessageAttachment) -> &str {
     }
 }
 
+fn is_media_near_viewport(ui: &egui::Ui, rect: Rect) -> bool {
+    !ui.is_sizing_pass() && ui.is_rect_visible(rect.expand(360.0))
+}
+
+fn peek_media_tex_dim(state: &AppState, key: &str) -> Option<Vec2> {
+    if let Some(anim) = state.animated_images.get(key)
+        && let Some((first_tex, _)) = anim.frames.first()
+    {
+        return Some(first_tex.size_vec2());
+    }
+    state.textures.get(key).map(|t| t.size_vec2())
+}
+
+fn touch_media_cache(state: &mut AppState, key: &str) {
+    if state.animated_images.contains_key(key) {
+        state.touch_animated_image(key);
+    } else {
+        state.touch_texture(key);
+    }
+}
+
+fn draw_spinner_if_visible(ui: &mut egui::Ui, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    if !ui.is_sizing_pass() && ui.is_rect_visible(rect) {
+        ui.put(rect, egui::Spinner::new().size(size));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_card_banner_image(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    runtime: &RuntimeHandle,
+    prefix: &str,
+    url: &str,
+    now_ms: i64,
+    min_w: f32,
+    max_w: f32,
+    max_h: f32,
+    corner_radius: u8,
+) {
+    let url = url.trim();
+    if url.is_empty() {
+        return;
+    }
+    let key = avatar::image_key_for_url(prefix, url);
+    let banner_w = ui.available_width().clamp(min_w.min(max_w), max_w);
+    let est_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(banner_w, max_h));
+    let near_vp = is_media_near_viewport(ui, est_rect);
+    request_media_texture_if_needed(state, runtime, &key, url, now_ms, !near_vp);
+    if let Some(tex) = state.textures.get(&key).cloned() {
+        let sz = compute_media_box_size(
+            tex.size()[0] as u32,
+            tex.size()[1] as u32,
+            Some(tex.size_vec2()),
+            banner_w,
+            max_h,
+        );
+        let (r, _) = ui.allocate_exact_size(sz, Sense::hover());
+        let r_near = is_media_near_viewport(ui, r);
+        if !ui.is_sizing_pass() && ui.is_rect_visible(r) {
+            state.touch_texture(&key);
+            egui::Image::new(&tex)
+                .fit_to_exact_size(sz)
+                .corner_radius(CornerRadius::same(corner_radius))
+                .paint_at(ui, r);
+        } else if r_near {
+            state.touch_texture(&key);
+        }
+        ui.add_space(6.0);
+    }
+}
+
 fn current_animated_or_static_tex(
     ctx: &egui::Context,
-    state: &AppState,
+    state: &mut AppState,
     key: &str,
     now_ms: i64,
+    animate_visible: bool,
 ) -> Option<egui::TextureHandle> {
-    if let Some(anim) = state.animated_images.get(key) {
+    if state.animated_images.contains_key(key) {
+        if animate_visible {
+            state.touch_animated_image(key);
+        }
+        let anim = state.animated_images.get(key)?;
         let elapsed_ms = now_ms.saturating_sub(state.anim_start_ms).max(0) as u64;
-        if let Some((tex, delay_ms)) = anim.frame_at(elapsed_ms) {
-            ctx.request_repaint_after(Duration::from_millis(delay_ms.clamp(16, 500)));
+        if let Some((tex, wait_ms)) = anim.frame_at(elapsed_ms) {
+            let should_animate = animate_visible
+                && anim.frames.len() > 1
+                && ctx.input(|i| {
+                    (i.focused && i.viewport().focused.unwrap_or(i.focused))
+                        || i.pointer.has_pointer()
+                });
+            if should_animate {
+                ctx.request_repaint_after(Duration::from_millis(wait_ms.clamp(16, 500)));
+            }
             return Some(tex.clone());
         }
     }
-    state.textures.get(key).cloned()
+    if animate_visible {
+        state.get_texture_touch(key)
+    } else {
+        state.textures.get(key).cloned()
+    }
 }
 
 fn current_sticker_tex(
     ctx: &egui::Context,
-    state: &AppState,
+    state: &mut AppState,
     key: &str,
     now_ms: i64,
     hovered: bool,
+    animate_visible: bool,
 ) -> Option<egui::TextureHandle> {
     if state.settings.auto_play_animated_stickers || hovered {
-        return current_animated_or_static_tex(ctx, state, key, now_ms);
+        return current_animated_or_static_tex(ctx, state, key, now_ms, animate_visible);
     }
-    if let Some(anim) = state.animated_images.get(key)
-        && let Some((first_tex, _)) = anim.frames.first()
+    if let Some(first_tex) = state
+        .animated_images
+        .get(key)
+        .and_then(|anim| anim.frames.first().map(|(tex, _)| tex.clone()))
     {
-        return Some(first_tex.clone());
+        if animate_visible {
+            state.touch_animated_image(key);
+        }
+        return Some(first_tex);
     }
-    state.textures.get(key).cloned()
+    if animate_visible {
+        state.get_texture_touch(key)
+    } else {
+        state.textures.get(key).cloned()
+    }
 }
 
 fn request_media_texture_if_needed(
@@ -24796,9 +25412,9 @@ fn request_media_texture_if_needed(
     key: &str,
     url: &str,
     now_ms: i64,
-    is_sizing_pass: bool,
+    skip_request: bool,
 ) {
-    if is_sizing_pass
+    if skip_request
         || url.trim().is_empty()
         || state.textures.contains_key(key)
         || state.animated_images.contains_key(key)
@@ -25445,20 +26061,28 @@ fn draw_bank_transfer_card(
             ui.add_space(6.0);
             if !card.qr_url.is_empty() {
                 let key = avatar::image_key_for_url("bank_qr", &card.qr_url);
+                let est_rect = Rect::from_min_size(ui.cursor().min, Vec2::splat(132.0));
+                let near_vp = is_media_near_viewport(ui, est_rect);
                 request_media_texture_if_needed(
                     state,
                     runtime,
                     &key,
                     &card.qr_url,
                     now_ms,
-                    ui.is_sizing_pass(),
+                    !near_vp,
                 );
                 if let Some(tex) = state.textures.get(&key).cloned() {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(132.0), Sense::hover());
-                    egui::Image::new(&tex)
-                        .fit_to_exact_size(Vec2::splat(132.0))
-                        .corner_radius(CornerRadius::same(8))
-                        .paint_at(ui, r);
+                    let r_near = is_media_near_viewport(ui, r);
+                    if !ui.is_sizing_pass() && ui.is_rect_visible(r) {
+                        state.touch_texture(&key);
+                        egui::Image::new(&tex)
+                            .fit_to_exact_size(Vec2::splat(132.0))
+                            .corner_radius(CornerRadius::same(8))
+                            .paint_at(ui, r);
+                    } else if r_near {
+                        state.touch_texture(&key);
+                    }
                     ui.add_space(6.0);
                 }
             }
@@ -25553,33 +26177,18 @@ fn draw_catalog_product_card(
         .stroke(Stroke::new(1.0, pal.border))
         .show(ui, |ui| {
             ui.set_max_width(280.0);
-            if !att.thumb_url.trim().is_empty() {
-                let key = avatar::image_key_for_url("prod_img", att.thumb_url.trim());
-                request_media_texture_if_needed(
-                    state,
-                    runtime,
-                    &key,
-                    att.thumb_url.trim(),
-                    now_ms,
-                    ui.is_sizing_pass(),
-                );
-                if let Some(tex) = state.textures.get(&key).cloned() {
-                    let banner_w = ui.available_width().clamp(160.0, 260.0);
-                    let sz = compute_media_box_size(
-                        tex.size()[0] as u32,
-                        tex.size()[1] as u32,
-                        Some(tex.size_vec2()),
-                        banner_w,
-                        150.0,
-                    );
-                    ui.add(
-                        egui::Image::new(&tex)
-                            .fit_to_exact_size(sz)
-                            .corner_radius(CornerRadius::same(6)),
-                    );
-                    ui.add_space(6.0);
-                }
-            }
+            draw_card_banner_image(
+                ui,
+                state,
+                runtime,
+                "prod_img",
+                &att.thumb_url,
+                now_ms,
+                160.0,
+                260.0,
+                150.0,
+                6,
+            );
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
@@ -25693,24 +26302,30 @@ fn draw_miniapp_card(
                 ui.spacing_mut().item_spacing.x = 8.0;
                 if !att.thumb_url.trim().is_empty() {
                     let key = avatar::image_key_for_url("miniapp_ic", att.thumb_url.trim());
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
+                    let near_vp = is_media_near_viewport(ui, r);
+                    let on_screen = !ui.is_sizing_pass() && ui.is_rect_visible(r);
                     request_media_texture_if_needed(
                         state,
                         runtime,
                         &key,
                         att.thumb_url.trim(),
                         now_ms,
-                        ui.is_sizing_pass(),
+                        !near_vp,
                     );
-                    let (r, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
-                    if let Some(tex) = state.textures.get(&key) {
-                        egui::Image::new(tex)
-                            .uv(avatar::aspect_fill_uv(tex.size_vec2(), Vec2::splat(40.0)))
-                            .fit_to_exact_size(Vec2::splat(40.0))
-                            .corner_radius(CornerRadius::same(8))
-                            .paint_at(ui, r);
-                    } else {
-                        ui.painter()
-                            .rect_filled(r, CornerRadius::same(8), pal.hover_bg);
+                    if on_screen {
+                        if let Some(tex) = state.get_texture_touch(&key) {
+                            egui::Image::new(&tex)
+                                .uv(avatar::aspect_fill_uv(tex.size_vec2(), Vec2::splat(40.0)))
+                                .fit_to_exact_size(Vec2::splat(40.0))
+                                .corner_radius(CornerRadius::same(8))
+                                .paint_at(ui, r);
+                        } else {
+                            ui.painter()
+                                .rect_filled(r, CornerRadius::same(8), pal.hover_bg);
+                        }
+                    } else if near_vp {
+                        state.touch_texture(&key);
                     }
                 }
                 ui.vertical(|ui| {
@@ -25773,33 +26388,18 @@ fn draw_oa_zinstant_fallback_card(
         .stroke(Stroke::new(1.0, pal.border))
         .show(ui, |ui| {
             ui.set_max_width(290.0);
-            if !att.thumb_url.trim().is_empty() {
-                let key = avatar::image_key_for_url("zinst_img", att.thumb_url.trim());
-                request_media_texture_if_needed(
-                    state,
-                    runtime,
-                    &key,
-                    att.thumb_url.trim(),
-                    now_ms,
-                    ui.is_sizing_pass(),
-                );
-                if let Some(tex) = state.textures.get(&key).cloned() {
-                    let banner_w = ui.available_width().clamp(160.0, 270.0);
-                    let sz = compute_media_box_size(
-                        tex.size()[0] as u32,
-                        tex.size()[1] as u32,
-                        Some(tex.size_vec2()),
-                        banner_w,
-                        150.0,
-                    );
-                    ui.add(
-                        egui::Image::new(&tex)
-                            .fit_to_exact_size(sz)
-                            .corner_radius(CornerRadius::same(6)),
-                    );
-                    ui.add_space(6.0);
-                }
-            }
+            draw_card_banner_image(
+                ui,
+                state,
+                runtime,
+                "zinst_img",
+                &att.thumb_url,
+                now_ms,
+                160.0,
+                270.0,
+                150.0,
+                6,
+            );
             ui.add(Label::new(theme::semibold(title, 13.5, pal.text_primary)).wrap());
             if !desc.is_empty() && !is_bubble_placeholder_text(desc) && desc != title {
                 ui.add_space(2.0);
@@ -26411,33 +27011,18 @@ fn draw_zinstant_subcard(
                     });
                 ui.add_space(5.0);
             }
-            if !thumb_url.is_empty() {
-                let key = avatar::image_key_for_url("zinst_img", thumb_url);
-                request_media_texture_if_needed(
-                    state,
-                    runtime,
-                    &key,
-                    thumb_url,
-                    now_ms,
-                    ui.is_sizing_pass(),
-                );
-                if let Some(tex) = state.textures.get(&key).cloned() {
-                    let banner_w = ui.available_width().clamp(140.0, card_w);
-                    let sz = compute_media_box_size(
-                        tex.size()[0] as u32,
-                        tex.size()[1] as u32,
-                        Some(tex.size_vec2()),
-                        banner_w,
-                        150.0,
-                    );
-                    ui.add(
-                        egui::Image::new(&tex)
-                            .fit_to_exact_size(sz)
-                            .corner_radius(CornerRadius::same(6)),
-                    );
-                    ui.add_space(6.0);
-                }
-            }
+            draw_card_banner_image(
+                ui,
+                state,
+                runtime,
+                "zinst_img",
+                thumb_url,
+                now_ms,
+                140.0,
+                card_w,
+                150.0,
+                6,
+            );
             if !header.is_empty() && header != title {
                 ui.add(
                     Label::new(theme::semibold(header, 11.5, pal.accent_blue)).selectable(false),
@@ -26654,29 +27239,6 @@ fn draw_zinstant_card(
         &card.kv_rows,
         &card.actions,
     );
-}
-
-fn resolve_cached_media_path(state: &AppState, url: &str) -> Option<std::path::PathBuf> {
-    let clean = url.trim();
-    if clean.is_empty() {
-        return None;
-    }
-    let cache_key = zalo_store::url_cache_key(clean);
-    if !state.self_uid.trim().is_empty()
-        && let Ok(dir) = zalo_store::account_media_cache_dir(&state.self_uid)
-    {
-        let p = dir.join(&cache_key);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    if let Ok(dir) = zalo_store::paths::media_cache_dir() {
-        let p = dir.join(&cache_key);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    None
 }
 
 fn is_editable_text_filename(filename: &str) -> bool {
@@ -28524,5 +29086,88 @@ mod tests {
         assert_eq!(fallback_rows[0], vec!["u2".to_string()]);
         assert!(fallback_rows[1].is_empty());
         assert_eq!(fallback_rows[2], vec!["u1".to_string()]);
+    }
+
+    #[test]
+    fn resolve_photo_caption_prefers_description_falls_back_to_title_and_filters_placeholders() {
+        let from_title = ParsedMessageAttachment {
+            kind: AttachmentRenderKind::Image,
+            description: String::new(),
+            title: "caption text".into(),
+            ..Default::default()
+        };
+        assert_eq!(resolve_photo_caption(&from_title), Some("caption text"));
+
+        let prefer_desc = ParsedMessageAttachment {
+            kind: AttachmentRenderKind::Image,
+            description: "cap".into(),
+            title: "title fallback".into(),
+            ..Default::default()
+        };
+        assert_eq!(resolve_photo_caption(&prefer_desc), Some("cap"));
+
+        let placeholder_desc_valid_title = ParsedMessageAttachment {
+            kind: AttachmentRenderKind::Gif,
+            description: "[GIF]".into(),
+            title: "Chúc mừng".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_photo_caption(&placeholder_desc_valid_title),
+            Some("Chúc mừng")
+        );
+
+        for placeholder in [
+            "",
+            "   ",
+            "[Hình ảnh]",
+            "[GIF]",
+            "[Video]",
+            "sendBubbleMessage",
+            "[attachment]",
+        ] {
+            let att = ParsedMessageAttachment {
+                kind: AttachmentRenderKind::Image,
+                description: placeholder.into(),
+                title: placeholder.into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                resolve_photo_caption(&att),
+                None,
+                "placeholder {placeholder:?} must resolve to None"
+            );
+        }
+    }
+
+    #[test]
+    fn composer_panel_bounds_accounts_for_strips_lock_state_and_viewport_height() {
+        assert_eq!(composer_panel_bounds(800.0, 120.0, 184.0, true), (64.0, 64.0, 280.0));
+
+        assert_eq!(composer_panel_bounds(800.0, 96.0, 0.0, false), (104.0, 104.0, 460.0));
+
+        let extra_three = composer_extra_strips_height(true, true, false, true, false, false, false);
+        assert_eq!(extra_three, 184.0);
+        assert_eq!(
+            composer_panel_bounds(800.0, 96.0, extra_three, false),
+            (288.0, 288.0, 460.0)
+        );
+
+        let extra_all = composer_extra_strips_height(true, true, true, true, true, true, true);
+        assert_eq!(extra_all, 362.0);
+        assert_eq!(
+            composer_panel_bounds(800.0, 120.0, extra_all, false),
+            (460.0, 460.0, 460.0)
+        );
+
+        assert_eq!(
+            composer_panel_bounds(600.0, 120.0, extra_three, false),
+            (304.0, 288.0, 348.0)
+        );
+
+        assert_eq!(
+            composer_panel_bounds(400.0, 120.0, extra_three, false),
+            (280.0, 280.0, 280.0)
+        );
     }
 }

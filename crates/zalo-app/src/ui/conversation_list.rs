@@ -2912,6 +2912,11 @@ fn ensure_cached_user_from_find_result(state: &mut AppState, user: &FindUserResu
             dob: user.dob,
             cover: user.cover.clone(),
             sdob: user.sdob.clone(),
+            biz_pkg_json: user
+                .biz_pkg
+                .as_ref()
+                .and_then(|v| serde_json::to_string(v).ok())
+                .unwrap_or_default(),
             ..Default::default()
         },
     );
@@ -5990,6 +5995,7 @@ fn draw_conv_action_menu(
             uid: conv.thread_id.clone(),
             current_name,
             alias_input: existing_alias,
+            return_to_profile: false,
         };
         ui.close();
     }

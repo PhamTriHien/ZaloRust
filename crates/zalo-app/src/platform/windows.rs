@@ -58,7 +58,8 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Memory::{
-    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+    GMEM_MOVEABLE, GetProcessHeaps, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, HEAP_NONE,
+    HeapCompact, SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx,
 };
 use windows::Win32::System::Ole::{
     CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE,
@@ -71,8 +72,8 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::System::Threading::{
-    AttachThreadInput, CreateMutexW, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    AttachThreadInput, CreateMutexW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId,
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::System::Variant::{VT_CLSID, VT_LPWSTR};
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
@@ -183,6 +184,7 @@ static ACTIVE_TOASTS: OnceLock<Mutex<VecDeque<ToastNotification>>> = OnceLock::n
 static AUMID_SET: OnceLock<()> = OnceLock::new();
 static CF_HTML_FORMAT_ID: OnceLock<u32> = OnceLock::new();
 static CF_PNG_FORMAT_ID: OnceLock<u32> = OnceLock::new();
+static CF_IMAGE_PNG_FORMAT_ID: OnceLock<u32> = OnceLock::new();
 static CF_RTF_FORMAT_ID: OnceLock<u32> = OnceLock::new();
 static CF_PREFERRED_DROPEFFECT_ID: OnceLock<u32> = OnceLock::new();
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -2510,27 +2512,24 @@ pub fn load_vietnamese_fonts(ctx: &egui::Context) -> Result<()> {
         .push("Segoe UI".into());
 
     let mut fallback_names: Vec<String> = Vec::new();
-    for (name, file) in [
-        ("Segoe UI Symbol", "seguisym.ttf"),
-        ("Segoe UI Emoji", "seguiemj.ttf"),
-    ] {
-        let path = dir.join(file);
-        if let Ok(bytes) = std::fs::read(&path) {
-            fonts
-                .font_data
-                .insert(name.into(), Arc::new(egui::FontData::from_owned(bytes)));
-            fonts
-                .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .push(name.into());
-            fonts
-                .families
-                .entry(egui::FontFamily::Monospace)
-                .or_default()
-                .push(name.into());
-            fallback_names.push(name.into());
-        }
+    let (symbol_name, symbol_file) = ("Segoe UI Symbol", "seguisym.ttf");
+    let symbol_path = dir.join(symbol_file);
+    if let Ok(bytes) = std::fs::read(&symbol_path) {
+        fonts.font_data.insert(
+            symbol_name.into(),
+            Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .push(symbol_name.into());
+        fonts
+            .families
+            .entry(egui::FontFamily::Monospace)
+            .or_default()
+            .push(symbol_name.into());
+        fallback_names.push(symbol_name.into());
     }
 
     for (family_key, font_name, file) in [
@@ -2554,6 +2553,34 @@ pub fn load_vietnamese_fonts(ctx: &egui::Context) -> Result<()> {
 
     ctx.set_fonts(fonts);
     Ok(())
+}
+
+pub fn trim_process_memory() {
+    let mut stack_heaps = [HANDLE::default(); 64];
+    let count = unsafe { GetProcessHeaps(&mut stack_heaps) } as usize;
+    let mut dynamic_heaps = Vec::new();
+    let heaps: &[HANDLE] = if count == 0 {
+        &[]
+    } else if count <= stack_heaps.len() {
+        &stack_heaps[..count]
+    } else {
+        dynamic_heaps.resize(count, HANDLE::default());
+        let actual = unsafe { GetProcessHeaps(&mut dynamic_heaps) } as usize;
+        &dynamic_heaps[..actual.min(dynamic_heaps.len())]
+    };
+    for &heap in heaps {
+        if !heap.is_invalid() {
+            let _ = unsafe { HeapCompact(heap, HEAP_NONE) };
+        }
+    }
+    let _ = unsafe {
+        SetProcessWorkingSetSizeEx(
+            GetCurrentProcess(),
+            usize::MAX,
+            usize::MAX,
+            SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+        )
+    };
 }
 
 fn cached_main_hwnd(tray_hwnd: Option<HWND>) -> Option<HWND> {
@@ -4280,6 +4307,18 @@ fn cf_png_clipboard_format() -> Option<u32> {
     Some(id)
 }
 
+fn cf_image_png_clipboard_format() -> Option<u32> {
+    if let Some(&id) = CF_IMAGE_PNG_FORMAT_ID.get() {
+        return Some(id);
+    }
+    let id = unsafe { RegisterClipboardFormatW(w!("image/png")) };
+    if id == 0 {
+        return None;
+    }
+    let _ = CF_IMAGE_PNG_FORMAT_ID.set(id);
+    Some(id)
+}
+
 fn cf_rtf_clipboard_format() -> Option<u32> {
     if let Some(&id) = CF_RTF_FORMAT_ID.get() {
         return Some(id);
@@ -4304,12 +4343,46 @@ fn cf_preferred_dropeffect_format() -> Option<u32> {
     Some(id)
 }
 
+pub(crate) fn trim_png_to_iend(bytes: &[u8]) -> Option<Vec<u8>> {
+    const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if !bytes.starts_with(PNG_SIGNATURE) {
+        return None;
+    }
+    let mut pos = PNG_SIGNATURE.len();
+    while bytes.len().saturating_sub(pos) >= 8 {
+        let chunk_len =
+            u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
+        let chunk_type = [
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ];
+        if pos == 8 && chunk_type != *b"IHDR" {
+            return None;
+        }
+        let next = pos.checked_add(12)?.checked_add(chunk_len as usize)?;
+        if next > bytes.len() {
+            return None;
+        }
+        if chunk_type == *b"IEND" && chunk_len == 0 {
+            return Some(bytes[..next].to_vec());
+        }
+        pos = next;
+    }
+    None
+}
+
 fn read_clipboard_dib_or_png_bytes() -> Option<Vec<u8>> {
-    if let Some(png) = cf_png_clipboard_format()
-        .and_then(read_clipboard_global_bytes)
-        .filter(|bytes| bytes.starts_with(b"\x89PNG\r\n\x1a\n"))
+    for fmt in [cf_png_clipboard_format(), cf_image_png_clipboard_format()]
+        .into_iter()
+        .flatten()
     {
-        return Some(png);
+        if let Some(png) =
+            read_clipboard_global_bytes(fmt).and_then(|bytes| trim_png_to_iend(&bytes))
+        {
+            return Some(png);
+        }
     }
     if let Some(dibv5) =
         read_clipboard_global_bytes(u32::from(CF_DIBV5.0)).and_then(|dib| dib_bytes_to_png(&dib))
@@ -5841,5 +5914,43 @@ mod tests {
         };
         assert!(take_os_session_locked_event());
         assert!(!take_os_session_locked_event());
+    }
+
+    #[test]
+    fn trim_process_memory_executes_cleanly() {
+        trim_process_memory();
+    }
+
+    #[test]
+    fn trim_png_to_iend_validates_structure_and_strips_trailing_padding() {
+        let img = RgbaImage::from_pixel(1, 1, image::Rgba([10, 20, 30, 255]));
+        let mut valid_png = Vec::new();
+        img.write_to(&mut Cursor::new(&mut valid_png), ImageFormat::Png)
+            .expect("encode valid png");
+
+        assert_eq!(trim_png_to_iend(&valid_png), Some(valid_png.clone()));
+
+        let mut padded = valid_png.clone();
+        padded.extend_from_slice(&[0x00, 0x00, 0x00, 0xDE, 0xAD, 0xBE, 0xEF]);
+        let trimmed = trim_png_to_iend(&padded).expect("trimmed png");
+        assert_eq!(trimmed, valid_png);
+        let decoded = image::load_from_memory_with_format(&trimmed, ImageFormat::Png)
+            .expect("decode trimmed png")
+            .to_rgba8();
+        assert_eq!(decoded.get_pixel(0, 0).0, [10, 20, 30, 255]);
+
+        assert!(trim_png_to_iend(&valid_png[..valid_png.len() - 1]).is_none());
+        assert!(trim_png_to_iend(&valid_png[..12]).is_none());
+        assert!(trim_png_to_iend(b"\x89PNG\r\n\x1a\n").is_none());
+        assert!(trim_png_to_iend(b"").is_none());
+        assert!(trim_png_to_iend(b"not a png payload").is_none());
+
+        // Missing IHDR: signature followed directly by IEND.
+        let mut missing_ihdr = b"\x89PNG\r\n\x1a\n".to_vec();
+        missing_ihdr.extend_from_slice(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]);
+        assert!(trim_png_to_iend(&missing_ihdr).is_none());
+
+        // Missing IEND: valid signature + IHDR + IDAT truncated before IEND.
+        assert!(trim_png_to_iend(&valid_png[..valid_png.len() - 12]).is_none());
     }
 }

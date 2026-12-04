@@ -15,12 +15,13 @@ use zalo_proto::auth::default_support_countries;
 use zalo_proto::models::{
     AccountSettings, AutoReplyItem, AvatarHistoryItem, BackupMsgMetadata, BoardTopic,
     BoardTopicRef, CatalogItem, ClientUpdateInfo, CommunityQuotaInfo, ConversationLabel,
-    CreatePollOptions, CreateTodoInput, FindUserResult, FriendOnlineItem, GifItem,
+    CreatePollOptions, CreateTodoInput, FindUserResult, FriendOnlineItem, FullAvatarInfo, GifItem,
     GroupInvitationItem, GroupLinkDetail, GroupLinkInfo, GroupMember, GroupSetting,
     LinkedDevicesResponse, MuteDuration, OutgoingMention, OutgoingStyle, ParsedLink,
-    PendingGroupMember, PinnedTopicItem, PollDetail, ProductItem, RecommendedFriendItem,
-    ReminderItem, SentFriendRequestItem, StickerBasic, StickerCategory, StickerDetail, ThreadType,
-    TodoItem, TranslateSetting, UpdateTodoInput, User, VoipCallDetail,
+    PendingGroupMember, PinnedTopicItem, PollDetail, ProductItem, ProfileExtraInfo,
+    RecommendedFriendItem, ReminderItem, SentFriendRequestItem, StickerBasic, StickerCategory,
+    StickerDetail, ThreadType, TodoItem, TranslateSetting, UpdateTodoInput, User, VoipCallDetail,
+    is_borderless_photo_sticker,
 };
 use zalo_proto::{SecurityQuestionChallenge, SupportCountry};
 use zalo_store::{
@@ -51,14 +52,79 @@ use crate::platform::{SpellErrorSpan, WindowGeometry};
 use crate::theme::{AccentPreset, ThemeMode};
 use crate::ui::avatar::extract_initials;
 
-const MAX_ANIMATION_FRAMES: usize = 180;
-const MAX_ANIMATION_RGBA_BYTES: usize = 24 * 1024 * 1024;
+pub const MAX_ANIMATION_FRAMES: usize = 60;
+pub const MAX_ANIMATION_RGBA_BYTES: usize = 6 * 1024 * 1024;
 const MIN_FRAME_DELAY_MS: u64 = 20;
-const MAX_TEXTURE_CACHE_ENTRIES: usize = 250;
-const MAX_ANIMATED_IMAGE_CACHE_ENTRIES: usize = 200;
-const MAX_EMOJI_TEXTURE_ENTRIES: usize = 256;
+pub const MAX_TEXTURE_CACHE_ENTRIES: usize = 256;
+pub const MAX_TEXTURE_CACHE_BYTES: usize = 96 * 1024 * 1024;
+pub const MAX_ANIMATED_IMAGE_CACHE_ENTRIES: usize = 48;
+pub const MAX_ANIMATED_IMAGE_CACHE_BYTES: usize = 48 * 1024 * 1024;
+const EMERGENCY_CACHE_MULTIPLIER: usize = 4;
+const MAX_TEXTURE_CACHE_EMERGENCY_ENTRIES: usize =
+    MAX_TEXTURE_CACHE_ENTRIES * EMERGENCY_CACHE_MULTIPLIER;
+const MAX_TEXTURE_CACHE_EMERGENCY_BYTES: usize =
+    MAX_TEXTURE_CACHE_BYTES * EMERGENCY_CACHE_MULTIPLIER;
+const MAX_ANIMATED_IMAGE_CACHE_EMERGENCY_ENTRIES: usize =
+    MAX_ANIMATED_IMAGE_CACHE_ENTRIES * EMERGENCY_CACHE_MULTIPLIER;
+const MAX_ANIMATED_IMAGE_CACHE_EMERGENCY_BYTES: usize =
+    MAX_ANIMATED_IMAGE_CACHE_BYTES * EMERGENCY_CACHE_MULTIPLIER;
+pub const MAX_EMOJI_TEXTURE_ENTRIES: usize = 256;
 const MAX_PARSED_ATTACHMENT_CACHE: usize = 4096;
 const IMAGE_RETRY_COOLDOWN_MS: i64 = 30_000;
+
+fn is_cache_frame_unpinned(frame: u64, ui_frame_seq: u64) -> bool {
+    ui_frame_seq == 0 || frame == 0 || frame.saturating_add(1) < ui_frame_seq
+}
+
+fn select_frame_pinned_lru_victim<'a, I, F>(
+    keys: I,
+    ui_frame_seq: u64,
+    allow_emergency_eviction: bool,
+    mut score_fn: F,
+) -> Option<String>
+where
+    I: Iterator<Item = &'a String>,
+    F: FnMut(&str) -> (u64, u64),
+{
+    let mut best_unpinned: Option<(&'a String, (u64, u64))> = None;
+    let mut best_overall: Option<(&'a String, (u64, u64))> = None;
+
+    for k in keys {
+        let score = score_fn(k.as_str());
+        if is_cache_frame_unpinned(score.0, ui_frame_seq)
+            && best_unpinned.is_none_or(|(_, best)| score < best)
+        {
+            best_unpinned = Some((k, score));
+        }
+        if allow_emergency_eviction && best_overall.is_none_or(|(_, best)| score < best) {
+            best_overall = Some((k, score));
+        }
+    }
+
+    best_unpinned
+        .or(best_overall)
+        .map(|(k, _)| k.clone())
+}
+
+fn texture_estimated_rgba_bytes(handle: &TextureHandle) -> usize {
+    let [w, h] = handle.size();
+    w.saturating_mul(h).saturating_mul(4)
+}
+
+fn animated_image_estimated_rgba_bytes(anim: &AnimatedImageFrames) -> usize {
+    anim.frames
+        .iter()
+        .fold(0usize, |acc, (tex, _)| acc.saturating_add(texture_estimated_rgba_bytes(tex)))
+}
+
+pub fn draft_edited_bytes_sig(edited_bytes: Option<&[u8]>) -> u64 {
+    let Some(bytes) = edited_bytes.filter(|b| !b.is_empty()) else {
+        return 0;
+    };
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
 
 mod theme_mode_serde {
     use serde::{Deserialize, Deserializer, Serializer};
@@ -834,11 +900,14 @@ impl AnimatedImageFrames {
         for (handle, delay_ms) in &self.frames {
             let step = (*delay_ms).max(1);
             if remaining < step {
-                return Some((handle, step));
+                let wait_ms = (step - remaining).max(1);
+                return Some((handle, wait_ms));
             }
             remaining -= step;
         }
-        self.frames.last().map(|(handle, delay_ms)| (handle, *delay_ms))
+        self.frames
+            .last()
+            .map(|(handle, delay_ms)| (handle, (*delay_ms).max(1)))
     }
 }
 
@@ -945,6 +1014,9 @@ pub enum ModalKind {
         name: String,
         gender: i32,
         dob_str: String,
+        initial_dob_str: String,
+        status: String,
+        initial_status: String,
         avatar_path: Option<PathBuf>,
         saving: bool,
     },
@@ -1027,6 +1099,7 @@ pub enum ModalKind {
         uid: String,
         current_name: String,
         alias_input: String,
+        return_to_profile: bool,
     },
     ReactionDetails {
         title: String,
@@ -1057,7 +1130,9 @@ pub enum ModalKind {
         thread: ThreadKey,
         attachment_id: u64,
     },
-    AvatarHistory,
+    AvatarHistory {
+        post_social: bool,
+    },
     ReportAbuse {
         target_uid: String,
         display_name: String,
@@ -1081,6 +1156,11 @@ pub enum ModalKind {
     CustomStickerMaker {
         source_path: Option<PathBuf>,
         name: String,
+        cutout_mode: crate::sticker_maker::StickerCutoutMode,
+        bg_tolerance: u8,
+        caption_text: String,
+        caption_pos: crate::sticker_maker::StickerTextPosition,
+        seed_point: Option<(f32, f32)>,
         error: Option<String>,
     },
     AccountSwitcher,
@@ -1116,6 +1196,23 @@ pub enum ModalKind {
         search: String,
     },
     ZCloudManager,
+}
+
+impl ModalKind {
+    /// Creates a `CustomStickerMaker` modal with default real-sticker editor options.
+    pub fn new_custom_sticker_maker(source_path: Option<PathBuf>, name: String) -> Self {
+        let defaults = crate::sticker_maker::StickerBuildOptions::default();
+        Self::CustomStickerMaker {
+            source_path,
+            name,
+            cutout_mode: defaults.cutout_mode,
+            bg_tolerance: defaults.bg_tolerance,
+            caption_text: defaults.caption_text,
+            caption_pos: defaults.caption_pos,
+            seed_point: defaults.seed_point,
+            error: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1225,6 +1322,126 @@ pub struct AccountSwitchState {
     pub accounts: Vec<AccountProfileSummary>,
     pub active_uid: Option<String>,
     pub switching: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MobileSyncPhase {
+    #[default]
+    Idle,
+    WaitingMobileWakeup,
+    WaitingMobileConfirm,
+    DownloadingMetadata,
+    ImportingConversations,
+    DownloadingMessages,
+    ImportingMessages,
+    SyncingThread,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+impl MobileSyncPhase {
+    /// Returns `true` when mobile message synchronization is actively in progress.
+    pub fn is_running(&self) -> bool {
+        matches!(
+            self,
+            Self::WaitingMobileWakeup
+                | Self::WaitingMobileConfirm
+                | Self::DownloadingMetadata
+                | Self::ImportingConversations
+                | Self::DownloadingMessages
+                | Self::ImportingMessages
+                | Self::SyncingThread
+        )
+    }
+
+    /// Returns a clean user-facing Vietnamese status label for this phase.
+    pub fn default_status_label(&self) -> &'static str {
+        match self {
+            Self::Idle => "",
+            Self::WaitingMobileWakeup => "Đang gửi yêu cầu đồng bộ tới điện thoại...",
+            Self::WaitingMobileConfirm => "Vui lòng xác nhận đồng bộ trên điện thoại...",
+            Self::DownloadingMetadata => "Đang tải thông tin phiên đồng bộ...",
+            Self::ImportingConversations => "Đang nhập danh sách cuộc trò chuyện...",
+            Self::DownloadingMessages => "Đang tải lịch sử tin nhắn từ điện thoại...",
+            Self::ImportingMessages => "Đang lưu tin nhắn đã đồng bộ...",
+            Self::SyncingThread => "Đang đồng bộ tin nhắn cuộc trò chuyện...",
+            Self::Completed => "Đã hoàn tất đồng bộ tin nhắn từ điện thoại.",
+            Self::Cancelled => "Đã hủy đồng bộ tin nhắn từ điện thoại.",
+            Self::Failed => "Không thể đồng bộ tin nhắn từ điện thoại.",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MobileSyncProgress {
+    pub phase: MobileSyncPhase,
+    pub sync_id: Option<String>,
+    pub sync_type: i32,
+    pub target_thread: Option<ThreadKey>,
+    pub transfer_status: Option<i64>,
+    pub conversations_done: usize,
+    pub conversations_total: usize,
+    pub messages_downloaded: usize,
+    pub messages_imported: usize,
+    pub batches_done: usize,
+    pub batches_total: usize,
+    pub last_synced_at_ms: i64,
+    pub status_message: String,
+    pub error_message: Option<String>,
+    pub can_wake_mobile: bool,
+}
+
+impl MobileSyncProgress {
+    /// Returns `true` when synchronization is actively running.
+    pub fn is_active(&self) -> bool {
+        self.phase.is_running()
+    }
+
+    /// Returns the best user-facing Vietnamese status string when non-idle.
+    pub fn display_text(&self) -> Option<&str> {
+        if self.phase == MobileSyncPhase::Idle && self.status_message.trim().is_empty() {
+            return None;
+        }
+        if self.phase == MobileSyncPhase::Failed
+            && let Some(err) = self.error_message.as_deref()
+            && !err.trim().is_empty()
+        {
+            return Some(err.trim());
+        }
+        let msg = self.status_message.trim();
+        if !msg.is_empty() {
+            return Some(msg);
+        }
+        let fallback = self.phase.default_status_label();
+        (!fallback.is_empty()).then_some(fallback)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProfileExtraCache {
+    pub photos: Vec<String>,
+    pub bk_photos: Vec<String>,
+    pub group_ids: Vec<String>,
+    pub fetched_at_ms: i64,
+}
+
+impl ProfileExtraCache {
+    /// Converts a fetched [`ProfileExtraInfo`] payload into a timestamped UI cache record.
+    pub fn from_proto(info: ProfileExtraInfo, fetched_at_ms: i64) -> Self {
+        Self {
+            photos: info.photos,
+            bk_photos: info.bk_photos,
+            group_ids: info.group_ids,
+            fetched_at_ms,
+        }
+    }
+}
+
+impl From<ProfileExtraInfo> for ProfileExtraCache {
+    fn from(info: ProfileExtraInfo) -> Self {
+        Self::from_proto(info, 0)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1785,6 +2002,9 @@ pub struct AppState {
     pub animated_images: HashMap<String, AnimatedImageFrames>,
     pub anim_start_ms: i64,
     pub texture_lru: VecDeque<String>,
+    pub ui_frame_seq: u64,
+    pub texture_access_tick: u64,
+    pub texture_last_used: HashMap<String, (u64, u64)>,
     pub pending_image_requests: HashSet<String>,
     pub failed_image_timestamps: HashMap<String, i64>,
 
@@ -1825,6 +2045,7 @@ pub struct AppState {
     pub thread_viewing_history: HashSet<ThreadKey>,
     pub failed_sticker_ids: HashMap<i64, i64>,
     pub animated_image_lru: HashMap<String, u64>,
+    pub animated_image_last_frame: HashMap<String, u64>,
     pub animated_image_tick: u64,
     pub account_settings: AccountSettings,
     pub account_settings_loaded: bool,
@@ -1889,6 +2110,9 @@ pub struct AppState {
     pub conv_label_ids_cache: HashMap<String, (String, Vec<String>)>,
     pub color_emoji_textures: HashMap<(String, u32), TextureHandle>,
     pub color_emoji_lru: VecDeque<(String, u32)>,
+    pub failed_color_emoji_keys: HashSet<(String, u32)>,
+    pub cached_media_dirs: Option<(String, Option<PathBuf>, Option<PathBuf>)>,
+    pub cached_media_file_paths: HashMap<String, Option<PathBuf>>,
     pub app_lock: AppLockState,
     pub account_switch: AccountSwitchState,
     pub custom_stickers: Vec<CustomStickerItem>,
@@ -1958,7 +2182,10 @@ pub struct AppState {
     pub mic_test_loopback: bool,
     pub qr_webcam_scanning: bool,
     pub contact_tab_last_read_ts: i64,
-    pub mobile_sync_status: Option<String>,
+    pub mobile_sync: MobileSyncProgress,
+    pub profile_loading_uids: HashSet<String>,
+    pub profile_extra_by_uid: HashMap<String, ProfileExtraCache>,
+    pub full_avatar_by_uid: HashMap<String, FullAvatarInfo>,
     pub catalog_inspected_product_id: Option<(String, String)>,
     pub hotkey_recording_active: bool,
     pub composer_autocomplete_open: bool,
@@ -2052,6 +2279,9 @@ impl AppState {
             animated_images: HashMap::new(),
             anim_start_ms: chrono::Utc::now().timestamp_millis(),
             texture_lru: VecDeque::new(),
+            ui_frame_seq: 0,
+            texture_access_tick: 0,
+            texture_last_used: HashMap::new(),
             pending_image_requests: HashSet::new(),
             failed_image_timestamps: HashMap::new(),
             cloud_media_filter: CloudMediaFilter::All,
@@ -2091,6 +2321,7 @@ impl AppState {
             thread_viewing_history: HashSet::new(),
             failed_sticker_ids: HashMap::new(),
             animated_image_lru: HashMap::new(),
+            animated_image_last_frame: HashMap::new(),
             animated_image_tick: 0,
             account_settings: AccountSettings::default(),
             account_settings_loaded: false,
@@ -2155,6 +2386,9 @@ impl AppState {
             conv_label_ids_cache: HashMap::new(),
             color_emoji_textures: HashMap::new(),
             color_emoji_lru: VecDeque::new(),
+            failed_color_emoji_keys: HashSet::new(),
+            cached_media_dirs: None,
+            cached_media_file_paths: HashMap::new(),
             app_lock: AppLockState::default(),
             account_switch: AccountSwitchState::default(),
             custom_stickers: Vec::new(),
@@ -2224,7 +2458,10 @@ impl AppState {
             mic_test_loopback: false,
             qr_webcam_scanning: false,
             contact_tab_last_read_ts: 0,
-            mobile_sync_status: None,
+            mobile_sync: MobileSyncProgress::default(),
+            profile_loading_uids: HashSet::new(),
+            profile_extra_by_uid: HashMap::new(),
+            full_avatar_by_uid: HashMap::new(),
             catalog_inspected_product_id: None,
             hotkey_recording_active: false,
             composer_autocomplete_open: false,
@@ -2305,38 +2542,219 @@ impl AppState {
             .is_some_and(|&ts| now_ms.saturating_sub(ts) < IMAGE_RETRY_COOLDOWN_MS)
     }
 
+    pub fn claim_image_request(&mut self, key: &str, now_ms: i64) -> bool {
+        if self.textures.contains_key(key)
+            || self.animated_images.contains_key(key)
+            || self.pending_image_requests.contains(key)
+            || self.is_image_failed(key, now_ms)
+        {
+            return false;
+        }
+        self.pending_image_requests.insert(key.to_string());
+        true
+    }
+
+    pub fn advance_ui_frame(&mut self) {
+        self.ui_frame_seq = self.ui_frame_seq.wrapping_add(1);
+        if self.ui_frame_seq == 0 {
+            self.ui_frame_seq = 1;
+        }
+    }
+
+    pub fn touch_texture(&mut self, key: &str) {
+        if !self.textures.contains_key(key) {
+            return;
+        }
+        self.texture_access_tick = self.texture_access_tick.wrapping_add(1);
+        let stamp = (self.ui_frame_seq, self.texture_access_tick);
+        if let Some(entry) = self.texture_last_used.get_mut(key) {
+            *entry = stamp;
+        } else {
+            self.texture_last_used.insert(key.to_string(), stamp);
+        }
+    }
+
+    pub fn get_texture_touch(&mut self, key: &str) -> Option<TextureHandle> {
+        let handle = self.textures.get(key)?.clone();
+        self.touch_texture(key);
+        Some(handle)
+    }
+
+    pub fn touch_animated_image(&mut self, key: &str) {
+        if self.animated_images.contains_key(key) {
+            self.animated_image_tick = self.animated_image_tick.wrapping_add(1);
+            let tick = self.animated_image_tick;
+            if let Some(entry) = self.animated_image_lru.get_mut(key) {
+                *entry = tick;
+            } else {
+                self.animated_image_lru.insert(key.to_string(), tick);
+            }
+            if let Some(entry) = self.animated_image_last_frame.get_mut(key) {
+                *entry = self.ui_frame_seq;
+            } else {
+                self.animated_image_last_frame
+                    .insert(key.to_string(), self.ui_frame_seq);
+            }
+            self.touch_texture(key);
+        }
+    }
+
+    pub fn remove_texture_entry(&mut self, key: &str) {
+        self.textures.remove(key);
+        self.texture_lru.retain(|k| k != key);
+        self.texture_last_used.remove(key);
+    }
+
     pub fn insert_texture(&mut self, key: String, handle: TextureHandle) {
-        self.texture_lru.retain(|k| k != &key);
-        while self.textures.len() >= MAX_TEXTURE_CACHE_ENTRIES {
-            let Some(evict_key) = self.texture_lru.pop_front() else {
+        self.remove_texture_entry(&key);
+
+        let new_bytes = texture_estimated_rgba_bytes(&handle);
+        let mut total_bytes = self
+            .textures
+            .values()
+            .fold(0usize, |acc, tex| acc.saturating_add(texture_estimated_rgba_bytes(tex)));
+
+        while self.textures.len() >= MAX_TEXTURE_CACHE_ENTRIES
+            || (!self.textures.is_empty()
+                && total_bytes.saturating_add(new_bytes) > MAX_TEXTURE_CACHE_BYTES)
+        {
+            let allow_emergency = !self.textures.is_empty()
+                && (self.textures.len() >= MAX_TEXTURE_CACHE_EMERGENCY_ENTRIES
+                    || total_bytes.saturating_add(new_bytes) > MAX_TEXTURE_CACHE_EMERGENCY_BYTES);
+            let Some(evict_key) = select_frame_pinned_lru_victim(
+                self.textures.keys(),
+                self.ui_frame_seq,
+                allow_emergency,
+                |k| self.texture_last_used.get(k).copied().unwrap_or((0, 0)),
+            ) else {
                 break;
             };
-            self.textures.remove(&evict_key);
+            let evicted_bytes = self
+                .textures
+                .get(&evict_key)
+                .map_or(0, texture_estimated_rgba_bytes);
+            self.remove_texture_entry(&evict_key);
+            total_bytes = total_bytes.saturating_sub(evicted_bytes);
         }
+
+        self.texture_access_tick = self.texture_access_tick.wrapping_add(1);
+        self.texture_last_used
+            .insert(key.clone(), (self.ui_frame_seq, self.texture_access_tick));
         self.texture_lru.push_back(key.clone());
         self.textures.insert(key, handle);
     }
 
-    pub fn insert_animated_image(&mut self, key: String, anim: AnimatedImageFrames) {
-        self.animated_image_tick = self.animated_image_tick.saturating_add(1);
-        let tick = self.animated_image_tick;
-        while !self.animated_images.contains_key(&key)
-            && self.animated_images.len() >= MAX_ANIMATED_IMAGE_CACHE_ENTRIES
-        {
-            let Some(evict_key) = self
+    pub fn evict_textures_with_prefix(&mut self, prefix: &str) {
+        self.textures.retain(|k, _| !k.starts_with(prefix));
+        self.texture_lru.retain(|k| !k.starts_with(prefix));
+        self.texture_last_used.retain(|k, _| !k.starts_with(prefix));
+    }
+
+    pub fn remove_animated_image_entry(&mut self, key: &str) {
+        self.animated_images.remove(key);
+        self.animated_image_lru.remove(key);
+        self.animated_image_last_frame.remove(key);
+    }
+
+    /// Reconciles `custom_stickers` with fresh persistence state, evicting stale
+    /// custom-sticker textures and clearing error cooldowns so valid assets reload.
+    pub fn reconcile_custom_stickers(&mut self, items: Vec<CustomStickerItem>) {
+        let valid_keys: HashSet<String> = items
+            .iter()
+            .map(|it| format!("custom_sticker:{}", it.id))
+            .collect();
+        let (stale_tex_keys, stale_anim_keys, stale_pending_keys) = {
+            let prev_paths: HashMap<String, &PathBuf> = self
+                .custom_stickers
+                .iter()
+                .map(|it| (format!("custom_sticker:{}", it.id), &it.file_path))
+                .collect();
+            let new_paths: HashMap<String, &PathBuf> = items
+                .iter()
+                .map(|it| (format!("custom_sticker:{}", it.id), &it.file_path))
+                .collect();
+            let is_stale = |key: &str| {
+                key.starts_with("custom_sticker:")
+                    && (!valid_keys.contains(key)
+                        || prev_paths
+                            .get(key)
+                            .is_some_and(|prev| new_paths.get(key) != Some(prev)))
+            };
+            let tex: Vec<String> = self.textures.keys().filter(|k| is_stale(k)).cloned().collect();
+            let anim: Vec<String> = self
                 .animated_images
                 .keys()
-                .min_by_key(|k| self.animated_image_lru.get(*k).copied().unwrap_or(0))
+                .filter(|k| is_stale(k))
                 .cloned()
-            else {
+                .collect();
+            let pend: HashSet<String> = self
+                .pending_image_requests
+                .iter()
+                .filter(|k| is_stale(k))
+                .cloned()
+                .collect();
+            (tex, anim, pend)
+        };
+
+        for key in stale_tex_keys {
+            self.remove_texture_entry(&key);
+        }
+        for key in stale_anim_keys {
+            self.remove_animated_image_entry(&key);
+        }
+        if !stale_pending_keys.is_empty() {
+            self.pending_image_requests
+                .retain(|k| !stale_pending_keys.contains(k));
+        }
+        self.failed_image_timestamps
+            .retain(|k, _| !k.starts_with("custom_sticker:"));
+        self.custom_stickers = items;
+    }
+
+    pub fn insert_animated_image(&mut self, key: String, anim: AnimatedImageFrames) {
+        self.animated_images.remove(&key);
+        self.animated_image_lru.remove(&key);
+        self.animated_image_last_frame.remove(&key);
+
+        let new_bytes = animated_image_estimated_rgba_bytes(&anim);
+        let mut total_bytes = self
+            .animated_images
+            .values()
+            .fold(0usize, |acc, item| acc.saturating_add(animated_image_estimated_rgba_bytes(item)));
+
+        while self.animated_images.len() >= MAX_ANIMATED_IMAGE_CACHE_ENTRIES
+            || (!self.animated_images.is_empty()
+                && total_bytes.saturating_add(new_bytes) > MAX_ANIMATED_IMAGE_CACHE_BYTES)
+        {
+            let allow_emergency = !self.animated_images.is_empty()
+                && (self.animated_images.len() >= MAX_ANIMATED_IMAGE_CACHE_EMERGENCY_ENTRIES
+                    || total_bytes.saturating_add(new_bytes)
+                        > MAX_ANIMATED_IMAGE_CACHE_EMERGENCY_BYTES);
+            let Some(evict_key) = select_frame_pinned_lru_victim(
+                self.animated_images.keys(),
+                self.ui_frame_seq,
+                allow_emergency,
+                |k| {
+                    let frame = self.animated_image_last_frame.get(k).copied().unwrap_or(0);
+                    let tick = self.animated_image_lru.get(k).copied().unwrap_or(0);
+                    (frame, tick)
+                },
+            ) else {
                 break;
             };
-            self.animated_images.remove(&evict_key);
+            if let Some(evicted) = self.animated_images.remove(&evict_key) {
+                total_bytes = total_bytes.saturating_sub(animated_image_estimated_rgba_bytes(&evicted));
+            }
             self.animated_image_lru.remove(&evict_key);
-            self.textures.remove(&evict_key);
-            self.texture_lru.retain(|k| k != &evict_key);
+            self.animated_image_last_frame.remove(&evict_key);
+            self.remove_texture_entry(&evict_key);
         }
+
+        self.animated_image_tick = self.animated_image_tick.wrapping_add(1);
+        let tick = self.animated_image_tick;
         self.animated_image_lru.insert(key.clone(), tick);
+        self.animated_image_last_frame
+            .insert(key.clone(), self.ui_frame_seq);
         self.animated_images.insert(key, anim);
     }
 
@@ -2848,9 +3266,19 @@ impl AppState {
         }
         let clean_px = px.clamp(12, 96);
         let key = (trimmed.to_string(), clean_px);
+        if self.failed_color_emoji_keys.contains(&key) {
+            return None;
+        }
         if !self.color_emoji_textures.contains_key(&key) {
-            let (w, h, rgba) =
-                crate::platform::media_win::rasterize_color_emoji_rgba(trimmed, clean_px)?;
+            let Some((w, h, rgba)) =
+                crate::platform::media_win::rasterize_color_emoji_rgba(trimmed, clean_px)
+            else {
+                if self.failed_color_emoji_keys.len() >= 512 {
+                    self.failed_color_emoji_keys.clear();
+                }
+                self.failed_color_emoji_keys.insert(key);
+                return None;
+            };
             let img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
             let tex = ctx.load_texture(
                 format!("emoji:{trimmed}:{clean_px}"),
@@ -2871,6 +3299,69 @@ impl AppState {
             self.color_emoji_lru.push_back(key.clone());
         }
         self.color_emoji_textures.get(&key)
+    }
+
+    pub fn resolve_cached_media_path(&mut self, url: &str) -> Option<PathBuf> {
+        let clean = url.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        let clean_uid = self.self_uid.trim();
+        if self
+            .cached_media_dirs
+            .as_ref()
+            .is_none_or(|(cached_uid, _, _)| cached_uid != clean_uid)
+        {
+            self.cached_media_file_paths.clear();
+            let account_dir = (!clean_uid.is_empty())
+                .then(|| zalo_store::peek_account_media_cache_dir(clean_uid))
+                .flatten();
+            let shared_dir = zalo_store::peek_media_cache_dir();
+            self.cached_media_dirs = Some((clean_uid.to_string(), account_dir, shared_dir));
+        }
+        if let Some(cached) = self.cached_media_file_paths.get(clean) {
+            return cached.clone();
+        }
+        let cache_key = zalo_store::url_cache_key(clean);
+        let resolved = self
+            .cached_media_dirs
+            .as_ref()
+            .and_then(|(_, account_dir, shared_dir)| {
+                account_dir
+                    .as_ref()
+                    .map(|d| d.join(&cache_key))
+                    .filter(|p| p.is_file())
+                    .or_else(|| {
+                        shared_dir
+                            .as_ref()
+                            .map(|d| d.join(&cache_key))
+                            .filter(|p| p.is_file())
+                    })
+            });
+        if self.cached_media_file_paths.len() >= 1024 {
+            self.cached_media_file_paths.clear();
+        }
+        self.cached_media_file_paths
+            .insert(clean.to_string(), resolved.clone());
+        resolved
+    }
+
+    pub fn invalidate_cached_media_path(&mut self, url_or_all: Option<&str>) {
+        match url_or_all {
+            Some(u) => {
+                let c = u.trim();
+                if !c.is_empty() {
+                    self.cached_media_file_paths.remove(c);
+                }
+            }
+            None => {
+                self.cached_media_file_paths.clear();
+            }
+        }
+    }
+
+    pub fn invalidate_negative_cached_media_paths(&mut self) {
+        self.cached_media_file_paths.retain(|_, v| v.is_some());
     }
 
     pub fn open_popout_thread(&mut self, thread: ThreadKey) {
@@ -3060,8 +3551,11 @@ impl AppState {
         self.recent_stickers.clear();
         self.audio_snapshot = AudioPlaybackSnapshot::default();
         self.animated_images.clear();
+        self.animated_images.shrink_to_fit();
         self.pending_image_requests.clear();
+        self.pending_image_requests.shrink_to_fit();
         self.failed_image_timestamps.clear();
+        self.failed_image_timestamps.shrink_to_fit();
         self.cloud_media_filter = CloudMediaFilter::All;
         self.cloud_search.clear();
         self.multi_select_mode = false;
@@ -3099,6 +3593,9 @@ impl AppState {
         self.thread_viewing_history.clear();
         self.failed_sticker_ids.clear();
         self.animated_image_lru.clear();
+        self.animated_image_lru.shrink_to_fit();
+        self.animated_image_last_frame.clear();
+        self.animated_image_last_frame.shrink_to_fit();
         self.animated_image_tick = 0;
         self.account_settings = AccountSettings::default();
         self.account_settings_loaded = false;
@@ -3186,7 +3683,22 @@ impl AppState {
         self.sticker_store_search.clear();
         self.sticker_picker = StickerPickerState::default();
         self.textures.clear();
+        self.textures.shrink_to_fit();
         self.texture_lru.clear();
+        self.texture_lru.shrink_to_fit();
+        self.texture_last_used.clear();
+        self.texture_last_used.shrink_to_fit();
+        self.ui_frame_seq = 0;
+        self.texture_access_tick = 0;
+        self.color_emoji_textures.clear();
+        self.color_emoji_textures.shrink_to_fit();
+        self.color_emoji_lru.clear();
+        self.color_emoji_lru.shrink_to_fit();
+        self.failed_color_emoji_keys.clear();
+        self.failed_color_emoji_keys.shrink_to_fit();
+        self.cached_media_dirs = None;
+        self.cached_media_file_paths.clear();
+        self.cached_media_file_paths.shrink_to_fit();
         self.custom_stickers.clear();
         self.emoji_statuses.clear();
         self.emoji_status_configs.clear();
@@ -3242,7 +3754,10 @@ impl AppState {
         self.mic_test_loopback = false;
         self.qr_webcam_scanning = false;
         self.contact_tab_last_read_ts = 0;
-        self.mobile_sync_status = None;
+        self.mobile_sync = MobileSyncProgress::default();
+        self.profile_loading_uids.clear();
+        self.profile_extra_by_uid.clear();
+        self.full_avatar_by_uid.clear();
         self.catalog_inspected_product_id = None;
         self.hotkey_recording_active = false;
         self.composer_autocomplete_open = false;
@@ -3255,6 +3770,108 @@ impl AppState {
         self.app_lock = AppLockState::default();
         self.modal = ModalKind::None;
         self.ws_status = WsConnectionStatus::Disconnected;
+    }
+
+    pub fn enter_background_low_ram_mode(&mut self, ctx: &egui::Context) {
+        self.textures.clear();
+        self.textures.shrink_to_fit();
+        self.texture_lru.clear();
+        self.texture_lru.shrink_to_fit();
+        self.texture_last_used.clear();
+        self.texture_last_used.shrink_to_fit();
+        self.animated_images.clear();
+        self.animated_images.shrink_to_fit();
+        self.animated_image_lru.clear();
+        self.animated_image_lru.shrink_to_fit();
+        self.animated_image_last_frame.clear();
+        self.animated_image_last_frame.shrink_to_fit();
+        self.pending_image_requests.clear();
+        self.pending_image_requests.shrink_to_fit();
+        self.failed_image_timestamps.clear();
+        self.failed_image_timestamps.shrink_to_fit();
+        self.color_emoji_textures.clear();
+        self.color_emoji_textures.shrink_to_fit();
+        self.color_emoji_lru.clear();
+        self.color_emoji_lru.shrink_to_fit();
+        self.failed_color_emoji_keys.clear();
+        self.failed_color_emoji_keys.shrink_to_fit();
+        self.cached_media_dirs = None;
+        self.cached_media_file_paths.clear();
+        self.cached_media_file_paths.shrink_to_fit();
+        self.doc_preview_state.pdf_page_textures.clear();
+        self.pdf_preview_texture = None;
+        self.qr_texture = None;
+        self.parsed_attachment_cache.clear();
+        self.parsed_attachment_cache.shrink_to_fit();
+        self.profile_extra_by_uid.clear();
+        self.profile_extra_by_uid.shrink_to_fit();
+        self.full_avatar_by_uid.clear();
+        self.full_avatar_by_uid.shrink_to_fit();
+
+        ctx.data_mut(|d| {
+            d.remove_temp::<(String, Option<TextureHandle>)>(egui::Id::unique(
+                "chat_wallpaper_file_cache",
+            ));
+            d.remove_temp::<(String, u64, Arc<Vec<DbMessage>>)>(egui::Id::unique(
+                "thread_msg_snapshot_cache",
+            ));
+            d.remove_temp::<(String, u64, Arc<Vec<DbMessage>>)>(egui::Id::unique(
+                "voice_items_cache",
+            ));
+            d.remove_temp::<(String, u64, Arc<crate::ui::right_drawer::SharedItemsTuple>)>(
+                egui::Id::unique("shared_items_cache"),
+            );
+        });
+
+        if self.popout_threads.is_empty()
+            && !matches!(
+                self.modal,
+                ModalKind::VideoPlayer | ModalKind::ScreenshotCrop | ModalKind::PendingImageEdit { .. }
+            )
+        {
+            self.messages_by_thread.clear();
+            self.messages_by_thread.shrink_to_fit();
+            self.media_store_by_thread.clear();
+            self.media_store_by_thread.shrink_to_fit();
+            self.voice_items_by_thread.clear();
+            self.voice_items_by_thread.shrink_to_fit();
+            self.sticker_picker.pack_stickers_cache.clear();
+            self.sticker_picker.pack_stickers_cache.shrink_to_fit();
+            self.sticker_picker.category_stickers.clear();
+            self.sticker_picker.category_stickers.shrink_to_fit();
+            self.sticker_details_cache.clear();
+            self.sticker_details_cache.shrink_to_fit();
+            self.requested_sticker_ids.clear();
+            self.requested_sticker_ids.shrink_to_fit();
+            self.recommended_stickers_json = None;
+            self.board_items_by_thread.clear();
+            self.board_items_by_thread.shrink_to_fit();
+            self.reminders_by_thread.clear();
+            self.reminders_by_thread.shrink_to_fit();
+            self.common_groups_by_uid.clear();
+            self.common_groups_by_uid.shrink_to_fit();
+            self.voice_waveforms.clear();
+            self.voice_waveforms.shrink_to_fit();
+            self.inline_link_previews.clear();
+            self.inline_link_previews.shrink_to_fit();
+            self.inline_link_preview_requested.clear();
+            self.inline_link_preview_requested.shrink_to_fit();
+            self.pinned_topics_by_thread.clear();
+            self.pinned_topics_by_thread.shrink_to_fit();
+            self.poll_details.clear();
+            self.poll_details.shrink_to_fit();
+            self.group_links.clear();
+            self.group_links.shrink_to_fit();
+            self.todo_comments.clear();
+            self.todo_comments.shrink_to_fit();
+
+            if self.nav_tab != NavTab::Cloud && !matches!(self.modal, ModalKind::ZCloudManager) {
+                self.zcloud.items.clear();
+                self.zcloud.items.shrink_to_fit();
+                self.zcloud.offset = 0;
+                self.zcloud.has_more = false;
+            }
+        }
     }
 }
 
@@ -3404,6 +4021,10 @@ pub enum UiCommand {
     LoadImage {
         key: String,
         url: String,
+    },
+    LoadLocalImage {
+        key: String,
+        path: PathBuf,
     },
     DownloadAndOpenFile {
         url: String,
@@ -3559,10 +4180,13 @@ pub enum UiCommand {
     LoadCommonGroups(String),
     LoadBlockedUsers,
     UnblockUser(String),
+    RefreshSelfProfile,
+    UpdateSelfUserMode(i32),
     UpdateSelfProfile {
         name: String,
         gender: i32,
         dob_ymd: Option<String>,
+        status: Option<String>,
         avatar_path: Option<PathBuf>,
     },
     PickSelfAvatar,
@@ -3644,6 +4268,9 @@ pub enum UiCommand {
     },
     FetchUserProfile(String),
     FetchUserQrCode(String),
+    FetchUserQrCodeSilent(String),
+    FetchProfileExtra(String),
+    FetchFullAvatar(String),
     RefreshGroupInfo(String),
     UpdateGroupDescription {
         group_id: String,
@@ -3679,6 +4306,7 @@ pub enum UiCommand {
         visible: bool,
         focused: bool,
     },
+    EnterBackgroundLowRam,
     UpdateSelfStatus {
         status: String,
     },
@@ -3801,7 +4429,10 @@ pub enum UiCommand {
     LoadAvatarHistory {
         next_photo_id: Option<String>,
     },
-    ReuseAvatar(String),
+    ReuseAvatar {
+        photo_id: String,
+        post_social: bool,
+    },
     DeleteAvatars(Vec<String>),
     LoadCloseFriends,
     SetCloseFriend {
@@ -3977,9 +4608,11 @@ pub enum UiCommand {
     StopWebcamRecording {
         thread: Option<ThreadKey>,
     },
+    EnsureStickerAiModel,
     PickAndCreateCustomSticker {
         src_path: PathBuf,
         name: String,
+        options: crate::sticker_maker::StickerBuildOptions,
     },
     DeleteCustomSticker(String),
     SendCustomSticker {
@@ -4216,6 +4849,8 @@ pub enum UiCommand {
         is_register: bool,
     },
     RequestMobileMessageSync,
+    RequestConversationMobileSync(ThreadKey),
+    WakeMobileForSync,
     CancelMobileMessageSync,
     SyncMediaDownloadAction {
         thread: ThreadKey,
@@ -4503,7 +5138,16 @@ pub enum AppEvent {
     },
     SelfAvatarPicked(PathBuf),
     SelfProfileUpdated(DbUser),
-    SelfProfileUpdateFailed,
+    SelfProfileUpdateFailed(String),
+    UserProfileFetchFinished(String),
+    ProfileExtraLoaded {
+        uid: String,
+        extra: ProfileExtraCache,
+    },
+    FullAvatarLoaded {
+        uid: String,
+        info: FullAvatarInfo,
+    },
     AccountSettingsLoaded(AccountSettings),
     AccountSettingUpdateFailed {
         key: String,
@@ -4925,7 +5569,12 @@ pub enum AppEvent {
         question: Option<SecurityQuestionChallenge>,
     },
     AuthOtpFinished,
-    MobileSyncStatusUpdated(Option<String>),
+    MobileSyncProgressUpdated(MobileSyncProgress),
+    MobileSyncBatchImported {
+        has_new_conversations: bool,
+        thread_key: Option<ThreadKey>,
+        new_messages_count: usize,
+    },
     MessageStatusRefreshed {
         thread: ThreadKey,
     },
@@ -6771,7 +7420,30 @@ pub fn parse_message_attachment(msg: &DbMessage) -> ParsedMessageAttachment {
             }
         }
         "chat.text" | "chat.mention" | "chat.quote" => AttachmentRenderKind::Text,
-        "chat.photo" => AttachmentRenderKind::Image,
+        "chat.photo" => {
+            let prop_ext_val = extra_val.get("propertyExt").or(Some(&extra_val));
+            if is_borderless_photo_sticker(prop_ext_val, Some(&params_val)) {
+                let parsed_webp;
+                let webp_obj = match params_val.get("webp") {
+                    Some(serde_json::Value::String(s)) => {
+                        parsed_webp = serde_json::from_str::<serde_json::Value>(s).ok();
+                        parsed_webp.as_ref()
+                    }
+                    other => other,
+                };
+                if let Some(webp_url) = webp_obj
+                    .and_then(|w| w.get("url"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    att.url = webp_url.to_string();
+                }
+                AttachmentRenderKind::Sticker
+            } else {
+                AttachmentRenderKind::Image
+            }
+        }
         "chat.doodle" => {
             if att.url.is_empty() {
                 if let Some(u) = json_val_str(params_val.get("url").or_else(|| params_val.get("hd"))) {
@@ -8760,11 +9432,19 @@ mod tests {
         st.app_lock.unlock_input = "1234".into();
         st.app_lock.unlock_error = Some("err".into());
         st.app_lock.last_activity_ms = 555;
+        st.advance_ui_frame();
+        st.texture_access_tick = 17;
+        st.texture_last_used.insert("k".into(), (1, 17));
+        st.animated_image_last_frame.insert("ak".into(), 1);
 
         st.reset_for_logout();
 
         assert!(st.textures.is_empty());
         assert!(st.texture_lru.is_empty());
+        assert!(st.texture_last_used.is_empty());
+        assert!(st.animated_image_last_frame.is_empty());
+        assert_eq!(st.ui_frame_seq, 0);
+        assert_eq!(st.texture_access_tick, 0);
         assert!(st.custom_stickers.is_empty());
         assert!(st.emoji_statuses.is_empty());
         assert!(st.emoji_status_configs.is_empty());
@@ -9083,7 +9763,30 @@ mod tests {
         st.mic_test_loopback = true;
         st.qr_webcam_scanning = true;
         st.contact_tab_last_read_ts = 1_700_000_000;
-        st.mobile_sync_status = Some("syncing".into());
+        st.mobile_sync = MobileSyncProgress {
+            phase: MobileSyncPhase::DownloadingMessages,
+            sync_id: Some("sync_123".into()),
+            status_message: "Đang tải tin nhắn...".into(),
+            can_wake_mobile: true,
+            ..Default::default()
+        };
+        st.profile_loading_uids.insert("u2".into());
+        st.profile_extra_by_uid.insert(
+            "u2".into(),
+            ProfileExtraCache {
+                photos: vec!["https://cdn/p.jpg".into()],
+                bk_photos: Vec::new(),
+                group_ids: vec!["g1".into()],
+                fetched_at_ms: 1000,
+            },
+        );
+        st.full_avatar_by_uid.insert(
+            "u2".into(),
+            FullAvatarInfo {
+                full_avatar: "https://cdn/full.jpg".into(),
+                bk_full_avatar: String::new(),
+            },
+        );
         st.catalog_inspected_product_id = Some(("cat1".into(), "prod1".into()));
         st.password_login.auth_otp_code = "123456".into();
         st.password_login.auth_otp_sent = true;
@@ -9125,7 +9828,12 @@ mod tests {
         assert!(!st.mic_test_loopback);
         assert!(!st.qr_webcam_scanning);
         assert_eq!(st.contact_tab_last_read_ts, 0);
-        assert!(st.mobile_sync_status.is_none());
+        assert_eq!(st.mobile_sync.phase, MobileSyncPhase::Idle);
+        assert!(st.mobile_sync.sync_id.is_none());
+        assert!(!st.mobile_sync.is_active());
+        assert!(st.profile_loading_uids.is_empty());
+        assert!(st.profile_extra_by_uid.is_empty());
+        assert!(st.full_avatar_by_uid.is_empty());
         assert!(st.catalog_inspected_product_id.is_none());
         assert!(st.password_login.auth_otp_code.is_empty());
         assert!(!st.password_login.auth_otp_sent);
@@ -10332,5 +11040,897 @@ mod tests {
         assert_eq!(parse_numeric_msg_id("-42"), None);
         assert_eq!(parse_numeric_msg_id("local_1"), None);
         assert_eq!(parse_numeric_msg_id(""), None);
+    }
+
+    fn make_test_texture(
+        ctx: &egui::Context,
+        name: &str,
+        w: usize,
+        h: usize,
+    ) -> TextureHandle {
+        let rgba = vec![0u8; w * h * 4];
+        let img = color_image_from_rgba(w, h, &rgba);
+        ctx.load_texture(name, img, egui::TextureOptions::LINEAR)
+    }
+
+    #[test]
+    fn texture_cache_enforces_entry_and_byte_caps_with_lru() {
+        assert_eq!(MAX_TEXTURE_CACHE_ENTRIES, 256);
+        assert_eq!(MAX_TEXTURE_CACHE_BYTES, 96 * 1024 * 1024);
+        assert_eq!(MAX_ANIMATED_IMAGE_CACHE_ENTRIES, 48);
+        assert_eq!(MAX_ANIMATED_IMAGE_CACHE_BYTES, 48 * 1024 * 1024);
+        assert_eq!(MAX_ANIMATION_FRAMES, 60);
+        assert_eq!(MAX_ANIMATION_RGBA_BYTES, 6 * 1024 * 1024);
+        assert_eq!(MAX_EMOJI_TEXTURE_ENTRIES, 256);
+
+        let ctx = egui::Context::default();
+        let mut st = AppState::new(ThemeMode::Light);
+
+        // 6 x 2048x2048 RGBA = 6 x 16 MiB = 96 MiB (fits within byte cap)
+        for i in 0..6 {
+            let key = format!("t{i}");
+            st.insert_texture(key.clone(), make_test_texture(&ctx, &key, 2048, 2048));
+        }
+        assert_eq!(st.textures.len(), 6);
+
+        // Re-inserting t0 moves it to MRU so t1 becomes LRU and is evicted on t6 insert.
+        st.insert_texture("t0".into(), make_test_texture(&ctx, "t0", 2048, 2048));
+        st.insert_texture("t6".into(), make_test_texture(&ctx, "t6", 2048, 2048));
+        assert_eq!(st.textures.len(), 6);
+        assert!(!st.textures.contains_key("t1"));
+        assert!(st.textures.contains_key("t0"));
+        assert!(st.textures.contains_key("t2"));
+        assert!(st.textures.contains_key("t6"));
+
+        // Touching t2 moves it to MRU so t3 becomes LRU and is evicted on t7 insert.
+        assert!(st.get_texture_touch("t2").is_some());
+        st.insert_texture("t7".into(), make_test_texture(&ctx, "t7", 2048, 2048));
+        assert_eq!(st.textures.len(), 6);
+        assert!(!st.textures.contains_key("t3"));
+        assert!(st.textures.contains_key("t2"));
+        assert!(st.textures.contains_key("t7"));
+
+        // Single texture larger than byte cap evicts existing entries and keeps only itself.
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                max_texture_side: Some(8192),
+                ..Default::default()
+            },
+            |_| {},
+        );
+        out.textures_delta.clear();
+        st.insert_texture("huge".into(), make_test_texture(&ctx, "huge", 5120, 5120));
+        assert_eq!(st.textures.len(), 1);
+        assert!(st.textures.contains_key("huge"));
+
+        // Entry cap enforcement.
+        st.textures.clear();
+        st.texture_lru.clear();
+        st.texture_last_used.clear();
+        for i in 0..=MAX_TEXTURE_CACHE_ENTRIES {
+            let key = format!("small_{i}");
+            st.insert_texture(key.clone(), make_test_texture(&ctx, &key, 4, 4));
+        }
+        assert_eq!(st.textures.len(), MAX_TEXTURE_CACHE_ENTRIES);
+        assert!(!st.textures.contains_key("small_0"));
+        assert!(!st.texture_last_used.contains_key("small_0"));
+        assert!(st.textures.contains_key(&format!("small_{MAX_TEXTURE_CACHE_ENTRIES}")));
+
+        // Prefix eviction removes matching entries from map, LRU queue, and last-used map.
+        st.evict_textures_with_prefix("small_1");
+        assert!(!st.textures.contains_key("small_1"));
+        assert!(!st.textures.contains_key("small_10"));
+        assert!(st.texture_lru.iter().all(|k| !k.starts_with("small_1")));
+        assert!(st.texture_last_used.keys().all(|k| !k.starts_with("small_1")));
+        assert!(st.textures.contains_key("small_2"));
+    }
+
+    #[test]
+    fn texture_cache_pins_active_frame_entries_and_evicts_after_scroll_away() {
+        let ctx = egui::Context::default();
+        let mut st = AppState::new(ThemeMode::Light);
+
+        // Frame F = 1: insert 96 MiB of active-frame textures and touch p0 so p1 is oldest.
+        st.advance_ui_frame();
+        assert_eq!(st.ui_frame_seq, 1);
+        for i in 0..6 {
+            let key = format!("p{i}");
+            st.insert_texture(key.clone(), make_test_texture(&ctx, &key, 2048, 2048));
+        }
+        assert!(st.get_texture_touch("p0").is_some());
+
+        // Adding another 16 MiB (total 112 MiB >= 96 MiB, within 4x ceiling) on frame F must not evict active entries.
+        st.insert_texture("p6".into(), make_test_texture(&ctx, "p6", 2048, 2048));
+        assert_eq!(st.textures.len(), 7);
+        for i in 0..=6 {
+            assert!(st.textures.contains_key(&format!("p{i}")));
+        }
+
+        // Frame F+1 = 2: frame F entries remain pinned when p7 arrives (total 128 MiB).
+        st.advance_ui_frame();
+        assert_eq!(st.ui_frame_seq, 2);
+        st.insert_texture("p7".into(), make_test_texture(&ctx, "p7", 2048, 2048));
+        assert_eq!(st.textures.len(), 8);
+        for i in 0..=7 {
+            assert!(st.textures.contains_key(&format!("p{i}")));
+        }
+
+        // Frame F+2 = 3: frame F entries become unpinned; inserting p8 evicts oldest unpinned LRU entries down to 96 MiB.
+        st.advance_ui_frame();
+        assert_eq!(st.ui_frame_seq, 3);
+        st.insert_texture("p8".into(), make_test_texture(&ctx, "p8", 2048, 2048));
+        assert_eq!(st.textures.len(), 6);
+        assert!(!st.textures.contains_key("p1"));
+        assert!(!st.textures.contains_key("p2"));
+        assert!(!st.textures.contains_key("p3"));
+        assert!(!st.texture_last_used.contains_key("p1"));
+        assert!(st.textures.contains_key("p0"));
+        assert!(st.textures.contains_key("p4"));
+        assert!(st.textures.contains_key("p7"));
+        assert!(st.textures.contains_key("p8"));
+
+        st.remove_texture_entry("p0");
+        assert!(!st.textures.contains_key("p0"));
+        assert!(!st.texture_last_used.contains_key("p0"));
+        assert!(st.texture_lru.iter().all(|k| k != "p0"));
+    }
+
+    #[test]
+    fn texture_cache_emergency_ceiling_and_animated_frame_pinning() {
+        let ctx = egui::Context::default();
+        let mut st = AppState::new(ThemeMode::Light);
+
+        // Active-frame pinned textures bypass soft entry cap (256) up to 4x emergency ceiling (1024).
+        st.advance_ui_frame();
+        let emergency_entries = 4 * MAX_TEXTURE_CACHE_ENTRIES;
+        for i in 0..emergency_entries {
+            let key = format!("pin_{i}");
+            st.insert_texture(key.clone(), make_test_texture(&ctx, &key, 4, 4));
+        }
+        assert_eq!(st.textures.len(), emergency_entries);
+
+        st.insert_texture("pin_over".into(), make_test_texture(&ctx, "pin_over", 4, 4));
+        assert_eq!(st.textures.len(), emergency_entries);
+        assert!(!st.textures.contains_key("pin_0"));
+        assert!(st.textures.contains_key("pin_over"));
+
+        // Animated image frame pinning and scroll-away eviction.
+        let make_anim = |key: &str, frames: usize, side: usize| AnimatedImageFrames {
+            key: key.to_string(),
+            frames: (0..frames)
+                .map(|i| (make_test_texture(&ctx, &format!("{key}_{i}"), side, side), 40))
+                .collect(),
+            total_duration_ms: (frames as u64) * 40,
+        };
+
+        st.textures.clear();
+        st.texture_lru.clear();
+        st.texture_last_used.clear();
+        st.advance_ui_frame();
+        let f_start = st.ui_frame_seq;
+
+        for name in ["af0", "af1", "af2"] {
+            st.insert_texture(name.into(), make_test_texture(&ctx, name, 8, 8));
+            st.insert_animated_image(name.into(), make_anim(name, 6, 1024));
+        }
+        assert_eq!(st.animated_images.len(), 3);
+
+        st.advance_ui_frame();
+        assert_eq!(st.ui_frame_seq, f_start + 1);
+        st.insert_texture("af3".into(), make_test_texture(&ctx, "af3", 8, 8));
+        st.insert_animated_image("af3".into(), make_anim("af3", 6, 1024));
+        assert_eq!(st.animated_images.len(), 4);
+
+        st.advance_ui_frame();
+        assert_eq!(st.ui_frame_seq, f_start + 2);
+        st.insert_animated_image("af4".into(), make_anim("af4", 6, 1024));
+        assert_eq!(st.animated_images.len(), 2);
+        assert!(!st.animated_images.contains_key("af0"));
+        assert!(!st.animated_images.contains_key("af1"));
+        assert!(!st.animated_images.contains_key("af2"));
+        assert!(!st.textures.contains_key("af0"));
+        assert!(!st.animated_image_last_frame.contains_key("af0"));
+        assert!(st.animated_images.contains_key("af3"));
+        assert!(st.animated_images.contains_key("af4"));
+    }
+
+    #[test]
+    fn animated_image_cache_enforces_entry_and_byte_caps() {
+        let ctx = egui::Context::default();
+        let mut st = AppState::new(ThemeMode::Light);
+
+        let make_anim = |key: &str, frames: usize, side: usize| AnimatedImageFrames {
+            key: key.to_string(),
+            frames: (0..frames)
+                .map(|i| (make_test_texture(&ctx, &format!("{key}_{i}"), side, side), 40))
+                .collect(),
+            total_duration_ms: (frames as u64) * 40,
+        };
+
+        // Each 1024x1024 frame is 4 MiB; 6 frames = 24 MiB per animation.
+        st.insert_texture("a1".into(), make_test_texture(&ctx, "a1", 8, 8));
+        st.insert_animated_image("a1".into(), make_anim("a1", 6, 1024));
+        st.insert_animated_image("a2".into(), make_anim("a2", 6, 1024));
+        assert_eq!(st.animated_images.len(), 2);
+
+        // Inserting a3 (24 MiB) exceeds 48 MiB and evicts LRU a1 (and its texture entry).
+        st.insert_animated_image("a3".into(), make_anim("a3", 6, 1024));
+        assert_eq!(st.animated_images.len(), 2);
+        assert!(!st.animated_images.contains_key("a1"));
+        assert!(!st.animated_image_last_frame.contains_key("a1"));
+        assert!(!st.textures.contains_key("a1"));
+        assert!(st.animated_images.contains_key("a2"));
+        assert!(st.animated_images.contains_key("a3"));
+
+        // Touching a2 makes a3 the LRU so inserting a4 evicts a3 instead of a2.
+        st.insert_texture("a2".into(), make_test_texture(&ctx, "a2", 8, 8));
+        st.touch_animated_image("a2");
+        st.insert_animated_image("a4".into(), make_anim("a4", 6, 1024));
+        assert_eq!(st.animated_images.len(), 2);
+        assert!(st.animated_images.contains_key("a2"));
+        assert!(!st.animated_images.contains_key("a3"));
+        assert!(st.animated_images.contains_key("a4"));
+
+        // Entry count cap enforcement.
+        st.animated_images.clear();
+        st.animated_image_lru.clear();
+        st.animated_image_last_frame.clear();
+        for i in 0..=MAX_ANIMATED_IMAGE_CACHE_ENTRIES {
+            let key = format!("anim_{i}");
+            st.insert_animated_image(key.clone(), make_anim(&key, 1, 4));
+        }
+        assert_eq!(st.animated_images.len(), MAX_ANIMATED_IMAGE_CACHE_ENTRIES);
+        assert!(!st.animated_images.contains_key("anim_0"));
+        assert!(!st.animated_image_last_frame.contains_key("anim_0"));
+    }
+
+    #[test]
+    fn enter_background_low_ram_mode_clears_caches_and_respects_active_views() {
+        let ctx = egui::Context::default();
+        let mut st = AppState::new(ThemeMode::Light);
+        let th = ThreadKey::user("u1");
+        let tmap_key = AppState::thread_map_key(&th.thread_id, th.thread_type);
+
+        // Essential persistent state that must stay intact.
+        st.self_uid = "me".into();
+        st.self_user = Some(User {
+            user_id: "me".into(),
+            display_name: "Me".into(),
+            ..Default::default()
+        });
+        st.settings.font_scale = 1.15;
+        st.app_lock.enabled = true;
+        st.selected_thread = Some(th.clone());
+        st.conversations.push(DbConversation {
+            thread_id: "u1".into(),
+            unread_count: 3,
+            ..Default::default()
+        });
+        st.users.insert(
+            "u1".into(),
+            DbUser {
+                uid: "u1".into(),
+                display_name: "User 1".into(),
+                ..Default::default()
+            },
+        );
+        st.groups.insert(
+            "g1".into(),
+            DbGroup {
+                group_id: "g1".into(),
+                name: "Group 1".into(),
+                ..Default::default()
+            },
+        );
+        st.drafts.entry(th.clone()).or_default().text = "unsent draft".into();
+        st.thread_pending_unreads.insert(tmap_key.clone(), 2);
+
+        // GPU/decoded and reloadable caches.
+        let tex = make_test_texture(&ctx, "k1", 8, 8);
+        st.insert_texture("k1".into(), tex.clone());
+        st.insert_animated_image(
+            "ak1".into(),
+            AnimatedImageFrames {
+                key: "ak1".into(),
+                frames: vec![(tex.clone(), 40)],
+                total_duration_ms: 40,
+            },
+        );
+        st.pending_image_requests.insert("loading1".into());
+        st.failed_image_timestamps.insert("fail1".into(), 123);
+        st.color_emoji_textures.insert(("😀".into(), 24), tex.clone());
+        st.color_emoji_lru.push_back(("😀".into(), 24));
+        st.failed_color_emoji_keys.insert(("\u{200D}".into(), 24));
+        st.cached_media_dirs = Some(("me".into(), None, None));
+        st.cached_media_file_paths
+            .insert("https://cdn/miss.jpg".into(), None);
+        st.doc_preview_state.pdf_page_textures.insert(0, tex.clone());
+        st.pdf_preview_texture = Some(tex.clone());
+        st.qr_texture = Some(tex.clone());
+        st.parsed_attachment_cache
+            .insert((1, "m1".into(), 1), Arc::new(ParsedMessageAttachment::default()));
+        st.mobile_sync = MobileSyncProgress {
+            phase: MobileSyncPhase::WaitingMobileConfirm,
+            sync_id: Some("sync_keep".into()),
+            can_wake_mobile: true,
+            ..Default::default()
+        };
+        st.profile_loading_uids.insert("u_keep".into());
+        st.profile_extra_by_uid.insert(
+            "u_drop".into(),
+            ProfileExtraCache {
+                photos: vec!["https://cdn/a.jpg".into()],
+                bk_photos: Vec::new(),
+                group_ids: vec!["g1".into()],
+                fetched_at_ms: 42,
+            },
+        );
+        st.full_avatar_by_uid.insert(
+            "u_drop".into(),
+            FullAvatarInfo {
+                full_avatar: "https://cdn/full.jpg".into(),
+                bk_full_avatar: String::new(),
+            },
+        );
+
+        st.messages_by_thread
+            .insert(tmap_key.clone(), vec![DbMessage::default()]);
+        st.media_store_by_thread
+            .insert(tmap_key.clone(), vec![DbMediaStoreItem::default()]);
+        st.voice_items_by_thread
+            .insert(tmap_key.clone(), vec![DbMessage::default()]);
+        st.sticker_picker
+            .pack_stickers_cache
+            .insert(1, vec![StickerDetail::default()]);
+        st.sticker_picker
+            .category_stickers
+            .push(StickerDetail::default());
+        st.sticker_details_cache
+            .insert(1, StickerDetail::default());
+        st.recommended_stickers_json = Some(serde_json::json!([]));
+        st.board_items_by_thread
+            .insert(tmap_key.clone(), vec![BoardTopic::default()]);
+        st.reminders_by_thread
+            .insert(tmap_key.clone(), vec![ReminderItem::default()]);
+        st.common_groups_by_uid
+            .insert("u1".into(), vec!["g1".into()]);
+        st.voice_waveforms.insert("v1".into(), vec![0.5]);
+        st.inline_link_previews.insert(
+            "https://example.com".into(),
+            zalo_proto::models::ParsedLinkResponse::default(),
+        );
+        st.pinned_topics_by_thread
+            .insert(tmap_key.clone(), vec![PinnedTopicItem::default()]);
+        st.poll_details.insert(1, PollDetail::default());
+        st.group_links.insert("g1".into(), GroupLinkDetail::default());
+        st.todo_comments
+            .insert("td1".into(), vec![DbTodoComment::default()]);
+        st.zcloud.items.push(DbZCloudItem::default());
+
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::unique("chat_wallpaper_file_cache"),
+                ("wall.png".to_string(), Some(tex.clone())),
+            );
+            d.insert_temp(
+                egui::Id::unique("thread_msg_snapshot_cache"),
+                (tmap_key.clone(), 42u64, Arc::new(vec![DbMessage::default()])),
+            );
+            d.insert_temp(
+                egui::Id::unique("voice_items_cache"),
+                (tmap_key.clone(), 43u64, Arc::new(vec![DbMessage::default()])),
+            );
+            d.insert_temp(
+                egui::Id::unique("shared_items_cache"),
+                (
+                    tmap_key.clone(),
+                    44u64,
+                    Arc::new((Vec::new(), Vec::new(), Vec::new())
+                        as crate::ui::right_drawer::SharedItemsTuple),
+                ),
+            );
+        });
+
+        st.enter_background_low_ram_mode(&ctx);
+
+        assert!(st.textures.is_empty());
+        assert!(st.texture_lru.is_empty());
+        assert!(st.texture_last_used.is_empty());
+        assert!(st.animated_images.is_empty());
+        assert!(st.animated_image_lru.is_empty());
+        assert!(st.animated_image_last_frame.is_empty());
+        assert!(st.pending_image_requests.is_empty());
+        assert!(st.failed_image_timestamps.is_empty());
+        assert!(st.color_emoji_textures.is_empty());
+        assert!(st.color_emoji_lru.is_empty());
+        assert!(st.failed_color_emoji_keys.is_empty());
+        assert!(st.cached_media_dirs.is_none());
+        assert!(st.cached_media_file_paths.is_empty());
+        assert!(st.doc_preview_state.pdf_page_textures.is_empty());
+        assert!(st.pdf_preview_texture.is_none());
+        assert!(st.qr_texture.is_none());
+        assert!(st.parsed_attachment_cache.is_empty());
+        assert!(st.profile_extra_by_uid.is_empty());
+        assert!(st.full_avatar_by_uid.is_empty());
+        assert_eq!(st.mobile_sync.phase, MobileSyncPhase::WaitingMobileConfirm);
+        assert_eq!(st.mobile_sync.sync_id.as_deref(), Some("sync_keep"));
+        assert!(st.profile_loading_uids.contains("u_keep"));
+
+        ctx.data(|d| {
+            assert!(d
+                .get_temp::<(String, Option<TextureHandle>)>(egui::Id::unique(
+                    "chat_wallpaper_file_cache"
+                ))
+                .is_none());
+            assert!(d
+                .get_temp::<(String, u64, Arc<Vec<DbMessage>>)>(egui::Id::unique(
+                    "thread_msg_snapshot_cache"
+                ))
+                .is_none());
+            assert!(d
+                .get_temp::<(String, u64, Arc<Vec<DbMessage>>)>(egui::Id::unique(
+                    "voice_items_cache"
+                ))
+                .is_none());
+            assert!(d
+                .get_temp::<(String, u64, Arc<crate::ui::right_drawer::SharedItemsTuple>)>(
+                    egui::Id::unique("shared_items_cache")
+                )
+                .is_none());
+        });
+
+        assert!(st.messages_by_thread.is_empty());
+        assert!(st.media_store_by_thread.is_empty());
+        assert!(st.voice_items_by_thread.is_empty());
+        assert!(st.sticker_picker.pack_stickers_cache.is_empty());
+        assert!(st.sticker_picker.category_stickers.is_empty());
+        assert!(st.sticker_details_cache.is_empty());
+        assert!(st.recommended_stickers_json.is_none());
+        assert!(st.board_items_by_thread.is_empty());
+        assert!(st.reminders_by_thread.is_empty());
+        assert!(st.common_groups_by_uid.is_empty());
+        assert!(st.voice_waveforms.is_empty());
+        assert!(st.inline_link_previews.is_empty());
+        assert!(st.pinned_topics_by_thread.is_empty());
+        assert!(st.poll_details.is_empty());
+        assert!(st.group_links.is_empty());
+        assert!(st.todo_comments.is_empty());
+        assert!(st.zcloud.items.is_empty());
+
+        // Essential state preserved.
+        assert_eq!(st.self_uid, "me");
+        assert!(st.self_user.is_some());
+        assert_eq!(st.settings.font_scale, 1.15);
+        assert!(st.app_lock.enabled);
+        assert_eq!(st.selected_thread.as_ref(), Some(&th));
+        assert_eq!(st.conversations.len(), 1);
+        assert_eq!(st.total_unread(), 3);
+        assert_eq!(st.thread_pending_unreads.get(&tmap_key), Some(&2));
+        assert_eq!(st.users.len(), 1);
+        assert_eq!(st.groups.len(), 1);
+        assert_eq!(st.drafts.get(&th).map(|d| d.text.as_str()), Some("unsent draft"));
+
+        // ZCloud open preserves zcloud.items while clearing other caches.
+        st.nav_tab = NavTab::Cloud;
+        st.zcloud.items.push(DbZCloudItem::default());
+        st.messages_by_thread
+            .insert(tmap_key.clone(), vec![DbMessage::default()]);
+        st.enter_background_low_ram_mode(&ctx);
+        assert_eq!(st.zcloud.items.len(), 1);
+        assert!(st.messages_by_thread.is_empty());
+
+        // Popout open preserves reloadable thread caches while clearing GPU caches.
+        st.nav_tab = NavTab::Messages;
+        st.popout_threads.push(th.clone());
+        st.insert_texture("k2".into(), tex.clone());
+        st.messages_by_thread
+            .insert(tmap_key.clone(), vec![DbMessage::default()]);
+        st.enter_background_low_ram_mode(&ctx);
+        assert!(st.textures.is_empty());
+        assert_eq!(st.messages_by_thread.len(), 1);
+
+        // reset_for_logout also clears color emoji and media path caches.
+        st.color_emoji_textures.insert(("🎉".into(), 32), tex);
+        st.color_emoji_lru.push_back(("🎉".into(), 32));
+        st.failed_color_emoji_keys.insert(("\u{200D}".into(), 32));
+        st.cached_media_dirs = Some(("me".into(), None, None));
+        st.cached_media_file_paths
+            .insert("https://cdn/cached.jpg".into(), None);
+        st.advance_ui_frame();
+        st.texture_last_used.insert("k3".into(), (st.ui_frame_seq, 1));
+        st.animated_image_last_frame.insert("ak3".into(), st.ui_frame_seq);
+        st.reset_for_logout();
+        assert!(st.color_emoji_textures.is_empty());
+        assert!(st.color_emoji_lru.is_empty());
+        assert!(st.failed_color_emoji_keys.is_empty());
+        assert!(st.cached_media_dirs.is_none());
+        assert!(st.cached_media_file_paths.is_empty());
+        assert!(st.texture_last_used.is_empty());
+        assert!(st.animated_image_last_frame.is_empty());
+        assert_eq!(st.ui_frame_seq, 0);
+        assert_eq!(st.texture_access_tick, 0);
+    }
+
+    #[test]
+    fn mobile_sync_progress_and_profile_extra_cache_helpers_work() {
+        assert!(!MobileSyncPhase::Idle.is_running());
+        assert!(!MobileSyncPhase::Completed.is_running());
+        assert!(!MobileSyncPhase::Cancelled.is_running());
+        assert!(!MobileSyncPhase::Failed.is_running());
+        assert!(MobileSyncPhase::WaitingMobileWakeup.is_running());
+        assert!(MobileSyncPhase::WaitingMobileConfirm.is_running());
+        assert!(MobileSyncPhase::DownloadingMetadata.is_running());
+        assert!(MobileSyncPhase::ImportingConversations.is_running());
+        assert!(MobileSyncPhase::DownloadingMessages.is_running());
+        assert!(MobileSyncPhase::ImportingMessages.is_running());
+        assert!(MobileSyncPhase::SyncingThread.is_running());
+
+        let idle = MobileSyncProgress::default();
+        assert!(idle.display_text().is_none());
+        assert!(!idle.is_active());
+
+        let running = MobileSyncProgress {
+            phase: MobileSyncPhase::DownloadingMessages,
+            ..Default::default()
+        };
+        assert!(running.is_active());
+        assert_eq!(
+            running.display_text(),
+            Some("Đang tải lịch sử tin nhắn từ điện thoại...")
+        );
+
+        let failed = MobileSyncProgress {
+            phase: MobileSyncPhase::Failed,
+            error_message: Some("Kết nối bị gián đoạn.".into()),
+            ..Default::default()
+        };
+        assert!(!failed.is_active());
+        assert_eq!(failed.display_text(), Some("Kết nối bị gián đoạn."));
+
+        let extra = ProfileExtraCache::from_proto(
+            ProfileExtraInfo {
+                photos: vec!["https://cdn/1.jpg".into()],
+                bk_photos: vec!["https://bk/1.jpg".into()],
+                group_ids: vec!["g10".into()],
+            },
+            1_700_000_000_000,
+        );
+        assert_eq!(extra.photos, vec!["https://cdn/1.jpg"]);
+        assert_eq!(extra.bk_photos, vec!["https://bk/1.jpg"]);
+        assert_eq!(extra.group_ids, vec!["g10"]);
+        assert_eq!(extra.fetched_at_ms, 1_700_000_000_000);
+    }
+
+    #[test]
+    fn animated_image_frame_at_returns_remaining_ms_until_next_boundary() {
+        let ctx = egui::Context::default();
+        let f0 = make_test_texture(&ctx, "anim_f0", 4, 4);
+        let f1 = make_test_texture(&ctx, "anim_f1", 4, 4);
+        let f2 = make_test_texture(&ctx, "anim_f2", 4, 4);
+
+        let anim = AnimatedImageFrames {
+            key: "anim_timing".into(),
+            frames: vec![(f0.clone(), 40), (f1.clone(), 80), (f2.clone(), 30)],
+            total_duration_ms: 150,
+        };
+
+        let cases = [
+            (0u64, f0.id(), 40u64),
+            (15, f0.id(), 25),
+            (39, f0.id(), 1),
+            (40, f1.id(), 80),
+            (65, f1.id(), 55),
+            (119, f1.id(), 1),
+            (120, f2.id(), 30),
+            (149, f2.id(), 1),
+            (150, f0.id(), 40),
+            (195, f1.id(), 75),
+            (299, f2.id(), 1),
+        ];
+        for (elapsed_ms, expected_id, expected_wait) in cases {
+            let (tex, wait_ms) = anim.frame_at(elapsed_ms).expect("frame_at result");
+            assert_eq!(tex.id(), expected_id, "elapsed_ms={elapsed_ms}");
+            assert_eq!(wait_ms, expected_wait, "elapsed_ms={elapsed_ms}");
+        }
+
+        let zero_delay = AnimatedImageFrames {
+            key: "anim_zero_delay".into(),
+            frames: vec![(f0.clone(), 0), (f1.clone(), 10)],
+            total_duration_ms: 20,
+        };
+        let (tex, wait_ms) = zero_delay.frame_at(0).expect("zero delay first frame");
+        assert_eq!(tex.id(), f0.id());
+        assert_eq!(wait_ms, 1);
+        let (tex, wait_ms) = zero_delay.frame_at(15).expect("fallback last frame");
+        assert_eq!(tex.id(), f1.id());
+        assert_eq!(wait_ms, 10);
+    }
+
+    #[test]
+    fn color_emoji_negative_cache_skips_repeat_failures_and_enforces_cap() {
+        let ctx = egui::Context::default();
+        let mut st = AppState::new(ThemeMode::Light);
+
+        assert!(st.ensure_color_emoji_texture(&ctx, "   ", 24).is_none());
+        assert!(st.failed_color_emoji_keys.is_empty());
+
+        assert!(st.ensure_color_emoji_texture(&ctx, "\u{200D}", 24).is_none());
+        assert!(st.failed_color_emoji_keys.contains(&("\u{200D}".into(), 24)));
+        assert_eq!(st.failed_color_emoji_keys.len(), 1);
+
+        assert!(st.ensure_color_emoji_texture(&ctx, "\u{200D}", 24).is_none());
+        assert_eq!(st.failed_color_emoji_keys.len(), 1);
+
+        st.failed_color_emoji_keys.insert(("😀".into(), 24));
+        assert!(st.ensure_color_emoji_texture(&ctx, "😀", 24).is_none());
+        assert!(!st.color_emoji_textures.contains_key(&("😀".into(), 24)));
+
+        for i in 0..512 {
+            if st.failed_color_emoji_keys.len() >= 512 {
+                break;
+            }
+            st.failed_color_emoji_keys.insert((format!("bad_{i}"), 24));
+        }
+        assert_eq!(st.failed_color_emoji_keys.len(), 512);
+
+        assert!(st.ensure_color_emoji_texture(&ctx, "\u{200D}", 32).is_none());
+        assert_eq!(st.failed_color_emoji_keys.len(), 1);
+        assert!(st.failed_color_emoji_keys.contains(&("\u{200D}".into(), 32)));
+    }
+
+    #[test]
+    fn cached_media_path_lookup_caches_hits_misses_invalidates_and_resets_on_uid_change() {
+        let mut st = AppState::new(ThemeMode::Light);
+        let peek_uid = format!("peek_uid_{}", std::process::id());
+        st.self_uid = peek_uid.clone();
+
+        assert!(st.resolve_cached_media_path("   ").is_none());
+        assert!(st.cached_media_dirs.is_none());
+        assert!(st.cached_media_file_paths.is_empty());
+
+        let missing_real_url = "https://example.com/missing_real_test.png";
+        assert!(st.resolve_cached_media_path(missing_real_url).is_none());
+        assert_eq!(
+            st.cached_media_dirs,
+            Some((
+                peek_uid.clone(),
+                zalo_store::peek_account_media_cache_dir(&peek_uid),
+                zalo_store::peek_media_cache_dir(),
+            ))
+        );
+        assert_eq!(st.cached_media_file_paths.get(missing_real_url), Some(&None));
+
+        let temp_root = std::env::temp_dir().join(format!(
+            "zalo_state_media_cache_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        let acct_dir = temp_root.join("acct");
+        let shared_dir = temp_root.join("shared");
+        std::fs::create_dir_all(&acct_dir).expect("create temp acct_dir");
+        std::fs::create_dir_all(&shared_dir).expect("create temp shared_dir");
+
+        let acct_url = "https://example.com/acct.png";
+        let shared_url = "https://example.com/shared.png";
+        let miss_url = "https://example.com/miss.png";
+        let acct_file = acct_dir.join(zalo_store::url_cache_key(acct_url));
+        let shadow_shared_file = shared_dir.join(zalo_store::url_cache_key(acct_url));
+        let shared_file = shared_dir.join(zalo_store::url_cache_key(shared_url));
+        let miss_file = acct_dir.join(zalo_store::url_cache_key(miss_url));
+
+        std::fs::write(&acct_file, b"acct").expect("write acct_file");
+        std::fs::write(&shadow_shared_file, b"shared_shadow").expect("write shadow_shared_file");
+        std::fs::write(&shared_file, b"shared").expect("write shared_file");
+
+        st.self_uid = "u_cache_test".into();
+        st.cached_media_dirs = Some((
+            "u_cache_test".into(),
+            Some(acct_dir.clone()),
+            Some(shared_dir.clone()),
+        ));
+
+        assert_eq!(
+            st.resolve_cached_media_path(" https://example.com/acct.png "),
+            Some(acct_file.clone())
+        );
+        assert_eq!(
+            st.resolve_cached_media_path(shared_url),
+            Some(shared_file.clone())
+        );
+        assert_eq!(st.resolve_cached_media_path(miss_url), None);
+        assert_eq!(st.cached_media_file_paths.get(miss_url), Some(&None));
+
+        std::fs::write(&miss_file, b"late_download").expect("write miss_file");
+        assert_eq!(st.resolve_cached_media_path(miss_url), None);
+
+        st.invalidate_negative_cached_media_paths();
+        assert!(!st.cached_media_file_paths.contains_key(miss_url));
+        assert!(st.cached_media_file_paths.contains_key(acct_url));
+        assert!(st.cached_media_file_paths.contains_key(shared_url));
+        assert_eq!(
+            st.resolve_cached_media_path(miss_url),
+            Some(miss_file.clone())
+        );
+
+        st.invalidate_cached_media_path(Some("   "));
+        assert!(st.cached_media_file_paths.contains_key(acct_url));
+        st.invalidate_cached_media_path(Some(" https://example.com/acct.png "));
+        assert!(!st.cached_media_file_paths.contains_key(acct_url));
+        assert!(st.cached_media_file_paths.contains_key(shared_url));
+
+        st.invalidate_cached_media_path(None);
+        assert!(st.cached_media_file_paths.is_empty());
+
+        for i in 0..1024 {
+            st.cached_media_file_paths
+                .insert(format!("https://example.com/bulk_{i}.png"), None);
+        }
+        assert_eq!(
+            st.resolve_cached_media_path(acct_url),
+            Some(acct_file.clone())
+        );
+        assert_eq!(st.cached_media_file_paths.len(), 1);
+
+        st.self_uid = format!("u_other_{}", std::process::id());
+        assert!(st.resolve_cached_media_path(shared_url).is_none());
+        assert_eq!(st.cached_media_file_paths.len(), 1);
+        assert_eq!(
+            st.cached_media_dirs.as_ref().map(|(uid, _, _)| uid.as_str()),
+            Some(st.self_uid.as_str())
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn parse_message_attachment_detects_borderless_native_photo_sticker() {
+        let native_sticker = DbMessage {
+            msg_type: "chat.photo".into(),
+            content_json: serde_json::json!({
+                "title": "",
+                "description": "",
+                "href": "https://cdn/native_fallback.png",
+                "thumb": "https://cdn/native_thumb.png",
+                "params": serde_json::json!({
+                    "hd": "https://cdn/native_fallback.png",
+                    "width": 320,
+                    "height": 320,
+                    "webp": {
+                        "width": 320,
+                        "height": 320,
+                        "url": "https://cdn/native_sticker.webp"
+                    }
+                })
+                .to_string()
+            })
+            .to_string(),
+            extra_json: serde_json::json!({
+                "propertyExt": {
+                    "type": 3,
+                    "subType": 0,
+                    "color": -1,
+                    "size": -1
+                }
+            })
+            .to_string(),
+            ..Default::default()
+        };
+
+        let parsed = parse_message_attachment(&native_sticker);
+        assert_eq!(parsed.kind, AttachmentRenderKind::Sticker);
+        assert_eq!(parsed.url, "https://cdn/native_sticker.webp");
+        assert_eq!(parsed.thumb_url, "https://cdn/native_thumb.png");
+    }
+
+    #[test]
+    fn parse_message_attachment_keeps_regular_photo_as_image() {
+        let regular_photo = DbMessage {
+            msg_type: "chat.photo".into(),
+            content_json: serde_json::json!({
+                "title": "",
+                "description": "",
+                "href": "https://cdn/photo.jpg",
+                "thumb": "https://cdn/photo_thumb.jpg",
+                "params": serde_json::json!({
+                    "hd": "https://cdn/photo_hd.jpg",
+                    "width": 1280,
+                    "height": 720
+                })
+                .to_string()
+            })
+            .to_string(),
+            ..Default::default()
+        };
+
+        let parsed = parse_message_attachment(&regular_photo);
+        assert_eq!(parsed.kind, AttachmentRenderKind::Image);
+        assert_eq!(parsed.url, "https://cdn/photo.jpg");
+    }
+
+    #[test]
+    fn claim_image_request_dedups_cools_down_and_recovers_after_low_ram() {
+        let ctx = egui::Context::default();
+        let mut st = AppState::new(ThemeMode::Light);
+        let key = "custom_sticker:cs_1";
+
+        assert!(st.claim_image_request(key, 1_000));
+        assert!(!st.claim_image_request(key, 1_100));
+
+        st.pending_image_requests.remove(key);
+        st.failed_image_timestamps.insert(key.to_string(), 1_200);
+        assert!(!st.claim_image_request(key, 1_200 + IMAGE_RETRY_COOLDOWN_MS - 1));
+        assert!(st.claim_image_request(key, 1_200 + IMAGE_RETRY_COOLDOWN_MS));
+
+        st.pending_image_requests.remove(key);
+        st.insert_texture(key.to_string(), make_test_texture(&ctx, key, 16, 16));
+        assert!(!st.claim_image_request(key, 100_000));
+
+        st.enter_background_low_ram_mode(&ctx);
+        assert!(st.claim_image_request(key, 100_100));
+    }
+
+    #[test]
+    fn reconcile_custom_stickers_evicts_stale_keys_and_clears_cooldowns() {
+        let ctx = egui::Context::default();
+        let mut st = AppState::new(ThemeMode::Light);
+
+        st.insert_texture(
+            "custom_sticker:keep".into(),
+            make_test_texture(&ctx, "keep", 16, 16),
+        );
+        st.insert_texture(
+            "custom_sticker:removed".into(),
+            make_test_texture(&ctx, "removed", 16, 16),
+        );
+        st.insert_texture(
+            "stk:unrelated".into(),
+            make_test_texture(&ctx, "unrelated", 16, 16),
+        );
+        st.insert_animated_image(
+            "custom_sticker:removed_anim".into(),
+            AnimatedImageFrames {
+                key: "custom_sticker:removed_anim".into(),
+                frames: vec![(make_test_texture(&ctx, "anim", 8, 8), 50)],
+                total_duration_ms: 50,
+            },
+        );
+        st.pending_image_requests
+            .insert("custom_sticker:removed".into());
+        st.pending_image_requests
+            .insert("custom_sticker:keep".into());
+        st.pending_image_requests.insert("stk:unrelated".into());
+        st.failed_image_timestamps
+            .insert("custom_sticker:keep".into(), 5_000);
+        st.failed_image_timestamps
+            .insert("custom_sticker:removed".into(), 5_000);
+        st.failed_image_timestamps
+            .insert("stk:unrelated".into(), 5_000);
+
+        let items = vec![CustomStickerItem {
+            id: "keep".into(),
+            name: "Keep".into(),
+            file_path: PathBuf::from("keep.webp"),
+            width: 64,
+            height: 64,
+        }];
+        st.reconcile_custom_stickers(items);
+
+        assert!(st.textures.contains_key("custom_sticker:keep"));
+        assert!(!st.textures.contains_key("custom_sticker:removed"));
+        assert!(!st
+            .animated_images
+            .contains_key("custom_sticker:removed_anim"));
+        assert!(st.textures.contains_key("stk:unrelated"));
+        assert!(st.pending_image_requests.contains("custom_sticker:keep"));
+        assert!(!st.pending_image_requests.contains("custom_sticker:removed"));
+        assert!(st.pending_image_requests.contains("stk:unrelated"));
+        assert!(!st
+            .failed_image_timestamps
+            .contains_key("custom_sticker:keep"));
+        assert!(!st
+            .failed_image_timestamps
+            .contains_key("custom_sticker:removed"));
+        assert!(st.failed_image_timestamps.contains_key("stk:unrelated"));
+        assert_eq!(st.custom_stickers.len(), 1);
     }
 }

@@ -9,9 +9,9 @@ use crate::error::{Result, ZaloError};
 use crate::models::{
     AccountSettings, AliasListResponse, AvatarListResponse, AvatarSize, BlockedUsersResponse,
     ClientUpdateInfo, CommonGroupsEntry, EmojiStatusConfigItem, EmojiStatusFriendsResponse,
-    FindUserResult, FriendOnlinesResponse, LastOnlineResponse, LinkedDevicesResponse,
-    RecommendedFriendItem, SentFriendRequestItem, StatusResponse, User, UserInfoResponse,
-    ZpwServiceMap,
+    FindUserResult, FriendOnlinesResponse, FullAvatarInfo, LastOnlineResponse,
+    LinkedDevicesResponse, ProfileExtraInfo, RecommendedFriendItem, SentFriendRequestItem,
+    StatusResponse, User, UserInfoResponse, ZpwServiceMap,
 };
 
 impl ZaloClient {
@@ -19,17 +19,17 @@ impl ZaloClient {
     pub async fn fetch_account_info(&self) -> Result<User> {
         let base = ZpwServiceMap::pick(&self.service_map().profile, "profile")?;
         let url_str = format!("{base}/api/social/profile/me-v2");
-        let url = self.http.make_url(&url_str, &[], true)?;
-        let resp = self.http.get(url, None).await?;
+        let params = build_fetch_account_info_params(self.imei());
+        let os_code = profile_os_query_value();
         let val = self
-            .http
-            .resolve_zalo_value(resp, Some(self.secret_key()))
+            .get_encrypted_value(&url_str, &params, &[("os", os_code)])
             .await?;
 
-        if let Some(profile) = val.get("profile") {
+        let parsed = parse_value_if_json_str(val)?.unwrap_or(serde_json::Value::Null);
+        if let Some(profile) = parsed.get("profile") {
             Ok(serde_json::from_value(profile.clone())?)
         } else {
-            Ok(serde_json::from_value(val)?)
+            Ok(serde_json::from_value(parsed)?)
         }
     }
 
@@ -941,6 +941,89 @@ impl ZaloClient {
         }
         Ok(out)
     }
+
+    /// Fetches full-resolution avatar URLs for `fid` (`/api/social/profile/avatar`).
+    pub async fn get_full_avatar(&self, fid: &str) -> Result<FullAvatarInfo> {
+        let clean_fid = fid.trim();
+        if clean_fid.is_empty() {
+            return Err(ZaloError::InvalidArgument("Missing fid".into()));
+        }
+        let base = ZpwServiceMap::pick(&self.service_map().profile, "profile")?;
+        let url_str = format!("{base}/api/social/profile/avatar");
+        let params = build_full_avatar_params(clean_fid, self.imei());
+        let val = self.get_encrypted_value(&url_str, &params, &[]).await?;
+        parse_full_avatar(val)
+    }
+
+    /// Fetches extra profile photos and shared group IDs for `profile_id` (`/api/social/profile/extra`).
+    pub async fn get_profile_extra(&self, profile_id: &str) -> Result<ProfileExtraInfo> {
+        let clean_profile_id = profile_id.trim();
+        if clean_profile_id.is_empty() {
+            return Err(ZaloError::InvalidArgument("Missing profile_id".into()));
+        }
+        let base = ZpwServiceMap::pick(&self.service_map().profile, "profile")?;
+        let url_str = format!("{base}/api/social/profile/extra");
+        let params = build_profile_extra_params(clean_profile_id, self.imei());
+        let val = self.get_encrypted_value(&url_str, &params, &[]).await?;
+        parse_profile_extra(val)
+    }
+
+    /// Updates the authenticated account's mode (`GET /api/social/profile/mode`).
+    pub async fn update_user_mode(&self, mode: i32) -> Result<()> {
+        let base = ZpwServiceMap::pick(&self.service_map().profile, "profile")?;
+        let url_str = format!("{base}/api/social/profile/mode");
+        let params = build_update_user_mode_params(mode);
+        let _ = self.get_encrypted_value(&url_str, &params, &[]).await?;
+        Ok(())
+    }
+
+    /// Batch-encrypts noise user IDs into global IDs in chunks of 200 (`GET /api/gid/encrypt`).
+    pub async fn encrypt_global_noise_ids(
+        &self,
+        noise_uids: &[String],
+    ) -> Result<HashMap<String, String>> {
+        let clean_uids: Vec<&str> = noise_uids
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .collect();
+        if clean_uids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let base = ZpwServiceMap::pick(&self.service_map().profile, "profile")?;
+        let url_str = format!("{base}/api/gid/encrypt");
+        let mut out = HashMap::new();
+        for chunk in clean_uids.chunks(GID_CHUNK_SIZE) {
+            let params = build_encrypt_global_noise_ids_params(chunk);
+            let val = self.get_encrypted_value(&url_str, &params, &[]).await?;
+            merge_gid_map(val, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    /// Batch-decrypts global user IDs into noise IDs in chunks of 200 (`GET /api/gid/decrypt`).
+    pub async fn decrypt_global_noise_ids(
+        &self,
+        global_uids: &[String],
+    ) -> Result<HashMap<String, String>> {
+        let clean_uids: Vec<&str> = global_uids
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .collect();
+        if clean_uids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let base = ZpwServiceMap::pick(&self.service_map().profile, "profile")?;
+        let url_str = format!("{base}/api/gid/decrypt");
+        let mut out = HashMap::new();
+        for chunk in clean_uids.chunks(GID_CHUNK_SIZE) {
+            let params = build_decrypt_global_noise_ids_params(chunk)?;
+            let val = self.get_encrypted_value(&url_str, &params, &[]).await?;
+            merge_gid_map(val, &mut out)?;
+        }
+        Ok(out)
+    }
 }
 
 fn build_update_self_status_params(status: &str) -> serde_json::Value {
@@ -1481,6 +1564,136 @@ fn merge_enterprise_profiles(
             }
         }
         _ => {}
+    }
+    Ok(())
+}
+
+const GID_CHUNK_SIZE: usize = 200;
+
+fn profile_os_code_for_target(target_os: &str) -> &'static str {
+    match target_os {
+        "windows" => "7",
+        "macos" => "6",
+        _ => "8",
+    }
+}
+
+fn profile_os_query_value() -> &'static str {
+    profile_os_code_for_target(std::env::consts::OS)
+}
+
+fn build_fetch_account_info_params(imei: &str) -> serde_json::Value {
+    serde_json::json!({
+        "avatar_size": 160,
+        "imei": imei,
+    })
+}
+
+fn build_full_avatar_params(fid: &str, imei: &str) -> serde_json::Value {
+    serde_json::json!({
+        "fid": fid,
+        "imei": imei,
+    })
+}
+
+fn build_profile_extra_params(profile_id: &str, imei: &str) -> serde_json::Value {
+    serde_json::json!({
+        "profile_id": profile_id,
+        "imei": imei,
+    })
+}
+
+fn build_update_user_mode_params(mode: i32) -> serde_json::Value {
+    serde_json::json!({
+        "mode": mode,
+    })
+}
+
+fn build_encrypt_global_noise_ids_params(noise_uids: &[&str]) -> serde_json::Value {
+    serde_json::json!({
+        "noiseUids": noise_uids,
+    })
+}
+
+fn build_decrypt_global_noise_ids_params(global_uids: &[&str]) -> Result<serde_json::Value> {
+    Ok(serde_json::json!({
+        "globalUids": serde_json::to_string(global_uids)?,
+    }))
+}
+
+fn unwrap_optional_data_wrapper(val: serde_json::Value) -> Result<Option<serde_json::Value>> {
+    let Some(parsed) = parse_value_if_json_str(val)? else {
+        return Ok(None);
+    };
+    if parsed
+        .as_object()
+        .is_some_and(|m| m.len() == 1 && m.contains_key("data"))
+    {
+        let inner = parsed
+            .get("data")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        return parse_value_if_json_str(inner);
+    }
+    Ok(Some(parsed))
+}
+
+fn parse_full_avatar(val: serde_json::Value) -> Result<FullAvatarInfo> {
+    let Some(parsed) = unwrap_optional_data_wrapper(val)? else {
+        return Ok(FullAvatarInfo::default());
+    };
+    if parsed.as_array().is_some_and(Vec::is_empty) {
+        return Ok(FullAvatarInfo::default());
+    }
+    Ok(serde_json::from_value(parsed)?)
+}
+
+fn parse_profile_extra(val: serde_json::Value) -> Result<ProfileExtraInfo> {
+    let Some(parsed) = unwrap_optional_data_wrapper(val)? else {
+        return Ok(ProfileExtraInfo::default());
+    };
+    if parsed.as_array().is_some_and(Vec::is_empty) {
+        return Ok(ProfileExtraInfo::default());
+    }
+    let mut info: ProfileExtraInfo = serde_json::from_value(parsed)?;
+    info.photos.retain(|s| !s.trim().is_empty());
+    info.bk_photos.retain(|s| !s.trim().is_empty());
+    info.group_ids.retain(|s| !s.trim().is_empty());
+    Ok(info)
+}
+
+fn merge_gid_map(val: serde_json::Value, out: &mut HashMap<String, String>) -> Result<()> {
+    let Some(mut parsed) = parse_value_if_json_str(val)? else {
+        return Ok(());
+    };
+    if parsed
+        .as_object()
+        .is_some_and(|m| m.len() == 1 && m.contains_key("data"))
+        && let Some(inner) = parsed.get("data")
+    {
+        if inner.is_null() {
+            return Ok(());
+        }
+        if let Some(obj) = parse_json_obj_or_str(Some(inner)) {
+            parsed = obj;
+        }
+    }
+    let Some(map) = parsed.as_object() else {
+        return Ok(());
+    };
+    out.reserve(map.len());
+    for (key, entry) in map {
+        let mapped = match entry {
+            serde_json::Value::String(s) => {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            }
+            serde_json::Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        };
+        if let Some(value) = mapped {
+            out.insert(key.clone(), value);
+        }
     }
     Ok(())
 }
@@ -2436,6 +2649,358 @@ mod tests {
         assert_eq!(seen["page"], 1);
         assert_eq!(seen["count"], 50);
         assert_eq!(seen["avatar"], 75);
+
+        let _ = srv.await;
+    }
+
+    #[test]
+    fn parses_full_avatar_and_profile_extra_variants() {
+        let snake_avatar: FullAvatarInfo = serde_json::from_value(serde_json::json!({
+            "full_avatar": "https://cdn/full.jpg",
+            "bk_full_avatar": "https://bk/full.jpg"
+        }))
+        .unwrap();
+        assert_eq!(snake_avatar.full_avatar, "https://cdn/full.jpg");
+        assert_eq!(snake_avatar.bk_full_avatar, "https://bk/full.jpg");
+
+        let camel_avatar: FullAvatarInfo = serde_json::from_value(serde_json::json!({
+            "fullAvatar": "https://cdn/camel.jpg",
+            "bkFullAvatar": null
+        }))
+        .unwrap();
+        assert_eq!(camel_avatar.full_avatar, "https://cdn/camel.jpg");
+        assert_eq!(camel_avatar.bk_full_avatar, "");
+
+        assert_eq!(
+            parse_full_avatar(serde_json::Value::Null).unwrap(),
+            FullAvatarInfo::default()
+        );
+        assert_eq!(
+            parse_full_avatar(serde_json::json!({ "data": null })).unwrap(),
+            FullAvatarInfo::default()
+        );
+        assert_eq!(
+            parse_full_avatar(serde_json::json!({ "data": [] })).unwrap(),
+            FullAvatarInfo::default()
+        );
+        assert_eq!(
+            parse_full_avatar(serde_json::json!({
+                "data": { "full_avatar": "https://cdn/nested.jpg" }
+            }))
+            .unwrap(),
+            FullAvatarInfo {
+                full_avatar: "https://cdn/nested.jpg".into(),
+                bk_full_avatar: String::new(),
+            }
+        );
+
+        let extra_camel: ProfileExtraInfo = serde_json::from_value(serde_json::json!({
+            "photos": ["https://cdn/p1.jpg"],
+            "bkPhotos": ["https://bk/p1.jpg"],
+            "groupIds": [12345, "67890"]
+        }))
+        .unwrap();
+        assert_eq!(extra_camel.photos, vec!["https://cdn/p1.jpg"]);
+        assert_eq!(extra_camel.bk_photos, vec!["https://bk/p1.jpg"]);
+        assert_eq!(extra_camel.group_ids, vec!["12345", "67890"]);
+
+        let extra_null: ProfileExtraInfo = serde_json::from_value(serde_json::json!({
+            "photos": null,
+            "bkPhotos": null,
+            "groupIds": null
+        }))
+        .unwrap();
+        assert!(extra_null.photos.is_empty());
+        assert!(extra_null.bk_photos.is_empty());
+        assert!(extra_null.group_ids.is_empty());
+
+        let parsed_extra = parse_profile_extra(serde_json::json!({
+            "data": {
+                "photos": ["https://cdn/p2.jpg", null, "  "],
+                "bk_photos": null,
+                "groupIds": [111, null, "222"]
+            }
+        }))
+        .unwrap();
+        assert_eq!(parsed_extra.photos, vec!["https://cdn/p2.jpg"]);
+        assert!(parsed_extra.bk_photos.is_empty());
+        assert_eq!(parsed_extra.group_ids, vec!["111", "222"]);
+        assert_eq!(
+            parse_profile_extra(serde_json::json!({ "data": null })).unwrap(),
+            ProfileExtraInfo::default()
+        );
+    }
+
+    #[test]
+    fn profile_helpers_and_gid_payload_formatting() {
+        assert_eq!(profile_os_code_for_target("windows"), "7");
+        assert_eq!(profile_os_code_for_target("macos"), "6");
+        assert_eq!(profile_os_code_for_target("linux"), "8");
+        assert_eq!(profile_os_code_for_target("freebsd"), "8");
+
+        let me_params = build_fetch_account_info_params("imei-me");
+        assert_eq!(me_params["avatar_size"], 160);
+        assert_eq!(me_params["imei"], "imei-me");
+
+        let ava_params = build_full_avatar_params("20002", "imei-me");
+        assert_eq!(ava_params["fid"], "20002");
+        assert_eq!(ava_params["imei"], "imei-me");
+
+        let extra_params = build_profile_extra_params("20002", "imei-me");
+        assert_eq!(extra_params["profile_id"], "20002");
+        assert_eq!(extra_params["imei"], "imei-me");
+
+        let mode_params = build_update_user_mode_params(3);
+        assert_eq!(mode_params["mode"], 3);
+
+        let enc_params = build_encrypt_global_noise_ids_params(&["n1", "n2"]);
+        assert_eq!(enc_params["noiseUids"], serde_json::json!(["n1", "n2"]));
+
+        let dec_params = build_decrypt_global_noise_ids_params(&["g1", "g2"]).unwrap();
+        assert_eq!(dec_params["globalUids"], serde_json::json!(r#"["g1","g2"]"#));
+
+        let mut out = HashMap::new();
+        merge_gid_map(
+            serde_json::json!({
+                "n1": "g1",
+                "n2": 9002,
+                "n3": null,
+                "n4": "   ",
+                "n5": true
+            }),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out.get("n1").map(String::as_str), Some("g1"));
+        assert_eq!(out.get("n2").map(String::as_str), Some("9002"));
+
+        let mut literal_data_key = HashMap::new();
+        merge_gid_map(serde_json::json!({ "data": "gid_literal" }), &mut literal_data_key).unwrap();
+        assert_eq!(
+            literal_data_key.get("data").map(String::as_str),
+            Some("gid_literal")
+        );
+    }
+
+    #[tokio::test]
+    async fn profile_and_gid_endpoints_roundtrip_over_http() {
+        use base64::Engine as _;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let key_b64 = base64::engine::general_purpose::STANDARD.encode(b"0123456789abcdef");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        type ReqRecord = (String, HashMap<String, String>, Option<serde_json::Value>);
+        let captured: Arc<Mutex<Vec<ReqRecord>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_srv = Arc::clone(&captured);
+        let key_srv = key_b64.clone();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..9 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::with_capacity(8192);
+                let mut tmp = [0u8; 4096];
+                let header_end;
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    assert!(n > 0);
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        break;
+                    }
+                }
+                let header = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let mut first = header.lines().next().unwrap_or("").split_whitespace();
+                let method = first.next().unwrap_or("").to_string();
+                assert_eq!(method, "GET");
+                let pq = first.next().unwrap_or("");
+                let parsed_url = url::Url::parse(&format!("http://localhost{pq}")).unwrap();
+                let path = parsed_url.path().to_string();
+                let query_map: HashMap<String, String> = parsed_url
+                    .query_pairs()
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect();
+                let decoded_params = query_map.get("params").map(|enc| {
+                    let pt = crypto::decode_aes(&key_srv, enc).unwrap();
+                    serde_json::from_str::<serde_json::Value>(&pt).unwrap()
+                });
+                cap_srv.lock().unwrap().push((
+                    path.clone(),
+                    query_map,
+                    decoded_params.clone(),
+                ));
+
+                let data_json = match path.as_str() {
+                    "/api/social/profile/me-v2" => serde_json::json!({
+                        "profile": {
+                            "userId": "10001",
+                            "displayName": "Me User"
+                        }
+                    }),
+                    "/api/social/profile/avatar" => {
+                        let fid = decoded_params
+                            .as_ref()
+                            .and_then(|p| p.get("fid"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if fid == "20002" {
+                            serde_json::json!({
+                                "full_avatar": "https://cdn/full.jpg",
+                                "bk_full_avatar": "https://bk/full.jpg"
+                            })
+                        } else {
+                            serde_json::Value::Null
+                        }
+                    }
+                    "/api/social/profile/extra" => serde_json::json!({
+                        "photos": ["https://cdn/p1.jpg"],
+                        "bkPhotos": null,
+                        "groupIds": [1001, "1002"]
+                    }),
+                    "/api/social/profile/mode" => serde_json::json!({ "status": 0 }),
+                    "/api/gid/encrypt" => {
+                        let noise = decoded_params.as_ref().unwrap()["noiseUids"]
+                            .as_array()
+                            .unwrap();
+                        let mut map = serde_json::Map::new();
+                        for (idx, item) in noise.iter().enumerate() {
+                            let uid = item.as_str().unwrap();
+                            if idx == 0 {
+                                map.insert(uid.to_string(), serde_json::json!(990001));
+                            } else {
+                                map.insert(uid.to_string(), serde_json::json!(format!("gid_{uid}")));
+                            }
+                        }
+                        serde_json::Value::Object(map)
+                    }
+                    "/api/gid/decrypt" => {
+                        let raw_str = decoded_params.as_ref().unwrap()["globalUids"]
+                            .as_str()
+                            .expect("globalUids must be JSON-encoded string");
+                        let gids: Vec<String> = serde_json::from_str(raw_str).unwrap();
+                        let mut map = serde_json::Map::new();
+                        for (idx, gid) in gids.iter().enumerate() {
+                            if idx == 0 {
+                                map.insert(gid.clone(), serde_json::Value::Null);
+                            } else if idx == 1 {
+                                map.insert(gid.clone(), serde_json::json!(""));
+                            } else {
+                                map.insert(gid.clone(), serde_json::json!(format!("noise_{gid}")));
+                            }
+                        }
+                        serde_json::Value::Object(map)
+                    }
+                    other => panic!("unexpected route {other}"),
+                };
+
+                let inner = serde_json::json!({
+                    "error_code": 0,
+                    "error_message": "",
+                    "data": data_json,
+                });
+                let outer = serde_json::json!({
+                    "error_code": 0,
+                    "error_message": "",
+                    "data": crypto::encode_aes(&key_srv, &inner.to_string()).unwrap(),
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    outer.len(),
+                    outer
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                sock.flush().await.unwrap();
+            }
+        });
+
+        let mut session = crate::auth::ZaloSession {
+            uid: "10001".into(),
+            imei: "imei-prof".into(),
+            secret_key: key_b64,
+            language: "vi".into(),
+            user_agent: "ua".into(),
+            api_version: crate::version::ApiVersionInfo::default(),
+            computer_name: String::new(),
+            cookies: Vec::new(),
+            login_info: crate::models::LoginInfo::default(),
+            server_info: crate::models::ServerInfo::default(),
+            zpw_chts_new: Vec::new(),
+            zpw_ctrs_new: Vec::new(),
+        };
+        session.login_info.zpw_service_map_v3.profile = vec![format!("http://{addr}")];
+        let client = ZaloClient::from_session(session).unwrap();
+
+        assert!(client.encrypt_global_noise_ids(&[]).await.unwrap().is_empty());
+        assert!(client.decrypt_global_noise_ids(&[]).await.unwrap().is_empty());
+        assert!(client.get_full_avatar("  ").await.is_err());
+        assert!(client.get_profile_extra("").await.is_err());
+
+        let me = client.fetch_account_info().await.unwrap();
+        assert_eq!(me.user_id, "10001");
+        assert_eq!(me.display_name, "Me User");
+
+        let ava = client.get_full_avatar("20002").await.unwrap();
+        assert_eq!(ava.full_avatar, "https://cdn/full.jpg");
+        assert_eq!(ava.bk_full_avatar, "https://bk/full.jpg");
+
+        let empty_ava = client.get_full_avatar("30003").await.unwrap();
+        assert_eq!(empty_ava, FullAvatarInfo::default());
+
+        let extra = client.get_profile_extra("20002").await.unwrap();
+        assert_eq!(extra.photos, vec!["https://cdn/p1.jpg"]);
+        assert!(extra.bk_photos.is_empty());
+        assert_eq!(extra.group_ids, vec!["1001", "1002"]);
+
+        client.update_user_mode(2).await.unwrap();
+
+        let noise_uids: Vec<String> = (1..=205).map(|i| format!("n{i}")).collect();
+        let encrypted = client.encrypt_global_noise_ids(&noise_uids).await.unwrap();
+        assert_eq!(encrypted.len(), 205);
+        assert_eq!(encrypted.get("n1").map(String::as_str), Some("990001"));
+        assert_eq!(encrypted.get("n205").map(String::as_str), Some("gid_n205"));
+
+        let global_uids: Vec<String> = (1..=205).map(|i| format!("g{i}")).collect();
+        let decrypted = client.decrypt_global_noise_ids(&global_uids).await.unwrap();
+        assert_eq!(decrypted.len(), 201);
+        assert!(!decrypted.contains_key("g1"));
+        assert!(!decrypted.contains_key("g2"));
+        assert_eq!(decrypted.get("g3").map(String::as_str), Some("noise_g3"));
+        assert_eq!(decrypted.get("g205").map(String::as_str), Some("noise_g205"));
+
+        {
+            let log = captured.lock().unwrap();
+            assert_eq!(log.len(), 9);
+            assert_eq!(log[0].0, "/api/social/profile/me-v2");
+            assert_eq!(
+                log[0].1.get("os").map(String::as_str),
+                Some(profile_os_query_value())
+            );
+            let me_p = log[0].2.as_ref().unwrap();
+            assert_eq!(me_p["avatar_size"], 160);
+            assert_eq!(me_p["imei"], "imei-prof");
+
+            assert_eq!(log[4].0, "/api/social/profile/mode");
+            assert_eq!(log[4].2.as_ref().unwrap()["mode"], 2);
+
+            let enc_chunk1 = log[5].2.as_ref().unwrap()["noiseUids"].as_array().unwrap();
+            let enc_chunk2 = log[6].2.as_ref().unwrap()["noiseUids"].as_array().unwrap();
+            assert_eq!(enc_chunk1.len(), 200);
+            assert_eq!(enc_chunk2.len(), 5);
+
+            let dec_chunk1: Vec<String> =
+                serde_json::from_str(log[7].2.as_ref().unwrap()["globalUids"].as_str().unwrap())
+                    .unwrap();
+            let dec_chunk2: Vec<String> =
+                serde_json::from_str(log[8].2.as_ref().unwrap()["globalUids"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(dec_chunk1.len(), 200);
+            assert_eq!(dec_chunk2.len(), 5);
+        }
 
         let _ = srv.await;
     }

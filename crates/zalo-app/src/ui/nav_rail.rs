@@ -76,6 +76,44 @@ fn ws_indicator_spec(
     }
 }
 
+fn resolve_self_nav_profile(state: &AppState, lang: &str) -> (String, String) {
+    let db_me = (!state.self_uid.is_empty())
+        .then(|| state.users.get(&state.self_uid))
+        .flatten();
+    let avatar = state
+        .self_user
+        .as_ref()
+        .map(|u| u.avatar.trim())
+        .filter(|s| !s.is_empty())
+        .or_else(|| db_me.map(|u| u.avatar.trim()).filter(|s| !s.is_empty()))
+        .unwrap_or("")
+        .to_string();
+    let name = state
+        .self_user
+        .as_ref()
+        .and_then(|u| {
+            [u.display_name.trim(), u.zalo_name.trim(), u.username.trim()]
+                .into_iter()
+                .find(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            db_me.and_then(|u| {
+                [u.display_name.trim(), u.zalo_name.trim(), u.username.trim()]
+                    .into_iter()
+                    .find(|s| !s.is_empty())
+            })
+        })
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if state.self_user.is_some() || db_me.is_some() {
+                tr(lang, "Tài khoản").to_string()
+            } else {
+                "Zalo".to_string()
+            }
+        });
+    (avatar, name)
+}
+
 pub fn draw(ui: &mut egui::Ui, state: &mut AppState, runtime: &RuntimeHandle) {
     let pal = theme::resolve_palette(
         state.theme,
@@ -96,20 +134,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, runtime: &RuntimeHandle) {
             ui.vertical_centered(|ui| {
                 let lang_owned = state.settings.ui_language.clone();
                 let lang = lang_owned.as_str();
-                let (self_avatar, self_name) = state
-                    .self_user
-                    .as_ref()
-                    .map(|u| {
-                        let name = if !u.display_name.is_empty() {
-                            u.display_name.clone()
-                        } else if !u.zalo_name.is_empty() {
-                            u.zalo_name.clone()
-                        } else {
-                            tr(lang, "Tài khoản").to_string()
-                        };
-                        (u.avatar.clone(), name)
-                    })
-                    .unwrap_or_else(|| (String::new(), "Zalo".to_string()));
+                let (self_avatar, self_name) = resolve_self_nav_profile(state, lang);
 
                 let av_resp = avatar::draw_avatar_on(
                     ui,

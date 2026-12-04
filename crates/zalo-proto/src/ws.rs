@@ -16,7 +16,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_websockets::{
-    ClientBuilder, CloseCode, Connector, MaybeTlsStream, Message, WebSocketStream,
+    ClientBuilder, CloseCode, Config, Connector, Limits, MaybeTlsStream, Message, WebSocketStream,
 };
 
 pub use crate::api::e2ee::E2eeInitDeviceEntry;
@@ -151,6 +151,7 @@ pub enum WsEvent {
     },
     E2eeDeliveryAcks {
         cmd: u16,
+        sub_cmd: u8,
         is_group: bool,
         items: Vec<serde_json::Value>,
         more: bool,
@@ -268,7 +269,8 @@ impl WsHandle {
     ) -> Result<()> {
         let last_val = match last_id.map(str::trim).filter(|s| !s.is_empty()) {
             Some(id) => serde_json::Value::String(id.to_string()),
-            None => serde_json::json!(1),
+            None if matches!(cmd, 518 | 519) => serde_json::json!(1),
+            None => serde_json::Value::String("1".to_string()),
         };
         let data = serde_json::json!({
             "first": first,
@@ -532,7 +534,7 @@ impl WsHandle {
         self.request_and_wait(1, 544, 0, data).await
     }
 
-    /// Acknowledges processed E2EE session control items (`cmd = 545, subCmd = 0`).
+    /// Acknowledges processed E2EE session control items (`cmd = 545, subCmd = 1`).
     pub async fn e2ee_done_process_session(
         &self,
         info: Vec<serde_json::Value>,
@@ -543,7 +545,7 @@ impl WsHandle {
                 "info": info,
             },
         });
-        self.request_and_wait(1, 545, 0, data).await
+        self.request_and_wait(1, 545, 1, data).await
     }
 
     /// Notifies peers that our E2EE key was rotated/deleted (`cmd = 547, subCmd = 0`).
@@ -563,7 +565,7 @@ impl WsHandle {
         self.request_and_wait(1, 547, 0, data).await
     }
 
-    /// Deletes processed E2EE offline ACK entries (`cmd = 557` 1-1 or `558` Group, `subCmd = 0`).
+    /// Deletes processed E2EE offline ACK entries (`cmd = 557` 1-1 or `558` Group, `subCmd = 1`).
     pub async fn e2ee_delete_queue_ack(
         &self,
         is_group: bool,
@@ -575,7 +577,7 @@ impl WsHandle {
                 "delivereds": delivereds,
             },
         });
-        self.request_and_wait(1, cmd, 0, data).await
+        self.request_and_wait(1, cmd, 1, data).await
     }
 
     /// Checks whether UIDs support 1-1 E2EE (`cmd = 560, subCmd = 0`).
@@ -639,7 +641,7 @@ impl WsHandle {
         self.request_and_wait(1, 580, 0, data).await
     }
 
-    /// Checks whether group members support Group E2EE (`cmd = 562, subCmd = 1`).
+    /// Checks whether group members support Group E2EE (`cmd = 562, subCmd = 0`).
     pub async fn check_e2ee_group_compatible(
         &self,
         group_id: &str,
@@ -654,10 +656,10 @@ impl WsHandle {
                 "enableEE": if enable { 1 } else { 0 },
             },
         });
-        self.request_and_wait(1, 562, 1, data).await
+        self.request_and_wait(1, 562, 0, data).await
     }
 
-    /// Sends Group E2EE session initialization / sender-key distribution payloads (`cmd = 561, subCmd = 1`).
+    /// Sends Group E2EE session initialization / sender-key distribution payloads (`cmd = 561, subCmd = 0`).
     pub async fn send_e2ee_group_init(
         &self,
         group_id: &str,
@@ -680,10 +682,10 @@ impl WsHandle {
                 "tId": clean_gid,
             },
         });
-        self.request_and_wait(1, 561, 1, data).await
+        self.request_and_wait(1, 561, 0, data).await
     }
 
-    /// Reports Group E2EE session init decryption failure (`cmd = 559, subCmd = 1`).
+    /// Reports Group E2EE session init decryption failure (`cmd = 559, subCmd = 0`).
     pub async fn send_e2ee_group_init_failed_ack(
         &self,
         group_id: &str,
@@ -704,14 +706,14 @@ impl WsHandle {
                 "groupId": clean_gid,
                 "uidTo": clean_to_uid,
                 "toDeviceId": to_device_id.trim(),
-                "ts": ts,
+                "ts": ts.to_string(),
                 "err": err,
             },
         });
-        self.request_and_wait(1, 559, 1, data).await
+        self.request_and_wait(1, 559, 0, data).await
     }
 
-    /// Acknowledges stale Group E2EE sessions (`cmd = 546, subCmd = 1`).
+    /// Acknowledges stale Group E2EE sessions (`cmd = 546, subCmd = 0`).
     pub async fn send_e2ee_group_sessions_stale_ack(
         &self,
         group_ids: &[String],
@@ -732,10 +734,10 @@ impl WsHandle {
                 "ts": ts.to_string(),
             },
         });
-        self.request_and_wait(1, 546, 1, data).await
+        self.request_and_wait(1, 546, 0, data).await
     }
 
-    /// Downgrades / disables Group E2EE for `group_id` (`cmd = 582, subCmd = 1`).
+    /// Downgrades / disables Group E2EE for `group_id` (`cmd = 582, subCmd = 0`).
     pub async fn downgrade_e2ee_group(
         &self,
         group_id: &str,
@@ -750,7 +752,7 @@ impl WsHandle {
                 "reason": reason.unwrap_or(0),
             },
         });
-        self.request_and_wait(1, 582, 1, data).await
+        self.request_and_wait(1, 582, 0, data).await
     }
 
     /// Fetches PC-to-Mobile message backup retention config (`cmd = 634, subCmd = 0`).
@@ -921,13 +923,13 @@ async fn run_ws_loop(
             }
         };
 
-        let mut builder = ClientBuilder::from_uri(uri.clone());
+        let mut builder = build_ws_client_builder(&uri);
         if http.api_version().api_type != crate::version::DESKTOP_WIN_API_TYPE
             && let Ok(val) = HeaderValue::from_str("https://chat.zalo.me")
         {
             builder = builder
                 .add_header(http::header::ORIGIN, val)
-                .unwrap_or_else(|_| ClientBuilder::from_uri(uri.clone()));
+                .unwrap_or_else(|_| build_ws_client_builder(&uri));
         }
         builder = add_opt_header(builder, http::header::USER_AGENT, http.user_agent());
         builder = add_opt_header(
@@ -1054,6 +1056,7 @@ async fn run_ws_loop(
                             }
                             match encode_ws_frame(version, cmd, sub_cmd, &data) {
                                 Ok(bytes) => {
+                                    tracing::debug!(v = version, cmd, sub_cmd, len = bytes.len(), "Sending WS binary frame");
                                     if let Err(e) = ws_stream.send(Message::binary(bytes)).await {
                                         let _ = event_tx.send(WsEvent::Error(format!("WS send error: {e}")));
                                         break;
@@ -1095,9 +1098,6 @@ async fn run_ws_loop(
                         Some(Ok(msg)) => {
                             last_activity = tokio::time::Instant::now();
                             if msg.is_ping() {
-                                let payload = msg.into_payload();
-                                let _ = ws_stream.send(Message::pong(payload)).await;
-                                let _ = ws_stream.flush().await;
                                 continue;
                             }
                             if msg.is_pong() {
@@ -1113,6 +1113,9 @@ async fn run_ws_loop(
                             }
                             if msg.is_binary() {
                                 let bytes = msg.into_payload();
+                                if let Ok((v, cmd, sub_cmd)) = decode_ws_header(&bytes) {
+                                    tracing::debug!(v, cmd, sub_cmd, len = bytes.len(), "Received WS binary frame");
+                                }
                                 let was_ping_active = ping_active;
                                 if let Err(err) = handle_binary_frame_with_waiters(
                                     &bytes,
@@ -1164,6 +1167,7 @@ async fn run_ws_loop(
             for (_, tx) in guard.drain() {
                 let _ = tx.send(Err(ZaloError::WebSocket("WebSocket disconnected".into())));
             }
+            guard.shrink_to_fit();
         }
         while let Ok(cmd) = cmd_rx.try_recv() {
             if matches!(cmd, OutgoingCommand::Stop) {
@@ -1198,6 +1202,12 @@ async fn run_ws_loop(
         });
         break;
     }
+}
+
+fn build_ws_client_builder(uri: &http::Uri) -> ClientBuilder<'static> {
+    ClientBuilder::from_uri(uri.clone())
+        .limits(Limits::default().max_payload_len(Some(16 * 1024 * 1024)))
+        .config(Config::default().frame_size(256 * 1024))
 }
 
 fn add_opt_header<'a>(
@@ -2326,6 +2336,7 @@ fn handle_binary_frame_body(
         if !items.is_empty() || more {
             let _ = event_tx.send(WsEvent::E2eeDeliveryAcks {
                 cmd,
+                sub_cmd,
                 is_group: matches!(cmd, 554 | 519 | 558),
                 items,
                 more,
@@ -2434,6 +2445,7 @@ fn handle_binary_frame_body(
             if !items.is_empty() || more {
                 let _ = event_tx.send(WsEvent::E2eeDeliveryAcks {
                     cmd,
+                    sub_cmd,
                     is_group: true,
                     items,
                     more,
@@ -6056,6 +6068,7 @@ mod tests {
             ev_rx.try_recv().unwrap(),
             WsEvent::E2eeDeliveryAcks {
                 cmd: 518,
+                sub_cmd: 1,
                 is_group: false,
                 ref items,
                 more: true,
@@ -7017,7 +7030,7 @@ mod tests {
             req_waiters: Arc::new(Mutex::new(HashMap::new())),
         };
 
-        // 1. Outgoing 562, 561, 559, 546, 582 payloads & sub_cmd == 1 waiter resolution.
+        // 1. Outgoing 562, 561, 559, 546, 582 payloads & sub_cmd == 0 waiter resolution.
         let h562 = handle.clone();
         let t562 = tokio::spawn(async move {
             h562.check_e2ee_group_compatible("g9001", &["20002".into(), "30003".into()], true)
@@ -7032,7 +7045,7 @@ mod tests {
             OutgoingCommand::SendFrame { cmd, sub_cmd, data, .. } => (cmd, sub_cmd, data),
             OutgoingCommand::Stop => panic!("expected SendFrame"),
         };
-        assert_eq!((cmd_562, sub_562), (562, 1));
+        assert_eq!((cmd_562, sub_562), (562, 0));
         assert_eq!(data_562["data"]["groupId"], "9001");
         assert_eq!(data_562["data"]["enableEE"], 1);
         assert_eq!(data_562["data"]["uids"], serde_json::json!(["20002", "30003"]));
@@ -7082,7 +7095,7 @@ mod tests {
             OutgoingCommand::SendFrame { cmd, sub_cmd, data, .. } => (cmd, sub_cmd, data),
             OutgoingCommand::Stop => panic!("expected SendFrame"),
         };
-        assert_eq!((cmd_561, sub_561), (561, 1));
+        assert_eq!((cmd_561, sub_561), (561, 0));
         assert_eq!(data_561["data"]["type"], 1);
         assert_eq!(data_561["data"]["uidTo"], "20002");
         assert_eq!(data_561["data"]["tId"], "9001");
@@ -7121,11 +7134,11 @@ mod tests {
             OutgoingCommand::SendFrame { cmd, sub_cmd, data, .. } => (cmd, sub_cmd, data),
             OutgoingCommand::Stop => panic!("expected SendFrame"),
         };
-        assert_eq!((cmd_559, sub_559), (559, 1));
+        assert_eq!((cmd_559, sub_559), (559, 0));
         assert_eq!(data_559["data"]["groupId"], "9001");
         assert_eq!(data_559["data"]["uidTo"], "20002");
         assert_eq!(data_559["data"]["toDeviceId"], "dev-2");
-        assert_eq!(data_559["data"]["ts"], 1_700_000_001);
+        assert_eq!(data_559["data"]["ts"], "1700000001");
         assert_eq!(data_559["data"]["err"], -4);
         let req_id_559 = data_559["reqId"].as_str().unwrap().to_string();
         let reply_559 = make_frame(
@@ -7158,7 +7171,7 @@ mod tests {
             OutgoingCommand::SendFrame { cmd, sub_cmd, data, .. } => (cmd, sub_cmd, data),
             OutgoingCommand::Stop => panic!("expected SendFrame"),
         };
-        assert_eq!((cmd_546, sub_546), (546, 1));
+        assert_eq!((cmd_546, sub_546), (546, 0));
         assert_eq!(data_546["data"]["groupIds"], serde_json::json!(["9001", "9002"]));
         assert_eq!(data_546["data"]["ts"], "1700000002");
         let req_id_546 = data_546["reqId"].as_str().unwrap().to_string();
@@ -7190,7 +7203,7 @@ mod tests {
             OutgoingCommand::SendFrame { cmd, sub_cmd, data, .. } => (cmd, sub_cmd, data),
             OutgoingCommand::Stop => panic!("expected SendFrame"),
         };
-        assert_eq!((cmd_582, sub_582), (582, 1));
+        assert_eq!((cmd_582, sub_582), (582, 0));
         assert_eq!(data_582["data"]["destId"], "9001");
         assert_eq!(data_582["data"]["id"], 4242);
         assert_eq!(data_582["data"]["reason"], 0);
@@ -7272,6 +7285,7 @@ mod tests {
                 ev_rx.try_recv().unwrap(),
                 WsEvent::E2eeDeliveryAcks {
                     cmd: c,
+                    sub_cmd: 0,
                     is_group: true,
                     ref items,
                     more: true,
@@ -7295,7 +7309,7 @@ mod tests {
             OutgoingCommand::SendFrame { cmd, sub_cmd, data, .. } => (cmd, sub_cmd, data),
             OutgoingCommand::Stop => panic!("expected SendFrame"),
         };
-        assert_eq!((cmd_558, sub_558), (558, 0));
+        assert_eq!((cmd_558, sub_558), (558, 1));
         let req_id_558 = data_558["reqId"].as_str().unwrap().to_string();
         let reply_558 = make_frame(
             1,
@@ -7486,5 +7500,127 @@ mod tests {
             ev_rx.try_recv().is_err(),
             "update_group_type must not emit duplicate GroupEvent"
         );
+    }
+
+    #[tokio::test]
+    async fn e2ee_done_process_session_557_and_offline_queue_wire_contract() {
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        drop(stop_rx);
+        let handle = WsHandle {
+            cmd_tx,
+            stop_tx: Arc::new(_stop_tx),
+            req_seq: Arc::new(AtomicU64::new(1)),
+            req_waiters: Arc::new(Mutex::new(HashMap::new())),
+        };
+        let cfg = WsConfig {
+            uid: "10001".into(),
+            urls: vec!["wss://ws1-msg.chat.zalo.me".into()],
+            socket_settings: SocketSettings::default(),
+            self_listen: false,
+            retry_on_close: false,
+        };
+        let callbacks: UploadCallbacksMap = Arc::new(Mutex::new(HashMap::new()));
+        let completed: CompletedUploadsMap = Arc::new(Mutex::new(HashMap::new()));
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let mut cipher_key = None;
+        let mut ping_active = true;
+        let mut dup = false;
+        let mut retries = HashMap::new();
+
+        // 1. cmd=545 sends sub_cmd=1 with data.queueName="" and data.info.
+        let h545 = handle.clone();
+        let t545 = tokio::spawn(async move {
+            h545.e2ee_done_process_session(vec![serde_json::json!({
+                "gid": "msg-543",
+                "cmd": 543,
+                "subCmd": 0,
+                "sid": "30003",
+                "deviceId": 0
+            })])
+            .await
+            .unwrap()
+        });
+        let (cmd_545, sub_545, data_545) =
+            match tokio::time::timeout(Duration::from_secs(2), cmd_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                OutgoingCommand::SendFrame { cmd, sub_cmd, data, .. } => (cmd, sub_cmd, data),
+                OutgoingCommand::Stop => panic!("expected SendFrame"),
+            };
+        assert_eq!((cmd_545, sub_545), (545, 1));
+        assert_eq!(data_545["data"]["queueName"], "");
+        assert_eq!(data_545["data"]["info"][0]["gid"], "msg-543");
+        assert_eq!(data_545["data"]["info"][0]["sid"], "30003");
+        let req_id_545 = data_545["reqId"].as_str().unwrap().to_string();
+        let reply_545 = make_frame(
+            1,
+            545,
+            1,
+            &serde_json::json!({
+                "encrypt": 0,
+                "data": serde_json::json!({ "reqId": req_id_545, "data": { "ok": true } }).to_string()
+            }),
+        );
+        handle_binary_frame_with_waiters(
+            &reply_545, &cfg, &mut cipher_key, &mut ping_active, &callbacks, &completed, &ev_tx,
+            &mut dup, &mut retries, Some(&handle.req_waiters),
+        )
+        .unwrap();
+        assert_eq!(t545.await.unwrap()["ok"], true);
+
+        // 2. cmd=557 (1-1 e2ee_delete_queue_ack) sends sub_cmd=1.
+        let h557 = handle.clone();
+        let t557 = tokio::spawn(async move {
+            h557.e2ee_delete_queue_ack(false, vec![serde_json::json!({ "msgId": "m-557" })])
+                .await
+                .unwrap()
+        });
+        let (cmd_557, sub_557, data_557) =
+            match tokio::time::timeout(Duration::from_secs(2), cmd_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                OutgoingCommand::SendFrame { cmd, sub_cmd, data, .. } => (cmd, sub_cmd, data),
+                OutgoingCommand::Stop => panic!("expected SendFrame"),
+            };
+        assert_eq!((cmd_557, sub_557), (557, 1));
+        let req_id_557 = data_557["reqId"].as_str().unwrap().to_string();
+        let reply_557 = make_frame(
+            1,
+            557,
+            1,
+            &serde_json::json!({
+                "encrypt": 0,
+                "data": serde_json::json!({ "reqId": req_id_557, "data": { "deleted": 1 } }).to_string()
+            }),
+        );
+        handle_binary_frame_with_waiters(
+            &reply_557, &cfg, &mut cipher_key, &mut ping_active, &callbacks, &completed, &ev_tx,
+            &mut dup, &mut retries, Some(&handle.req_waiters),
+        )
+        .unwrap();
+        assert_eq!(t557.await.unwrap()["deleted"], 1);
+
+        // 3. request_offline_queue uses string "1" for 510/515/517 and numeric 1 for 518/519.
+        for (cmd, sub, expected) in [
+            (510u16, 1u8, serde_json::json!("1")),
+            (515u16, 0u8, serde_json::json!("1")),
+            (517u16, 0u8, serde_json::json!("1")),
+            (518u16, 0u8, serde_json::json!(1)),
+            (519u16, 0u8, serde_json::json!(1)),
+        ] {
+            handle.request_offline_queue(cmd, sub, true, None).unwrap();
+            let (got_cmd, got_sub, got_data) = match cmd_rx.try_recv().unwrap() {
+                OutgoingCommand::SendFrame { cmd, sub_cmd, data, .. } => (cmd, sub_cmd, data),
+                OutgoingCommand::Stop => panic!("expected SendFrame"),
+            };
+            assert_eq!((got_cmd, got_sub), (cmd, sub));
+            assert_eq!(got_data["first"], true);
+            assert_eq!(got_data["lastId"], expected);
+        }
     }
 }

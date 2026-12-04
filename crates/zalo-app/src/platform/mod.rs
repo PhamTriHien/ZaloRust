@@ -2505,6 +2505,8 @@ pub fn prepare_named_temp_file_for_shell(
 #[cfg(windows)]
 pub mod media_win;
 #[cfg(windows)]
+pub mod ort_win;
+#[cfg(windows)]
 pub mod windows;
 
 #[cfg(windows)]
@@ -2525,7 +2527,8 @@ pub use windows::{
     set_ui_language, set_window_capture_protection, set_zalo_uri_protocol_registered,
     show_winrt_toast, show_winrt_toast_for_thread, shutdown_toast_com_activator,
     start_file_drag_out, take_os_session_locked_event, take_power_resumed,
-    take_toggle_window_hotkey_pressed, thread_toast_group, update_global_screenshot_hotkey,
+    take_toggle_window_hotkey_pressed, thread_toast_group, trim_process_memory,
+    update_global_screenshot_hotkey,
     update_global_toggle_window_hotkey, update_tray_status, update_windows_jump_list,
     write_clipboard_file_paths, write_clipboard_image_rgba, write_clipboard_rich_html,
 };
@@ -2695,6 +2698,26 @@ pub mod media_win {
     pub fn decode_qr_from_image_bytes(_bytes: &[u8]) -> Option<String> {
         None
     }
+}
+
+#[cfg(not(windows))]
+pub mod ort_win {
+    use std::path::Path;
+
+    pub fn is_onnxruntime_available() -> bool {
+        false
+    }
+
+    pub fn run_rmbg_1_4_matte(
+        _model_path: &Path,
+        _input_nchw_f32: &[f32],
+    ) -> anyhow::Result<Vec<f32>> {
+        Err(anyhow::anyhow!(
+            "ONNX Runtime chỉ hỗ trợ trên Windows."
+        ))
+    }
+
+    pub fn release_cached_session() {}
 }
 
 #[cfg(not(windows))]
@@ -3048,6 +3071,9 @@ pub fn reveal_in_explorer(path: &Path) {
     };
     let _ = open::that_detached(target);
 }
+
+#[cfg(not(windows))]
+pub fn trim_process_memory() {}
 
 #[cfg(test)]
 mod tests {

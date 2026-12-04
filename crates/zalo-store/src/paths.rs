@@ -6,37 +6,46 @@ use crate::error::{Result, StoreError};
 
 const APP_FOLDER_NAME: &str = "ZaloRust";
 
-/// Resolves the Windows `%LOCALAPPDATA%` directory via `SHGetKnownFolderPath`.
+/// Resolves the Windows `%LOCALAPPDATA%` directory via `SHGetKnownFolderPath` (cached per process).
 #[cfg(windows)]
 fn resolve_windows_known_local_app_data() -> Option<PathBuf> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
+    use std::sync::OnceLock;
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, KF_FLAG_CREATE, SHGetKnownFolderPath};
     use windows::core::PWSTR;
 
-    struct CoTaskMemStr(PWSTR);
+    static KNOWN_LOCAL_APP_DATA: OnceLock<Option<PathBuf>> = OnceLock::new();
 
-    impl Drop for CoTaskMemStr {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    CoTaskMemFree(Some(self.0.as_ptr().cast()));
+    KNOWN_LOCAL_APP_DATA
+        .get_or_init(|| {
+            struct CoTaskMemStr(PWSTR);
+
+            impl Drop for CoTaskMemStr {
+                fn drop(&mut self) {
+                    if !self.0.is_null() {
+                        unsafe {
+                            CoTaskMemFree(Some(self.0.as_ptr().cast()));
+                        }
+                    }
                 }
             }
-        }
-    }
 
-    let raw = unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_CREATE, None) }.ok()?;
-    let guard = CoTaskMemStr(raw);
-    if guard.0.is_null() {
-        return None;
-    }
-    let wide = unsafe { guard.0.as_wide() };
-    if wide.is_empty() {
-        return None;
-    }
-    Some(PathBuf::from(OsString::from_wide(wide)))
+            let raw =
+                unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_CREATE, None) }
+                    .ok()?;
+            let guard = CoTaskMemStr(raw);
+            if guard.0.is_null() {
+                return None;
+            }
+            let wide = unsafe { guard.0.as_wide() };
+            if wide.is_empty() {
+                return None;
+            }
+            Some(PathBuf::from(OsString::from_wide(wide)))
+        })
+        .clone()
 }
 
 fn resolve_local_app_data_root() -> Result<PathBuf> {
@@ -104,6 +113,27 @@ pub fn media_cache_dir() -> Result<PathBuf> {
     let dir = app_data_dir()?.join("cache");
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
+}
+
+/// Returns the media cache directory (`%LOCALAPPDATA%\ZaloRust\cache\`) without creating directories.
+pub fn peek_media_cache_dir() -> Option<PathBuf> {
+    resolve_local_app_data_root()
+        .ok()
+        .map(|r| r.join(APP_FOLDER_NAME).join("cache"))
+}
+
+/// Returns the local AI models directory (`%LOCALAPPDATA%\ZaloRust\models\`), creating it if needed.
+pub fn models_dir() -> Result<PathBuf> {
+    let dir = app_data_dir()?.join("models");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// Returns the local AI models directory (`%LOCALAPPDATA%\ZaloRust\models\`) without creating directories.
+pub fn peek_models_dir() -> Option<PathBuf> {
+    resolve_local_app_data_root()
+        .ok()
+        .map(|r| r.join(APP_FOLDER_NAME).join("models"))
 }
 
 /// Returns the application logs directory (`%LOCALAPPDATA%\ZaloRust\logs\`), creating it if needed.
@@ -207,6 +237,14 @@ pub fn account_media_cache_dir(uid: &str) -> Result<PathBuf> {
     let dir = account_dir(uid)?.join("cache");
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
+}
+
+/// Returns the per-account media cache directory (`%LOCALAPPDATA%\ZaloRust\accounts\<uid>\cache\`) without creating directories.
+pub fn peek_account_media_cache_dir(uid: &str) -> Option<PathBuf> {
+    let segment = sanitize_account_uid(uid).ok()?;
+    resolve_local_app_data_root()
+        .ok()
+        .map(|r| r.join(APP_FOLDER_NAME).join("accounts").join(segment).join("cache"))
 }
 
 /// Returns the per-account custom stickers directory (`%LOCALAPPDATA%\ZaloRust\accounts\<uid>\custom_stickers\`), creating it if needed.
@@ -350,5 +388,42 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&acct_dir);
         let _ = std::fs::remove_dir_all(&dirty_dir);
+    }
+
+    #[test]
+    fn peek_media_cache_helpers_match_paths_without_creating_account_dirs() {
+        let root = app_data_dir().expect("app_data_dir");
+        let peeked_root_cache = peek_media_cache_dir().expect("peek_media_cache_dir");
+        assert_eq!(peeked_root_cache, media_cache_dir().expect("media_cache_dir"));
+
+        let peeked_models = peek_models_dir().expect("peek_models_dir");
+        let models = models_dir().expect("models_dir");
+        assert!(models.is_dir());
+        assert_eq!(models.parent(), Some(root.as_path()));
+        assert_eq!(models.file_name().and_then(|s| s.to_str()), Some("models"));
+        assert_eq!(peeked_models, models);
+
+        let match_uid = format!("peek_match_{}", std::process::id());
+        let match_acct_dir = root.join("accounts").join(&match_uid);
+        let _ = std::fs::remove_dir_all(&match_acct_dir);
+        let peeked_acct_cache =
+            peek_account_media_cache_dir(&match_uid).expect("peek_account_media_cache_dir");
+        assert!(!match_acct_dir.exists());
+        assert_eq!(
+            peeked_acct_cache,
+            account_media_cache_dir(&match_uid).expect("account_media_cache_dir")
+        );
+        let _ = std::fs::remove_dir_all(&match_acct_dir);
+
+        let bogus_uid = format!("peek_bogus_{}", std::process::id());
+        let bogus_acct_dir = root.join("accounts").join(&bogus_uid);
+        let _ = std::fs::remove_dir_all(&bogus_acct_dir);
+        let bogus_peek = peek_account_media_cache_dir(&bogus_uid).expect("peek bogus uid");
+        assert_eq!(bogus_peek, bogus_acct_dir.join("cache"));
+        assert!(!bogus_acct_dir.exists());
+        assert!(!bogus_peek.exists());
+
+        assert!(peek_account_media_cache_dir("").is_none());
+        assert!(peek_account_media_cache_dir("../..").is_none());
     }
 }

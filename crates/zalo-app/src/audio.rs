@@ -132,12 +132,14 @@ enum AudioCmd {
     StopLoopback,
     SetOutputDevice(Option<String>),
     ReopenOutputDevice,
+    ReleaseIdleOutput,
     Shutdown,
 }
 
 pub struct AudioEngine {
     cmd_tx: mpsc::Sender<AudioCmd>,
     snapshot: Arc<Mutex<AudioPlaybackSnapshot>>,
+    state_notify: Arc<tokio::sync::Notify>,
 }
 
 impl Default for AudioEngine {
@@ -150,13 +152,23 @@ impl AudioEngine {
     pub fn new() -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let snapshot = Arc::new(Mutex::new(AudioPlaybackSnapshot::default()));
+        let state_notify = Arc::new(tokio::sync::Notify::new());
         let worker_snapshot = Arc::clone(&snapshot);
+        let worker_notify = Arc::clone(&state_notify);
 
         let _ = thread::Builder::new()
             .name("zalo-audio".to_string())
-            .spawn(move || audio_worker_loop(cmd_rx, worker_snapshot));
+            .spawn(move || audio_worker_loop(cmd_rx, worker_snapshot, worker_notify));
 
-        Self { cmd_tx, snapshot }
+        Self {
+            cmd_tx,
+            snapshot,
+            state_notify,
+        }
+    }
+
+    pub fn state_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.state_notify)
     }
 
     pub fn play_voice(
@@ -198,9 +210,11 @@ impl AudioEngine {
                 reply: reply_tx,
             })
             .map_err(|_| anyhow!("Luồng âm thanh đã ngừng hoạt động"))?;
-        reply_rx
+        let res = reply_rx
             .recv()
-            .map_err(|_| anyhow!("Không nhận được phản hồi từ bộ phát âm thanh"))?
+            .map_err(|_| anyhow!("Không nhận được phản hồi từ bộ phát âm thanh"))?;
+        self.state_notify.notify_one();
+        res
     }
 
     /// Plays in-memory WAV bytes for recorded voice preview using the active playback controls.
@@ -225,14 +239,18 @@ impl AudioEngine {
             snap.is_paused = !snap.is_paused;
             snap.is_playing = !snap.is_paused;
         }
-        let _ = self.cmd_tx.send(AudioCmd::TogglePause);
+        if self.cmd_tx.send(AudioCmd::TogglePause).is_ok() {
+            self.state_notify.notify_one();
+        }
     }
 
     pub fn stop(&self) {
         if let Ok(mut snap) = self.snapshot.lock() {
             snap.clear_track();
         }
-        let _ = self.cmd_tx.send(AudioCmd::Stop);
+        if self.cmd_tx.send(AudioCmd::Stop).is_ok() {
+            self.state_notify.notify_one();
+        }
     }
 
     pub fn set_speed(&self, speed: f32) {
@@ -240,7 +258,9 @@ impl AudioEngine {
         if let Ok(mut snap) = self.snapshot.lock() {
             snap.speed = clean;
         }
-        let _ = self.cmd_tx.send(AudioCmd::SetSpeed(clean));
+        if self.cmd_tx.send(AudioCmd::SetSpeed(clean)).is_ok() {
+            self.state_notify.notify_one();
+        }
     }
 
     pub fn seek_fraction(&self, frac: f32) {
@@ -251,7 +271,9 @@ impl AudioEngine {
         {
             snap.position_secs = clamped * snap.duration_secs;
         }
-        let _ = self.cmd_tx.send(AudioCmd::SeekFraction(clamped));
+        if self.cmd_tx.send(AudioCmd::SeekFraction(clamped)).is_ok() {
+            self.state_notify.notify_one();
+        }
     }
 
     pub fn snapshot(&self) -> AudioPlaybackSnapshot {
@@ -274,12 +296,17 @@ impl AudioEngine {
         if clean_volume <= 0.001 {
             return false;
         }
-        self.cmd_tx
+        let sent = self
+            .cmd_tx
             .send(AudioCmd::PlayNotificationChime {
                 tone,
                 volume: clean_volume,
             })
-            .is_ok()
+            .is_ok();
+        if sent {
+            self.state_notify.notify_one();
+        }
+        sent
     }
 
     pub fn play_speaker_test_tone(&self, volume: f32) -> bool {
@@ -287,48 +314,81 @@ impl AudioEngine {
         if effective_volume <= 0.001 {
             return false;
         }
-        self.cmd_tx
+        let sent = self
+            .cmd_tx
             .send(AudioCmd::PlaySpeakerTestTone {
                 volume: effective_volume,
             })
-            .is_ok()
+            .is_ok();
+        if sent {
+            self.state_notify.notify_one();
+        }
+        sent
     }
 
     pub fn push_loopback_pcm(&self, samples: Vec<f32>, sample_rate: u32, channels: u16) {
         if samples.is_empty() || sample_rate == 0 || channels == 0 {
             return;
         }
-        let _ = self.cmd_tx.send(AudioCmd::PushLoopbackPcm {
-            samples,
-            sample_rate,
-            channels,
-        });
+        if self
+            .cmd_tx
+            .send(AudioCmd::PushLoopbackPcm {
+                samples,
+                sample_rate,
+                channels,
+            })
+            .is_ok()
+        {
+            self.state_notify.notify_one();
+        }
     }
 
     pub fn stop_loopback(&self) {
-        let _ = self.cmd_tx.send(AudioCmd::StopLoopback);
+        if self.cmd_tx.send(AudioCmd::StopLoopback).is_ok() {
+            self.state_notify.notify_one();
+        }
     }
 
     pub fn set_output_device(&self, device_id: Option<String>) {
         let clean_id = device_id
             .map(|id| id.trim().to_string())
             .filter(|id| !id.is_empty());
-        let _ = self.cmd_tx.send(AudioCmd::SetOutputDevice(clean_id));
+        if self
+            .cmd_tx
+            .send(AudioCmd::SetOutputDevice(clean_id))
+            .is_ok()
+        {
+            self.state_notify.notify_one();
+        }
     }
 
     pub fn reopen_output_device(&self) {
-        let _ = self.cmd_tx.send(AudioCmd::ReopenOutputDevice);
+        if self.cmd_tx.send(AudioCmd::ReopenOutputDevice).is_ok() {
+            self.state_notify.notify_one();
+        }
+    }
+
+    pub fn release_idle_output(&self) {
+        let _ = self.cmd_tx.send(AudioCmd::ReleaseIdleOutput);
     }
 
     pub fn start_ringtone(&self, volume: f32) {
         let clean_volume = clamp_volume(volume);
-        let _ = self.cmd_tx.send(AudioCmd::StartRingtone {
-            volume: clean_volume,
-        });
+        if self
+            .cmd_tx
+            .send(AudioCmd::StartRingtone {
+                volume: clean_volume,
+            })
+            .is_ok()
+        {
+            self.state_notify.notify_one();
+        }
     }
 
     pub fn stop_ringtone(&self) {
-        let _ = self.cmd_tx.send(AudioCmd::StopRingtone);
+        if self.cmd_tx.send(AudioCmd::StopRingtone).is_ok() {
+            self.state_notify.notify_one();
+        }
     }
 }
 
@@ -423,6 +483,7 @@ const WSOLA_SYNTH_HOP_FRAMES: usize = 1024;
 const WSOLA_SEARCH_RADIUS: usize = 512;
 const MAX_VOICE_PLAYBACK_SAMPLES: usize = 48_000 * 2 * 600;
 const MAX_RINGTONE_DURATION: Duration = Duration::from_secs(60);
+const IDLE_OUTPUT_RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Pitch-preserving Waveform Similarity Overlap-Add (WSOLA) audio source.
 pub struct TimeStretchSource {
@@ -775,6 +836,7 @@ struct WorkerState {
     selected_output_device_id: Option<String>,
     sink_error: Arc<AtomicBool>,
     device_changed: Arc<AtomicBool>,
+    state_notify: Arc<tokio::sync::Notify>,
 }
 
 impl WorkerState {
@@ -785,13 +847,17 @@ impl WorkerState {
         )
     }
 
-    fn ensure_device(&mut self) -> Option<&MixerDeviceSink> {
+    fn clear_reopen_flags(&self) {
+        self.sink_error.store(false, Ordering::Release);
+        self.device_changed.store(false, Ordering::Release);
+    }
+
+    fn ensure_sink(&mut self) -> Option<&MixerDeviceSink> {
         if self.device_sink.is_none() || self.take_reopen_needed() {
             if self.device_sink.is_some() {
-                self.reopen_output_device();
+                self.reopen_output_device_inner(true);
             } else {
-                self.sink_error.store(false, Ordering::Release);
-                self.device_changed.store(false, Ordering::Release);
+                self.clear_reopen_flags();
                 self.device_sink = self.open_sink();
             }
         }
@@ -802,7 +868,52 @@ impl WorkerState {
         self.sink_error.load(Ordering::Acquire) || self.device_changed.load(Ordering::Acquire)
     }
 
+    fn has_active_audio(&self) -> bool {
+        self.voice_player.as_ref().is_some_and(|p| !p.empty())
+            || self.chime_player.as_ref().is_some_and(|p| !p.empty())
+            || self.ringtone_player.as_ref().is_some_and(|p| !p.empty())
+            || self.ringtone_volume.is_some()
+            || self.loopback_player.as_ref().is_some_and(|p| !p.empty())
+    }
+
+    fn drop_finished_players(&mut self) {
+        if self.voice_player.as_ref().is_some_and(Player::empty) {
+            self.voice_player = None;
+            self.active_track = None;
+        }
+        if self.chime_player.as_ref().is_some_and(Player::empty) {
+            self.chime_player = None;
+        }
+        if self.ringtone_volume.is_none()
+            && self.ringtone_player.as_ref().is_some_and(Player::empty)
+        {
+            self.ringtone_player = None;
+        }
+        if self.loopback_player.as_ref().is_some_and(Player::empty) {
+            self.loopback_player = None;
+        }
+    }
+
+    fn release_idle_output(&mut self) {
+        self.sync_snapshot();
+        self.drop_finished_players();
+        if self.has_active_audio() {
+            return;
+        }
+        self.voice_player = None;
+        self.chime_player = None;
+        self.ringtone_player = None;
+        self.loopback_player = None;
+        self.active_track = None;
+        self.device_sink = None;
+        self.clear_reopen_flags();
+    }
+
     fn reopen_output_device(&mut self) {
+        self.reopen_output_device_inner(false);
+    }
+
+    fn reopen_output_device_inner(&mut self, open_if_idle: bool) {
         self.sync_snapshot();
 
         let resume_state = match (&self.voice_player, &self.active_track) {
@@ -832,8 +943,11 @@ impl WorkerState {
             prev.stop();
         }
         self.device_sink = None;
-        self.sink_error.store(false, Ordering::Release);
-        self.device_changed.store(false, Ordering::Release);
+        self.clear_reopen_flags();
+
+        if !open_if_idle && resume_state.is_none() && was_ringing_vol.is_none() {
+            return;
+        }
 
         self.device_sink = self.open_sink();
 
@@ -876,6 +990,7 @@ impl WorkerState {
                     snap.position_secs = track.current_position_secs();
                     snap.last_error = None;
                 }
+                self.state_notify.notify_one();
             } else {
                 self.active_track = None;
                 if let Ok(mut snap) = self.snapshot.lock() {
@@ -884,6 +999,7 @@ impl WorkerState {
                     snap.msg_id = msg_id;
                     snap.last_error = Some("Không tìm thấy thiết bị phát âm thanh".to_string());
                 }
+                self.state_notify.notify_one();
             }
         }
     }
@@ -985,15 +1101,34 @@ impl WorkerState {
                     .filter(|id| !id.is_empty());
                 if self.selected_output_device_id != clean_id {
                     self.selected_output_device_id = clean_id;
-                    self.reopen_output_device();
+                    if self.device_sink.is_some() || self.has_active_audio() {
+                        self.reopen_output_device();
+                    } else {
+                        self.clear_reopen_flags();
+                    }
                 }
             }
             AudioCmd::ReopenOutputDevice => {
-                self.reopen_output_device();
+                if self.device_sink.is_some() || self.has_active_audio() {
+                    self.reopen_output_device();
+                } else {
+                    self.clear_reopen_flags();
+                }
+            }
+            AudioCmd::ReleaseIdleOutput => {
+                self.release_idle_output();
             }
             AudioCmd::Shutdown => {
                 self.stop_ringtone();
                 self.stop_loopback();
+                if let Some(prev) = self.voice_player.take() {
+                    prev.stop();
+                }
+                if let Some(prev) = self.chime_player.take() {
+                    prev.stop();
+                }
+                self.active_track = None;
+                self.device_sink = None;
                 return false;
             }
         }
@@ -1010,6 +1145,7 @@ impl WorkerState {
             snap.msg_id = Some(msg_id);
             snap.last_error = Some(err_msg);
         }
+        self.state_notify.notify_one();
     }
 
     fn start_voice(
@@ -1056,7 +1192,7 @@ impl WorkerState {
             prev.stop();
         }
 
-        let Some(device_sink) = self.ensure_device() else {
+        let Some(device_sink) = self.ensure_sink() else {
             let err_msg = "Không tìm thấy thiết bị phát âm thanh".to_string();
             self.record_playback_error(msg_id, err_msg.clone());
             return Err(anyhow!(err_msg));
@@ -1112,7 +1248,7 @@ impl WorkerState {
             if let Some(prev) = self.chime_player.take() {
                 prev.stop();
             }
-            let Some(device_sink) = self.ensure_device() else {
+            let Some(device_sink) = self.ensure_sink() else {
                 return false;
             };
             self.chime_player = Some(Player::connect_new(device_sink.mixer()));
@@ -1155,6 +1291,7 @@ impl WorkerState {
                 snap.is_paused = true;
                 snap.is_playing = false;
             }
+            self.state_notify.notify_one();
         }
         let already_ringing_same_volume = self
             .ringtone_player
@@ -1170,7 +1307,7 @@ impl WorkerState {
         if let Some(prev) = self.ringtone_player.take() {
             prev.stop();
         }
-        let Some(device_sink) = self.ensure_device() else {
+        let Some(device_sink) = self.ensure_sink() else {
             self.ringtone_volume = None;
             self.ringtone_started_at = None;
             return;
@@ -1209,7 +1346,7 @@ impl WorkerState {
             if player.empty() {
                 player.append(build_ringtone_burst(vol));
             }
-        } else if let Some(device_sink) = &self.device_sink {
+        } else if let Some(device_sink) = self.ensure_sink() {
             let player = Player::connect_new(device_sink.mixer());
             player.append(build_ringtone_burst(vol));
             self.ringtone_player = Some(player);
@@ -1243,7 +1380,7 @@ impl WorkerState {
             if let Some(prev) = self.loopback_player.take() {
                 prev.stop();
             }
-            let Some(device_sink) = self.ensure_device() else {
+            let Some(device_sink) = self.ensure_sink() else {
                 return;
             };
             self.loopback_player = Some(Player::connect_new(device_sink.mixer()));
@@ -1277,16 +1414,27 @@ impl WorkerState {
                 snap.clear_track();
                 snap.last_completed_msg_id = completed;
             }
+            self.state_notify.notify_one();
             return;
         }
 
         if let (Some(player), Some(track)) = (&self.voice_player, &self.active_track) {
             let paused = player.is_paused();
+            let playing = !paused;
             let pos = track.current_position_secs();
-            if let Ok(mut snap) = self.snapshot.lock() {
+            let mut changed = false;
+            if let Ok(mut snap) = self.snapshot.lock()
+                && (snap.is_paused != paused
+                    || snap.is_playing != playing
+                    || (snap.position_secs - pos).abs() > f32::EPSILON)
+            {
                 snap.is_paused = paused;
-                snap.is_playing = !paused;
+                snap.is_playing = playing;
                 snap.position_secs = pos;
+                changed = true;
+            }
+            if changed {
+                self.state_notify.notify_one();
             }
         }
     }
@@ -1407,7 +1555,11 @@ mod win_audio_notify {
     }
 }
 
-fn audio_worker_loop(cmd_rx: mpsc::Receiver<AudioCmd>, snapshot: Arc<Mutex<AudioPlaybackSnapshot>>) {
+fn audio_worker_loop(
+    cmd_rx: mpsc::Receiver<AudioCmd>,
+    snapshot: Arc<Mutex<AudioPlaybackSnapshot>>,
+    state_notify: Arc<tokio::sync::Notify>,
+) {
     let sink_error = Arc::new(AtomicBool::new(false));
     let device_changed = Arc::new(AtomicBool::new(false));
     #[cfg(windows)]
@@ -1426,12 +1578,43 @@ fn audio_worker_loop(cmd_rx: mpsc::Receiver<AudioCmd>, snapshot: Arc<Mutex<Audio
         selected_output_device_id: None,
         sink_error,
         device_changed,
+        state_notify,
     };
-    state.device_sink = state.open_sink();
+    let mut idle_since: Option<Instant> = None;
 
     loop {
-        match cmd_rx.recv_timeout(Duration::from_millis(40)) {
-            Ok(cmd) => {
+        let recv_res = if state.has_active_audio() {
+            idle_since = None;
+            cmd_rx
+                .recv_timeout(Duration::from_millis(40))
+                .map(Some)
+                .or_else(|err| match err {
+                    mpsc::RecvTimeoutError::Timeout => Ok(None),
+                    mpsc::RecvTimeoutError::Disconnected => Err(()),
+                })
+        } else if state.device_sink.is_some() {
+            let since = *idle_since.get_or_insert_with(Instant::now);
+            let elapsed = since.elapsed();
+            if elapsed >= IDLE_OUTPUT_RELEASE_TIMEOUT {
+                state.release_idle_output();
+                idle_since = None;
+                continue;
+            }
+            let remaining = IDLE_OUTPUT_RELEASE_TIMEOUT.saturating_sub(elapsed);
+            cmd_rx
+                .recv_timeout(remaining)
+                .map(Some)
+                .or_else(|err| match err {
+                    mpsc::RecvTimeoutError::Timeout => Ok(None),
+                    mpsc::RecvTimeoutError::Disconnected => Err(()),
+                })
+        } else {
+            idle_since = None;
+            cmd_rx.recv().map(Some).map_err(|_| ())
+        };
+
+        match recv_res {
+            Ok(Some(cmd)) => {
                 if !state.handle_cmd(cmd) {
                     break;
                 }
@@ -1441,14 +1624,33 @@ fn audio_worker_loop(cmd_rx: mpsc::Receiver<AudioCmd>, snapshot: Arc<Mutex<Audio
                     }
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(None) => {}
+            Err(()) => break,
         }
+
         if state.take_reopen_needed() {
-            state.reopen_output_device();
+            if state.has_active_audio() {
+                state.reopen_output_device();
+            } else {
+                state.release_idle_output();
+                idle_since = None;
+            }
         } else {
             state.sync_snapshot();
             state.refill_ringtone();
+            state.drop_finished_players();
+        }
+
+        if state.has_active_audio() {
+            idle_since = None;
+        } else if state.device_sink.is_some() {
+            let since = *idle_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= IDLE_OUTPUT_RELEASE_TIMEOUT {
+                state.release_idle_output();
+                idle_since = None;
+            }
+        } else {
+            idle_since = None;
         }
     }
 }
@@ -2036,6 +2238,7 @@ mod tests {
             selected_output_device_id: None,
             sink_error: Arc::new(AtomicBool::new(false)),
             device_changed: Arc::new(AtomicBool::new(false)),
+            state_notify: Arc::new(tokio::sync::Notify::new()),
         };
 
         // Drive rodio's queue output on a background thread so periodic_access services try_seek.
@@ -2093,6 +2296,7 @@ mod tests {
             selected_output_device_id: None,
             sink_error: Arc::new(AtomicBool::new(false)),
             device_changed: Arc::new(AtomicBool::new(false)),
+            state_notify: Arc::new(tokio::sync::Notify::new()),
         };
 
         assert!(worker.handle_cmd(AudioCmd::Stop));
@@ -2251,6 +2455,7 @@ mod tests {
             selected_output_device_id: None,
             sink_error: Arc::new(AtomicBool::new(false)),
             device_changed: Arc::new(AtomicBool::new(false)),
+            state_notify: Arc::new(tokio::sync::Notify::new()),
         };
         while output.next().is_some() && !worker.voice_player.as_ref().is_some_and(Player::empty) {}
         worker.sync_snapshot();
@@ -2332,6 +2537,7 @@ mod tests {
             selected_output_device_id: None,
             sink_error: Arc::clone(&sink_error),
             device_changed: Arc::clone(&device_changed),
+            state_notify: Arc::new(tokio::sync::Notify::new()),
         };
 
         assert!(worker.take_reopen_needed());
@@ -2395,6 +2601,7 @@ mod tests {
             selected_output_device_id: None,
             sink_error: Arc::new(AtomicBool::new(false)),
             device_changed: Arc::new(AtomicBool::new(false)),
+            state_notify: Arc::new(tokio::sync::Notify::new()),
         };
         assert!(worker.handle_cmd(AudioCmd::StopLoopback));
         assert!(worker.loopback_player.is_none());
@@ -2470,6 +2677,7 @@ mod tests {
             selected_output_device_id: None,
             sink_error: Arc::new(AtomicBool::new(false)),
             device_changed: Arc::new(AtomicBool::new(false)),
+            state_notify: Arc::new(tokio::sync::Notify::new()),
         };
 
         // Idempotent restart at matching volume preserves the active player.
@@ -2550,6 +2758,7 @@ mod tests {
             selected_output_device_id: None,
             sink_error: Arc::new(AtomicBool::new(false)),
             device_changed: Arc::new(AtomicBool::new(false)),
+            state_notify: Arc::new(tokio::sync::Notify::new()),
         };
 
         worker.refill_ringtone();
@@ -2588,6 +2797,7 @@ mod tests {
             selected_output_device_id: None,
             sink_error: Arc::new(AtomicBool::new(false)),
             device_changed: Arc::new(AtomicBool::new(false)),
+            state_notify: Arc::new(tokio::sync::Notify::new()),
         };
 
         assert!(worker.handle_cmd(AudioCmd::StartRingtone { volume: 0.6 }));
@@ -2640,8 +2850,82 @@ mod tests {
             selected_output_device_id: None,
             sink_error: Arc::new(AtomicBool::new(false)),
             device_changed: Arc::new(AtomicBool::new(false)),
+            state_notify: Arc::new(tokio::sync::Notify::new()),
         };
         assert!(!worker.play_chime(NotificationTone::SoftPop, 0.0));
         assert!(!worker.play_speaker_test_tone(0.0009));
+    }
+
+    #[test]
+    fn lazy_sink_release_idle_output_and_state_notify_work_cleanly() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            let engine = AudioEngine::new();
+            let notify = engine.state_notify();
+            assert!(Arc::ptr_eq(&notify, &engine.state_notify()));
+
+            let fut = notify.notified();
+            tokio::pin!(fut);
+            assert!(!fut.as_mut().enable());
+
+            engine.set_speed(1.5);
+            tokio::time::timeout(Duration::from_secs(1), fut)
+                .await
+                .expect("state_notify must wake after playback control command");
+
+            engine.release_idle_output();
+            engine.stop();
+            let snap = engine.snapshot();
+            assert!(!snap.is_playing);
+            assert!((snap.speed - 1.5).abs() < f32::EPSILON);
+        });
+
+        let (empty_chime, _chime_out) = Player::new();
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let mut worker = WorkerState {
+            device_sink: None,
+            voice_player: None,
+            chime_player: Some(empty_chime),
+            ringtone_player: None,
+            ringtone_volume: None,
+            ringtone_started_at: None,
+            loopback_player: None,
+            active_track: None,
+            snapshot: Arc::new(Mutex::new(AudioPlaybackSnapshot::default())),
+            selected_output_device_id: None,
+            sink_error: Arc::new(AtomicBool::new(true)),
+            device_changed: Arc::new(AtomicBool::new(true)),
+            state_notify: Arc::clone(&notify),
+        };
+        assert!(!worker.has_active_audio());
+        assert!(worker.handle_cmd(AudioCmd::ReleaseIdleOutput));
+        assert!(worker.chime_player.is_none());
+        assert!(worker.device_sink.is_none());
+        assert!(!worker.sink_error.load(Ordering::Acquire));
+        assert!(!worker.device_changed.load(Ordering::Acquire));
+
+        let (voice_player, mut voice_out) = Player::new();
+        voice_player.append(SamplesBuffer::new(
+            ChannelCount::new(1).unwrap(),
+            SampleRate::new(8000).unwrap(),
+            vec![0.1_f32; 40],
+        ));
+        worker.voice_player = Some(voice_player);
+        assert!(worker.has_active_audio());
+        assert!(worker.handle_cmd(AudioCmd::ReleaseIdleOutput));
+        assert!(worker.voice_player.is_some());
+
+        while voice_out.next().is_some()
+            && !worker.voice_player.as_ref().is_some_and(Player::empty)
+        {}
+        let fut_done = notify.notified();
+        tokio::pin!(fut_done);
+        assert!(!fut_done.as_mut().enable());
+        worker.sync_snapshot();
+        assert!(fut_done.as_mut().enable());
+        assert!(!worker.has_active_audio());
     }
 }
