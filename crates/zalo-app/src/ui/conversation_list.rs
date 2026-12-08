@@ -2906,6 +2906,7 @@ fn ensure_cached_user_from_find_result(state: &mut AppState, user: &FindUserResu
             uid: user.uid.clone(),
             display_name: user.display_name.clone(),
             zalo_name: user.zalo_name.clone(),
+            username: user.username.clone(),
             avatar: user.avatar.clone(),
             status: user.status.clone(),
             gender: user.gender,
@@ -5978,6 +5979,20 @@ fn draw_conv_action_menu(
 
     if ui.button(tr(&lang, "Mở cửa sổ riêng")).clicked() {
         runtime.send(UiCommand::OpenPopoutThread(key.clone()));
+        ui.close();
+    }
+
+    if (conv.thread_type == thread_type::USER || conv.is_cloud)
+        && ui.button(tr(&lang, "Xem hồ sơ")).clicked()
+    {
+        let is_self_or_cloud = conv.is_cloud
+            || (!state.self_uid.is_empty() && conv.thread_id == state.self_uid)
+            || (!state.send2me_id.is_empty() && conv.thread_id == state.send2me_id);
+        state.modal = if is_self_or_cloud {
+            ModalKind::ProfileAndLogout
+        } else {
+            ModalKind::UserProfile(conv.thread_id.clone())
+        };
         ui.close();
     }
 

@@ -1198,14 +1198,31 @@ fn apply_multi_select_click(
 
 fn is_user_wheel_scrolling(ui: &egui::Ui) -> bool {
     ui.input(|i| {
-        i.smooth_scroll_delta.y.abs() > 1.0
+        i.smooth_scroll_delta.y.abs() > 0.25
             || i.raw.events.iter().any(|e| {
                 matches!(
                     e,
-                    egui::Event::MouseWheel { delta, .. } if delta.y.abs() > 0.5
+                    egui::Event::MouseWheel { delta, .. } if delta.y.abs() > 0.1
                 )
             })
     })
+}
+
+fn should_forward_overlay_wheel_scroll(
+    ctx: &egui::Context,
+    viewport_rect: Rect,
+    overlay_layers: &[egui::LayerId],
+) -> Option<f32> {
+    let pos = ctx.input(|i| i.pointer.interact_pos())?;
+    if !viewport_rect.contains(pos) {
+        return None;
+    }
+    let top_layer = ctx.layer_id_at(pos)?;
+    if !overlay_layers.contains(&top_layer) {
+        return None;
+    }
+    let wheel_y = ctx.input(|i| i.smooth_scroll_delta.y);
+    (wheel_y.abs() > 0.1).then_some(wheel_y)
 }
 
 fn draw_typing_bubble_row(
@@ -5350,11 +5367,10 @@ fn draw_messages(
     }
 
     let hover_target_id = Id::unique(("chat_hover_target", thread_map_key, is_popout));
-    let bar_area_id = Id::unique(("chat_hover_action_bar", thread_map_key, is_popout));
     let bar_rect_id = Id::unique(("chat_hover_bar_rect", thread_map_key, is_popout));
     let more_open_id = Id::unique(("chat_hover_more_open", thread_map_key, is_popout));
     let owner_id_key = Id::unique(("chat_hover_owner_msg_id", thread_map_key, is_popout));
-    let bar_layer_id = egui::LayerId::new(Order::Foreground, bar_area_id);
+    let bar_layer_id = ui.layer_id();
     let mut next_hover_target: Option<HoverActionTarget> = None;
     let prev_hover_bar_rect: Option<Rect> = ui.ctx().data(|d| d.get_temp(bar_rect_id));
     let prev_more_open: bool = ui.ctx().data(|d| d.get_temp(more_open_id)).unwrap_or(false);
@@ -5912,6 +5928,29 @@ fn draw_messages(
             ui.ctx().request_repaint();
         }
     }
+    if matches!(state.modal, ModalKind::None) && max_offset_y > 0.0 {
+        let overlay_layers = [
+            egui::LayerId::new(
+                Order::Tooltip,
+                Id::unique(("chat_reaction_popover", thread_map_key, is_popout)),
+            ),
+            egui::LayerId::new(
+                Order::Foreground,
+                Id::unique(("sticker_pack_inline_pop", thread_map_key)),
+            ),
+        ];
+        if let Some(wheel_y) =
+            should_forward_overlay_wheel_scroll(ui.ctx(), scroll_out.inner_rect, &overlay_layers)
+        {
+            let target_y = (offset_y - wheel_y).clamp(0.0, max_offset_y);
+            mem.pending_offset_override = Some(target_y);
+            mem.was_near_bottom = (max_offset_y - target_y) < 80.0;
+            mem.was_at_exact_bottom = !viewing_history
+                && !state.thread_has_newer_window.contains(thread)
+                && (max_offset_y - target_y) < 6.0;
+            ui.ctx().request_repaint();
+        }
+    }
     ui.ctx().data_mut(|d| d.insert_temp(scroll_mem_id, mem));
 
     let active_target = if matches!(state.modal, ModalKind::None) {
@@ -5937,7 +5976,7 @@ fn draw_messages(
             d.insert_temp(owner_id_key, Some(target.owner_msg_id.clone()));
         });
         draw_floating_hover_bar_and_reactions(
-            ui.ctx(),
+            ui,
             state,
             runtime,
             pal,
@@ -5981,7 +6020,7 @@ fn draw_messages(
             .copied()
             .unwrap_or(0);
         draw_jump_to_bottom_button(
-            ui.ctx(),
+            ui,
             state,
             runtime,
             pal,
@@ -6025,7 +6064,7 @@ fn draw_sticky_floating_date_pill(
 
 #[allow(clippy::too_many_arguments)]
 fn draw_jump_to_bottom_button(
-    ctx: &egui::Context,
+    parent_ui: &mut egui::Ui,
     state: &mut AppState,
     runtime: &RuntimeHandle,
     pal: &ZaloPalette,
@@ -6037,144 +6076,157 @@ fn draw_jump_to_bottom_button(
     is_popout: bool,
 ) {
     let dark = theme::resolve_dark_mode(state.theme);
+    let ctx = parent_ui.ctx().clone();
+    let history_text = viewing_history.then(|| {
+        crate::i18n::tr(&state.settings.ui_language, "Trở về tin nhắn mới nhất")
+    });
+    let history_galley = history_text.as_ref().map(|text| {
+        parent_ui.painter().layout_no_wrap(
+            text.to_string(),
+            FontId::proportional(theme::scaled_size(12.5)),
+            pal.accent_blue,
+        )
+    });
+    let btn_size = match &history_galley {
+        Some(galley) => Vec2::new(galley.size().x + 40.0, 34.0),
+        None => Vec2::splat(38.0),
+    };
     let anchor = pos2(viewport_rect.right() - 20.0, viewport_rect.bottom() - 18.0);
-    egui::Area::new(Id::unique(("chat_jump_bottom", thread_map_key, is_popout)))
-        .fixed_pos(anchor)
-        .pivot(Align2::RIGHT_BOTTOM)
-        .order(Order::Foreground)
-        .constrain_to(viewport_rect)
-        .show(ctx, |ui| {
-            let btn_rect = Frame::new()
-                .shadow(theme::popover_shadow(dark))
-                .corner_radius(CornerRadius::same(19))
-                .inner_margin(Margin::ZERO)
-                .show(ui, |ui| {
-                    if viewing_history {
-                        let text = crate::i18n::tr(
-                            &state.settings.ui_language,
-                            "Trở về tin nhắn mới nhất",
-                        );
-                        let galley = ui.painter().layout_no_wrap(
-                            text.to_string(),
-                            FontId::proportional(theme::scaled_size(12.5)),
-                            pal.accent_blue,
-                        );
-                        let pill_size = Vec2::new(galley.size().x + 40.0, 34.0);
-                        let (rect, mut resp) = ui.allocate_exact_size(pill_size, Sense::click());
-                        let fill = if resp.hovered() {
-                            pal.hover_bg
-                        } else {
-                            pal.card_bg
-                        };
-                        ui.painter().rect(
-                            rect,
-                            CornerRadius::same(17),
-                            fill,
-                            Stroke::new(1.0, pal.border),
-                            StrokeKind::Inside,
-                        );
-                        icons::paint_icon(
-                            ui.painter(),
-                            pos2(rect.left() + 16.0, rect.center().y),
-                            15.0,
-                            IconKind::ArrowDown,
-                            pal.accent_blue,
-                        );
-                        ui.painter().galley(
-                            pos2(rect.left() + 28.0, rect.center().y - galley.size().y * 0.5),
-                            galley,
-                            pal.accent_blue,
-                        );
-                        resp = resp
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(text);
-                        if resp.clicked() {
-                            state.thread_viewing_history.remove(thread);
-                            state.thread_has_newer_window.remove(thread);
-                            state.thread_unread_anchor.remove(thread);
-                            state.thread_pending_unreads.remove(thread_map_key);
-                            state.thread_scroll_offsets.remove(thread);
-                            state.scroll_to_msg_id = None;
-                            state.highlight_msg_id = None;
-                            state.loading_history_thread = Some(thread_map_key.to_string());
-                            let pending_latest_id = Id::unique((
-                                "chat_pending_reload_latest",
-                                thread_map_key,
-                                is_popout,
-                            ));
-                            ctx.data_mut(|d| d.insert_temp(pending_latest_id, true));
-                            runtime.send(UiCommand::ReloadLatestMessages(thread.clone()));
-                        }
-                        rect
-                    } else {
-                        let btn = icons::icon_button(
-                            ui,
-                            Vec2::splat(38.0),
-                            18.0,
-                            IconKind::ArrowDown,
-                            pal.text_primary,
-                            pal.card_bg,
-                            pal.hover_bg,
-                            pal.selected_bg,
-                            false,
-                            19.0,
-                            crate::i18n::tr(&state.settings.ui_language, "Cuộn xuống mới nhất"),
-                        );
-                        ui.painter().circle_stroke(
-                            btn.rect.center(),
-                            19.0,
-                            Stroke::new(1.0, pal.border),
-                        );
-                        if btn.clicked() {
-                            state.scroll_to_msg_id = None;
-                            state.highlight_msg_id = None;
-                            state.request_scroll_to_bottom(thread);
-                            state.thread_pending_unreads.remove(thread_map_key);
-                            state.thread_unread_anchor.remove(thread);
-                            let scroll_mem_id =
-                                Id::unique(("chat_scroll_mem", thread_map_key, is_popout));
-                            ui.ctx().data_mut(|d| {
-                                if let Some(mut mem) = d.get_temp::<ChatScrollMemory>(scroll_mem_id)
-                                {
-                                    mem.scrolled_unread_anchor_id = None;
-                                    mem.unread_settle_frames = 0;
-                                    d.insert_temp(scroll_mem_id, mem);
-                                }
-                            });
-                        }
-                        btn.rect
-                    }
-                })
-                .inner;
+    let jump_rect = Rect::from_min_size(
+        pos2(
+            (anchor.x - btn_size.x).max(viewport_rect.left()),
+            (anchor.y - btn_size.y).max(viewport_rect.top()),
+        ),
+        btn_size,
+    );
+    let mut jump_ui = parent_ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(("chat_jump_bottom", thread_map_key, is_popout))
+            .max_rect(jump_rect)
+            .layout(egui::Layout::left_to_right(Align::Center)),
+    );
+    jump_ui.set_clip_rect(viewport_rect.expand(12.0).intersect(parent_ui.clip_rect()));
 
-            if unread_count > 0 {
-                let badge = if unread_count > 99 {
-                    "99+".to_string()
+    let btn_rect = Frame::new()
+        .shadow(theme::popover_shadow(dark))
+        .corner_radius(CornerRadius::same(19))
+        .inner_margin(Margin::ZERO)
+        .show(&mut jump_ui, |ui| {
+            if let (Some(text), Some(galley)) = (history_text, history_galley) {
+                let (rect, mut resp) = ui.allocate_exact_size(btn_size, Sense::click());
+                let fill = if resp.hovered() {
+                    pal.hover_bg
                 } else {
-                    unread_count.to_string()
+                    pal.card_bg
                 };
-                let badge_w = if badge.len() >= 3 {
-                    26.0
-                } else if badge.len() == 2 {
-                    21.0
-                } else {
-                    18.0
-                };
-                let badge_rect = Rect::from_center_size(
-                    pos2(btn_rect.right() - 4.0, btn_rect.top() + 4.0),
-                    Vec2::new(badge_w, 16.0),
+                ui.painter().rect(
+                    rect,
+                    CornerRadius::same(17),
+                    fill,
+                    Stroke::new(1.0, pal.border),
+                    StrokeKind::Inside,
                 );
-                ui.painter()
-                    .rect_filled(badge_rect, CornerRadius::same(8), pal.unread_badge_bg);
-                ui.painter().text(
-                    badge_rect.center(),
-                    Align2::CENTER_CENTER,
-                    badge,
-                    FontId::proportional(theme::scaled_size(10.5)),
-                    Color32::WHITE,
+                icons::paint_icon(
+                    ui.painter(),
+                    pos2(rect.left() + 16.0, rect.center().y),
+                    15.0,
+                    IconKind::ArrowDown,
+                    pal.accent_blue,
                 );
+                ui.painter().galley(
+                    pos2(rect.left() + 28.0, rect.center().y - galley.size().y * 0.5),
+                    galley,
+                    pal.accent_blue,
+                );
+                resp = resp
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(text);
+                if resp.clicked() {
+                    state.thread_viewing_history.remove(thread);
+                    state.thread_has_newer_window.remove(thread);
+                    state.thread_unread_anchor.remove(thread);
+                    state.thread_pending_unreads.remove(thread_map_key);
+                    state.thread_scroll_offsets.remove(thread);
+                    state.scroll_to_msg_id = None;
+                    state.highlight_msg_id = None;
+                    state.loading_history_thread = Some(thread_map_key.to_string());
+                    let pending_latest_id = Id::unique((
+                        "chat_pending_reload_latest",
+                        thread_map_key,
+                        is_popout,
+                    ));
+                    ctx.data_mut(|d| d.insert_temp(pending_latest_id, true));
+                    runtime.send(UiCommand::ReloadLatestMessages(thread.clone()));
+                }
+                rect
+            } else {
+                let btn = icons::icon_button(
+                    ui,
+                    Vec2::splat(38.0),
+                    18.0,
+                    IconKind::ArrowDown,
+                    pal.text_primary,
+                    pal.card_bg,
+                    pal.hover_bg,
+                    pal.selected_bg,
+                    false,
+                    19.0,
+                    crate::i18n::tr(&state.settings.ui_language, "Cuộn xuống mới nhất"),
+                );
+                ui.painter().circle_stroke(
+                    btn.rect.center(),
+                    19.0,
+                    Stroke::new(1.0, pal.border),
+                );
+                if btn.clicked() {
+                    state.scroll_to_msg_id = None;
+                    state.highlight_msg_id = None;
+                    state.request_scroll_to_bottom(thread);
+                    state.thread_pending_unreads.remove(thread_map_key);
+                    state.thread_unread_anchor.remove(thread);
+                    let scroll_mem_id =
+                        Id::unique(("chat_scroll_mem", thread_map_key, is_popout));
+                    ctx.data_mut(|d| {
+                        if let Some(mut mem) = d.get_temp::<ChatScrollMemory>(scroll_mem_id) {
+                            mem.scrolled_unread_anchor_id = None;
+                            mem.unread_settle_frames = 0;
+                            d.insert_temp(scroll_mem_id, mem);
+                        }
+                    });
+                }
+                btn.rect
             }
-        });
+        })
+        .inner;
+
+    if unread_count > 0 {
+        let badge = if unread_count > 99 {
+            "99+".to_string()
+        } else {
+            unread_count.to_string()
+        };
+        let badge_w = if badge.len() >= 3 {
+            26.0
+        } else if badge.len() == 2 {
+            21.0
+        } else {
+            18.0
+        };
+        let badge_rect = Rect::from_center_size(
+            pos2(btn_rect.right() - 4.0, btn_rect.top() + 4.0),
+            Vec2::new(badge_w, 16.0),
+        );
+        jump_ui
+            .painter()
+            .rect_filled(badge_rect, CornerRadius::same(8), pal.unread_badge_bg);
+        jump_ui.painter().text(
+            badge_rect.center(),
+            Align2::CENTER_CENTER,
+            badge,
+            FontId::proportional(theme::scaled_size(10.5)),
+            Color32::WHITE,
+        );
+    }
 }
 
 fn can_join_album(
@@ -8730,12 +8782,14 @@ fn copy_file_command_for_att(
 }
 
 fn draw_floating_hover_bar_and_reactions(
-    ctx: &egui::Context,
+    parent_ui: &mut egui::Ui,
     state: &mut AppState,
     runtime: &RuntimeHandle,
     pal: &ZaloPalette,
     hover: &HoverOverlayCtx<'_>,
 ) {
+    let ctx_owned = parent_ui.ctx().clone();
+    let ctx = &ctx_owned;
     let dark = theme::resolve_dark_mode(state.theme);
     let thread = hover.thread;
     let thread_map_key = hover.thread_map_key;
@@ -8854,21 +8908,40 @@ fn draw_floating_hover_bar_and_reactions(
     let mut more_open_now = false;
     let ext_open_id = Id::unique(("reaction_ext_open", &target.pop_id, is_popout));
 
-    let bar_resp = egui::Area::new(Id::unique(("chat_hover_action_bar", thread_map_key, is_popout)))
-        .fixed_pos(anchor)
-        .pivot(pivot)
-        .order(Order::Foreground)
-        .constrain_to(v_rect)
-        .show(ctx, |ui| {
-            Frame::new()
-                .fill(pal.card_bg)
-                .corner_radius(CornerRadius::same(15))
-                .inner_margin(Margin::symmetric(5, 3))
-                .stroke(Stroke::new(1.0, pal.border))
-                .shadow(theme::popover_shadow(dark))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
+    let est_size = Vec2::new(bar_w, 32.0);
+    let mut bar_min = match pivot {
+        Align2::RIGHT_TOP => pos2(anchor.x - est_size.x, anchor.y),
+        _ => anchor,
+    };
+    bar_min.x = bar_min
+        .x
+        .clamp(v_rect.left(), (v_rect.right() - est_size.x).max(v_rect.left()));
+    bar_min.y = bar_min
+        .y
+        .clamp(v_rect.top(), (v_rect.bottom() - est_size.y).max(v_rect.top()));
+    let est_bar_rect = Rect::from_min_size(bar_min, est_size);
+    let _bg_resp = parent_ui.interact(
+        est_bar_rect,
+        Id::unique(("chat_hover_bar_bg", thread_map_key, is_popout)),
+        Sense::click(),
+    );
+    let mut bar_ui = parent_ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(("chat_hover_action_bar", thread_map_key, is_popout))
+            .max_rect(est_bar_rect)
+            .layout(egui::Layout::left_to_right(Align::Min)),
+    );
+    bar_ui.set_clip_rect(v_rect.expand(12.0).intersect(parent_ui.clip_rect()));
+
+    let bar_resp = Frame::new()
+        .fill(pal.card_bg)
+        .corner_radius(CornerRadius::same(15))
+        .inner_margin(Margin::symmetric(5, 3))
+        .stroke(Stroke::new(1.0, pal.border))
+        .shadow(theme::popover_shadow(dark))
+        .show(&mut bar_ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
 
                         if !is_poll
                             && icons::icon_button(
@@ -9105,9 +9178,7 @@ fn draw_floating_hover_bar_and_reactions(
                         }
                     });
                 })
-                .response
-        })
-        .response;
+                .response;
 
     let bar_rect = bar_resp.rect;
     ctx.data_mut(|d| {
@@ -11361,7 +11432,9 @@ fn draw_sticker_content(
     });
 
     if sticker_url.is_empty() {
-        let timed_out = att.sticker_id <= 0 || failed_cooldown || (now_ms - req_ts) > 6_000;
+        let is_sending = item.msg.delivery_state == delivery_state::SENDING;
+        let timed_out = !is_sending
+            && (att.sticker_id <= 0 || failed_cooldown || (now_ms - req_ts) > 6_000);
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(96.0), Sense::hover());
         if !ui.is_sizing_pass() && ui.is_rect_visible(rect) {
             ui.painter()
@@ -11376,6 +11449,9 @@ fn draw_sticker_content(
                 );
             } else {
                 ui.put(rect, egui::Spinner::new().size(20.0));
+                if is_sending {
+                    ui.ctx().request_repaint_after(Duration::from_millis(200));
+                }
             }
         }
         return;
@@ -17588,6 +17664,30 @@ fn draw_message_context_menu(
             msgs: non_self_active,
             only_me: false,
         });
+        ui.close();
+    }
+
+    let sender_uid = if msg.is_self {
+        let from = msg.uid_from.trim();
+        if !from.is_empty() && (state.send2me_id.is_empty() || from != state.send2me_id) {
+            from.to_string()
+        } else {
+            state.self_uid.trim().to_string()
+        }
+    } else if !msg.uid_from.trim().is_empty() {
+        msg.uid_from.trim().to_string()
+    } else if thread.thread_type == ThreadType::User {
+        thread.thread_id.trim().to_string()
+    } else {
+        String::new()
+    };
+    if !sender_uid.is_empty()
+        && (state.send2me_id.is_empty()
+            || sender_uid != state.send2me_id
+            || sender_uid == state.self_uid)
+        && ui.button(crate::i18n::tr(&ui_lang, "Xem hồ sơ")).clicked()
+    {
+        open_user_profile_modal(state, &sender_uid);
         ui.close();
     }
 
@@ -24350,6 +24450,7 @@ fn draw_contact_card_popover(
     let thread = input.thread;
     let thread_map_key = input.thread_map_key;
     let composer_rect = input.composer_rect;
+    let lang = state.settings.ui_language.clone();
     let search_id = Id::unique(("contact_picker_search", thread_map_key));
     let mut search = ctx
         .data(|d| d.get_temp::<String>(search_id))
@@ -24392,7 +24493,11 @@ fn draw_contact_card_popover(
                 .show(ui, |ui| {
                     ui.set_width(pop_w);
                     ui.horizontal(|ui| {
-                        ui.label(theme::semibold("Gửi danh thiếp", 13.5, pal.text_primary));
+                        ui.label(theme::semibold(
+                            crate::i18n::tr(&lang, "Gửi danh thiếp"),
+                            13.5,
+                            pal.text_primary,
+                        ));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if icons::icon_button(
                                 ui,
@@ -24405,7 +24510,7 @@ fn draw_contact_card_popover(
                                 pal.selected_bg,
                                 false,
                                 6.0,
-                                "Đóng",
+                                crate::i18n::tr(&lang, "Đóng"),
                             )
                             .clicked()
                             {
@@ -24416,7 +24521,7 @@ fn draw_contact_card_popover(
                     ui.add_space(6.0);
                     ui.add(
                         TextEdit::singleline(&mut search)
-                            .hint_text("Tìm bạn bè...")
+                            .hint_text(crate::i18n::tr(&lang, "Tìm bạn bè..."))
                             .desired_width(ui.available_width()),
                     );
                     ui.add_space(6.0);
@@ -24427,7 +24532,7 @@ fn draw_contact_card_popover(
                         .show(ui, |ui| {
                             if friends.is_empty() {
                                 ui.label(theme::regular(
-                                    "Không tìm thấy liên hệ phù hợp",
+                                    crate::i18n::tr(&lang, "Không tìm thấy liên hệ phù hợp"),
                                     12.5,
                                     pal.text_muted,
                                 ));
@@ -29169,5 +29274,244 @@ mod tests {
             composer_panel_bounds(400.0, 120.0, extra_three, false),
             (280.0, 280.0, 280.0)
         );
+    }
+
+    #[test]
+    fn same_layer_hover_bar_allows_scroll_area_wheel_and_captures_clicks_over_bubbles() {
+        let ctx = egui::Context::default();
+        let screen_rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(600.0, 400.0));
+        let bar_rect = Rect::from_min_max(pos2(120.0, 110.0), pos2(260.0, 142.0));
+        let button_rect = Rect::from_min_max(pos2(128.0, 113.0), pos2(154.0, 139.0));
+        let gap_pos = pos2(156.0, 126.0);
+
+        let mut sim_time = 0.0f64;
+        let mut step = |mut raw: egui::RawInput| -> (f32, usize, usize, usize) {
+            sim_time += 0.016;
+            raw.time = Some(sim_time);
+            let mut offset_y = 0.0f32;
+            let mut bubble_clicks = 0usize;
+            let mut bg_clicks = 0usize;
+            let mut bar_btn_clicks = 0usize;
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let scroll_out = ScrollArea::vertical()
+                        .id_salt("hover_scroll_unit_test")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for idx in 0..24 {
+                                let (_, resp) =
+                                    ui.allocate_exact_size(Vec2::new(500.0, 48.0), Sense::click());
+                                if idx == 2 && resp.clicked() {
+                                    bubble_clicks += 1;
+                                }
+                            }
+                        });
+                    offset_y = scroll_out.state.clamped_offset().y;
+
+                    let bg_resp = ui.interact(
+                        bar_rect,
+                        Id::unique("hover_scroll_unit_bg"),
+                        Sense::click(),
+                    );
+                    if bg_resp.clicked() {
+                        bg_clicks += 1;
+                    }
+                    let bar_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt("hover_scroll_unit_bar")
+                            .max_rect(bar_rect)
+                            .layout(egui::Layout::left_to_right(Align::Min)),
+                    );
+                    let btn_resp = bar_ui.interact(
+                        button_rect,
+                        Id::unique("hover_scroll_unit_btn"),
+                        Sense::click(),
+                    );
+                    if btn_resp.clicked() {
+                        bar_btn_clicks += 1;
+                    }
+                });
+            });
+            out.textures_delta.clear();
+            (offset_y, bubble_clicks, bg_clicks, bar_btn_clicks)
+        };
+
+        let _ = step(egui::RawInput {
+            screen_rect: Some(screen_rect),
+            ..Default::default()
+        });
+
+        let mut wheel_raw = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            ..Default::default()
+        };
+        wheel_raw.events.push(egui::Event::PointerMoved(button_rect.center()));
+        wheel_raw.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -75.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: Modifiers::NONE,
+        });
+        let (after_btn_wheel, _, _, _) = step(wheel_raw);
+        assert!(
+            after_btn_wheel > 0.0,
+            "mouse wheel over same-layer hover bar button must scroll ScrollArea (got {after_btn_wheel})"
+        );
+
+        let mut gap_wheel = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            ..Default::default()
+        };
+        gap_wheel.events.push(egui::Event::PointerMoved(gap_pos));
+        gap_wheel.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -50.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: Modifiers::NONE,
+        });
+        let (after_gap_wheel, _, _, _) = step(gap_wheel);
+        assert!(
+            after_gap_wheel > after_btn_wheel,
+            "mouse wheel over same-layer hover bar spacing gap must continue scrolling (got {after_gap_wheel} vs {after_btn_wheel})"
+        );
+
+        let mut click_btn = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            ..Default::default()
+        };
+        click_btn.events.push(egui::Event::PointerMoved(button_rect.center()));
+        click_btn.events.push(egui::Event::PointerButton {
+            pos: button_rect.center(),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
+        let _ = step(click_btn);
+        let mut release_btn = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            ..Default::default()
+        };
+        release_btn.events.push(egui::Event::PointerMoved(button_rect.center()));
+        release_btn.events.push(egui::Event::PointerButton {
+            pos: button_rect.center(),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        });
+        let (_, bubble_clicks, _, bar_btn_clicks) = step(release_btn);
+        assert_eq!(bar_btn_clicks, 1);
+        assert_eq!(bubble_clicks, 0);
+
+        let mut press_gap = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            ..Default::default()
+        };
+        press_gap.events.push(egui::Event::PointerMoved(gap_pos));
+        press_gap.events.push(egui::Event::PointerButton {
+            pos: gap_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
+        let _ = step(press_gap);
+        let mut release_gap = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            ..Default::default()
+        };
+        release_gap.events.push(egui::Event::PointerMoved(gap_pos));
+        release_gap.events.push(egui::Event::PointerButton {
+            pos: gap_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        });
+        let (_, bubble_clicks, bg_clicks, _) = step(release_gap);
+        assert_eq!(bg_clicks, 1);
+        assert_eq!(bubble_clicks, 0);
+    }
+
+    #[test]
+    fn should_forward_overlay_wheel_scroll_matches_active_overlays_with_wheel_delta() {
+        let ctx = egui::Context::default();
+        let viewport_rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(600.0, 400.0));
+        let bg_id = Id::unique("overlay_wheel_bg");
+        let reaction_id = Id::unique("overlay_wheel_reaction");
+        let sticker_id = Id::unique("overlay_wheel_sticker");
+        let menu_id = Id::unique("overlay_wheel_menu");
+        let overlay_layers = [
+            egui::LayerId::new(Order::Tooltip, reaction_id),
+            egui::LayerId::new(Order::Foreground, sticker_id),
+        ];
+
+        let reaction_rect = Rect::from_min_max(pos2(100.0, 100.0), pos2(260.0, 145.0));
+        let sticker_rect = Rect::from_min_max(pos2(300.0, 180.0), pos2(440.0, 260.0));
+        let menu_rect = Rect::from_min_max(pos2(20.0, 280.0), pos2(140.0, 360.0));
+
+        let mut sim_time = 0.0f64;
+        let mut run_case = |pos: Pos2, wheel_delta_y: f32| -> Option<f32> {
+            sim_time += 1.0;
+            let mut raw = egui::RawInput {
+                time: Some(sim_time),
+                screen_rect: Some(viewport_rect),
+                ..Default::default()
+            };
+            raw.events.push(egui::Event::PointerMoved(pos));
+            if wheel_delta_y != 0.0 {
+                raw.events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, wheel_delta_y),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            let mut res = None;
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::Area::new(bg_id)
+                    .fixed_pos(viewport_rect.min)
+                    .order(Order::Background)
+                    .show(ui.ctx(), |ui| {
+                        ui.allocate_exact_size(viewport_rect.size(), Sense::hover());
+                    });
+                egui::Area::new(reaction_id)
+                    .fixed_pos(reaction_rect.min)
+                    .order(Order::Tooltip)
+                    .show(ui.ctx(), |ui| {
+                        ui.allocate_exact_size(reaction_rect.size(), Sense::hover());
+                    });
+                egui::Area::new(sticker_id)
+                    .fixed_pos(sticker_rect.min)
+                    .order(Order::Foreground)
+                    .show(ui.ctx(), |ui| {
+                        ui.allocate_exact_size(sticker_rect.size(), Sense::hover());
+                    });
+                egui::Area::new(menu_id)
+                    .fixed_pos(menu_rect.min)
+                    .order(Order::Foreground)
+                    .show(ui.ctx(), |ui| {
+                        ui.allocate_exact_size(menu_rect.size(), Sense::hover());
+                    });
+                res = should_forward_overlay_wheel_scroll(
+                    ui.ctx(),
+                    viewport_rect,
+                    &overlay_layers,
+                );
+            });
+            out.textures_delta.clear();
+            res
+        };
+
+        let _ = run_case(pos2(50.0, 50.0), 0.0);
+        assert_eq!(run_case(reaction_rect.center(), 0.0), None);
+        assert!(run_case(reaction_rect.center(), -40.0).is_some_and(|d| d < -0.1));
+        assert!(run_case(sticker_rect.center(), 30.0).is_some_and(|d| d > 0.1));
+        assert_eq!(run_case(menu_rect.center(), -40.0), None);
+        for _ in 0..20 {
+            let _ = run_case(pos2(50.0, 50.0), 0.0);
+        }
+        assert_eq!(run_case(reaction_rect.center(), 0.0), None);
+        assert_eq!(run_case(pos2(50.0, 50.0), -40.0), None);
     }
 }

@@ -382,11 +382,11 @@ impl ZaloHttp {
         headers
     }
 
-    /// Parses and optionally AES-decrypts a standard Zalo REST envelope into `serde_json::Value`.
-    pub async fn resolve_zalo_value(
+    async fn resolve_zalo_value_allowing_codes(
         &self,
         response: reqwest::Response,
         secret_key: Option<&str>,
+        allowed_inner_codes: &[i64],
     ) -> Result<serde_json::Value> {
         let status = response.status();
         let text = response.text().await?;
@@ -412,13 +412,23 @@ impl ZaloHttp {
                 }
                 let decrypted = crypto::decode_aes(sk, encoded_str)?;
                 let inner: ZaloEnvelope = serde_json::from_str(&decrypted)?;
-                if inner.error_code != 0 {
+                if !allowed_inner_codes.contains(&inner.error_code) {
                     return Err(ZaloError::api(Some(inner.error_code), inner.error_message));
                 }
                 Ok(normalize_empty_data(inner.data))
             }
             None => Ok(normalize_empty_data(outer.data)),
         }
+    }
+
+    /// Parses and optionally AES-decrypts a standard Zalo REST envelope into `serde_json::Value`.
+    pub async fn resolve_zalo_value(
+        &self,
+        response: reqwest::Response,
+        secret_key: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        self.resolve_zalo_value_allowing_codes(response, secret_key, &[0])
+            .await
     }
 
     /// Parses, decrypts, and deserializes a standard Zalo REST envelope into `T`.
@@ -428,6 +438,19 @@ impl ZaloHttp {
         secret_key: Option<&str>,
     ) -> Result<T> {
         let value = self.resolve_zalo_value(response, secret_key).await?;
+        Ok(serde_json::from_value(value)?)
+    }
+
+    /// Parses, decrypts, and deserializes an upload chunk response into `T`,
+    /// accepting inner status code `0` or `1` (already uploaded / direct URL).
+    pub async fn resolve_zalo_upload_json<T: DeserializeOwned>(
+        &self,
+        response: reqwest::Response,
+        secret_key: Option<&str>,
+    ) -> Result<T> {
+        let value = self
+            .resolve_zalo_value_allowing_codes(response, secret_key, &[0, 1])
+            .await?;
         Ok(serde_json::from_value(value)?)
     }
 }

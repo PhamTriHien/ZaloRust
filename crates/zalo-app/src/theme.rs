@@ -31,6 +31,16 @@ pub fn scaled_size(base: f32) -> f32 {
     }
 }
 
+pub fn scaled_ui(base: f32) -> f32 {
+    if base.is_finite() {
+        (base * current_font_scale().clamp(0.85, 1.35))
+            .round()
+            .max(1.0)
+    } else {
+        1.0
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeMode {
     Light,
@@ -1350,5 +1360,14 @@ mod tests {
         assert!(v2);
         assert!(!v3);
         assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn scaled_ui_allows_large_dimensions_and_sanitizes_invalid_inputs() {
+        assert!(scaled_ui(156.0) >= 132.0);
+        assert_eq!(scaled_ui(f32::NAN), 1.0);
+        assert_eq!(scaled_ui(f32::INFINITY), 1.0);
+        assert_eq!(scaled_ui(f32::NEG_INFINITY), 1.0);
+        assert_eq!(scaled_ui(-10.0), 1.0);
     }
 }

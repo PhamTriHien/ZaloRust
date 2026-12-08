@@ -469,6 +469,32 @@ impl ZaloClient {
             .remove(file_id);
     }
 
+    /// Resolves a pending upload waiter or caches an early completion notification
+    /// (e.g., from HTTP long-poll fallback control events).
+    pub fn complete_upload(&self, done: UploadDoneData) {
+        let pending_sender = {
+            let mut callbacks = self
+                .upload_callbacks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let sender = callbacks.remove(&done.file_id);
+            if sender.is_none() && !done.file_id.is_empty() {
+                let mut completed = self
+                    .completed_uploads
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                completed
+                    .retain(|_, (ts, _)| now.saturating_duration_since(*ts) <= COMPLETED_UPLOAD_TTL);
+                completed.insert(done.file_id.clone(), (now, done.clone()));
+            }
+            sender
+        };
+        if let Some(sender) = pending_sender {
+            let _ = sender.send(done);
+        }
+    }
+
     pub(crate) async fn get_plain_value(&self, base_url: &str) -> Result<serde_json::Value> {
         let url = self.http.make_url(base_url, &[], true)?;
         let resp = self.http.get(url, None).await?;
@@ -682,6 +708,44 @@ mod tests {
         let mut rx = client.register_upload_waiter("fid_early".into());
         assert_eq!(rx.try_recv().unwrap(), done);
         assert!(client.upload_callbacks.lock().unwrap().is_empty());
+        assert!(client.completed_uploads.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn complete_upload_resolves_waiter_and_caches_early_completion() {
+        let session = ZaloSession {
+            uid: "10001".into(),
+            imei: "imei".into(),
+            secret_key: "key".into(),
+            language: "vi".into(),
+            user_agent: "ua".into(),
+            api_version: ApiVersionInfo::default(),
+            computer_name: String::new(),
+            cookies: Vec::new(),
+            login_info: LoginInfo::default(),
+            server_info: ServerInfo::default(),
+            zpw_chts_new: Vec::new(),
+            zpw_ctrs_new: Vec::new(),
+        };
+        let client = ZaloClient::from_session(session).unwrap();
+
+        let mut pending_rx = client.register_upload_waiter("fid_pending".into());
+        let done_pending = UploadDoneData {
+            file_id: "fid_pending".into(),
+            file_url: "https://cdn.zalo.me/fid_pending.webp".into(),
+        };
+        client.complete_upload(done_pending.clone());
+        assert_eq!(pending_rx.try_recv().unwrap(), done_pending);
+        assert!(client.upload_callbacks.lock().unwrap().is_empty());
+        assert!(client.completed_uploads.lock().unwrap().is_empty());
+
+        let done_early = UploadDoneData {
+            file_id: "fid_lp_early".into(),
+            file_url: "https://cdn.zalo.me/fid_lp_early.webp".into(),
+        };
+        client.complete_upload(done_early.clone());
+        let mut late_rx = client.register_upload_waiter("fid_lp_early".into());
+        assert_eq!(late_rx.try_recv().unwrap(), done_early);
         assert!(client.completed_uploads.lock().unwrap().is_empty());
     }
 

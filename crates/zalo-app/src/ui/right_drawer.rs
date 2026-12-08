@@ -1069,6 +1069,7 @@ fn draw_peer_details_section(
     let lang = state.settings.ui_language.clone();
     let uid = &thread.thread_id;
     let user_opt = state.users.get(uid).cloned();
+    let (is_oa, _) = state.user_is_oa(uid);
     let alias_text = user_opt
         .as_ref()
         .map(|u| u.alias.trim().to_string())
@@ -1079,60 +1080,67 @@ fn draw_peer_details_section(
         .inner_margin(Margin::symmetric(H_PAD as i8, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(tr(&lang, "Tên gợi nhớ"))
-                            .size(theme::scaled_size(12.0))
-                            .color(pal.text_muted),
-                    );
-                    let shown = if alias_text.is_empty() {
-                        tr(&lang, "Chưa đặt tên gợi nhớ")
-                    } else {
-                        alias_text.as_str()
-                    };
-                    ui.label(theme::semibold(
-                        shown,
-                        13.5,
-                        if alias_text.is_empty() {
-                            pal.text_secondary
+            let mut has_above = false;
+            if !is_oa {
+                has_above = true;
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(tr(&lang, "Tên gợi nhớ"))
+                                .size(theme::scaled_size(12.0))
+                                .color(pal.text_muted),
+                        );
+                        let shown = if alias_text.is_empty() {
+                            tr(&lang, "Chưa đặt tên gợi nhớ")
                         } else {
-                            pal.text_primary
-                        },
-                    ));
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let alias_tip = tr(&lang, "Đổi tên gợi nhớ");
-                    let alias_resp = icons::icon_button(
-                        ui,
-                        Vec2::splat(28.0),
-                        15.0,
-                        IconKind::Edit,
-                        pal.text_secondary,
-                        pal.input_bg,
-                        pal.hover_bg,
-                        pal.selected_bg,
-                        false,
-                        6.0,
-                        alias_tip,
-                    );
-                    alias_resp.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::Role::Button, true, alias_tip)
-                    });
-                    if alias_resp.clicked() {
-                        state.modal = ModalKind::AliasEdit {
-                            uid: uid.clone(),
-                            current_name: real_name.clone(),
-                            alias_input: alias_text.clone(),
-                            return_to_profile: false,
+                            alias_text.as_str()
                         };
-                    }
+                        ui.label(theme::semibold(
+                            shown,
+                            13.5,
+                            if alias_text.is_empty() {
+                                pal.text_secondary
+                            } else {
+                                pal.text_primary
+                            },
+                        ));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let alias_tip = tr(&lang, "Đổi tên gợi nhớ");
+                        let alias_resp = icons::icon_button(
+                            ui,
+                            Vec2::splat(28.0),
+                            15.0,
+                            IconKind::Edit,
+                            pal.text_secondary,
+                            pal.input_bg,
+                            pal.hover_bg,
+                            pal.selected_bg,
+                            false,
+                            6.0,
+                            alias_tip,
+                        );
+                        alias_resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, alias_tip)
+                        });
+                        if alias_resp.clicked() {
+                            state.modal = ModalKind::AliasEdit {
+                                uid: uid.clone(),
+                                current_name: real_name.clone(),
+                                alias_input: alias_text.clone(),
+                                return_to_profile: false,
+                            };
+                        }
+                    });
                 });
-            });
+            }
 
             if user_opt.as_ref().is_some_and(|u| u.is_friend) {
                 let mut is_close_friend = state.close_friend_uids.contains(uid);
-                ui.add_space(10.0);
+                if has_above {
+                    ui.add_space(10.0);
+                }
+                has_above = true;
                 ui.horizontal(|ui| {
                     let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
                     icons::paint_icon(
@@ -1172,8 +1180,11 @@ fn draw_peer_details_section(
                 });
             }
 
-            if thread.thread_type == ThreadType::User && uid != &state.self_uid {
-                ui.add_space(10.0);
+            if !is_oa && thread.thread_type == ThreadType::User && uid != &state.self_uid {
+                if has_above {
+                    ui.add_space(10.0);
+                }
+                has_above = true;
                 let target_name = state.user_display_label(uid, &real_name);
                 let multi_label = tr(&lang, "Mời / Xóa nhiều nhóm");
                 let multi_resp = ui
@@ -1201,7 +1212,9 @@ fn draw_peer_details_section(
 
             if let Some(oa) = extract_oa_profile_info(state, uid) {
                 let oa_blocked = user_opt.as_ref().is_some_and(|u| u.is_blocked);
-                ui.add_space(10.0);
+                if has_above {
+                    ui.add_space(10.0);
+                }
                 Frame::new()
                     .fill(pal.card_bg)
                     .corner_radius(CornerRadius::same(10))
@@ -1262,6 +1275,57 @@ fn draw_peer_details_section(
                                 )
                                 .wrap(),
                             );
+                        }
+                        let has_extra_rows = oa.address.is_some()
+                            || oa.open_time.is_some()
+                            || oa.hotline.is_some()
+                            || oa.website.is_some();
+                        if has_extra_rows {
+                            ui.add_space(6.0);
+                            if let Some(addr) = oa.address.as_deref() {
+                                draw_oa_info_row(
+                                    ui,
+                                    state,
+                                    pal,
+                                    &lang,
+                                    tr(&lang, "Địa chỉ"),
+                                    addr,
+                                    false,
+                                );
+                            }
+                            if let Some(open_time) = oa.open_time.as_deref() {
+                                draw_oa_info_row(
+                                    ui,
+                                    state,
+                                    pal,
+                                    &lang,
+                                    tr(&lang, "Giờ mở cửa"),
+                                    open_time,
+                                    false,
+                                );
+                            }
+                            if let Some(hotline) = oa.hotline.as_deref() {
+                                draw_oa_info_row(
+                                    ui,
+                                    state,
+                                    pal,
+                                    &lang,
+                                    tr(&lang, "Hotline"),
+                                    hotline,
+                                    true,
+                                );
+                            }
+                            if let Some(website) = oa.website.as_deref() {
+                                draw_oa_info_row(
+                                    ui,
+                                    state,
+                                    pal,
+                                    &lang,
+                                    tr(&lang, "Website"),
+                                    website,
+                                    true,
+                                );
+                            }
                         }
                         ui.add_space(8.0);
                         let oa_btn_lbl = if oa_blocked {
@@ -1463,10 +1527,126 @@ fn draw_peer_details_section(
     }
 }
 
+#[derive(Default)]
 struct OaProfileInfo {
     verified: bool,
     category: Option<String>,
     description: Option<String>,
+    address: Option<String>,
+    hotline: Option<String>,
+    open_time: Option<String>,
+    website: Option<String>,
+}
+
+fn draw_oa_info_row(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    pal: &ZaloPalette,
+    lang: &str,
+    label: &str,
+    value: &str,
+    copyable: bool,
+) {
+    let scale = theme::current_font_scale().max(1.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.allocate_ui_with_layout(
+            Vec2::new((78.0 * scale).round(), (18.0 * scale).round()),
+            Layout::left_to_right(Align::Min),
+            |ui| {
+                ui.label(
+                    RichText::new(label)
+                        .size(theme::scaled_size(11.5))
+                        .color(pal.text_muted),
+                );
+            },
+        );
+        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+            if copyable {
+                let copy_tip = tr(lang, "Sao chép");
+                let copy_resp = icons::icon_button(
+                    ui,
+                    Vec2::splat(20.0),
+                    12.0,
+                    IconKind::Copy,
+                    pal.text_secondary,
+                    Color32::TRANSPARENT,
+                    pal.hover_bg,
+                    pal.selected_bg,
+                    false,
+                    5.0,
+                    copy_tip,
+                );
+                copy_resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{copy_tip} {label}"))
+                });
+                if copy_resp.clicked() {
+                    copy_text_to_clipboard(
+                        state,
+                        value,
+                        tr(lang, "Đã sao chép"),
+                        tr(lang, "Không sao chép được nội dung"),
+                    );
+                }
+            }
+            let val_w = ui.available_width().max(40.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(val_w, 0.0),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.set_width(val_w);
+                    ui.add(
+                        Label::new(
+                            RichText::new(value)
+                                .size(theme::scaled_size(12.0))
+                                .color(pal.text_primary),
+                        )
+                        .wrap(),
+                    );
+                },
+            );
+        });
+    });
+}
+
+fn pick_oa_str(val: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|k| val.get(*k))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn merge_oa_json_fields(oa_val: &serde_json::Value, out: &mut OaProfileInfo) {
+    if oa_val.get("isVerified").and_then(|v| v.as_bool()).unwrap_or(false)
+        || oa_val.get("verified").and_then(|v| v.as_bool()).unwrap_or(false)
+        || oa_val
+            .get("accountType")
+            .or_else(|| oa_val.get("account_type"))
+            .and_then(|v| v.as_i64())
+            .is_some_and(|t| zalo_proto::is_oa_verified_type(t as i32))
+    {
+        out.verified = true;
+    }
+    if out.category.is_none() {
+        out.category = pick_oa_str(oa_val, &["cateName", "category"]);
+    }
+    if out.description.is_none() {
+        out.description = pick_oa_str(oa_val, &["description", "desc"]);
+    }
+    if out.address.is_none() {
+        out.address = pick_oa_str(oa_val, &["address"]);
+    }
+    if out.hotline.is_none() {
+        out.hotline = pick_oa_str(oa_val, &["hotline"]);
+    }
+    if out.open_time.is_none() {
+        out.open_time = pick_oa_str(oa_val, &["openTime", "open_time"]);
+    }
+    if out.website.is_none() {
+        out.website = pick_oa_str(oa_val, &["website"]);
+    }
 }
 
 fn extract_oa_profile_info(state: &AppState, uid: &str) -> Option<OaProfileInfo> {
@@ -1475,16 +1655,14 @@ fn extract_oa_profile_info(state: &AppState, uid: &str) -> Option<OaProfileInfo>
         .conversations
         .iter()
         .any(|c| c.thread_id == uid && c.title.contains("Official Account"));
-    let mut verified = false;
-    let mut category: Option<String> = None;
-    let mut description: Option<String> = None;
+    let mut out = OaProfileInfo::default();
 
     if let Some(u) = state.users.get(uid) {
         if zalo_proto::is_oa_account_type(u.account_type) {
             has_signal = true;
         }
         if zalo_proto::is_oa_verified_type(u.account_type) {
-            verified = true;
+            out.verified = true;
         }
         if !u.oa_info_json.trim().is_empty()
             && let Ok(oa_val) = serde_json::from_str::<serde_json::Value>(&u.oa_info_json)
@@ -1492,30 +1670,7 @@ fn extract_oa_profile_info(state: &AppState, uid: &str) -> Option<OaProfileInfo>
             && oa_val.as_object().is_none_or(|o| !o.is_empty())
         {
             has_signal = true;
-            if oa_val.get("isVerified").and_then(|v| v.as_bool()).unwrap_or(false)
-                || oa_val.get("verified").and_then(|v| v.as_bool()).unwrap_or(false)
-                || oa_val
-                    .get("accountType")
-                    .or_else(|| oa_val.get("account_type"))
-                    .and_then(|v| v.as_i64())
-                    .is_some_and(|t| zalo_proto::is_oa_verified_type(t as i32))
-            {
-                verified = true;
-            }
-            category = oa_val
-                .get("cateName")
-                .or_else(|| oa_val.get("category"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            description = oa_val
-                .get("description")
-                .or_else(|| oa_val.get("desc"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+            merge_oa_json_fields(&oa_val, &mut out);
         }
     }
 
@@ -1536,34 +1691,7 @@ fn extract_oa_profile_info(state: &AppState, uid: &str) -> Option<OaProfileInfo>
                     .or_else(|| val.get("propertyExt").and_then(|p| p.get("oaInfo")));
                 if let Some(oa_val) = oa {
                     has_signal = true;
-                    if oa_val.get("isVerified").and_then(|v| v.as_bool()).unwrap_or(false)
-                        || oa_val.get("verified").and_then(|v| v.as_bool()).unwrap_or(false)
-                        || oa_val
-                            .get("accountType")
-                            .or_else(|| oa_val.get("account_type"))
-                            .and_then(|v| v.as_i64())
-                            .is_some_and(|t| zalo_proto::is_oa_verified_type(t as i32))
-                    {
-                        verified = true;
-                    }
-                    if category.is_none() {
-                        category = oa_val
-                            .get("cateName")
-                            .or_else(|| oa_val.get("category"))
-                            .and_then(|v| v.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                    }
-                    if description.is_none() {
-                        description = oa_val
-                            .get("description")
-                            .or_else(|| oa_val.get("desc"))
-                            .and_then(|v| v.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                    }
+                    merge_oa_json_fields(oa_val, &mut out);
                 }
                 if let Some(at) = val
                     .get("accountType")
@@ -1575,7 +1703,7 @@ fn extract_oa_profile_info(state: &AppState, uid: &str) -> Option<OaProfileInfo>
                         has_signal = true;
                     }
                     if zalo_proto::is_oa_verified_type(at as i32) {
-                        verified = true;
+                        out.verified = true;
                     }
                 }
             }
@@ -1586,8 +1714,8 @@ fn extract_oa_profile_info(state: &AppState, uid: &str) -> Option<OaProfileInfo>
         return None;
     }
 
-    if description.is_none() {
-        description = state
+    if out.description.is_none() {
+        out.description = state
             .users
             .get(uid)
             .map(|u| u.status.trim())
@@ -1595,11 +1723,7 @@ fn extract_oa_profile_info(state: &AppState, uid: &str) -> Option<OaProfileInfo>
             .map(str::to_string);
     }
 
-    Some(OaProfileInfo {
-        verified,
-        category,
-        description,
-    })
+    Some(out)
 }
 
 fn draw_group_board_section(
@@ -6986,6 +7110,7 @@ fn draw_privacy_and_safety_section(
     }
 
     let lang = state.settings.ui_language.clone();
+    let is_oa = thread.thread_type == ThreadType::User && state.user_is_oa(&thread.thread_id).0;
     let is_blocked = thread.thread_type == ThreadType::User
         && state
             .users
@@ -7475,51 +7600,53 @@ fn draw_privacy_and_safety_section(
                         display_name: meta.title.clone(),
                     };
                 }
-                ui.add_space(8.0);
-                if is_blocked {
-                    let unblock_lbl = tr(&lang, "Bỏ chặn người này");
-                    let unblock_resp = ui
-                        .add_sized(
-                            Vec2::new(avail_w, 34.0),
-                            Button::new(
-                                RichText::new(unblock_lbl)
-                                    .size(theme::scaled_size(13.0))
-                                    .color(pal.accent_blue),
+                if !is_oa {
+                    ui.add_space(8.0);
+                    if is_blocked {
+                        let unblock_lbl = tr(&lang, "Bỏ chặn người này");
+                        let unblock_resp = ui
+                            .add_sized(
+                                Vec2::new(avail_w, 34.0),
+                                Button::new(
+                                    RichText::new(unblock_lbl)
+                                        .size(theme::scaled_size(13.0))
+                                        .color(pal.accent_blue),
+                                )
+                                .fill(pal.input_bg)
+                                .stroke(Stroke::new(1.0, pal.border))
+                                .corner_radius(CornerRadius::same(8)),
                             )
-                            .fill(pal.input_bg)
-                            .stroke(Stroke::new(1.0, pal.border))
-                            .corner_radius(CornerRadius::same(8)),
-                        )
-                        .on_hover_cursor(CursorIcon::PointingHand);
-                    unblock_resp.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::Role::Button, true, unblock_lbl)
-                    });
-                    if unblock_resp.clicked() {
-                        runtime.send(UiCommand::UnblockUser(thread.thread_id.clone()));
-                    }
-                } else {
-                    let block_lbl = tr(&lang, "Chặn người này");
-                    let block_resp = ui
-                        .add_sized(
-                            Vec2::new(avail_w, 34.0),
-                            Button::new(
-                                RichText::new(block_lbl)
-                                    .size(theme::scaled_size(13.0))
-                                    .color(pal.danger_red),
-                            )
-                            .fill(pal.input_bg)
-                            .stroke(Stroke::new(1.0, pal.border))
-                            .corner_radius(CornerRadius::same(8)),
-                        )
-                        .on_hover_cursor(CursorIcon::PointingHand);
-                    block_resp.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::Role::Button, true, block_lbl)
-                    });
-                    if block_resp.clicked() {
-                        state.modal = ModalKind::Confirm(ConfirmAction::BlockUser {
-                            uid: thread.thread_id.clone(),
-                            name: meta.title.clone(),
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        unblock_resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, unblock_lbl)
                         });
+                        if unblock_resp.clicked() {
+                            runtime.send(UiCommand::UnblockUser(thread.thread_id.clone()));
+                        }
+                    } else {
+                        let block_lbl = tr(&lang, "Chặn người này");
+                        let block_resp = ui
+                            .add_sized(
+                                Vec2::new(avail_w, 34.0),
+                                Button::new(
+                                    RichText::new(block_lbl)
+                                        .size(theme::scaled_size(13.0))
+                                        .color(pal.danger_red),
+                                )
+                                .fill(pal.input_bg)
+                                .stroke(Stroke::new(1.0, pal.border))
+                                .corner_radius(CornerRadius::same(8)),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        block_resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, block_lbl)
+                        });
+                        if block_resp.clicked() {
+                            state.modal = ModalKind::Confirm(ConfirmAction::BlockUser {
+                                uid: thread.thread_id.clone(),
+                                name: meta.title.clone(),
+                            });
+                        }
                     }
                 }
             }

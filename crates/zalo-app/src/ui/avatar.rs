@@ -16,7 +16,7 @@ const AVATAR_COLORS: &[Color32] = &[
 ];
 
 pub fn image_key_for_url(prefix: &str, url: &str) -> String {
-    format!("{prefix}:{url}")
+    format!("{prefix}:{}", url.trim())
 }
 
 pub fn ensure_image_texture(
@@ -25,7 +25,8 @@ pub fn ensure_image_texture(
     key: &str,
     url: &str,
 ) -> Option<egui::TextureId> {
-    if url.trim().is_empty() {
+    let trimmed_url = url.trim();
+    if trimmed_url.is_empty() {
         return None;
     }
     if state.textures.contains_key(key) {
@@ -37,7 +38,7 @@ pub fn ensure_image_texture(
         state.pending_image_requests.insert(key.to_string());
         runtime.send(UiCommand::LoadImage {
             key: key.to_string(),
-            url: url.to_string(),
+            url: trimmed_url.to_string(),
         });
     }
     None
@@ -160,9 +161,10 @@ fn draw_avatar_impl(
     url: &str,
     display_name: &str,
     diameter: f32,
-    online: bool,
+    dot_color: Option<Color32>,
     is_cloud: bool,
     ring_bg: Color32,
+    outer_ring: Option<Stroke>,
     sense: Sense,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(diameter), sense);
@@ -171,12 +173,13 @@ fn draw_avatar_impl(
     if !on_screen && !near_vp {
         return response;
     }
-    let tex_opt = if is_cloud || url.trim().is_empty() {
+    let trimmed_url = url.trim();
+    let tex_opt = if is_cloud || trimmed_url.is_empty() {
         None
     } else {
-        let key = image_key_for_url("avt", url);
+        let key = image_key_for_url("avt", trimmed_url);
         if near_vp {
-            let _ = ensure_image_texture(state, runtime, &key, url);
+            let _ = ensure_image_texture(state, runtime, &key, trimmed_url);
         }
         if on_screen {
             state.get_texture_touch(&key)
@@ -199,14 +202,52 @@ fn draw_avatar_impl(
             crate::ui::icons::IconKind::Cloud,
             Color32::WHITE,
         );
+        if let Some(ring_stroke) = outer_ring {
+            ui.painter()
+                .circle_stroke(rect.center(), diameter * 0.5, ring_stroke);
+        }
     } else {
         paint_circular_avatar_core(ui, rect, diameter, tex_opt.as_ref(), display_name);
-        if online {
-            paint_online_indicator(ui, rect, diameter, pal.online_green, ring_bg);
+        if let Some(ring_stroke) = outer_ring {
+            ui.painter()
+                .circle_stroke(rect.center(), diameter * 0.5, ring_stroke);
+        }
+        if let Some(color) = dot_color {
+            paint_online_indicator(ui, rect, diameter, color, ring_bg);
         }
     }
 
     response
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_avatar_with_status(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    runtime: &RuntimeHandle,
+    pal: &ZaloPalette,
+    url: &str,
+    display_name: &str,
+    diameter: f32,
+    dot_color: Option<Color32>,
+    is_cloud: bool,
+    ring_bg: Color32,
+    outer_ring: Option<Stroke>,
+) -> egui::Response {
+    draw_avatar_impl(
+        ui,
+        state,
+        runtime,
+        pal,
+        url,
+        display_name,
+        diameter,
+        dot_color,
+        is_cloud,
+        ring_bg,
+        outer_ring,
+        Sense::click(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -222,7 +263,7 @@ pub fn draw_avatar_on(
     is_cloud: bool,
     ring_bg: Color32,
 ) -> egui::Response {
-    draw_avatar_impl(
+    draw_avatar_with_status(
         ui,
         state,
         runtime,
@@ -230,10 +271,10 @@ pub fn draw_avatar_on(
         url,
         display_name,
         diameter,
-        online,
+        online.then_some(pal.online_green),
         is_cloud,
         ring_bg,
-        Sense::click(),
+        None,
     )
 }
 
@@ -258,9 +299,10 @@ pub fn draw_avatar_static_on(
         url,
         display_name,
         diameter,
-        online,
+        online.then_some(pal.online_green),
         is_cloud,
         ring_bg,
+        None,
         Sense::hover(),
     )
 }
@@ -561,5 +603,13 @@ mod tests {
                 bg
             );
         }
+    }
+
+    #[test]
+    fn image_key_for_url_trims_whitespace() {
+        assert_eq!(
+            image_key_for_url("avt", "  https://example.com/a.jpg\t "),
+            "avt:https://example.com/a.jpg"
+        );
     }
 }

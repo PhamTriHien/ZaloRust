@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::{Local, TimeZone};
-use egui::{ColorImage, TextureHandle};
+use egui::{Color32, ColorImage, TextureHandle};
 use image::{AnimationDecoder, DynamicImage, ImageFormat};
 use zalo_proto::api::zcloud::{
     ZCloudInfo, ZCloudSettings, ZCloudUsage, ZFamilyProfile, ZFamilyUsageItem,
@@ -49,7 +49,7 @@ pub fn normalize_epoch_ms(ts: i64) -> i64 {
 
 use crate::audio::{AudioPlaybackSnapshot, NotificationTone};
 use crate::platform::{SpellErrorSpan, WindowGeometry};
-use crate::theme::{AccentPreset, ThemeMode};
+use crate::theme::{AccentPreset, ThemeMode, ZaloPalette};
 use crate::ui::avatar::extract_initials;
 
 pub const MAX_ANIMATION_FRAMES: usize = 60;
@@ -1451,6 +1451,7 @@ pub struct CustomStickerItem {
     pub file_path: PathBuf,
     pub width: u32,
     pub height: u32,
+    pub uploaded_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -2186,6 +2187,16 @@ pub struct AppState {
     pub profile_loading_uids: HashSet<String>,
     pub profile_extra_by_uid: HashMap<String, ProfileExtraCache>,
     pub full_avatar_by_uid: HashMap<String, FullAvatarInfo>,
+    pub biz_profile_by_uid: HashMap<String, zalo_proto::BizProfileInfo>,
+    pub profile_fetched_uids: HashSet<String>,
+    pub profile_fetch_errors: HashMap<String, String>,
+    pub common_groups_loaded_uids: HashSet<String>,
+    pub avatar_history_loading: bool,
+    pub avatar_history_error: Option<String>,
+    pub avatar_history_busy: bool,
+    pub avatar_history_upload_path: Option<PathBuf>,
+    pub profile_action_busy_uids: HashSet<String>,
+    pub profile_return_stack: Vec<ModalKind>,
     pub catalog_inspected_product_id: Option<(String, String)>,
     pub hotkey_recording_active: bool,
     pub composer_autocomplete_open: bool,
@@ -2462,6 +2473,16 @@ impl AppState {
             profile_loading_uids: HashSet::new(),
             profile_extra_by_uid: HashMap::new(),
             full_avatar_by_uid: HashMap::new(),
+            biz_profile_by_uid: HashMap::new(),
+            profile_fetched_uids: HashSet::new(),
+            profile_fetch_errors: HashMap::new(),
+            common_groups_loaded_uids: HashSet::new(),
+            avatar_history_loading: false,
+            avatar_history_error: None,
+            avatar_history_busy: false,
+            avatar_history_upload_path: None,
+            profile_action_busy_uids: HashSet::new(),
+            profile_return_stack: Vec::new(),
             catalog_inspected_product_id: None,
             hotkey_recording_active: false,
             composer_autocomplete_open: false,
@@ -2892,6 +2913,21 @@ impl AppState {
             .get(uid)
             .map(|u| u.avatar.as_str())
             .filter(|s| !s.is_empty())
+    }
+
+    pub fn push_profile_return(&mut self, modal: ModalKind) {
+        if self.profile_return_stack.len() >= 8 {
+            self.profile_return_stack.remove(0);
+        }
+        self.profile_return_stack.push(modal);
+    }
+
+    pub fn pop_profile_return(&mut self) -> Option<ModalKind> {
+        self.profile_return_stack.pop()
+    }
+
+    pub fn clear_profile_return(&mut self) {
+        self.profile_return_stack.clear();
     }
 
     /// Resolves the live or last-known presence status for `uid` at `now_ms`.
@@ -3758,6 +3794,16 @@ impl AppState {
         self.profile_loading_uids.clear();
         self.profile_extra_by_uid.clear();
         self.full_avatar_by_uid.clear();
+        self.biz_profile_by_uid.clear();
+        self.profile_fetched_uids.clear();
+        self.profile_fetch_errors.clear();
+        self.common_groups_loaded_uids.clear();
+        self.avatar_history_loading = false;
+        self.avatar_history_error = None;
+        self.avatar_history_busy = false;
+        self.avatar_history_upload_path = None;
+        self.profile_action_busy_uids.clear();
+        self.profile_return_stack.clear();
         self.catalog_inspected_product_id = None;
         self.hotkey_recording_active = false;
         self.composer_autocomplete_open = false;
@@ -3807,6 +3853,8 @@ impl AppState {
         self.profile_extra_by_uid.shrink_to_fit();
         self.full_avatar_by_uid.clear();
         self.full_avatar_by_uid.shrink_to_fit();
+        self.biz_profile_by_uid.clear();
+        self.biz_profile_by_uid.shrink_to_fit();
 
         ctx.data_mut(|d| {
             d.remove_temp::<(String, Option<TextureHandle>)>(egui::Id::unique(
@@ -4188,8 +4236,10 @@ pub enum UiCommand {
         dob_ymd: Option<String>,
         status: Option<String>,
         avatar_path: Option<PathBuf>,
+        update_core_info: bool,
     },
     PickSelfAvatar,
+    UploadSelfAvatar(PathBuf),
     LoadAccountSettings,
     UpdateAccountSetting {
         key: String,
@@ -5138,11 +5188,26 @@ pub enum AppEvent {
     },
     SelfAvatarPicked(PathBuf),
     SelfProfileUpdated(DbUser),
+    SelfProfilePartialSaved {
+        user: DbUser,
+        committed_dob: Option<String>,
+        committed_status: Option<String>,
+    },
+    SelfProfileSaveFinished(DbUser),
     SelfProfileUpdateFailed(String),
     UserProfileFetchFinished(String),
+    ProfileFetchFailed {
+        uid: String,
+        error: String,
+    },
+    ProfileActionFinished(String),
     ProfileExtraLoaded {
         uid: String,
         extra: ProfileExtraCache,
+    },
+    BizProfileLoaded {
+        uid: String,
+        info: zalo_proto::BizProfileInfo,
     },
     FullAvatarLoaded {
         uid: String,
@@ -5309,6 +5374,9 @@ pub enum AppEvent {
         has_more: bool,
         append: bool,
     },
+    AvatarHistoryFailed(String),
+    AvatarHistoryDeleted(Vec<String>),
+    AvatarHistoryActionFinished,
     LinkedDevicesLoaded(LinkedDevicesResponse),
     AutoRepliesLoaded(Vec<AutoReplyItem>),
     BlockedUsersPageLoaded {
@@ -6299,6 +6367,29 @@ pub fn format_user_presence_label(
             false,
         )),
         UserPresenceStatus::Unknown => None,
+    }
+}
+
+pub fn presence_status_color(presence: &UserPresenceStatus, pal: &ZaloPalette) -> Color32 {
+    match presence {
+        UserPresenceStatus::Online { user_mode, .. } => match *user_mode {
+            USER_MODE_AWAY => pal.pin_amber,
+            USER_MODE_BUSY => pal.danger_red,
+            _ => pal.online_text,
+        },
+        _ => pal.text_muted,
+    }
+}
+
+pub fn presence_dot_color(presence: &UserPresenceStatus, pal: &ZaloPalette) -> Option<Color32> {
+    match presence {
+        UserPresenceStatus::Online { user_mode, .. } => match *user_mode {
+            USER_MODE_INVISIBLE => None,
+            USER_MODE_AWAY => Some(pal.pin_amber),
+            USER_MODE_BUSY => Some(pal.danger_red),
+            _ => Some(pal.online_green),
+        },
+        _ => None,
     }
 }
 
@@ -9350,6 +9441,7 @@ mod tests {
             file_path: PathBuf::from("test.png"),
             width: 64,
             height: 64,
+            uploaded_url: None,
         });
         st.emoji_statuses.insert(
             "u1".into(),
@@ -9787,6 +9879,22 @@ mod tests {
                 bk_full_avatar: String::new(),
             },
         );
+        st.biz_profile_by_uid.insert(
+            "u2".into(),
+            zalo_proto::BizProfileInfo {
+                desc: "Shop".into(),
+                ..Default::default()
+            },
+        );
+        st.profile_fetched_uids.insert("u2".into());
+        st.profile_fetch_errors.insert("u3".into(), "err".into());
+        st.common_groups_loaded_uids.insert("u2".into());
+        st.avatar_history_loading = true;
+        st.avatar_history_error = Some("err".into());
+        st.avatar_history_busy = true;
+        st.avatar_history_upload_path = Some(PathBuf::from("avatar.png"));
+        st.profile_action_busy_uids.insert("u2".into());
+        st.push_profile_return(ModalKind::UserProfile("me".into()));
         st.catalog_inspected_product_id = Some(("cat1".into(), "prod1".into()));
         st.password_login.auth_otp_code = "123456".into();
         st.password_login.auth_otp_sent = true;
@@ -9834,6 +9942,16 @@ mod tests {
         assert!(st.profile_loading_uids.is_empty());
         assert!(st.profile_extra_by_uid.is_empty());
         assert!(st.full_avatar_by_uid.is_empty());
+        assert!(st.biz_profile_by_uid.is_empty());
+        assert!(st.profile_fetched_uids.is_empty());
+        assert!(st.profile_fetch_errors.is_empty());
+        assert!(st.common_groups_loaded_uids.is_empty());
+        assert!(!st.avatar_history_loading);
+        assert!(st.avatar_history_error.is_none());
+        assert!(!st.avatar_history_busy);
+        assert!(st.avatar_history_upload_path.is_none());
+        assert!(st.profile_action_busy_uids.is_empty());
+        assert!(st.profile_return_stack.is_empty());
         assert!(st.catalog_inspected_product_id.is_none());
         assert!(st.password_login.auth_otp_code.is_empty());
         assert!(!st.password_login.auth_otp_sent);
@@ -11372,6 +11490,13 @@ mod tests {
                 bk_full_avatar: String::new(),
             },
         );
+        st.biz_profile_by_uid.insert(
+            "u_drop".into(),
+            zalo_proto::BizProfileInfo {
+                desc: "Biz".into(),
+                ..Default::default()
+            },
+        );
 
         st.messages_by_thread
             .insert(tmap_key.clone(), vec![DbMessage::default()]);
@@ -11452,6 +11577,7 @@ mod tests {
         assert!(st.parsed_attachment_cache.is_empty());
         assert!(st.profile_extra_by_uid.is_empty());
         assert!(st.full_avatar_by_uid.is_empty());
+        assert!(st.biz_profile_by_uid.is_empty());
         assert_eq!(st.mobile_sync.phase, MobileSyncPhase::WaitingMobileConfirm);
         assert_eq!(st.mobile_sync.sync_id.as_deref(), Some("sync_keep"));
         assert!(st.profile_loading_uids.contains("u_keep"));
@@ -11912,6 +12038,7 @@ mod tests {
             file_path: PathBuf::from("keep.webp"),
             width: 64,
             height: 64,
+            uploaded_url: None,
         }];
         st.reconcile_custom_stickers(items);
 

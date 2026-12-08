@@ -1610,9 +1610,12 @@ fn draw_friend_actions_menu(
             .data_mut(|d| d.insert_temp(search_id, target_q.clone()));
         ui.separator();
         let q_fold = fold_vietnamese(target_q.trim());
+        let now_ms = Utc::now().timestamp_millis();
+        let hidden_unlocked = state.is_hidden_unlocked(now_ms);
         let mut targets: Vec<(ThreadKey, String)> = state
             .conversations
             .iter()
+            .filter(|c| c.thread_id != friend.uid && (!c.is_hidden || hidden_unlocked))
             .filter_map(|c| {
                 let key = if c.thread_type == thread_type::GROUP {
                     ThreadKey::group(&c.thread_id)
@@ -1637,7 +1640,7 @@ fn draw_friend_actions_menu(
             .collect();
         if targets.is_empty() && q_fold.is_empty() {
             for u in state.users.values() {
-                if u.is_friend && u.uid != state.self_uid {
+                if u.is_friend && u.uid != friend.uid && u.uid != state.self_uid {
                     let label = state.user_display_label(&u.uid, &u.display_name);
                     targets.push((ThreadKey::user(&u.uid), label));
                 }
@@ -2846,7 +2849,8 @@ fn draw_official_accounts_tab(
                 .stroke(Stroke::new(1.0, pal.border))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let _ = avatar::draw_avatar_on(
+                        let profile_tip = tr(&lang, "Xem hồ sơ");
+                        let av_resp = avatar::draw_avatar_on(
                             ui,
                             state,
                             runtime,
@@ -2857,41 +2861,76 @@ fn draw_official_accounts_tab(
                             false,
                             false,
                             pal.card_bg,
-                        );
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(profile_tip);
                         ui.add_space(10.0);
                         let text_w = (ui.available_width() - 250.0).max(100.0);
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(text_w, 0.0),
-                            Layout::top_down(Align::LEFT),
-                            |ui| {
-                                ui.set_width(text_w);
-                                ui.spacing_mut().item_spacing.y = 3.0;
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    ui.label(theme::semibold(&oa.name, 14.5, pal.text_primary));
-                                    if oa.verified {
-                                        Frame::new()
-                                            .fill(pal.selected_bg)
-                                            .corner_radius(CornerRadius::same(6))
-                                            .inner_margin(Margin::symmetric(6, 2))
-                                            .show(ui, |ui| {
-                                                ui.label(theme::semibold(
-                                                    tr(&lang, "Đã xác thực"),
-                                                    11.0,
-                                                    pal.accent_blue,
-                                                ));
-                                            });
+                        let text_resp = ui
+                            .allocate_ui_with_layout(
+                                Vec2::new(text_w, 0.0),
+                                Layout::top_down(Align::LEFT),
+                                |ui| {
+                                    ui.set_width(text_w);
+                                    ui.spacing_mut().item_spacing.y = 3.0;
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.add(
+                                            Label::new(theme::semibold(
+                                                &oa.name,
+                                                14.5,
+                                                pal.text_primary,
+                                            ))
+                                            .selectable(false),
+                                        );
+                                        if oa.verified {
+                                            Frame::new()
+                                                .fill(pal.selected_bg)
+                                                .corner_radius(CornerRadius::same(6))
+                                                .inner_margin(Margin::symmetric(6, 2))
+                                                .show(ui, |ui| {
+                                                    ui.add(
+                                                        Label::new(theme::semibold(
+                                                            tr(&lang, "Đã xác thực"),
+                                                            11.0,
+                                                            pal.accent_blue,
+                                                        ))
+                                                        .selectable(false),
+                                                    );
+                                                });
+                                        }
+                                    });
+                                    if oa.is_blocked {
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(tr(&lang, "Đang chặn tin nhắn"))
+                                                    .size(theme::scaled_size(12.0))
+                                                    .color(pal.danger_red),
+                                            )
+                                            .selectable(false),
+                                        );
                                     }
-                                });
-                                if oa.is_blocked {
-                                    ui.label(
-                                        RichText::new(tr(&lang, "Đang chặn tin nhắn"))
-                                            .size(theme::scaled_size(12.0))
-                                            .color(pal.danger_red),
-                                    );
-                                }
-                            },
-                        );
+                                },
+                            )
+                            .response;
+                        let info_resp = ui
+                            .interact(
+                                text_resp.rect,
+                                ui.make_persistent_id(("oa_info_click", &oa.uid)),
+                                Sense::click(),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(profile_tip);
+                        info_resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::Role::Button,
+                                true,
+                                format!("{profile_tip} — {}", oa.name),
+                            )
+                        });
+                        if av_resp.clicked() || info_resp.clicked() {
+                            state.modal = ModalKind::UserProfile(oa.uid.clone());
+                        }
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;

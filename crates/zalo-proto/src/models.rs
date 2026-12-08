@@ -1032,6 +1032,10 @@ impl ServerInfo {
 // User & Friends
 // ---------------------------------------------------------------------------
 
+fn default_unknown_gender() -> i32 {
+    -1
+}
+
 /// Full Zalo user profile returned by `fetch_account_info`, `get_all_friends`, and `get_user_info`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct User {
@@ -1055,7 +1059,7 @@ pub struct User {
     pub bgavatar: String,
     #[serde(default, deserialize_with = "de_string_from_any")]
     pub cover: String,
-    #[serde(default, deserialize_with = "de_i32_from_any")]
+    #[serde(default = "default_unknown_gender", deserialize_with = "de_i32_from_any")]
     pub gender: i32,
     #[serde(default, deserialize_with = "de_i64_from_any")]
     pub dob: i64,
@@ -1153,15 +1157,68 @@ impl UserInfoResponse {
     }
 }
 
+/// Business profile metadata from `bizPkg.biz` or `/api/social/friend/get-bizacc`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct BizProfileInfo {
+    #[serde(default, deserialize_with = "de_string_from_any")]
+    pub desc: String,
+    #[serde(default)]
+    pub cate: Option<i64>,
+    #[serde(default, alias = "cateName", deserialize_with = "de_string_from_any")]
+    pub cate_name: String,
+    #[serde(default, deserialize_with = "de_string_from_any")]
+    pub addr: String,
+    #[serde(default, deserialize_with = "de_string_from_any")]
+    pub website: String,
+    #[serde(default, deserialize_with = "de_string_from_any")]
+    pub email: String,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl BizProfileInfo {
+    /// Returns `true` when all descriptive business fields are blank after trimming.
+    pub fn is_empty(&self) -> bool {
+        self.cate_name.trim().is_empty()
+            && self.desc.trim().is_empty()
+            && self.addr.trim().is_empty()
+            && self.website.trim().is_empty()
+            && self.email.trim().is_empty()
+    }
+
+    pub(crate) fn from_pkg_value(
+        val: &serde_json::Value,
+    ) -> std::result::Result<Option<Self>, serde_json::Error> {
+        let target = val.get("biz").unwrap_or(val);
+        if target.is_null() || target.as_array().is_some_and(Vec::is_empty) {
+            return Ok(None);
+        }
+        let info: Self = serde_json::from_value(target.clone())?;
+        Ok((!info.is_empty()).then_some(info))
+    }
+}
+
+/// Extracts non-empty [`BizProfileInfo`] from a serialized `biz_pkg_json` string.
+pub fn extract_biz_profile_from_pkg_json(raw: &str) -> Option<BizProfileInfo> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    BizProfileInfo::from_pkg_value(&val).ok().flatten()
+}
+
 /// Result returned by `find_user` (`/api/friend/profile/get`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct FindUserResult {
-    #[serde(default, deserialize_with = "de_string_from_any")]
+    #[serde(alias = "userId", default, deserialize_with = "de_string_from_any")]
     pub uid: String,
-    #[serde(default, deserialize_with = "de_string_from_any")]
+    #[serde(alias = "zaloName", default, deserialize_with = "de_string_from_any")]
     pub zalo_name: String,
-    #[serde(default, deserialize_with = "de_string_from_any")]
+    #[serde(alias = "displayName", default, deserialize_with = "de_string_from_any")]
     pub display_name: String,
+    #[serde(default, deserialize_with = "de_string_from_any")]
+    pub username: String,
     #[serde(default, deserialize_with = "de_string_from_any")]
     pub avatar: String,
     #[serde(default, deserialize_with = "de_string_from_any")]
@@ -4659,6 +4716,40 @@ pub struct GetCloudMessageResponse {
 
 /// Alias matching callers referring to `GetCloudMessageResult`.
 pub type GetCloudMessageResult = GetCloudMessageResponse;
+
+impl GetCloudMessageResponse {
+    /// Returns the best valid pagination cursor ID (`last_msg_id` -> `min_msg_id` -> oldest message `msg_id`),
+    /// ignoring empty strings and `"0"`.
+    pub fn effective_cursor_id(&self) -> String {
+        let valid = |raw: &str| {
+            let trimmed = raw.trim();
+            (!trimmed.is_empty() && trimmed != "0").then(|| trimmed.to_string())
+        };
+        if let Some(id) = valid(&self.last_msg_id) {
+            return id;
+        }
+        if let Some(id) = valid(&self.min_msg_id) {
+            return id;
+        }
+        let mut best: Option<String> = None;
+        for msg in &self.messages {
+            let Some(cand) = valid(&msg.msg_id) else {
+                continue;
+            };
+            let replace = match &best {
+                None => true,
+                Some(cur) => match (cand.parse::<u128>(), cur.parse::<u128>()) {
+                    (Ok(a), Ok(b)) => a < b,
+                    _ => cand < *cur,
+                },
+            };
+            if replace {
+                best = Some(cand);
+            }
+        }
+        best.unwrap_or_default()
+    }
+}
 
 /// Response from `get_group_chat_history`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -8734,5 +8825,53 @@ mod tests {
             Some(&regular_prop),
             Some(&regular_params)
         ));
+    }
+
+    #[test]
+    fn biz_profile_extraction_and_unknown_gender_default() {
+        let missing_gender: User = serde_json::from_value(serde_json::json!({
+            "userId": "10001",
+            "displayName": "Minh"
+        }))
+        .unwrap();
+        assert_eq!(missing_gender.gender, -1);
+
+        let male: User = serde_json::from_value(serde_json::json!({
+            "userId": "10002",
+            "gender": 0
+        }))
+        .unwrap();
+        assert_eq!(male.gender, 0);
+
+        let empty_biz = BizProfileInfo::default();
+        assert!(empty_biz.is_empty());
+
+        let cate_only = BizProfileInfo {
+            cate: Some(3),
+            desc: "   ".into(),
+            ..Default::default()
+        };
+        assert!(cate_only.is_empty());
+
+        assert!(extract_biz_profile_from_pkg_json("").is_none());
+        assert!(extract_biz_profile_from_pkg_json(r#"{"pkgId":1,"biz":null}"#).is_none());
+        assert!(extract_biz_profile_from_pkg_json(r#"{"pkgId":1,"biz":{"cate":5}}"#).is_none());
+
+        let nested = extract_biz_profile_from_pkg_json(
+            r#"{"pkgId":1,"biz":{"desc":"Tiệm Cà Phê","cate":5,"cateName":"F&B","addr":"123 Lê Lợi","website":"https://example.com","email":"hi@example.com","hours":"08:00-22:00"}}"#,
+        )
+        .expect("nested biz profile");
+        assert!(!nested.is_empty());
+        assert_eq!(nested.desc, "Tiệm Cà Phê");
+        assert_eq!(nested.cate, Some(5));
+        assert_eq!(nested.cate_name, "F&B");
+        assert_eq!(nested.addr, "123 Lê Lợi");
+        assert_eq!(nested.website, "https://example.com");
+        assert_eq!(nested.email, "hi@example.com");
+        assert_eq!(nested.extra["hours"], serde_json::json!("08:00-22:00"));
+
+        let root = extract_biz_profile_from_pkg_json(r#"{"website":"https://zalo.me"}"#)
+            .expect("root biz profile");
+        assert_eq!(root.website, "https://zalo.me");
     }
 }

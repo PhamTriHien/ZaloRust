@@ -677,28 +677,6 @@ impl ZaloClient {
 
             let total_chunks = total_size.div_ceil(chunk_size as u64) as usize;
 
-            #[derive(Debug, Deserialize)]
-            struct RawUploadResp {
-                #[serde(default)]
-                finished: serde_json::Value,
-                #[serde(rename = "clientFileId", default, deserialize_with = "de_i64_from_any")]
-                client_file_id: i64,
-                #[serde(rename = "chunkId", default, deserialize_with = "de_i32_from_any")]
-                chunk_id: i32,
-                #[serde(rename = "fileId", default)]
-                file_id: Option<serde_json::Value>,
-                #[serde(rename = "photoId", default)]
-                photo_id: Option<serde_json::Value>,
-                #[serde(rename = "normalUrl", default, deserialize_with = "de_opt_string_from_any")]
-                normal_url: Option<String>,
-                #[serde(rename = "oriUrl", default, deserialize_with = "de_opt_string_from_any")]
-                ori_url: Option<String>,
-                #[serde(rename = "hdUrl", default, deserialize_with = "de_opt_string_from_any")]
-                hd_url: Option<String>,
-                #[serde(rename = "thumbUrl", default, deserialize_with = "de_opt_string_from_any")]
-                thumb_url: Option<String>,
-            }
-
             let mut final_item: Option<UploadAttachmentResult> = None;
             let mut stream_file = match source {
                 AttachmentInput::Path { path, .. } => Some(tokio::fs::File::open(path).await?),
@@ -750,7 +728,7 @@ impl ZaloClient {
                     let form = Form::new().part("chunkContent", part);
                     let resp = self.http.post_multipart(url, form, None).await?;
                     self.http
-                        .resolve_zalo_json(resp, Some(self.secret_key()))
+                        .resolve_zalo_upload_json(resp, Some(self.secret_key()))
                         .await
                 })
                 .await?;
@@ -794,9 +772,35 @@ impl ZaloClient {
                 } else if let Some(fid) = file_id_str
                     && fid != "-1"
                 {
-                    let done = self
-                        .wait_upload_done_with_cancel(&fid, cancel.as_ref())
-                        .await?;
+                    let done = if let Some(direct_url) = res_data
+                        .url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        UploadDoneData {
+                            file_id: fid,
+                            file_url: direct_url.to_string(),
+                        }
+                    } else {
+                        self.wait_upload_done_with_cancel_or_replay(
+                            &fid,
+                            total_size,
+                            cancel.as_ref(),
+                            || async {
+                                self.replay_last_upload_chunk(
+                                    &upload_url,
+                                    type_param,
+                                    &encrypted,
+                                    &file_name,
+                                    &slice,
+                                    &fid,
+                                )
+                                .await
+                            },
+                        )
+                        .await?
+                    };
                     let checksum = md5_hasher
                         .as_ref()
                         .map(|h| hex::encode(h.clone().finalize()))
@@ -2231,6 +2235,202 @@ impl ZaloClient {
                 )));
             }
             let step = remaining.min(UPLOAD_CANCEL_POLL_INTERVAL);
+            tokio::select! {
+                res = &mut waiter => {
+                    return match res {
+                        Ok(done) => Ok(done),
+                        Err(_) => {
+                            self.remove_upload_waiter(fid);
+                            Err(ZaloError::WebSocket(format!(
+                                "Upload completion channel dropped for fileId {fid}"
+                            )))
+                        }
+                    };
+                }
+                _ = tokio::time::sleep(step) => {}
+            }
+        }
+    }
+
+    async fn replay_last_upload_chunk(
+        &self,
+        upload_url: &str,
+        type_param: &str,
+        encrypted_params: &str,
+        file_name: &str,
+        slice: &[u8],
+        expected_fid: &str,
+    ) -> Result<Option<UploadDoneData>> {
+        let url = self.http.make_url(
+            upload_url,
+            &[("type", type_param), ("params", encrypted_params)],
+            true,
+        )?;
+        let part = Part::bytes(slice.to_vec())
+            .file_name(file_name.to_string())
+            .mime_str("application/octet-stream")
+            .map_err(|e| ZaloError::InvalidArgument(e.to_string()))?;
+        let form = Form::new().part("chunkContent", part);
+        let resp = self.http.post_multipart(url, form, None).await?;
+        let res_data: RawUploadResp = self
+            .http
+            .resolve_zalo_upload_json(resp, Some(self.secret_key()))
+            .await?;
+        let resp_fid = value_opt_to_string(res_data.file_id.as_ref())
+            .filter(|s| !s.is_empty() && s != "-1");
+        if let Some(ref rfid) = resp_fid
+            && rfid != expected_fid
+        {
+            return Ok(None);
+        }
+        let Some(file_url) = res_data
+            .url
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+        else {
+            return Ok(None);
+        };
+        Ok(Some(UploadDoneData {
+            file_id: resp_fid.unwrap_or_else(|| expected_fid.to_string()),
+            file_url,
+        }))
+    }
+
+    async fn wait_upload_done_with_cancel_or_replay<F, Fut>(
+        &self,
+        fid: &str,
+        total_size: u64,
+        cancel: Option<&UploadCancelFlag>,
+        replay_fn: F,
+    ) -> Result<UploadDoneData>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<Option<UploadDoneData>>>,
+    {
+        const SMALL_REPLAY_DELAYS: [Duration; 3] = [
+            Duration::from_secs(3),
+            Duration::from_secs(8),
+            Duration::from_secs(18),
+        ];
+        const LARGE_REPLAY_SECS: [u64; 6] = [30, 35, 40, 45, 50, 60];
+        if total_size <= 2 * 1024 * 1024 {
+            self.wait_upload_done_with_replay_schedule(
+                fid,
+                cancel,
+                &SMALL_REPLAY_DELAYS,
+                Duration::from_secs(30),
+                replay_fn,
+            )
+            .await
+        } else {
+            let idx = ((total_size / 31_457_280) as usize).min(LARGE_REPLAY_SECS.len() - 1);
+            let bucket = [Duration::from_secs(LARGE_REPLAY_SECS[idx])];
+            self.wait_upload_done_with_replay_schedule(
+                fid,
+                cancel,
+                &bucket,
+                bucket[0],
+                replay_fn,
+            )
+            .await
+        }
+    }
+
+    async fn wait_upload_done_with_replay_schedule<F, Fut>(
+        &self,
+        fid: &str,
+        cancel: Option<&UploadCancelFlag>,
+        replay_delays: &[Duration],
+        repeat_delay: Duration,
+        mut replay_fn: F,
+    ) -> Result<UploadDoneData>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<Option<UploadDoneData>>>,
+    {
+        check_upload_cancelled(cancel)?;
+        let mut waiter = self.register_upload_waiter(fid.to_string());
+        let deadline = tokio::time::Instant::now() + UPLOAD_WS_TIMEOUT;
+        let mut replay_idx = 0usize;
+        let first_delay = replay_delays.first().copied().unwrap_or(repeat_delay);
+        let mut next_replay_at = tokio::time::Instant::now() + first_delay;
+
+        loop {
+            if let Some(flag) = cancel
+                && flag.load(Ordering::Acquire)
+            {
+                self.remove_upload_waiter(fid);
+                return Err(ZaloError::Cancelled);
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                self.remove_upload_waiter(fid);
+                return Err(ZaloError::Timeout(format!(
+                    "Timed out waiting for WS file_done for fileId {fid}"
+                )));
+            }
+            if now >= next_replay_at {
+                let mut replay_fut = std::pin::pin!(replay_fn());
+                let replay_res = loop {
+                    if let Some(flag) = cancel
+                        && flag.load(Ordering::Acquire)
+                    {
+                        self.remove_upload_waiter(fid);
+                        return Err(ZaloError::Cancelled);
+                    }
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        self.remove_upload_waiter(fid);
+                        return Err(ZaloError::Timeout(format!(
+                            "Timed out waiting for WS file_done for fileId {fid}"
+                        )));
+                    }
+                    let step = if cancel.is_some() {
+                        remaining.min(UPLOAD_CANCEL_POLL_INTERVAL)
+                    } else {
+                        remaining
+                    };
+                    tokio::select! {
+                        res = &mut waiter => {
+                            return match res {
+                                Ok(done) => Ok(done),
+                                Err(_) => {
+                                    self.remove_upload_waiter(fid);
+                                    Err(ZaloError::WebSocket(format!(
+                                        "Upload completion channel dropped for fileId {fid}"
+                                    )))
+                                }
+                            };
+                        }
+                        r = &mut replay_fut => break r,
+                        _ = tokio::time::sleep(step) => {}
+                    }
+                };
+                match replay_res {
+                    Ok(Some(done)) => {
+                        self.remove_upload_waiter(fid);
+                        return Ok(done);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::debug!(fid, error = %err, "Upload last-chunk replay failed; continuing wait");
+                    }
+                }
+                replay_idx += 1;
+                let next_delay = replay_delays
+                    .get(replay_idx)
+                    .copied()
+                    .unwrap_or(repeat_delay);
+                next_replay_at = tokio::time::Instant::now() + next_delay;
+                continue;
+            }
+
+            let wait_dur = next_replay_at.min(deadline).saturating_duration_since(now);
+            let step = if cancel.is_some() {
+                wait_dur.min(UPLOAD_CANCEL_POLL_INTERVAL)
+            } else {
+                wait_dur
+            };
             tokio::select! {
                 res = &mut waiter => {
                     return match res {
@@ -4460,6 +4660,30 @@ fn parse_status_response(val: serde_json::Value) -> Result<StatusResponse> {
     Ok(serde_json::from_value(val)?)
 }
 
+#[derive(Debug, Deserialize)]
+struct RawUploadResp {
+    #[serde(default)]
+    finished: serde_json::Value,
+    #[serde(rename = "clientFileId", default, deserialize_with = "de_i64_from_any")]
+    client_file_id: i64,
+    #[serde(rename = "chunkId", default, deserialize_with = "de_i32_from_any")]
+    chunk_id: i32,
+    #[serde(rename = "fileId", default)]
+    file_id: Option<serde_json::Value>,
+    #[serde(rename = "photoId", default)]
+    photo_id: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "de_opt_string_from_any")]
+    url: Option<String>,
+    #[serde(rename = "normalUrl", default, deserialize_with = "de_opt_string_from_any")]
+    normal_url: Option<String>,
+    #[serde(rename = "oriUrl", default, deserialize_with = "de_opt_string_from_any")]
+    ori_url: Option<String>,
+    #[serde(rename = "hdUrl", default, deserialize_with = "de_opt_string_from_any")]
+    hd_url: Option<String>,
+    #[serde(rename = "thumbUrl", default, deserialize_with = "de_opt_string_from_any")]
+    thumb_url: Option<String>,
+}
+
 fn extract_uploaded_url(val: &serde_json::Value) -> Option<String> {
     for key in [
         "url",
@@ -4588,6 +4812,18 @@ fn build_voice_forward_msg_info(voice_url: &str, duration_ms: Option<i64>) -> se
     serde_json::Value::Object(map)
 }
 
+fn parse_json_flag_i32(val: Option<&serde_json::Value>) -> i32 {
+    match val {
+        Some(serde_json::Value::Number(n)) => i32::from(n.as_i64().unwrap_or(0) != 0),
+        Some(serde_json::Value::Bool(b)) => i32::from(*b),
+        Some(serde_json::Value::String(s)) => {
+            let clean = s.trim();
+            i32::from(clean == "1" || clean.eq_ignore_ascii_case("true"))
+        }
+        _ => 0,
+    }
+}
+
 fn parse_cloud_message_response(
     self_uid: &str,
     clean_gid: &str,
@@ -4617,6 +4853,7 @@ fn parse_cloud_message_response(
     let raw_items = val
         .get("groupMsgs")
         .or_else(|| val.get("msgs"))
+        .or_else(|| val.get("pageMsgs"))
         .and_then(|v| v.as_array())
         .map(Vec::as_slice)
         .unwrap_or(&[]);
@@ -4656,9 +4893,9 @@ fn parse_cloud_message_response(
         has_more: if raw_error == 10002 {
             0
         } else {
-            val.get("hasMore").and_then(|v| v.as_i64()).unwrap_or(0) as i32
+            parse_json_flag_i32(val.get("hasMore"))
         },
-        is_old: val.get("isOld").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+        is_old: parse_json_flag_i32(val.get("isOld")),
         is_filtered: val.get("isFiltered").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
         is_filtered_by_phase: val
             .get("isFilteredByPhase")
@@ -8921,5 +9158,360 @@ mod tests {
 
         assert!(client.completed_uploads.lock().unwrap().is_empty());
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn upload_raw_file_accepts_direct_url_and_error_code_1_without_ws() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let key_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [0x45u8; 16]);
+        let key_srv = key_b64.clone();
+
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let hdr_str = String::from_utf8_lossy(&buf[..pos]);
+                    for line in hdr_str.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && buf.len() >= end + content_len
+                {
+                    break;
+                }
+            }
+            let inner = serde_json::json!({
+                "error_code": 1,
+                "error_message": "Duplicate",
+                "data": {
+                    "fileId": "fid_direct_1",
+                    "clientFileId": 77,
+                    "chunkId": 1,
+                    "finished": 1,
+                    "url": "https://ot145.dlfl.vn/direct/sticker.webp"
+                }
+            });
+            let outer = serde_json::json!({
+                "error_code": 0,
+                "error_message": "",
+                "data": crypto::encode_aes(&key_srv, &inner.to_string()).unwrap()
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                outer.len(),
+                outer
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+        });
+
+        let mut session = crate::auth::ZaloSession {
+            uid: "10001".into(),
+            imei: "imei-direct".into(),
+            secret_key: key_b64,
+            language: "vi".into(),
+            user_agent: "ua".into(),
+            api_version: crate::version::ApiVersionInfo::default(),
+            computer_name: String::new(),
+            cookies: Vec::new(),
+            login_info: crate::models::LoginInfo::default(),
+            server_info: crate::models::ServerInfo::default(),
+            zpw_chts_new: Vec::new(),
+            zpw_ctrs_new: Vec::new(),
+        };
+        session.login_info.zpw_service_map_v3.file = vec![base_url];
+        session.server_info.settings.features.sharefile.chunk_size_file = 4096;
+        let client = ZaloClient::from_session(session).unwrap();
+
+        let uploaded = client
+            .upload_raw_file_with_progress_cancel(
+                &[AttachmentInput::Bytes {
+                    data: b"RIFF\x10\x00\x00\x00WEBPVP8L\x04\x00\x00\x00\x2f\x00\x00\x00".to_vec(),
+                    filename: "direct.webp".into(),
+                    width: Some(128),
+                    height: Some(128),
+                }],
+                "20002",
+                ThreadType::User,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(uploaded.len(), 1);
+        match &uploaded[0] {
+            UploadAttachmentResult::Others(file) => {
+                assert_eq!(file.file_id, "fid_direct_1");
+                assert_eq!(file.file_url, "https://ot145.dlfl.vn/direct/sticker.webp");
+            }
+            other => panic!("expected UploadAttachmentResult::Others, got {other:?}"),
+        }
+        assert!(client.upload_callbacks.lock().unwrap().is_empty());
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn upload_raw_file_recovers_via_last_chunk_replay_when_ws_file_done_missing() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upload_url = format!("http://{addr}/api/message/asyncfile/upload");
+        let key_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [0x46u8; 16]);
+        let key_srv = key_b64.clone();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let srv = tokio::spawn(async move {
+            for attempt in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    assert!(n > 0);
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr_str = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr_str.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let inner = if attempt == 0 {
+                    serde_json::json!({
+                        "error_code": 0,
+                        "error_message": "",
+                        "data": {
+                            "fileId": "fid_replay_1",
+                            "finished": 1
+                        }
+                    })
+                } else {
+                    serde_json::json!({
+                        "error_code": 1,
+                        "error_message": "Already exists",
+                        "data": {
+                            "fileId": "fid_replay_1",
+                            "finished": 1,
+                            "url": "https://fg41.dlfl.vn/replay/sticker.webp"
+                        }
+                    })
+                };
+                let outer = serde_json::json!({
+                    "error_code": 0,
+                    "error_message": "",
+                    "data": crypto::encode_aes(&key_srv, &inner.to_string()).unwrap()
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    outer.len(),
+                    outer
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                sock.flush().await.unwrap();
+            }
+        });
+
+        let session = crate::auth::ZaloSession {
+            uid: "10001".into(),
+            imei: "imei-replay".into(),
+            secret_key: key_b64,
+            language: "vi".into(),
+            user_agent: "ua".into(),
+            api_version: crate::version::ApiVersionInfo::default(),
+            computer_name: String::new(),
+            cookies: Vec::new(),
+            login_info: crate::models::LoginInfo::default(),
+            server_info: crate::models::ServerInfo::default(),
+            zpw_chts_new: Vec::new(),
+            zpw_ctrs_new: Vec::new(),
+        };
+        let client = ZaloClient::from_session(session).unwrap();
+        let encrypted = crypto::encode_aes(client.secret_key(), r#"{"toid":"20002","chunkId":1}"#).unwrap();
+        let slice = b"webp-bytes".to_vec();
+
+        let done = client
+            .wait_upload_done_with_replay_schedule(
+                "fid_replay_1",
+                None,
+                &[Duration::from_millis(30)],
+                Duration::from_millis(30),
+                || async {
+                    client
+                        .replay_last_upload_chunk(
+                            &upload_url,
+                            "2",
+                            &encrypted,
+                            "replay.webp",
+                            &slice,
+                            "fid_replay_1",
+                        )
+                        .await
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(done.file_id, "fid_replay_1");
+        assert_eq!(done.file_url, "https://fg41.dlfl.vn/replay/sticker.webp");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(client.upload_callbacks.lock().unwrap().is_empty());
+        srv.await.unwrap();
+    }
+
+    #[test]
+    fn cloud_response_parses_has_more_variants_and_effective_cursor_fallback() {
+        for (raw_has_more, expected) in [
+            (serde_json::json!(1), 1),
+            (serde_json::json!(0), 0),
+            (serde_json::json!(true), 1),
+            (serde_json::json!(false), 0),
+            (serde_json::json!("1"), 1),
+            (serde_json::json!("true"), 1),
+            (serde_json::json!("TRUE"), 1),
+            (serde_json::json!("0"), 0),
+        ] {
+            let parsed = parse_cloud_message_response(
+                "10001",
+                "90001",
+                true,
+                serde_json::json!({
+                    "error": 0,
+                    "hasMore": raw_has_more,
+                    "lastMsgId": "100",
+                    "msgs": []
+                }),
+            )
+            .unwrap();
+            assert_eq!(parsed.has_more, expected);
+        }
+
+        let make_msg = |id: &str| crate::models::ZaloMessage {
+            action_id: String::new(),
+            msg_id: id.into(),
+            cli_msg_id: String::new(),
+            msg_type: "webchat".into(),
+            uid_from: "10001".into(),
+            id_to: "90001".into(),
+            thread_id: "90001".into(),
+            thread_type: crate::models::ThreadType::User,
+            d_name: String::new(),
+            ts: 0,
+            status: 0,
+            content: crate::models::MessageContent::Text(String::new()),
+            raw_content: serde_json::Value::Null,
+            notify: String::new(),
+            property_ext: None,
+            params_ext: None,
+            text_properties: None,
+            quote: None,
+            mentions: Vec::new(),
+            is_self: true,
+            cmd: 0,
+            st: 0,
+            at: 0,
+            ttl: 0,
+            real_msg_id: String::new(),
+        };
+
+        let mut resp = GetCloudMessageResponse {
+            last_msg_id: " 500 ".into(),
+            min_msg_id: "400".into(),
+            messages: vec![make_msg("350"), make_msg("300")],
+            ..Default::default()
+        };
+        assert_eq!(resp.effective_cursor_id(), "500");
+
+        resp.last_msg_id = "0".into();
+        assert_eq!(resp.effective_cursor_id(), "400");
+
+        resp.min_msg_id = "  ".into();
+        resp.messages.push(make_msg("0"));
+        assert_eq!(resp.effective_cursor_id(), "300");
+
+        resp.messages.clear();
+        assert_eq!(resp.effective_cursor_id(), "");
+    }
+
+    #[test]
+    fn cloud_response_parses_is_old_variants_and_page_msgs() {
+        for (raw_is_old, expected) in [
+            (serde_json::json!(true), 1),
+            (serde_json::json!("1"), 1),
+            (serde_json::json!(0), 0),
+            (serde_json::json!(false), 0),
+            (serde_json::json!("true"), 1),
+            (serde_json::json!("0"), 0),
+        ] {
+            let parsed = parse_cloud_message_response(
+                "10001",
+                "oa_777",
+                true,
+                serde_json::json!({
+                    "error": 0,
+                    "isOld": raw_is_old,
+                    "hasMore": "1",
+                    "lastMsgId": "900",
+                    "pageMsgs": [
+                        {
+                            "msgId": "901",
+                            "cliMsgId": "902",
+                            "msgType": "webchat",
+                            "uidFrom": "oa_777",
+                            "idTo": "10001",
+                            "ts": 1700000900,
+                            "content": "OA cloud page msg"
+                        }
+                    ]
+                }),
+            )
+            .unwrap();
+            assert_eq!(parsed.is_old, expected);
+            assert_eq!(parsed.has_more, 1);
+            assert_eq!(parsed.messages.len(), 1);
+            assert_eq!(parsed.messages[0].msg_id, "901");
+            assert_eq!(parsed.messages[0].thread_type, ThreadType::User);
+            assert_eq!(parsed.messages[0].thread_id, "oa_777");
+        }
     }
 }

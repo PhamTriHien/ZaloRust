@@ -1,7 +1,7 @@
 //! Thread-safe SQLite WAL persistence for users, groups, conversations, messages, and metadata.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -117,7 +117,7 @@ const UPSERT_USER_SQL: &str = "
             ELSE users.status
         END,
         gender = CASE
-            WHEN excluded.gender != 0 THEN excluded.gender
+            WHEN excluded.gender > 0 OR (excluded.gender = 0 AND users.gender < 0) THEN excluded.gender
             ELSE users.gender
         END,
         dob = CASE
@@ -204,7 +204,7 @@ const UPSERT_USER_LOOKUP_PRESERVE_FRIENDSHIP_SQL: &str = "
             ELSE users.status
         END,
         gender = CASE
-            WHEN excluded.gender != 0 THEN excluded.gender
+            WHEN excluded.gender > 0 OR (excluded.gender = 0 AND users.gender < 0) THEN excluded.gender
             ELSE users.gender
         END,
         dob = CASE
@@ -237,8 +237,8 @@ const UPSERT_USER_LOOKUP_PRESERVE_FRIENDSHIP_SQL: &str = "
             WHEN excluded.biz_pkg_json != '' THEN excluded.biz_pkg_json
             ELSE users.biz_pkg_json
         END,
-        is_active_pc = excluded.is_active_pc,
-        is_active_web = excluded.is_active_web,
+        is_active_pc = MAX(users.is_active_pc, excluded.is_active_pc),
+        is_active_web = MAX(users.is_active_web, excluded.is_active_web),
         account_status = CASE
             WHEN excluded.account_status != 0 THEN excluded.account_status
             ELSE users.account_status
@@ -1435,7 +1435,8 @@ impl ZaloDb {
 
     /// Updates the local alias for `uid`, inserting a placeholder user row if uncached.
     pub fn set_user_alias(&self, uid: &str, alias: &str) -> Result<bool> {
-        if uid.trim().is_empty() {
+        let clean_uid = uid.trim();
+        if clean_uid.is_empty() {
             return Ok(false);
         }
         let conn = self.lock()?;
@@ -1445,7 +1446,7 @@ impl ZaloDb {
              ON CONFLICT(uid) DO UPDATE SET \
                  alias = excluded.alias, \
                  updated_at = excluded.updated_at",
-            params![uid, alias, now_millis()],
+            params![clean_uid, alias, now_millis()],
         )?;
         Ok(changed > 0)
     }
@@ -1745,6 +1746,48 @@ impl ZaloDb {
         Ok(deleted)
     }
 
+    /// Finds sorted, deduplicated `group_id`s of cached groups containing `uid` by exact JSON match.
+    pub fn find_local_common_groups(&self, uid: &str) -> Result<Vec<String>> {
+        let clean_uid = uid.trim();
+        if clean_uid.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare("SELECT group_id, member_ids_json, members_json FROM groups")?;
+        let mut rows = stmt.query([])?;
+        let mut matched = BTreeSet::new();
+        while let Some(row) = rows.next()? {
+            let group_id: String = row.get(0)?;
+            if group_id.trim().is_empty() {
+                continue;
+            }
+            let member_ids_json: String = row.get(1)?;
+            let members_json: String = row.get(2)?;
+
+            let in_member_ids = serde_json::from_str::<Vec<String>>(&member_ids_json)
+                .is_ok_and(|ids| ids.iter().any(|id| id.trim() == clean_uid));
+            let in_members = !in_member_ids
+                && serde_json::from_str::<Vec<serde_json::Value>>(&members_json).is_ok_and(
+                    |members| {
+                        members.iter().any(|entry| {
+                            json_scalar_matches_uid(entry, clean_uid)
+                                || entry.as_object().is_some_and(|obj| {
+                                    ["id", "uid", "userId"]
+                                        .iter()
+                                        .filter_map(|k| obj.get(*k))
+                                        .any(|v| json_scalar_matches_uid(v, clean_uid))
+                                })
+                        })
+                    },
+                );
+
+            if in_member_ids || in_members {
+                matched.insert(group_id);
+            }
+        }
+        Ok(matched.into_iter().collect())
+    }
+
     /// Inserts or updates a conversation summary row while preserving existing labels and local state flags.
     pub fn upsert_conversation(&self, conv: &DbConversation) -> Result<()> {
         let conn = self.lock()?;
@@ -1887,6 +1930,10 @@ impl ZaloDb {
             "DELETE FROM messages_fts WHERE rowid IN ( \
                  SELECT id FROM messages WHERE thread_id = ?1 AND thread_type = ?2 \
              )",
+            params![thread_id, thread_type],
+        )?;
+        tx.execute(
+            "DELETE FROM cloud_cursors WHERE thread_id = ?1 AND thread_type = ?2",
             params![thread_id, thread_type],
         )?;
         tx.execute(
@@ -2848,7 +2895,7 @@ impl ZaloDb {
         Ok(msg)
     }
 
-    /// Returns the oldest non-deleted, non-empty server `msg_id` for a thread (`ORDER BY ts ASC, id ASC LIMIT 1`).
+    /// Returns the oldest non-deleted, non-empty/non-zero server `msg_id` for a thread (`ORDER BY ts ASC, id ASC LIMIT 1`).
     pub fn get_oldest_message_id(
         &self,
         thread_id: &str,
@@ -2858,13 +2905,75 @@ impl ZaloDb {
         let msg_id = conn
             .query_row(
                 "SELECT msg_id FROM messages \
-                 WHERE thread_id = ?1 AND thread_type = ?2 AND is_deleted = 0 AND msg_id != '' \
+                 WHERE thread_id = ?1 AND thread_type = ?2 AND is_deleted = 0 AND msg_id != '' AND msg_id != '0' \
                  ORDER BY ts ASC, id ASC LIMIT 1",
                 params![thread_id, thread_type],
                 |row| row.get(0),
             )
             .optional()?;
         Ok(msg_id)
+    }
+
+    /// Returns the newest non-deleted, non-empty/non-zero server `msg_id` for a thread (`ORDER BY ts DESC, id DESC LIMIT 1`).
+    pub fn get_newest_message_id(
+        &self,
+        thread_id: &str,
+        thread_type: i32,
+    ) -> Result<Option<String>> {
+        let conn = self.lock()?;
+        let msg_id = conn
+            .query_row(
+                "SELECT msg_id FROM messages \
+                 WHERE thread_id = ?1 AND thread_type = ?2 AND is_deleted = 0 AND msg_id != '' AND msg_id != '0' \
+                 ORDER BY ts DESC, id DESC LIMIT 1",
+                params![thread_id, thread_type],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(msg_id)
+    }
+
+    /// Returns the newest non-deleted, non-empty/non-zero server `msg_id` for a thread,
+    /// excluding singleton preload preview rows (`raw_cmd = 122`).
+    pub fn get_newest_continuous_message_id(
+        &self,
+        thread_id: &str,
+        thread_type: i32,
+    ) -> Result<Option<String>> {
+        let conn = self.lock()?;
+        let msg_id = conn
+            .query_row(
+                "SELECT msg_id FROM messages \
+                 WHERE thread_id = ?1 AND thread_type = ?2 AND is_deleted = 0 \
+                   AND msg_id != '' AND msg_id != '0' AND COALESCE(raw_cmd, 0) != 122 \
+                 ORDER BY ts DESC, id DESC LIMIT 1",
+                params![thread_id, thread_type],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(msg_id)
+    }
+
+    /// Returns up to `limit` oldest non-deleted, non-empty/non-zero server `msg_id` values for a thread (`ORDER BY ts ASC, id ASC`).
+    pub fn get_oldest_message_ids(
+        &self,
+        thread_id: &str,
+        thread_type: i32,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock()?;
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = conn.prepare(
+            "SELECT msg_id FROM messages \
+             WHERE thread_id = ?1 AND thread_type = ?2 AND is_deleted = 0 \
+               AND msg_id != '' AND msg_id != '0' \
+             ORDER BY ts ASC, id ASC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![thread_id, thread_type, limit_i64], |row| row.get(0))?;
+        collect_rows(rows)
     }
 
     /// Searches non-deleted, non-recalled messages inside a thread using diacritics-insensitive folding, newest first.
@@ -5042,6 +5151,19 @@ impl ZaloDb {
                  last_msg_id = excluded.last_msg_id, \
                  has_more = excluded.has_more",
             params![thread_id, thread_type, last_msg_id, i32::from(has_more)],
+        )?;
+        Ok(())
+    }
+
+    /// Removes the persisted cloud pagination cursor for a thread.
+    pub fn delete_cloud_cursor(&self, thread_id: &str, thread_type: i32) -> Result<()> {
+        if thread_id.trim().is_empty() {
+            return Ok(());
+        }
+        let conn = self.lock()?;
+        conn.execute(
+            "DELETE FROM cloud_cursors WHERE thread_id = ?1 AND thread_type = ?2",
+            params![thread_id, thread_type],
         )?;
         Ok(())
     }
@@ -9691,6 +9813,14 @@ fn merge_extra_json_formatting(existing_extra: &str, incoming_extra: &str) -> St
     }
 
     serde_json::Value::Object(incoming_map).to_string()
+}
+
+fn json_scalar_matches_uid(val: &serde_json::Value, clean_uid: &str) -> bool {
+    match val {
+        serde_json::Value::String(s) => s.trim() == clean_uid,
+        serde_json::Value::Number(n) => n.to_string() == clean_uid,
+        _ => false,
+    }
 }
 
 fn execute_user_upsert(stmt: &mut rusqlite::Statement<'_>, user: &DbUser) -> Result<()> {
@@ -19109,7 +19239,7 @@ mod tests {
         assert_eq!(got.account_status, 2);
         assert_eq!(got.user_mode, 3);
 
-        // Lookup upsert updates PC/Web flags directly and preserves non-zero account_status/user_mode when incoming is 0.
+        // Lookup upsert preserves active PC/Web flags (MAX) and non-zero account_status/user_mode when incoming is 0.
         let lookup_zero = DbUser {
             uid: "u_status".to_string(),
             display_name: "Status User".to_string(),
@@ -19124,7 +19254,7 @@ mod tests {
             .unwrap();
 
         let after_lookup = db.get_user("u_status").unwrap().unwrap();
-        assert!(!after_lookup.is_active_pc);
+        assert!(after_lookup.is_active_pc);
         assert!(after_lookup.is_active_web);
         assert_eq!(after_lookup.account_status, 2);
         assert_eq!(after_lookup.user_mode, 3);
@@ -19910,5 +20040,335 @@ mod tests {
             )
             .unwrap();
         assert!(old_hits.is_empty());
+    }
+
+    #[test]
+    fn cloud_cursor_cleanup_and_boundary_msg_id_queries_ignore_empty_and_zero() {
+        let db = ZaloDb::open_in_memory().unwrap();
+        let make_msg = |cli_id: &str, msg_id: &str, ts: i64| DbMessage {
+            thread_id: "g_cloud".into(),
+            thread_type: thread_type::GROUP,
+            cli_msg_id: cli_id.into(),
+            msg_id: msg_id.into(),
+            ts,
+            content_text: format!("msg {cli_id}"),
+            content_json: "{}".into(),
+            ..Default::default()
+        };
+
+        db.upsert_conversation(&DbConversation {
+            thread_id: "g_cloud".into(),
+            thread_type: thread_type::GROUP,
+            title: "Cloud Group".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        db.upsert_message(&make_msg("c_empty", "", 500)).unwrap();
+        db.upsert_message(&make_msg("c_zero", "0", 900)).unwrap();
+        db.upsert_message(&make_msg("c_old", "1001", 1_000)).unwrap();
+        db.upsert_message(&make_msg("c_new", "2002", 2_000)).unwrap();
+        db.upsert_message(&make_msg("c_zero_new", "0", 3_000))
+            .unwrap();
+
+        assert_eq!(
+            db.get_oldest_message_id("g_cloud", thread_type::GROUP)
+                .unwrap()
+                .as_deref(),
+            Some("1001")
+        );
+        assert_eq!(
+            db.get_newest_message_id("g_cloud", thread_type::GROUP)
+                .unwrap()
+                .as_deref(),
+            Some("2002")
+        );
+
+        db.upsert_cloud_cursor("g_cloud", thread_type::GROUP, "1001", true)
+            .unwrap();
+        db.upsert_cloud_cursor("u_keep", thread_type::USER, "555", true)
+            .unwrap();
+
+        assert!(db
+            .delete_conversation("g_cloud", thread_type::GROUP)
+            .unwrap());
+        let remaining = db.load_all_cloud_cursors().unwrap();
+        assert_eq!(remaining, vec![("u_keep".into(), 0, "555".into(), true)]);
+
+        db.delete_cloud_cursor("u_keep", thread_type::USER).unwrap();
+        assert!(db.load_all_cloud_cursors().unwrap().is_empty());
+    }
+
+    #[test]
+    fn newest_continuous_message_id_ignores_raw_cmd_122_and_zero() {
+        let db = ZaloDb::open_in_memory().unwrap();
+        let make_msg = |thread_id: &str, cli_id: &str, msg_id: &str, ts: i64, raw_cmd: i32| DbMessage {
+            thread_id: thread_id.into(),
+            thread_type: thread_type::USER,
+            cli_msg_id: cli_id.into(),
+            msg_id: msg_id.into(),
+            ts,
+            raw_cmd,
+            content_text: format!("msg {cli_id}"),
+            content_json: "{}".into(),
+            ..Default::default()
+        };
+
+        db.upsert_message(&make_msg("u_cont", "c1", "100", 1_000, 0))
+            .unwrap();
+        db.upsert_message(&make_msg("u_cont", "c2", "200", 2_000, 501))
+            .unwrap();
+        db.upsert_message(&make_msg("u_cont", "c_zero", "0", 2_500, 0))
+            .unwrap();
+        db.upsert_message(&make_msg("u_cont", "c_empty", "", 2_600, 0))
+            .unwrap();
+        db.upsert_message(&make_msg("u_cont", "c_preload", "300", 3_000, 122))
+            .unwrap();
+        let mut deleted_newest = make_msg("u_cont", "c_del", "400", 4_000, 0);
+        deleted_newest.is_deleted = true;
+        db.upsert_message(&deleted_newest).unwrap();
+
+        assert_eq!(
+            db.get_newest_message_id("u_cont", thread_type::USER)
+                .unwrap()
+                .as_deref(),
+            Some("300")
+        );
+        assert_eq!(
+            db.get_newest_continuous_message_id("u_cont", thread_type::USER)
+                .unwrap()
+                .as_deref(),
+            Some("200")
+        );
+
+        db.upsert_message(&make_msg("u_only_122", "c1", "0", 1_000, 0))
+            .unwrap();
+        db.upsert_message(&make_msg("u_only_122", "c2", "999", 2_000, 122))
+            .unwrap();
+        assert_eq!(
+            db.get_newest_continuous_message_id("u_only_122", thread_type::USER)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn oldest_message_ids_returns_ascending_ids_skipping_deleted_empty_and_zero() {
+        let db = ZaloDb::open_in_memory().unwrap();
+        let make_msg = |cli_id: &str, msg_id: &str, ts: i64, is_deleted: bool| DbMessage {
+            thread_id: "g_old".into(),
+            thread_type: thread_type::GROUP,
+            cli_msg_id: cli_id.into(),
+            msg_id: msg_id.into(),
+            ts,
+            is_deleted,
+            content_text: format!("msg {cli_id}"),
+            content_json: "{}".into(),
+            ..Default::default()
+        };
+
+        db.upsert_message(&make_msg("c3", "300", 3_000, false))
+            .unwrap();
+        db.upsert_message(&make_msg("c_del", "50", 200, true))
+            .unwrap();
+        db.upsert_message(&make_msg("c_empty", "", 400, false))
+            .unwrap();
+        db.upsert_message(&make_msg("c_zero", "0", 500, false))
+            .unwrap();
+        db.upsert_message(&make_msg("c1", "100", 1_000, false))
+            .unwrap();
+        db.upsert_message(&make_msg("c2a", "150a", 1_500, false))
+            .unwrap();
+        db.upsert_message(&make_msg("c2b", "150b", 1_500, false))
+            .unwrap();
+        db.upsert_message(&make_msg("c4", "400", 4_000, false))
+            .unwrap();
+
+        assert!(
+            db.get_oldest_message_ids("g_old", thread_type::GROUP, 0)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            db.get_oldest_message_ids("g_old", thread_type::GROUP, 3)
+                .unwrap(),
+            vec!["100", "150a", "150b"]
+        );
+        assert_eq!(
+            db.get_oldest_message_ids("g_old", thread_type::GROUP, 10)
+                .unwrap(),
+            vec!["100", "150a", "150b", "300", "400"]
+        );
+    }
+
+    #[test]
+    fn find_local_common_groups_matches_exact_uid_without_substring_false_positives() {
+        let db = ZaloDb::open_in_memory().unwrap();
+
+        assert!(db.find_local_common_groups("").unwrap().is_empty());
+        assert!(db.find_local_common_groups("   ").unwrap().is_empty());
+
+        db.upsert_groups(&[
+            DbGroup {
+                group_id: "g_z_exact_ids".into(),
+                name: "Exact member_ids".into(),
+                member_ids: vec!["123".into(), "456".into()],
+                ..Default::default()
+            },
+            DbGroup {
+                group_id: "g_a_fallback_uid".into(),
+                name: "Fallback DbGroupMember uid".into(),
+                members: vec![DbGroupMember {
+                    uid: "123".into(),
+                    display_name: "Alice".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            DbGroup {
+                group_id: "g_substr_only".into(),
+                name: "Substring trap".into(),
+                member_ids: vec!["12345".into(), "9123".into()],
+                members: vec![DbGroupMember {
+                    uid: "12345".into(),
+                    display_name: "Trap".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ])
+        .unwrap();
+
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO groups (group_id, name, avatar, member_ids_json, members_json, updated_at) \
+                 VALUES (?1, ?2, '', '[]', ?3, 100)",
+                params![
+                    "g_m_raw_id",
+                    "Raw id object",
+                    r#"[{"id":"123"},{"userId":"999"}]"#
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO groups (group_id, name, avatar, member_ids_json, members_json, updated_at) \
+                 VALUES (?1, ?2, '', '[]', ?3, 100)",
+                params![
+                    "g_n_raw_user_id",
+                    "Raw userId and string",
+                    r#"["999",{"userId":123}]"#
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO groups (group_id, name, avatar, member_ids_json, members_json, updated_at) \
+                 VALUES (?1, ?2, '', '[]', ?3, 100)",
+                params![
+                    "g_s_str_elem",
+                    "String element",
+                    r#"[" 123 ","12345"]"#
+                ],
+            )
+            .unwrap();
+        }
+
+        let got = db.find_local_common_groups(" 123 ").unwrap();
+        assert_eq!(
+            got,
+            vec![
+                "g_a_fallback_uid".to_string(),
+                "g_m_raw_id".to_string(),
+                "g_n_raw_user_id".to_string(),
+                "g_s_str_elem".to_string(),
+                "g_z_exact_ids".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn upsert_users_gender_rule_preserves_on_negative_and_stub_zero_while_updating_unknown() {
+        let db = ZaloDb::open_in_memory().unwrap();
+
+        let mut female = sample_user("u_f", "Female", true);
+        female.gender = 1;
+        db.upsert_users(&[female]).unwrap();
+
+        // Incoming missing-key gender (-1) preserves Female (1).
+        let mut missing_gender = sample_user("u_f", "Female", true);
+        missing_gender.gender = -1;
+        missing_gender.updated_at = 2_000;
+        db.upsert_users(&[missing_gender]).unwrap();
+        assert_eq!(db.get_user("u_f").unwrap().unwrap().gender, 1);
+
+        // Partial DbUser stub with default gender (0) preserves Female (1).
+        let stub_zero = DbUser {
+            uid: "u_f".into(),
+            display_name: "Female Partial".into(),
+            is_friend: true,
+            updated_at: 3_000,
+            ..Default::default()
+        };
+        db.upsert_users(&[stub_zero]).unwrap();
+        assert_eq!(db.get_user("u_f").unwrap().unwrap().gender, 1);
+
+        // Stored unknown (-1) updates cleanly to Male (0) and then Female (1).
+        let mut unknown = sample_user("u_unk", "Unknown", true);
+        unknown.gender = -1;
+        db.upsert_users(&[unknown]).unwrap();
+        assert_eq!(db.get_user("u_unk").unwrap().unwrap().gender, -1);
+
+        let mut male = sample_user("u_unk", "Unknown", true);
+        male.gender = 0;
+        male.updated_at = 2_000;
+        db.upsert_users(&[male]).unwrap();
+        assert_eq!(db.get_user("u_unk").unwrap().unwrap().gender, 0);
+
+        let mut male_to_female = sample_user("u_unk", "Unknown", true);
+        male_to_female.gender = 1;
+        male_to_female.updated_at = 3_000;
+        db.upsert_users(&[male_to_female]).unwrap();
+        assert_eq!(db.get_user("u_unk").unwrap().unwrap().gender, 1);
+    }
+
+    #[test]
+    fn upsert_user_lookup_preserve_friendship_preserves_active_pc_and_web() {
+        let db = ZaloDb::open_in_memory().unwrap();
+
+        let mut active = sample_user("u_active", "Active", true);
+        active.is_active_pc = true;
+        active.is_active_web = true;
+        db.upsert_users(&[active]).unwrap();
+
+        let lookup_false = DbUser {
+            uid: "u_active".into(),
+            display_name: "Active Lookup".into(),
+            is_active_pc: false,
+            is_active_web: false,
+            updated_at: 2_000,
+            ..Default::default()
+        };
+        db.upsert_user_lookup_preserve_friendship(&lookup_false)
+            .unwrap();
+
+        let got = db.get_user("u_active").unwrap().unwrap();
+        assert!(got.is_active_pc);
+        assert!(got.is_active_web);
+        assert!(got.is_friend);
+    }
+
+    #[test]
+    fn set_user_alias_trims_whitespace_on_uid() {
+        let db = ZaloDb::open_in_memory().unwrap();
+
+        assert!(db.set_user_alias("  u_trim  ", "Anh B").unwrap());
+        let inserted = db.get_user("u_trim").unwrap().expect("trimmed uid inserted");
+        assert_eq!(inserted.uid, "u_trim");
+        assert_eq!(inserted.alias, "Anh B");
+        assert!(db.get_user("  u_trim  ").unwrap().is_none());
+
+        assert!(db.set_user_alias("\tu_trim\n", "Anh B Updated").unwrap());
+        let updated = db.get_user("u_trim").unwrap().unwrap();
+        assert_eq!(updated.alias, "Anh B Updated");
     }
 }

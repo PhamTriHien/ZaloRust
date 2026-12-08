@@ -731,21 +731,48 @@ impl E2eeService {
             (prio, cmd)
         });
         let ws = self.ws();
+        let mut sent = 0usize;
+        let mut last_err: Option<ZaloError> = None;
         for &(cmd, sub_cmd) in &selected {
-            if matches!(cmd, 518 | 519) {
-                ws.request_offline_queue(cmd, sub_cmd, true, None)?;
+            let cursor = if matches!(cmd, 518 | 519) {
+                None
             } else {
-                let cursor = self
-                    .inner
+                self.inner
                     .db
                     .get_kv(&format!("ws_q_{cmd}_{sub_cmd}"))
                     .ok()
                     .flatten()
-                    .filter(|s| !s.trim().is_empty());
-                ws.request_offline_queue(cmd, sub_cmd, cursor.is_none(), cursor.as_deref())?;
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty() && s != "0")
+            };
+            match ws.request_offline_queue(cmd, sub_cmd, true, cursor.as_deref()) {
+                Ok(()) => {
+                    sent += 1;
+                    tracing::info!(
+                        cmd,
+                        sub_cmd,
+                        has_cursor = cursor.is_some(),
+                        cursor = ?cursor,
+                        "Sending initial E2EE WS offline queue request"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        cmd,
+                        sub_cmd,
+                        error = %err,
+                        "E2EE initial offline queue request failed"
+                    );
+                    last_err = Some(err);
+                }
             }
         }
-        Ok(selected.len())
+        if sent == 0
+            && let Some(err) = last_err
+        {
+            return Err(err.into());
+        }
+        Ok(sent)
     }
 
     /// Requests the initial page for all platform-specific E2EE offline queues (`513/713/516` or
@@ -773,11 +800,17 @@ impl E2eeService {
         more: bool,
         last_action_id: Option<&str>,
     ) -> Result<bool> {
-        let trimmed_cursor = last_action_id.map(str::trim).filter(|s| !s.is_empty());
+        let trimmed_cursor = last_action_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "0");
         if !matches!(cmd, 518 | 519)
             && let Some(cursor) = trimmed_cursor
         {
-            let _ = self.inner.db.set_kv(&format!("ws_q_{cmd}_{sub_cmd}"), cursor);
+            let kv_key = format!("ws_q_{cmd}_{sub_cmd}");
+            let existing = self.inner.db.get_kv(&kv_key).ok().flatten();
+            if is_newer_offline_cursor(cursor, existing.as_deref()) {
+                let _ = self.inner.db.set_kv(&kv_key, cursor);
+            }
         }
         if !more {
             let mut cache = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -7131,6 +7164,16 @@ fn resolve_device_id(client: &ZaloClient) -> i32 {
     }
 }
 
+fn is_newer_offline_cursor(candidate: &str, existing: Option<&str>) -> bool {
+    let Some(prev) = existing.map(str::trim).filter(|s| !s.is_empty() && *s != "0") else {
+        return true;
+    };
+    match (candidate.parse::<u128>(), prev.parse::<u128>()) {
+        (Ok(new_num), Ok(old_num)) => new_num > old_num,
+        _ => (candidate.len(), candidate) > (prev.len(), prev),
+    }
+}
+
 fn is_e2ee_403_or_410(err: &anyhow::Error) -> bool {
     err.downcast_ref::<ZaloError>()
         .and_then(ZaloError::api_code)
@@ -12274,11 +12317,11 @@ mod tests {
         assert_eq!(frames.len(), 4);
         assert_eq!(frames[1].0, 515);
         assert_eq!(frames[1].1, 0);
-        assert_eq!(frames[1].2["first"], false);
+        assert_eq!(frames[1].2["first"], true);
         assert_eq!(frames[1].2["lastId"], "cur-515-a");
         assert_eq!(frames[2].0, 517);
         assert_eq!(frames[2].1, 0);
-        assert_eq!(frames[2].2["first"], false);
+        assert_eq!(frames[2].2["first"], true);
         assert_eq!(frames[2].2["lastId"], "cur-517-b");
         assert_eq!(frames[3].0, 518);
         assert_eq!(frames[3].1, 0);
@@ -12558,5 +12601,121 @@ mod tests {
 
         alice_ws.stop();
         bob_ws.stop();
+    }
+
+    #[tokio::test]
+    async fn request_next_offline_page_is_monotonic_and_sync_advertised_sends_first_true_with_cursor()
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<(u16, u8, serde_json::Value)>::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 4096];
+            let n = sock.read(&mut req_buf).await.unwrap();
+            let req = String::from_utf8_lossy(&req_buf[..n]).to_string();
+            let ws_key = req
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_string())
+                })
+                .unwrap();
+            let accept = sha1_ws_accept(&ws_key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+
+            let key_frame =
+                zalo_proto::ws::encode_ws_frame(1, 1, 1, &serde_json::json!({ "key": "k" }))
+                    .unwrap();
+            write_mock_ws_binary(&mut sock, &key_frame).await;
+
+            loop {
+                let Some((opcode, payload)) = read_mock_ws_frame(&mut sock).await else {
+                    break;
+                };
+                if opcode == 0x8 {
+                    break;
+                }
+                if opcode == 0x2 && payload.len() >= 4 {
+                    let cmd = u16::from_le_bytes([payload[1], payload[2]]);
+                    let sub_cmd = payload[3];
+                    if cmd != 2 {
+                        let body: serde_json::Value =
+                            serde_json::from_slice(&payload[4..]).unwrap_or_default();
+                        captured_srv.lock().unwrap().push((cmd, sub_cmd, body));
+                    }
+                    if captured_srv.lock().unwrap().len() >= 5 {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let db = ZaloDb::open_in_memory().unwrap();
+        db.set_kv("ws_q_515_0", "100").unwrap();
+        db.set_kv("ws_q_715_0", "0").unwrap();
+        db.set_kv("ws_q_517_0", "0").unwrap();
+        db.set_kv("ws_q_513_0", "cur-9").unwrap();
+
+        let client = test_client_for_uid("999999", "http://127.0.0.1:1", DEFAULT_API_TYPE);
+        let ws = test_ws_handle_with_url(&client, &format!("ws://{addr}/ws"));
+        let svc = E2eeService::new(db.clone(), client, ws.clone());
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        assert!(!svc.request_next_offline_page(515, 0, true, Some("0")).unwrap());
+        assert_eq!(db.get_kv("ws_q_515_0").unwrap().as_deref(), Some("100"));
+
+        assert!(!svc.request_next_offline_page(515, 0, false, Some(" 0 ")).unwrap());
+        assert_eq!(db.get_kv("ws_q_515_0").unwrap().as_deref(), Some("100"));
+
+        assert!(svc.request_next_offline_page(515, 0, true, Some("99")).unwrap());
+        assert_eq!(db.get_kv("ws_q_515_0").unwrap().as_deref(), Some("100"));
+
+        assert!(svc.request_next_offline_page(515, 0, true, Some("100")).unwrap());
+        assert_eq!(db.get_kv("ws_q_515_0").unwrap().as_deref(), Some("100"));
+
+        assert!(svc.request_next_offline_page(515, 0, true, Some("101")).unwrap());
+        assert_eq!(db.get_kv("ws_q_515_0").unwrap().as_deref(), Some("101"));
+
+        assert!(!svc.request_next_offline_page(515, 0, false, Some("100")).unwrap());
+        assert_eq!(db.get_kv("ws_q_515_0").unwrap().as_deref(), Some("101"));
+
+        assert!(!svc.request_next_offline_page(515, 0, false, Some("200")).unwrap());
+        assert_eq!(db.get_kv("ws_q_515_0").unwrap().as_deref(), Some("200"));
+
+        assert!(!svc.request_next_offline_page(513, 0, false, Some("cur-8")).unwrap());
+        assert_eq!(db.get_kv("ws_q_513_0").unwrap().as_deref(), Some("cur-9"));
+        assert!(!svc.request_next_offline_page(513, 0, false, Some("cur-10")).unwrap());
+        assert_eq!(db.get_kv("ws_q_513_0").unwrap().as_deref(), Some("cur-10"));
+
+        assert!(!svc.request_next_offline_page(517, 0, false, Some("55")).unwrap());
+        assert_eq!(db.get_kv("ws_q_517_0").unwrap().as_deref(), Some("55"));
+
+        let sent = svc
+            .sync_advertised_offline_queues(&[(515, 0), (715, 0)])
+            .unwrap();
+        assert_eq!(sent, 2);
+
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), srv).await;
+        ws.stop();
+
+        let frames = captured.lock().unwrap().clone();
+        assert_eq!(frames.len(), 5);
+        assert_eq!(frames[3].0, 515);
+        assert_eq!(frames[3].1, 0);
+        assert_eq!(frames[3].2["first"], true);
+        assert_eq!(frames[3].2["lastId"], "200");
+        assert_eq!(frames[4].0, 715);
+        assert_eq!(frames[4].1, 0);
+        assert_eq!(frames[4].2["first"], true);
+        assert_eq!(frames[4].2["lastId"], "1");
     }
 }

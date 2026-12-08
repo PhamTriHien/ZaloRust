@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::{Timelike, Utc};
@@ -29,7 +29,8 @@ use zalo_proto::models::{
     AccountSettings, ArchivedChatItem, AttachmentInput, AutoReplyItem, AvatarSize, BoardTopic,
     ControlSyncEvent, ConversationLabel, CreateBankCardInput, CreateGroupOptions,
     CreateProductInput, DeleteMessageEvent, DeleteMessageTarget, DestType, ForwardMessageInput,
-    ForwardReference, FriendEvent, FriendEventType, GetCloudMessageOptions, GroupEvent,
+    ForwardReference, FriendEvent, FriendEventType, GetCloudMessageOptions,
+    GetCloudMessageResponse, GroupEvent,
     GroupEventType, GroupInfo, MentionInfo, MuteAction, MuteDuration, OutgoingMention,
     OutgoingMessage, OutgoingStyle, ParsedLink, PhotoStickerSendOptions, PinBoardTopicOptions,
     PinnedTopicItem, ProductItem, RawZaloMessage, ReactionBatchEntry, ReactionEvent, ReactionKind,
@@ -1180,6 +1181,8 @@ struct StoredCustomSticker {
     file_path: PathBuf,
     width: u32,
     height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    uploaded_url: Option<String>,
 }
 
 impl From<StoredCustomSticker> for CustomStickerItem {
@@ -1190,6 +1193,7 @@ impl From<StoredCustomSticker> for CustomStickerItem {
             file_path: s.file_path,
             width: s.width,
             height: s.height,
+            uploaded_url: s.uploaded_url,
         }
     }
 }
@@ -1202,6 +1206,7 @@ impl From<&CustomStickerItem> for StoredCustomSticker {
             file_path: s.file_path.clone(),
             width: s.width,
             height: s.height,
+            uploaded_url: s.uploaded_url.clone(),
         }
     }
 }
@@ -1410,6 +1415,30 @@ fn save_custom_stickers_to_db(db: &ZaloDb, items: &[CustomStickerItem]) {
     if let Ok(json) = serde_json::to_string(&stored) {
         log_db_err(db.set_kv(CUSTOM_STICKERS_KV_KEY, &json), "save custom_stickers_json");
     }
+}
+
+fn update_custom_sticker_uploaded_url(
+    db: &ZaloDb,
+    sticker_id: &str,
+    url: Option<String>,
+) -> Vec<CustomStickerItem> {
+    let mut items = load_custom_stickers_from_db(db);
+    let next = url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let mut changed = false;
+    for item in &mut items {
+        if item.id == sticker_id && item.uploaded_url != next {
+            item.uploaded_url = next.clone();
+            changed = true;
+        }
+    }
+    if changed {
+        save_custom_stickers_to_db(db, &items);
+    }
+    items
 }
 
 fn resolve_initial_account_storage(
@@ -2053,6 +2082,168 @@ async fn upload_e2ee_media_for_thread(
         .await
         .map_err(anyhow_to_zalo_err)
     }
+}
+
+fn build_custom_sticker_content_json(
+    url: &str,
+    raw_len: u64,
+    width: u32,
+    height: u32,
+    content_id: &str,
+    is_webp: bool,
+) -> String {
+    let mut params = serde_json::Map::new();
+    params.insert("hd".into(), serde_json::json!(url));
+    params.insert("fileSize".into(), serde_json::json!(raw_len));
+    params.insert("width".into(), serde_json::json!(width));
+    params.insert("height".into(), serde_json::json!(height));
+    params.insert("thumb_width".into(), serde_json::json!(width));
+    params.insert("thumb_height".into(), serde_json::json!(height));
+    params.insert("contentId".into(), serde_json::json!(content_id));
+    params.insert("pStickerType".into(), serde_json::json!(1));
+    if is_webp && !url.is_empty() {
+        params.insert(
+            "webp".into(),
+            serde_json::json!({
+                "width": width,
+                "height": height,
+                "url": url,
+                "thumb": "",
+            }),
+        );
+    }
+    serde_json::json!({
+        "title": "",
+        "description": "",
+        "href": url,
+        "thumb": url,
+        "params": serde_json::Value::Object(params).to_string(),
+    })
+    .to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_custom_sticker_via_photo_url(
+    client: &ZaloClient,
+    thread: &ThreadKey,
+    raw_url: &str,
+    raw_len: u64,
+    width: u32,
+    height: u32,
+    is_webp: bool,
+    ttl: u64,
+    cid: i64,
+    base_extra: &str,
+) -> zalo_proto::Result<(String, String, String)> {
+    let content_id = cid.to_string();
+    let webp_url = is_webp.then(|| raw_url.to_string());
+    let opts = PhotoStickerSendOptions {
+        ori_url: raw_url.to_string(),
+        hd_url: raw_url.to_string(),
+        thumb_url: raw_url.to_string(),
+        webp_url,
+        content_id: Some(content_id.clone()),
+        p_sticker_type: Some(1),
+        src_str: Some(String::new()),
+        src_type: Some(-1),
+        width,
+        height,
+        thumb_width: Some(width),
+        thumb_height: Some(height),
+        ttl,
+        client_id: Some(cid),
+        ..Default::default()
+    };
+    let send_res = client
+        .send_photo_by_url(&opts, &thread.thread_id, thread.thread_type)
+        .await?;
+    let msg_id = if send_res.msg_id > 0 {
+        send_res.msg_id.to_string()
+    } else {
+        content_id.clone()
+    };
+    let content_json =
+        build_custom_sticker_content_json(raw_url, raw_len, width, height, &content_id, is_webp);
+    Ok((msg_id, content_json, base_extra.to_string()))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_and_send_fresh_custom_sticker(
+    client: &ZaloClient,
+    thread: &ThreadKey,
+    bytes: Vec<u8>,
+    fname: &str,
+    raw_len: u64,
+    eff_w: Option<u32>,
+    eff_h: Option<u32>,
+    w: u32,
+    h: u32,
+    is_webp: bool,
+    ttl: u64,
+    cid: i64,
+    base_extra: &str,
+    transfers: &Arc<std::sync::Mutex<HashMap<String, UploadCancelFlag>>>,
+    event_tx: &mpsc::UnboundedSender<AppEvent>,
+    egui_ctx: &egui::Context,
+    db: &ZaloDb,
+    sticker_id: &str,
+) -> zalo_proto::Result<(String, String, String)> {
+    let input = AttachmentInput::Bytes {
+        data: bytes,
+        filename: fname.to_string(),
+        width: eff_w,
+        height: eff_h,
+    };
+    let uploaded = run_tracked_upload(
+        transfers,
+        format!("up:{}:{cid}", thread.thread_id),
+        fname,
+        raw_len,
+        "Tải lên sticker cá nhân thất bại",
+        event_tx,
+        egui_ctx,
+        |progress_cb, cancel_flag| async move {
+            client
+                .upload_raw_file_with_progress_cancel(
+                    std::slice::from_ref(&input),
+                    &thread.thread_id,
+                    thread.thread_type,
+                    Some(progress_cb),
+                    Some(cancel_flag),
+                )
+                .await
+        },
+    )
+    .await?;
+    let raw_url = match uploaded.into_iter().next() {
+        Some(UploadAttachmentResult::Others(file)) => {
+            let trimmed = file.file_url.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(ZaloError::api(
+                    None,
+                    "Máy chủ không trả về URL tệp cho nhãn dán".to_string(),
+                ));
+            }
+            trimmed
+        }
+        Some(_) => {
+            return Err(ZaloError::InvalidArgument(
+                "Máy chủ không trả về tệp tải lên cho nhãn dán".into(),
+            ));
+        }
+        None => {
+            return Err(ZaloError::InvalidArgument(
+                "Tải lên sticker không trả về kết quả".into(),
+            ));
+        }
+    };
+    let outcome = send_custom_sticker_via_photo_url(
+        client, thread, &raw_url, raw_len, w, h, is_webp, ttl, cid, base_extra,
+    )
+    .await?;
+    let updated = update_custom_sticker_uploaded_url(db, sticker_id, Some(raw_url));
+    let _ = event_tx.send(AppEvent::CustomStickersLoaded(updated));
+    Ok(outcome)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4192,7 +4383,7 @@ impl Drop for RuntimeHandle {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct CloudCursor {
     last_msg_id: String,
     has_more: bool,
@@ -4254,8 +4445,21 @@ struct ActiveSession {
     user_page_limits: Arc<Mutex<HashMap<String, usize>>>,
     history_tail_cursors: Arc<Mutex<HashMap<ThreadKey, (i64, i64)>>>,
     ws_queue_cmds_received: Arc<AtomicBool>,
+    ws_q_510_draining: Arc<AtomicBool>,
+    ws_q_511_draining: Arc<AtomicBool>,
+    ws_q_510_drained_ok: Arc<AtomicBool>,
+    ws_q_511_drained_ok: Arc<AtomicBool>,
+    ws_q_510_sub: Arc<AtomicU8>,
+    ws_q_511_sub: Arc<AtomicU8>,
+    ws_drain_epoch: Arc<AtomicU64>,
+    ws_overflow_511_syncing: Arc<AtomicBool>,
+    ws_q_510_pending_live: Arc<std::sync::Mutex<Option<String>>>,
+    ws_q_511_pending_live: Arc<std::sync::Mutex<Option<String>>>,
+    ws_q_last_requested: Arc<std::sync::Mutex<HashMap<(u16, u8), String>>>,
     ws_e2ee_q_synced: Arc<AtomicBool>,
     ws_e2ee_q_cmds: Arc<std::sync::Mutex<Vec<(u16, u8)>>>,
+    zcloud_initial_synced: Arc<AtomicBool>,
+    zcloud_initial_sync_started: Arc<AtomicBool>,
     next_client_id: Arc<AtomicI64>,
     self_user: Option<User>,
     active_todo_filter: Arc<Mutex<TodoFilterTab>>,
@@ -4494,7 +4698,7 @@ fn spawn_session_keepalive_task(
                         && tk.thread_type == ThreadType::User
                         && !tk.thread_id.is_empty()
                         && tk.thread_id != client.uid()
-                        && !is_cloud_thread(&client, tk)
+                        && !is_cloud_thread_with_db(&client, &db, tk)
                     {
                         let conv_type = resolve_peer_conv_type(&db, &tk.thread_id);
                         match client.last_online_with_conv_type(&tk.thread_id, conv_type).await {
@@ -4632,6 +4836,7 @@ fn replace_session_client_and_restart_ws(
     sess.ws_intentional_stop.store(true, Ordering::Relaxed);
     sess.ws_connected.store(false, Ordering::Release);
     sess.lp_active.store(false, Ordering::Release);
+    reset_ws_drain_state(sess);
     sess.ws.stop();
     sess.ws_generation = sess.ws_generation.saturating_add(1);
     sess.ws_generation_atomic
@@ -6901,7 +7106,7 @@ async fn run_coordinator(
                                 && thread.thread_type == ThreadType::User
                                 && !thread.thread_id.is_empty()
                                 && thread.thread_id != sess.client.uid()
-                                && !is_cloud_thread(&sess.client, &thread)
+                                && !is_cloud_thread_with_db(&sess.client, &db, &thread)
                             {
                                 let client_bg = sess.client.clone();
                                 let db_bg = db.clone();
@@ -8252,6 +8457,7 @@ async fn run_coordinator(
                             Vec::new()
                         };
                         let e2ee_opt = active.as_ref().map(|s| s.e2ee.clone());
+                        let cursors_opt = active.as_ref().map(|s| Arc::clone(&s.cloud_cursors));
                         let zcloud_filter = active
                             .as_ref()
                             .and_then(|s| s.zcloud_filter.lock().ok().map(|g| *g))
@@ -8285,6 +8491,23 @@ async fn run_coordinator(
                             .await;
                             match res {
                                 Ok(Ok((db_done, (restored_conversations, restored_messages)))) => {
+                                    if let Some(ref cursors_arc) = cursors_opt
+                                        && let Ok(rows) = db_done.load_all_cloud_cursors()
+                                    {
+                                        let mut next_map = HashMap::new();
+                                        for (tid, ttype, last_msg_id, has_more) in rows {
+                                            if !tid.trim().is_empty() {
+                                                next_map.insert(
+                                                    format!("{ttype}:{tid}"),
+                                                    CloudCursor {
+                                                        last_msg_id,
+                                                        has_more,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                        *cursors_arc.lock().await = next_map;
+                                    }
                                     let refresh_ctx = BackupRestoreRefreshCtx {
                                         settings_state: &settings_arc,
                                         audio: &audio_clone,
@@ -8730,6 +8953,7 @@ async fn run_coordinator(
                                             file_path: out_path,
                                             width,
                                             height,
+                                            uploaded_url: None,
                                         },
                                     );
                                     save_custom_stickers_to_db(&db_clone, &items);
@@ -10612,6 +10836,33 @@ async fn run_coordinator(
                                     }
                                     emit(AppEvent::AccountSettingsLoaded(settings));
                                 }
+                                if let Some(sess) = active.as_ref() {
+                                    let watched = collect_watched_threads_with_active(
+                                        sess.active_thread.lock().await.clone(),
+                                        &sess.open_popout_threads,
+                                    );
+                                    if !watched.is_empty() {
+                                        let db_rf = db.clone();
+                                        let client_rf = sess.client.clone();
+                                        let cursors_rf = Arc::clone(&sess.cloud_cursors);
+                                        let limits_rf = Arc::clone(&sess.user_page_limits);
+                                        let tx_rf = sess.session_event_tx.clone();
+                                        let ctx_rf = egui_ctx.clone();
+                                        tokio::spawn(async move {
+                                            let tctx = ThreadRefreshCtx {
+                                                db: &db_rf,
+                                                client: &client_rf,
+                                                cloud_cursors: &cursors_rf,
+                                                user_page_limits: &limits_rf,
+                                                event_tx: &tx_rf,
+                                                egui_ctx: &ctx_rf,
+                                            };
+                                            for key in watched {
+                                                refresh_thread_and_convs(&tctx, &key, false).await;
+                                            }
+                                        });
+                                    }
+                                }
                             }
                             Err(err) => {
                                 tracing::error!(error = %err, "Initial account sync error");
@@ -11935,6 +12186,1212 @@ async fn set_cloud_cursor(
         db.upsert_cloud_cursor(thread_id, thread_type.as_i32(), &last_msg_id, has_more),
         "upsert_cloud_cursor",
     );
+}
+
+const MAX_CLOUD_GAP_PAGES: usize = 16;
+
+fn is_cloud_thread_with_db(client: &ZaloClient, db: &ZaloDb, key: &ThreadKey) -> bool {
+    let send2me = effective_send2me_id(client, db);
+    key.thread_type == ThreadType::User && !send2me.is_empty() && key.thread_id == send2me
+}
+
+fn effective_send2me_id(client: &ZaloClient, db: &ZaloDb) -> String {
+    let direct = client.login_info().send2me_id.trim();
+    if !direct.is_empty() {
+        return direct.to_string();
+    }
+    if let Ok(Some(saved)) = db.get_kv("send2me_id") {
+        let trimmed = saved.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    client.uid().to_string()
+}
+
+fn is_valid_cloud_cursor_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty() && trimmed != "0"
+}
+
+fn cloud_synced_tip_kv_key(thread_id: &str, ttype: i32) -> String {
+    format!("cloud_synced_tip:{ttype}:{}", thread_id.trim())
+}
+
+fn load_cloud_synced_tip(db: &ZaloDb, thread_id: &str, ttype: i32) -> Option<String> {
+    db.get_kv(&cloud_synced_tip_kv_key(thread_id, ttype))
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| is_valid_cloud_cursor_id(s))
+}
+
+fn save_cloud_synced_tip(db: &ZaloDb, thread_id: &str, ttype: i32, tip_id: &str) {
+    if is_valid_cloud_cursor_id(tip_id) {
+        maybe_update_cursor_kv(
+            db,
+            &cloud_synced_tip_kv_key(thread_id, ttype),
+            tip_id.trim(),
+        );
+    }
+}
+
+fn cloud_is_old_kv_key(thread_id: &str, ttype: i32) -> String {
+    format!("cloud_is_old:{ttype}:{}", thread_id.trim())
+}
+
+fn load_cloud_is_old(db: &ZaloDb, thread_id: &str, ttype: i32) -> bool {
+    db.get_kv(&cloud_is_old_kv_key(thread_id, ttype))
+        .ok()
+        .flatten()
+        .is_some_and(|v| v.trim() == "1")
+}
+
+fn save_cloud_is_old(db: &ZaloDb, thread_id: &str, ttype: i32, is_old: bool) {
+    let val = if is_old { "1" } else { "0" };
+    log_db_err(
+        db.set_kv(&cloud_is_old_kv_key(thread_id, ttype), val),
+        "save cloud_is_old kv",
+    );
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CloudSyncGap {
+    anchor_id: String,
+    cursor_id: String,
+    is_old: bool,
+}
+
+fn cloud_gap_kv_key(thread_id: &str, ttype: i32) -> String {
+    format!("cloud_gap:{ttype}:{}", thread_id.trim())
+}
+
+fn encode_cloud_sync_gap(gap: &CloudSyncGap) -> String {
+    format!(
+        "{},{},{}",
+        gap.anchor_id.trim(),
+        gap.cursor_id.trim(),
+        u8::from(gap.is_old)
+    )
+}
+
+fn decode_cloud_sync_gap(raw: &str) -> Option<CloudSyncGap> {
+    let mut parts = raw.trim().split(',');
+    let anchor = parts.next()?.trim();
+    let cursor = parts.next()?.trim();
+    let is_old_raw = parts.next()?.trim();
+    if !is_valid_cloud_cursor_id(anchor)
+        || !is_valid_cloud_cursor_id(cursor)
+        || !is_numeric_id_newer(cursor, Some(anchor))
+    {
+        return None;
+    }
+    Some(CloudSyncGap {
+        anchor_id: anchor.to_string(),
+        cursor_id: cursor.to_string(),
+        is_old: is_old_raw == "1" || is_old_raw.eq_ignore_ascii_case("true"),
+    })
+}
+
+fn merge_cloud_sync_gap(existing: Option<&CloudSyncGap>, new_gap: CloudSyncGap) -> CloudSyncGap {
+    let anchor_id = match existing {
+        Some(prev) if is_numeric_id_newer(&new_gap.anchor_id, Some(&prev.anchor_id)) => {
+            prev.anchor_id.clone()
+        }
+        _ => new_gap.anchor_id,
+    };
+    CloudSyncGap {
+        anchor_id,
+        cursor_id: new_gap.cursor_id,
+        is_old: new_gap.is_old,
+    }
+}
+
+fn load_cloud_sync_gap(db: &ZaloDb, thread_id: &str, ttype: i32) -> Option<CloudSyncGap> {
+    db.get_kv(&cloud_gap_kv_key(thread_id, ttype))
+        .ok()
+        .flatten()
+        .and_then(|raw| decode_cloud_sync_gap(&raw))
+}
+
+fn save_cloud_sync_gap(db: &ZaloDb, thread_id: &str, ttype: i32, gap: &CloudSyncGap) {
+    if is_valid_cloud_cursor_id(&gap.anchor_id)
+        && is_valid_cloud_cursor_id(&gap.cursor_id)
+        && is_numeric_id_newer(&gap.cursor_id, Some(&gap.anchor_id))
+    {
+        log_db_err(
+            db.set_kv(&cloud_gap_kv_key(thread_id, ttype), &encode_cloud_sync_gap(gap)),
+            "save cloud_gap kv",
+        );
+    } else {
+        clear_cloud_sync_gap(db, thread_id, ttype);
+    }
+}
+
+fn clear_cloud_sync_gap(db: &ZaloDb, thread_id: &str, ttype: i32) {
+    log_db_err(
+        db.set_kv(&cloud_gap_kv_key(thread_id, ttype), ""),
+        "clear cloud_gap kv",
+    );
+}
+
+async fn clear_cloud_thread_state(
+    db: &ZaloDb,
+    cloud_cursors: &Arc<Mutex<HashMap<String, CloudCursor>>>,
+    thread_id: &str,
+    ttype_enum: ThreadType,
+) {
+    let ttype = ttype_enum.as_i32();
+    let cursor_key = AppState::thread_map_key(thread_id, ttype_enum);
+    cloud_cursors.lock().await.remove(&cursor_key);
+    clear_cloud_sync_gap(db, thread_id, ttype);
+    log_db_err(
+        db.set_kv(&cloud_is_old_kv_key(thread_id, ttype), ""),
+        "clear cloud_is_old kv",
+    );
+    log_db_err(
+        db.set_kv(&cloud_synced_tip_kv_key(thread_id, ttype), ""),
+        "clear cloud_synced_tip kv",
+    );
+    log_db_err(
+        db.delete_cloud_cursor(thread_id, ttype),
+        "delete_cloud_cursor",
+    );
+}
+
+fn merge_recent_cloud_cursor(
+    existing: Option<&CloudCursor>,
+    fetched_cursor: &str,
+    fetched_has_more: bool,
+) -> Option<CloudCursor> {
+    let fetched_clean = fetched_cursor.trim();
+    let existing_valid = existing.filter(|c| is_valid_cloud_cursor_id(&c.last_msg_id));
+
+    if !is_valid_cloud_cursor_id(fetched_clean) {
+        return if existing_valid.is_some() {
+            None
+        } else if existing.is_none() && !fetched_has_more {
+            Some(CloudCursor {
+                last_msg_id: String::new(),
+                has_more: false,
+            })
+        } else {
+            None
+        };
+    }
+
+    if let Some(cur) = existing_valid
+        && !is_numeric_id_newer(&cur.last_msg_id, Some(fetched_clean))
+    {
+        return None;
+    }
+
+    Some(CloudCursor {
+        last_msg_id: fetched_clean.to_string(),
+        has_more: fetched_has_more,
+    })
+}
+
+fn thread_supports_cloud_history(db: &ZaloDb, client: &ZaloClient, key: &ThreadKey) -> (bool, bool) {
+    let is_cloud = is_cloud_thread_with_db(client, db, key)
+        || db
+            .get_conversation(&key.thread_id, key.db_type())
+            .ok()
+            .flatten()
+            .is_some_and(|c| c.is_cloud);
+    if is_cloud {
+        return (true, true);
+    }
+    if key.thread_type == ThreadType::Group {
+        return (true, false);
+    }
+    (false, false)
+}
+
+async fn fetch_cloud_page_with_is_old_fallback(
+    client: &ZaloClient,
+    thread_id: &str,
+    cursor_msg_id: Option<&str>,
+    is_old: bool,
+    local_msg_ids: Vec<String>,
+    is_oa: bool,
+) -> zalo_proto::Result<(GetCloudMessageResponse, bool)> {
+    let resp = client
+        .get_cloud_message(
+            thread_id,
+            cursor_msg_id,
+            &GetCloudMessageOptions {
+                is_old,
+                local_msg_ids: local_msg_ids.clone(),
+                is_oa,
+            },
+        )
+        .await?;
+    if resp.error == 0 && !is_old && resp.messages.is_empty() && resp.is_old != 0 {
+        let retry_cursor = cursor_msg_id
+            .map(str::trim)
+            .filter(|s| is_valid_cloud_cursor_id(s))
+            .map(str::to_string)
+            .or_else(|| {
+                let eff = resp.effective_cursor_id();
+                is_valid_cloud_cursor_id(&eff).then_some(eff)
+            });
+        let retried = client
+            .get_cloud_message(
+                thread_id,
+                retry_cursor.as_deref(),
+                &GetCloudMessageOptions {
+                    is_old: true,
+                    local_msg_ids,
+                    is_oa,
+                },
+            )
+            .await?;
+        return Ok((retried, true));
+    }
+    let next_is_old = is_old || resp.is_old != 0;
+    Ok((resp, next_is_old))
+}
+
+async fn sync_recent_cloud_thread_with_gap_fill(
+    db: &ZaloDb,
+    client: &ZaloClient,
+    cloud_cursors: &Arc<Mutex<HashMap<String, CloudCursor>>>,
+    key: &ThreadKey,
+    is_oa: bool,
+    pending_seen: Option<&PendingSeenMap>,
+    explicit_anchor: Option<&str>,
+) -> zalo_proto::Result<()> {
+    let is_cloud = is_cloud_thread_with_db(client, db, key)
+        || db
+            .get_conversation(&key.thread_id, key.db_type())
+            .ok()
+            .flatten()
+            .is_some_and(|c| c.is_cloud);
+    let effective_anchor = explicit_anchor
+        .map(str::trim)
+        .filter(|s| is_valid_cloud_cursor_id(s))
+        .map(str::to_string)
+        .or_else(|| {
+            db.get_newest_continuous_message_id(&key.thread_id, key.db_type())
+                .ok()
+                .flatten()
+                .filter(|s| is_valid_cloud_cursor_id(s))
+        });
+    let existing_gap = load_cloud_sync_gap(db, &key.thread_id, key.db_type());
+
+    let (mut resp, mut walk_is_old) = fetch_cloud_page_with_is_old_fallback(
+        client,
+        &key.thread_id,
+        None,
+        false,
+        Vec::new(),
+        is_oa,
+    )
+    .await?;
+
+    if resp.error != 0 {
+        tracing::warn!(
+            thread_id = %key.thread_id,
+            is_oa,
+            error = resp.error,
+            "get_cloud_message returned non-zero error status; keeping existing cursor"
+        );
+        return Ok(());
+    }
+
+    apply_cloud_undos(db, &key.thread_id, key.db_type(), &resp.undos);
+    apply_delete_events(db, &resp.deletes);
+    let initial_empty = resp.messages.is_empty();
+    let initial_count = resp.messages.len();
+    persist_thread_messages_and_preview(
+        db,
+        client,
+        key,
+        is_cloud,
+        &mut resp.messages,
+        pending_seen,
+    )
+    .await;
+
+    let mut walk_cursor = resp.effective_cursor_id();
+    let mut walk_has_more = resp.has_more != 0;
+    let mut used_pages = 0usize;
+    let mut gap_pages_fetched = 0usize;
+    let mut walk_stopped_unfinished = false;
+
+    if let Some(ref anchor) = effective_anchor
+        && walk_has_more
+        && !initial_empty
+        && is_valid_cloud_cursor_id(&walk_cursor)
+        && is_numeric_id_newer(&walk_cursor, Some(anchor))
+    {
+        let mut seen_cursors = HashSet::new();
+        seen_cursors.insert(walk_cursor.clone());
+        while used_pages < MAX_CLOUD_GAP_PAGES {
+            used_pages += 1;
+            match fetch_cloud_page_with_is_old_fallback(
+                client,
+                &key.thread_id,
+                Some(&walk_cursor),
+                walk_is_old,
+                Vec::new(),
+                is_oa,
+            )
+            .await
+            {
+                Ok((mut page, next_is_old)) => {
+                    walk_is_old = next_is_old;
+                    if page.error != 0 {
+                        tracing::warn!(
+                            thread_id = %key.thread_id,
+                            error = page.error,
+                            "get_cloud_message gap fill returned non-zero error"
+                        );
+                        walk_stopped_unfinished = true;
+                        break;
+                    }
+                    gap_pages_fetched += 1;
+                    apply_cloud_undos(db, &key.thread_id, key.db_type(), &page.undos);
+                    apply_delete_events(db, &page.deletes);
+                    let page_empty = page.messages.is_empty();
+                    persist_thread_messages_and_preview(
+                        db,
+                        client,
+                        key,
+                        is_cloud,
+                        &mut page.messages,
+                        pending_seen,
+                    )
+                    .await;
+                    walk_has_more = page.has_more != 0;
+                    let next_cursor = page.effective_cursor_id();
+                    if !is_valid_cloud_cursor_id(&next_cursor)
+                        || !is_numeric_id_newer(&walk_cursor, Some(&next_cursor))
+                        || !seen_cursors.insert(next_cursor.clone())
+                    {
+                        break;
+                    }
+                    walk_cursor = next_cursor;
+                    if !is_numeric_id_newer(&walk_cursor, Some(anchor)) {
+                        walk_stopped_unfinished = false;
+                        break;
+                    }
+                    if page_empty || !walk_has_more {
+                        walk_stopped_unfinished = false;
+                        break;
+                    }
+                    if used_pages == MAX_CLOUD_GAP_PAGES {
+                        walk_stopped_unfinished = true;
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        thread_id = %key.thread_id,
+                        error = %err,
+                        "get_cloud_message gap fill page failed"
+                    );
+                    walk_stopped_unfinished = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if walk_stopped_unfinished
+        && let Some(ref anchor) = effective_anchor
+        && walk_has_more
+        && is_valid_cloud_cursor_id(&walk_cursor)
+        && is_numeric_id_newer(&walk_cursor, Some(anchor))
+    {
+        let merged_gap = merge_cloud_sync_gap(
+            existing_gap.as_ref(),
+            CloudSyncGap {
+                anchor_id: anchor.clone(),
+                cursor_id: walk_cursor.clone(),
+                is_old: walk_is_old,
+            },
+        );
+        save_cloud_sync_gap(db, &key.thread_id, key.db_type(), &merged_gap);
+        tracing::info!(
+            thread_id = %key.thread_id,
+            pages = gap_pages_fetched,
+            anchor_id = %merged_gap.anchor_id,
+            cursor_id = %merged_gap.cursor_id,
+            is_old = merged_gap.is_old,
+            "Cloud gap fill paused with remaining gap saved"
+        );
+    } else if let Some(gap) = existing_gap {
+        let mut gap_cur = gap.cursor_id.clone();
+        let mut gap_is_old = gap.is_old;
+        let mut gap_has_more = is_numeric_id_newer(&gap_cur, Some(&gap.anchor_id));
+        let mut gap_seen = HashSet::new();
+        gap_seen.insert(gap_cur.clone());
+        let mut gap_unfinished = gap_has_more && used_pages >= MAX_CLOUD_GAP_PAGES;
+        while gap_has_more && used_pages < MAX_CLOUD_GAP_PAGES {
+            used_pages += 1;
+            match fetch_cloud_page_with_is_old_fallback(
+                client,
+                &key.thread_id,
+                Some(&gap_cur),
+                gap_is_old,
+                Vec::new(),
+                is_oa,
+            )
+            .await
+            {
+                Ok((mut page, next_is_old)) => {
+                    gap_is_old = next_is_old;
+                    if page.error != 0 {
+                        gap_unfinished = true;
+                        break;
+                    }
+                    gap_pages_fetched += 1;
+                    apply_cloud_undos(db, &key.thread_id, key.db_type(), &page.undos);
+                    apply_delete_events(db, &page.deletes);
+                    let page_empty = page.messages.is_empty();
+                    persist_thread_messages_and_preview(
+                        db,
+                        client,
+                        key,
+                        is_cloud,
+                        &mut page.messages,
+                        pending_seen,
+                    )
+                    .await;
+                    gap_has_more = page.has_more != 0;
+                    let next_cursor = page.effective_cursor_id();
+                    if !is_valid_cloud_cursor_id(&next_cursor)
+                        || !is_numeric_id_newer(&gap_cur, Some(&next_cursor))
+                        || !gap_seen.insert(next_cursor.clone())
+                    {
+                        gap_unfinished = false;
+                        break;
+                    }
+                    gap_cur = next_cursor;
+                    if !is_numeric_id_newer(&gap_cur, Some(&gap.anchor_id))
+                        || page_empty
+                        || !gap_has_more
+                    {
+                        gap_unfinished = false;
+                        break;
+                    }
+                    if used_pages == MAX_CLOUD_GAP_PAGES {
+                        gap_unfinished = true;
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        thread_id = %key.thread_id,
+                        error = %err,
+                        "get_cloud_message persisted gap resume failed"
+                    );
+                    gap_unfinished = true;
+                    break;
+                }
+            }
+        }
+        if gap_unfinished && is_numeric_id_newer(&gap_cur, Some(&gap.anchor_id)) {
+            save_cloud_sync_gap(
+                db,
+                &key.thread_id,
+                key.db_type(),
+                &CloudSyncGap {
+                    anchor_id: gap.anchor_id,
+                    cursor_id: gap_cur,
+                    is_old: gap_is_old,
+                },
+            );
+        } else {
+            clear_cloud_sync_gap(db, &key.thread_id, key.db_type());
+        }
+    }
+
+    if gap_pages_fetched > 0 {
+        tracing::info!(
+            thread_id = %key.thread_id,
+            initial_count,
+            gap_pages = gap_pages_fetched,
+            walk_cursor = %walk_cursor,
+            walk_has_more,
+            walk_is_old,
+            "Cloud history gap-fill completed"
+        );
+    }
+
+    if !walk_stopped_unfinished {
+        let mut tip = db
+            .get_newest_message_id(&key.thread_id, key.db_type())
+            .ok()
+            .flatten()
+            .filter(|s| is_valid_cloud_cursor_id(s));
+        if let Ok(Some(conv)) = db.get_conversation(&key.thread_id, key.db_type())
+            && is_valid_cloud_cursor_id(&conv.last_msg_id)
+            && is_numeric_id_newer(&conv.last_msg_id, tip.as_deref())
+        {
+            tip = Some(conv.last_msg_id);
+        }
+        if let Some(ref tip_id) = tip {
+            save_cloud_synced_tip(db, &key.thread_id, key.db_type(), tip_id);
+        }
+    }
+
+    let cursor_key = AppState::thread_map_key(&key.thread_id, key.thread_type);
+    let existing = cloud_cursors.lock().await.get(&cursor_key).cloned();
+    if let Some(merged) = merge_recent_cloud_cursor(existing.as_ref(), &walk_cursor, walk_has_more) {
+        if walk_is_old {
+            save_cloud_is_old(db, &key.thread_id, key.db_type(), true);
+        } else if existing.is_none() {
+            save_cloud_is_old(db, &key.thread_id, key.db_type(), false);
+        }
+        set_cloud_cursor(
+            db,
+            cloud_cursors,
+            &key.thread_id,
+            key.thread_type,
+            merged.last_msg_id,
+            merged.has_more,
+        )
+        .await;
+    }
+
+    Ok(())
+}
+
+fn normalize_send2me_thread_id(
+    thread_id: &mut String,
+    ttype: i32,
+    self_uid: &str,
+    send2me_id: &str,
+) {
+    if ttype == thread_type::USER && !send2me_id.is_empty() && thread_id == self_uid {
+        *thread_id = send2me_id.to_string();
+    }
+}
+
+fn normalize_delete_events_send2me(
+    deletes: &mut [DeleteMessageEvent],
+    self_uid: &str,
+    send2me_id: &str,
+) {
+    if send2me_id.is_empty() {
+        return;
+    }
+    for ev in deletes {
+        if ev.thread_type == ThreadType::User && ev.thread_id == self_uid {
+            ev.thread_id = send2me_id.to_string();
+        }
+    }
+}
+
+fn ws_queue_pre_ids_kv_key(cmd: u16, sub_cmd: u8) -> String {
+    format!("ws_q_{cmd}_{sub_cmd}_pre_ids")
+}
+
+fn parse_valid_ws_pre_ids_iter<'a>(iter: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut unique: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in iter {
+        let clean = raw.trim();
+        if is_valid_cloud_cursor_id(clean) && seen.insert(clean.to_string()) {
+            unique.push(clean.to_string());
+        }
+    }
+    unique.sort_by(|a, b| match (b.parse::<u128>(), a.parse::<u128>()) {
+        (Ok(nb), Ok(na)) => nb.cmp(&na),
+        _ => b.len().cmp(&a.len()).then_with(|| b.cmp(a)),
+    });
+    unique.truncate(10);
+    unique
+}
+
+fn load_ws_queue_pre_ids(db: &ZaloDb, cmd: u16, sub_cmd: u8) -> Vec<String> {
+    db.get_kv(&ws_queue_pre_ids_kv_key(cmd, sub_cmd))
+        .ok()
+        .flatten()
+        .map(|raw| parse_valid_ws_pre_ids_iter(raw.split(',')))
+        .unwrap_or_default()
+}
+
+fn merge_ws_queue_pre_ids(
+    db: &ZaloDb,
+    cmd: u16,
+    sub_cmd: u8,
+    new_ids: &[String],
+    extra_id: Option<&str>,
+) -> Vec<String> {
+    let existing = load_ws_queue_pre_ids(db, cmd, sub_cmd);
+    let combined = existing
+        .iter()
+        .map(String::as_str)
+        .chain(new_ids.iter().map(String::as_str))
+        .chain(extra_id);
+    let merged = parse_valid_ws_pre_ids_iter(combined);
+    if !merged.is_empty() {
+        log_db_err(
+            db.set_kv(&ws_queue_pre_ids_kv_key(cmd, sub_cmd), &merged.join(",")),
+            "save ws_q pre_ids",
+        );
+    }
+    merged
+}
+
+fn resolve_ws_queue_cursor(db: &ZaloDb, cmd: u16, sub_cmd: u8) -> Option<String> {
+    let kv_key = format!("ws_q_{cmd}_{sub_cmd}");
+    let queue_val = db
+        .get_kv(&kv_key)
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| is_valid_cloud_cursor_id(s));
+    if queue_val.is_some() {
+        return queue_val;
+    }
+    let action_key = match cmd {
+        510 => Some("ws_q_510_action"),
+        511 => Some("ws_q_511_action"),
+        _ => None,
+    };
+    action_key
+        .and_then(|ak| db.get_kv(ak).ok().flatten())
+        .map(|s| s.trim().to_string())
+        .filter(|s| is_valid_cloud_cursor_id(s))
+}
+
+fn reset_ws_drain_state(sess: &ActiveSession) {
+    sess.ws_drain_epoch.fetch_add(1, Ordering::AcqRel);
+    sess.ws_q_510_draining.store(false, Ordering::Release);
+    sess.ws_q_511_draining.store(false, Ordering::Release);
+    sess.ws_q_510_drained_ok.store(false, Ordering::Release);
+    sess.ws_q_511_drained_ok.store(false, Ordering::Release);
+    sess.ws_overflow_511_syncing.store(false, Ordering::Release);
+    if let Ok(mut guard) = sess.ws_q_510_pending_live.lock() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = sess.ws_q_511_pending_live.lock() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = sess.ws_q_last_requested.lock() {
+        guard.clear();
+    }
+}
+
+fn flush_ws_live_cursor(
+    db: &ZaloDb,
+    draining_flag: &AtomicBool,
+    drained_ok_flag: &AtomicBool,
+    pending_live: &std::sync::Mutex<Option<String>>,
+    queue_kv_key: &str,
+) {
+    draining_flag.store(false, Ordering::Release);
+    drained_ok_flag.store(true, Ordering::Release);
+    if let Ok(mut guard) = pending_live.lock()
+        && let Some(live_id) = guard.take()
+        && is_valid_cloud_cursor_id(&live_id)
+    {
+        maybe_update_cursor_kv(db, queue_kv_key, &live_id);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_preview_and_stale_cloud_threads(
+    db: &ZaloDb,
+    client: &ZaloClient,
+    cloud_cursors: &Arc<Mutex<HashMap<String, CloudCursor>>>,
+    user_page_limits: Option<&Arc<Mutex<HashMap<String, usize>>>>,
+    active_thread: Option<&Arc<Mutex<Option<ThreadKey>>>>,
+    open_popout_threads: Option<&Arc<std::sync::Mutex<HashSet<ThreadKey>>>>,
+    event_tx: &mpsc::UnboundedSender<AppEvent>,
+    egui_ctx: &egui::Context,
+    group_ids_for_cloud: Vec<String>,
+    run_in_background: bool,
+    sync_send2me_foreground: bool,
+    skip_watched_threads: bool,
+) {
+    let send2me = effective_send2me_id(client, db);
+    let mut group_id_set: HashSet<String> = HashSet::new();
+    let mut normalized_group_ids: Vec<String> = Vec::new();
+    for gid in group_ids_for_cloud {
+        let clean = gid.trim();
+        if !clean.is_empty() && clean != "0" && group_id_set.insert(clean.to_string()) {
+            normalized_group_ids.push(clean.to_string());
+        }
+    }
+
+    let mut preview_cursors: HashMap<String, String> = HashMap::new();
+    let mut pre_preview_anchors: HashMap<(i32, String), Option<String>> = HashMap::new();
+    if let Ok(local_convs) = db.list_conversations() {
+        for c in &local_convs {
+            if c.thread_type == thread_type::GROUP
+                && !c.thread_id.is_empty()
+                && c.thread_id != "0"
+                && group_id_set.insert(c.thread_id.clone())
+            {
+                normalized_group_ids.push(c.thread_id.clone());
+            }
+            let key = ThreadKey::from_db(c.thread_id.clone(), c.thread_type);
+            let (supports_cloud, _) = thread_supports_cloud_history(db, client, &key);
+            if supports_cloud {
+                let anchor = db
+                    .get_newest_continuous_message_id(&c.thread_id, c.thread_type)
+                    .ok()
+                    .flatten()
+                    .filter(|s| is_valid_cloud_cursor_id(s));
+                pre_preview_anchors.insert((c.thread_type, c.thread_id.clone()), anchor);
+            }
+        }
+        for c in local_convs.into_iter().take(150) {
+            if !c.last_msg_id.is_empty() && c.last_msg_id != "0" {
+                preview_cursors.insert(
+                    format!("{}_{}", c.thread_id, c.thread_type),
+                    c.last_msg_id,
+                );
+            }
+        }
+    }
+    for gid in &normalized_group_ids {
+        pre_preview_anchors
+            .entry((thread_type::GROUP, gid.clone()))
+            .or_insert_with(|| {
+                db.get_newest_continuous_message_id(gid, thread_type::GROUP)
+                    .ok()
+                    .flatten()
+                    .filter(|s| is_valid_cloud_cursor_id(s))
+            });
+    }
+    if !send2me.is_empty() {
+        pre_preview_anchors
+            .entry((thread_type::USER, send2me.clone()))
+            .or_insert_with(|| {
+                db.get_newest_continuous_message_id(&send2me, thread_type::USER)
+                    .ok()
+                    .flatten()
+                    .filter(|s| is_valid_cloud_cursor_id(s))
+            });
+    }
+
+    match client
+        .get_last_messages_for_preview_with_cursors(&preview_cursors)
+        .await
+    {
+        Ok(mut preview) => {
+            let mut db_msgs = Vec::with_capacity(
+                preview.user_msgs.len() + preview.group_msgs.len() + preview.page_msgs.len(),
+            );
+            let mut newest_by_thread: HashMap<
+                (i32, String),
+                (zalo_proto::models::ZaloMessage, String),
+            > = HashMap::new();
+
+            for m in preview
+                .user_msgs
+                .iter_mut()
+                .chain(preview.group_msgs.iter_mut())
+                .chain(preview.page_msgs.iter_mut())
+            {
+                normalize_send2me_msg(m, client.uid(), &send2me);
+                let dbm = proto_msg_to_db(m, db, client.uid());
+                let sender_name = dbm.sender_name.clone();
+                db_msgs.push(dbm);
+
+                let tkey = (m.thread_type.as_i32(), m.thread_id.clone());
+                newest_by_thread
+                    .entry(tkey)
+                    .and_modify(|cur| {
+                        if m.ts >= cur.0.ts {
+                            *cur = (m.clone(), sender_name.clone());
+                        }
+                    })
+                    .or_insert_with(|| (m.clone(), sender_name));
+            }
+
+            if !db_msgs.is_empty() {
+                log_db_err(db.upsert_messages_batch(&db_msgs), "upsert preview messages");
+            }
+            for (_, (m, sender_name)) in newest_by_thread {
+                update_conv_from_msg(db, client, &m, sender_name, false).await;
+            }
+            for mut undo in preview.undos {
+                let uttype = if undo.is_group {
+                    thread_type::GROUP
+                } else {
+                    thread_type::USER
+                };
+                normalize_send2me_thread_id(&mut undo.thread_id, uttype, client.uid(), &send2me);
+                log_db_err(
+                    db.mark_recalled(
+                        &undo.thread_id,
+                        uttype,
+                        &undo.content.global_msg_id,
+                        &undo.content.cli_msg_id,
+                    ),
+                    "preview undo",
+                );
+                log_db_err(
+                    db.refresh_conversation_last_preview(&undo.thread_id, uttype),
+                    "preview undo refresh",
+                );
+            }
+            normalize_delete_events_send2me(&mut preview.deletes, client.uid(), &send2me);
+            apply_delete_events(db, &preview.deletes);
+            if !preview.clear_unreads.is_empty() {
+                let clear_entries: Vec<(String, i32, String)> = preview
+                    .clear_unreads
+                    .into_iter()
+                    .filter(|e| !e.id_to.is_empty())
+                    .map(|mut e| {
+                        let ttype = if e.is_group {
+                            thread_type::GROUP
+                        } else {
+                            thread_type::USER
+                        };
+                        normalize_send2me_thread_id(&mut e.id_to, ttype, client.uid(), &send2me);
+                        (e.id_to, ttype, e.last_msg_id)
+                    })
+                    .collect();
+                log_db_err(
+                    db.clear_unread_if_last_msg(&clear_entries),
+                    "bootstrap clear_unread_if_last_msg",
+                );
+            }
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "get_last_messages_for_preview_with_cursors failed");
+        }
+    }
+
+    if sync_send2me_foreground && !send2me.is_empty() {
+        let cloud_key = ThreadKey::user(send2me.clone());
+        let anchor = pre_preview_anchors
+            .get(&(thread_type::USER, send2me.clone()))
+            .and_then(|o| o.as_deref());
+        if let Err(err) = sync_recent_cloud_thread_with_gap_fill(
+            db,
+            client,
+            cloud_cursors,
+            &cloud_key,
+            true,
+            None,
+            anchor,
+        )
+        .await
+        {
+            tracing::warn!(error = %err, "Cloud của tôi preload failed during bootstrap");
+        }
+    }
+
+    let watched_set: HashSet<ThreadKey> = if skip_watched_threads {
+        let active_now = match active_thread {
+            Some(arc) => arc.lock().await.clone(),
+            None => None,
+        };
+        if let Some(popouts) = open_popout_threads {
+            collect_watched_threads_with_active(active_now, popouts)
+                .into_iter()
+                .collect()
+        } else {
+            active_now.into_iter().collect()
+        }
+    } else {
+        HashSet::new()
+    };
+
+    let mut non_empty_stale_candidates: Vec<(i64, ThreadKey, bool, Option<String>)> = Vec::new();
+    for ((ttype, tid), anchor_opt) in pre_preview_anchors {
+        if tid == send2me && ttype == thread_type::USER {
+            if !sync_send2me_foreground {
+                let cloud_key = ThreadKey::user(tid.clone());
+                if !watched_set.contains(&cloud_key) {
+                    let ts = db
+                        .get_conversation(&tid, ttype)
+                        .ok()
+                        .flatten()
+                        .map_or(i64::MAX, |c| c.last_msg_ts);
+                    non_empty_stale_candidates.push((ts, cloud_key, true, anchor_opt));
+                }
+            }
+            continue;
+        }
+        let key = ThreadKey::from_db(tid.clone(), ttype);
+        if watched_set.contains(&key) {
+            continue;
+        }
+        let is_oa = ttype == thread_type::USER;
+        let conv = db.get_conversation(&tid, ttype).ok().flatten();
+        let last_msg_ts = conv.as_ref().map_or(0, |c| c.last_msg_ts);
+        let has_saved_gap = load_cloud_sync_gap(db, &tid, ttype).is_some();
+        let cur_id = conv
+            .as_ref()
+            .map(|c| c.last_msg_id.clone())
+            .filter(|id| is_valid_cloud_cursor_id(id))
+            .or_else(|| db.get_newest_message_id(&tid, ttype).ok().flatten());
+        let synced_tip_opt = load_cloud_synced_tip(db, &tid, ttype);
+        let effective_seen = match (anchor_opt.as_deref(), synced_tip_opt.as_deref()) {
+            (Some(a), Some(s)) => Some(if is_numeric_id_newer(s, Some(a)) { s } else { a }),
+            (Some(a), None) => Some(a),
+            (None, Some(s)) => Some(s),
+            (None, None) => None,
+        };
+        let has_newer = cur_id
+            .as_deref()
+            .is_some_and(|cid| is_numeric_id_newer(cid, effective_seen));
+        if has_saved_gap || (last_msg_ts > 0 && has_newer) {
+            non_empty_stale_candidates.push((last_msg_ts, key, is_oa, anchor_opt));
+        }
+    }
+    non_empty_stale_candidates.sort_by_key(|item| std::cmp::Reverse(item.0));
+    non_empty_stale_candidates.truncate(40);
+
+    let mut sorted_empty_groups: Vec<(i64, String)> = normalized_group_ids
+        .iter()
+        .filter(|gid| {
+            db.get_conversation(gid, thread_type::GROUP)
+                .ok()
+                .flatten()
+                .is_none_or(|c| c.last_msg_ts == 0)
+        })
+        .map(|gid| {
+            let score = db
+                .get_group(gid)
+                .ok()
+                .flatten()
+                .map(|g| g.created_time.max(g.updated_at))
+                .unwrap_or(0);
+            (score, gid.clone())
+        })
+        .collect();
+    sorted_empty_groups.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let empty_group_ids: Vec<String> = sorted_empty_groups
+        .into_iter()
+        .take(80)
+        .map(|(_, gid)| gid)
+        .collect();
+
+    if empty_group_ids.is_empty() && non_empty_stale_candidates.is_empty() {
+        return;
+    }
+
+    let client_preload = client.clone();
+    let db_preload = db.clone();
+    let cursors_preload = Arc::clone(cloud_cursors);
+    let limits_preload = user_page_limits.map(Arc::clone);
+    let active_preload = active_thread.map(Arc::clone);
+    let popouts_preload = open_popout_threads.map(Arc::clone);
+    let tx_preload = event_tx.clone();
+    let ctx_preload = egui_ctx.clone();
+
+    let work = async move {
+        let mut remaining_empty = Vec::new();
+        if !empty_group_ids.is_empty() {
+            match client_preload.sync_cloud_messages_batch(&empty_group_ids).await {
+                Ok(batch_resp) => {
+                    for (gid, mut msgs) in batch_resp.groups {
+                        if let Some(undos) = batch_resp.undos.get(&gid) {
+                            apply_cloud_undos(&db_preload, &gid, thread_type::GROUP, undos);
+                        }
+                        if msgs.is_empty() {
+                            remaining_empty.push(gid);
+                        } else {
+                            let key = ThreadKey::group(gid.clone());
+                            persist_thread_messages_and_preview(
+                                &db_preload,
+                                &client_preload,
+                                &key,
+                                false,
+                                &mut msgs,
+                                None,
+                            )
+                            .await;
+                            let ckey = AppState::thread_map_key(&gid, ThreadType::Group);
+                            let has_cursor = cursors_preload.lock().await.contains_key(&ckey);
+                            if !has_cursor
+                                && let Ok(Some(oldest_id)) =
+                                    db_preload.get_oldest_message_id(&gid, thread_type::GROUP)
+                            {
+                                set_cloud_cursor(
+                                    &db_preload,
+                                    &cursors_preload,
+                                    &gid,
+                                    ThreadType::Group,
+                                    oldest_id,
+                                    true,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    let handled: HashSet<String> = remaining_empty.iter().cloned().collect();
+                    for gid in &empty_group_ids {
+                        let has_ts = db_preload
+                            .get_conversation(gid, thread_type::GROUP)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|c| c.last_msg_ts > 0);
+                        if !has_ts && !handled.contains(gid.as_str()) {
+                            remaining_empty.push(gid.clone());
+                        }
+                    }
+                }
+                Err(_) => {
+                    remaining_empty = empty_group_ids;
+                }
+            }
+        }
+
+        let mut to_sync: Vec<(ThreadKey, bool, Option<String>)> = Vec::new();
+        let mut queued_keys: HashSet<ThreadKey> = HashSet::new();
+        for (_, key, is_oa, anchor) in non_empty_stale_candidates {
+            if queued_keys.insert(key.clone()) {
+                to_sync.push((key, is_oa, anchor));
+            }
+        }
+        for gid in remaining_empty {
+            let key = ThreadKey::group(gid);
+            if queued_keys.insert(key.clone()) {
+                to_sync.push((key, false, None));
+            }
+        }
+
+        if !to_sync.is_empty() {
+            let sem = Arc::new(tokio::sync::Semaphore::new(6));
+            let mut join_set = tokio::task::JoinSet::new();
+            for (key, is_oa, anchor) in to_sync {
+                let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+                    break;
+                };
+                let c = client_preload.clone();
+                let d = db_preload.clone();
+                let cur = Arc::clone(&cursors_preload);
+                join_set.spawn(async move {
+                    let _permit = permit;
+                    let _ = sync_recent_cloud_thread_with_gap_fill(
+                        &d,
+                        &c,
+                        &cur,
+                        &key,
+                        is_oa,
+                        None,
+                        anchor.as_deref(),
+                    )
+                    .await;
+                });
+            }
+            while join_set.join_next().await.is_some() {}
+        }
+
+        if let Ok(convs) = db_preload.list_conversations() {
+            let _ = tx_preload.send(AppEvent::ConversationsUpdated(convs));
+        }
+        if let Some(limits_arc) = limits_preload.as_ref() {
+            let active_now = match active_preload.as_ref() {
+                Some(arc) => arc.lock().await.clone(),
+                None => None,
+            };
+            let watched = if let Some(popouts_arc) = popouts_preload.as_ref() {
+                collect_watched_threads_with_active(active_now, popouts_arc)
+            } else {
+                active_now.into_iter().collect()
+            };
+            for key in watched {
+                let (msgs, has_more) = load_thread_page_accurate(
+                    &db_preload,
+                    &client_preload,
+                    &cursors_preload,
+                    limits_arc,
+                    &key,
+                )
+                .await;
+                let _ = tx_preload.send(AppEvent::ThreadMessagesLoaded {
+                    thread: key,
+                    messages: msgs,
+                    has_more,
+                    scroll_to_bottom: false,
+                    unread_anchor: None,
+                });
+            }
+        }
+        ctx_preload.request_repaint();
+    };
+
+    if run_in_background {
+        tokio::spawn(work);
+    } else {
+        work.await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_zcloud_sync_and_dashboard(
+    zcloud: crate::zcloud_service::ZCloudService,
+    db: ZaloDb,
+    exclude_hidden: bool,
+    force_reset: bool,
+    initial_synced_flag: Option<Arc<AtomicBool>>,
+    zcloud_filter: ZCloudMediaFilter,
+    sort_by_size: bool,
+    event_tx: mpsc::UnboundedSender<AppEvent>,
+    egui_ctx: egui::Context,
+) {
+    tokio::spawn(async move {
+        match zcloud.sync_queue_complete(force_reset).await {
+            Ok(_) => {
+                if let Some(flag) = initial_synced_flag {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, force_reset, "ZCloud queue sync failed");
+            }
+        }
+        match zcloud
+            .refresh_dashboard_with_options(exclude_hidden, 0, 501)
+            .await
+        {
+            Ok(mut snapshot) => {
+                let mut items = std::mem::take(&mut snapshot.items);
+                let has_more = items.len() > 500;
+                if has_more {
+                    items.truncate(500);
+                }
+                let _ = event_tx.send(AppEvent::ZCloudDashboardLoaded {
+                    snapshot: Box::new(snapshot),
+                    items,
+                    has_more,
+                });
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "ZCloud dashboard refresh failed; falling back to cached SQLite items");
+                let mut items = db
+                    .list_zcloud_items_filtered(
+                        None,
+                        None,
+                        zcloud_filter_type_prefix(zcloud_filter),
+                        sort_by_size,
+                        true,
+                        exclude_hidden,
+                        0,
+                        501,
+                    )
+                    .unwrap_or_default();
+                let has_more = items.len() > 500;
+                if has_more {
+                    items.truncate(500);
+                }
+                let (local_usage_bytes, local_item_count) = db
+                    .get_zcloud_local_usage_filtered(exclude_hidden)
+                    .unwrap_or((0, 0));
+                if !items.is_empty() || local_item_count > 0 {
+                    let _ = event_tx.send(AppEvent::ZCloudItemsUpdated {
+                        items,
+                        local_usage_bytes,
+                        local_item_count,
+                        has_more,
+                    });
+                }
+            }
+        }
+        egui_ctx.request_repaint();
+    });
 }
 
 fn json_last_seen_id_str(val: Option<&serde_json::Value>) -> Option<String> {
@@ -13282,12 +14739,13 @@ async fn activate_client(
     }
     let cloud_cursors = Arc::new(Mutex::new(initial_cursors));
     let user_page_limits = Arc::new(Mutex::new(HashMap::new()));
+    let open_popout_threads = Arc::new(std::sync::Mutex::new(HashSet::new()));
     let ws_queue_cmds_received = Arc::new(AtomicBool::new(false));
     let ws_e2ee_q_synced = Arc::new(AtomicBool::new(false));
     let ws_e2ee_q_cmds = Arc::new(std::sync::Mutex::new(Vec::new()));
     let next_client_id = Arc::new(AtomicI64::new(Utc::now().timestamp_millis()));
 
-    let send2me_id = client.login_info().send2me_id.clone();
+    let send2me_id = effective_send2me_id(&client, db);
     if !send2me_id.is_empty() {
         log_db_err(db.set_kv("send2me_id", &send2me_id), "set_kv send2me_id");
         if db
@@ -13561,36 +15019,30 @@ async fn activate_client(
     let voip_active_call = Arc::new(std::sync::Mutex::new(None));
     let voip_last_incoming_raw = Arc::new(std::sync::Mutex::new(None));
 
+    let zcloud_initial_synced = Arc::new(AtomicBool::new(false));
+    let zcloud_initial_sync_started = Arc::new(AtomicBool::new(true));
     {
-        let zc_bs = zcloud.clone();
-        let hidden_unlocked_bs = Arc::clone(&hidden_unlocked_arc);
-        let ev_tx_zc = session_event_tx.clone();
-        let ctx_zc = egui_ctx.clone();
-        tokio::spawn(async move {
-            if let Err(err) = zc_bs.sync_queue(false).await {
-                tracing::debug!(error = %err, "Initial ZCloud queue sync skipped");
-            }
-            let exclude_hidden =
-                hidden_unlocked_bs.load(Ordering::Relaxed) <= Utc::now().timestamp_millis();
-            if let Ok(mut snapshot) = zc_bs.refresh_dashboard_with_options(exclude_hidden, 0, 501).await {
-                let mut items = std::mem::take(&mut snapshot.items);
-                let has_more = items.len() > 500;
-                if has_more {
-                    items.truncate(500);
-                }
-                let _ = ev_tx_zc.send(AppEvent::ZCloudDashboardLoaded {
-                    snapshot: Box::new(snapshot),
-                    items,
-                    has_more,
-                });
-                ctx_zc.request_repaint();
-            }
-        });
+        let exclude_hidden =
+            hidden_unlocked_arc.load(Ordering::Relaxed) <= Utc::now().timestamp_millis();
+        spawn_zcloud_sync_and_dashboard(
+            zcloud.clone(),
+            db.clone(),
+            exclude_hidden,
+            false,
+            Some(Arc::clone(&zcloud_initial_synced)),
+            ZCloudMediaFilter::All,
+            false,
+            session_event_tx.clone(),
+            egui_ctx.clone(),
+        );
     }
 
     let sync_client = client.clone();
     let sync_db = db.clone();
     let sync_cursors = Arc::clone(&cloud_cursors);
+    let sync_limits = Arc::clone(&user_page_limits);
+    let sync_active = Arc::clone(&active_thread);
+    let sync_popouts = Arc::clone(&open_popout_threads);
     let sync_int_tx = internal_tx.clone();
     let sync_ev_tx = session_event_tx.clone();
     let sync_ctx = egui_ctx.clone();
@@ -13599,6 +15051,9 @@ async fn activate_client(
             &sync_client,
             &sync_db,
             &sync_cursors,
+            &sync_limits,
+            &sync_active,
+            &sync_popouts,
             &sync_ev_tx,
             &sync_ctx,
         )
@@ -13758,14 +15213,27 @@ async fn activate_client(
         lp_active,
         active_thread,
         focused_popout: Arc::new(std::sync::Mutex::new(None)),
-        open_popout_threads: Arc::new(std::sync::Mutex::new(HashSet::new())),
+        open_popout_threads,
         manual_unread_threads: Arc::new(std::sync::Mutex::new(HashSet::new())),
         cloud_cursors,
         user_page_limits,
         history_tail_cursors: Arc::new(Mutex::new(HashMap::new())),
         ws_queue_cmds_received,
+        ws_q_510_draining: Arc::new(AtomicBool::new(false)),
+        ws_q_511_draining: Arc::new(AtomicBool::new(false)),
+        ws_q_510_drained_ok: Arc::new(AtomicBool::new(false)),
+        ws_q_511_drained_ok: Arc::new(AtomicBool::new(false)),
+        ws_q_510_sub: Arc::new(AtomicU8::new(1)),
+        ws_q_511_sub: Arc::new(AtomicU8::new(1)),
+        ws_drain_epoch: Arc::new(AtomicU64::new(0)),
+        ws_overflow_511_syncing: Arc::new(AtomicBool::new(false)),
+        ws_q_510_pending_live: Arc::new(std::sync::Mutex::new(None)),
+        ws_q_511_pending_live: Arc::new(std::sync::Mutex::new(None)),
+        ws_q_last_requested: Arc::new(std::sync::Mutex::new(HashMap::new())),
         ws_e2ee_q_synced,
         ws_e2ee_q_cmds,
+        zcloud_initial_synced,
+        zcloud_initial_sync_started,
         next_client_id,
         self_user: None,
         active_todo_filter: Arc::new(Mutex::new(TodoFilterTab::AssignedToMe)),
@@ -13812,26 +15280,37 @@ async fn activate_client(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn sync_account_and_bootstrap(
     client: &ZaloClient,
     db: &ZaloDb,
     cloud_cursors: &Arc<Mutex<HashMap<String, CloudCursor>>>,
+    user_page_limits: &Arc<Mutex<HashMap<String, usize>>>,
+    active_thread: &Arc<Mutex<Option<ThreadKey>>>,
+    open_popout_threads: &Arc<std::sync::Mutex<HashSet<ThreadKey>>>,
     event_tx: &mpsc::UnboundedSender<AppEvent>,
     egui_ctx: &egui::Context,
 ) -> anyhow::Result<SyncPayload> {
     let now = Utc::now().timestamp_millis();
     log_db_err(db.cleanup_chat_delete_rows(), "bootstrap cleanup_chat_delete_rows");
 
-    let self_user = match client.fetch_account_info().await {
+    let mut self_user = match client.fetch_account_info().await {
         Ok(me) => Some(me),
         Err(err) => {
             tracing::warn!(error = %err, "fetch_account_info failed during bootstrap sync");
             None
         }
     };
-    if let Some(me) = &self_user {
+    if let Some(me) = &mut self_user {
         let mut db_me = proto_user_to_db(me, false, now);
         db_me.uid = client.uid().to_string();
+        if db_me.cover.trim().is_empty()
+            && let Some(prev) = db.get_user(&db_me.uid).ok().flatten()
+            && !prev.cover.trim().is_empty()
+        {
+            db_me.cover = prev.cover.clone();
+            me.cover = prev.cover;
+        }
         log_db_err(db.upsert_authoritative_profile(&db_me), "upsert self user");
     }
 
@@ -13894,6 +15373,7 @@ async fn sync_account_and_bootstrap(
                                     } else {
                                         m.avatar.clone()
                                     },
+                                    gender: -1,
                                     is_friend: db
                                         .get_user(&m.id)
                                         .ok()
@@ -13953,7 +15433,7 @@ async fn sync_account_and_bootstrap(
         }
     }
 
-    let send2me = client.login_info().send2me_id.clone();
+    let send2me = effective_send2me_id(client, db);
     if !send2me.is_empty() {
         let self_avatar = self_user
             .as_ref()
@@ -13993,274 +15473,21 @@ async fn sync_account_and_bootstrap(
         log_db_err(db.upsert_conversation(&conv), "upsert bootstrap cloud conv");
     }
 
-    let mut preview_cursors: HashMap<String, String> = HashMap::new();
-    if let Ok(local_convs) = db.list_conversations() {
-        for c in local_convs.into_iter().take(150) {
-            if !c.last_msg_id.is_empty() {
-                preview_cursors.insert(
-                    format!("{}_{}", c.thread_id, c.thread_type),
-                    c.last_msg_id,
-                );
-            }
-        }
-    }
-    match client
-        .get_last_messages_for_preview_with_cursors(&preview_cursors)
-        .await
-    {
-        Ok(mut preview) => {
-            let mut db_msgs = Vec::with_capacity(
-                preview.user_msgs.len() + preview.group_msgs.len() + preview.page_msgs.len(),
-            );
-            let mut newest_by_thread: HashMap<
-                (i32, String),
-                (zalo_proto::models::ZaloMessage, String),
-            > = HashMap::new();
-
-            for m in preview
-                .user_msgs
-                .iter_mut()
-                .chain(preview.group_msgs.iter_mut())
-                .chain(preview.page_msgs.iter_mut())
-            {
-                normalize_send2me_msg(m, client.uid(), &send2me);
-                let dbm = proto_msg_to_db(m, db, client.uid());
-                let sender_name = dbm.sender_name.clone();
-                db_msgs.push(dbm);
-
-                let tkey = (m.thread_type.as_i32(), m.thread_id.clone());
-                newest_by_thread
-                    .entry(tkey)
-                    .and_modify(|cur| {
-                        if m.ts >= cur.0.ts {
-                            *cur = (m.clone(), sender_name.clone());
-                        }
-                    })
-                    .or_insert_with(|| (m.clone(), sender_name));
-            }
-
-            if !db_msgs.is_empty() {
-                log_db_err(db.upsert_messages_batch(&db_msgs), "upsert preview messages");
-            }
-            for (_, (m, sender_name)) in newest_by_thread {
-                update_conv_from_msg(db, client, &m, sender_name, false).await;
-            }
-            for undo in &preview.undos {
-                let uttype = if undo.is_group {
-                    thread_type::GROUP
-                } else {
-                    thread_type::USER
-                };
-                log_db_err(
-                    db.mark_recalled(
-                        &undo.thread_id,
-                        uttype,
-                        &undo.content.global_msg_id,
-                        &undo.content.cli_msg_id,
-                    ),
-                    "preview undo",
-                );
-                log_db_err(
-                    db.refresh_conversation_last_preview(&undo.thread_id, uttype),
-                    "preview undo refresh",
-                );
-            }
-            apply_delete_events(db, &preview.deletes);
-            if !preview.clear_unreads.is_empty() {
-                let clear_entries: Vec<(String, i32, String)> = preview
-                    .clear_unreads
-                    .into_iter()
-                    .filter(|e| !e.id_to.is_empty())
-                    .map(|e| {
-                        let ttype = if e.is_group {
-                            thread_type::GROUP
-                        } else {
-                            thread_type::USER
-                        };
-                        (e.id_to, ttype, e.last_msg_id)
-                    })
-                    .collect();
-                log_db_err(
-                    db.clear_unread_if_last_msg(&clear_entries),
-                    "bootstrap clear_unread_if_last_msg",
-                );
-            }
-        }
-        Err(err) => {
-            tracing::warn!(error = %err, "get_last_messages_for_preview_with_cursors failed");
-        }
-    }
-
-    if !send2me.is_empty() {
-        match client
-            .get_cloud_message(
-                &send2me,
-                None,
-                &GetCloudMessageOptions {
-                    is_old: false,
-                    local_msg_ids: Vec::new(),
-                    is_oa: true,
-                },
-            )
-            .await
-        {
-            Ok(mut resp) => {
-                let cloud_key = ThreadKey::user(send2me.clone());
-                apply_cloud_undos(db, &send2me, thread_type::USER, &resp.undos);
-                apply_delete_events(db, &resp.deletes);
-                let has_more = resp.has_more != 0;
-                persist_thread_messages_and_preview(
-                    db,
-                    client,
-                    &cloud_key,
-                    true,
-                    &mut resp.messages,
-                    None,
-                )
-                .await;
-                set_cloud_cursor(
-                    db,
-                    cloud_cursors,
-                    &send2me,
-                    ThreadType::User,
-                    resp.last_msg_id,
-                    has_more,
-                )
-                .await;
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "Cloud của tôi preload failed during bootstrap");
-            }
-        }
-    }
-
-    let mut sorted_empty_groups: Vec<(i64, String)> = group_ids_for_cloud
-        .iter()
-        .filter(|gid| {
-            db.get_conversation(gid, thread_type::GROUP)
-                .ok()
-                .flatten()
-                .is_none_or(|c| c.last_msg_ts == 0)
-        })
-        .map(|gid| {
-            let score = db
-                .get_group(gid)
-                .ok()
-                .flatten()
-                .map(|g| g.created_time.max(g.updated_at))
-                .unwrap_or(0);
-            (score, gid.clone())
-        })
-        .collect();
-    sorted_empty_groups.sort_by_key(|a| std::cmp::Reverse(a.0));
-    let empty_group_ids: Vec<String> = sorted_empty_groups
-        .into_iter()
-        .take(80)
-        .map(|(_, gid)| gid)
-        .collect();
-    if !empty_group_ids.is_empty() {
-        let client_preload = client.clone();
-        let db_preload = db.clone();
-        let cursors_preload = Arc::clone(cloud_cursors);
-        let tx_preload = event_tx.clone();
-        let ctx_preload = egui_ctx.clone();
-        tokio::spawn(async move {
-            let mut remaining = Vec::new();
-            match client_preload.sync_cloud_messages_batch(&empty_group_ids).await {
-                Ok(batch_resp) => {
-                    for (gid, mut msgs) in batch_resp.groups {
-                        if let Some(undos) = batch_resp.undos.get(&gid) {
-                            apply_cloud_undos(&db_preload, &gid, thread_type::GROUP, undos);
-                        }
-                        if msgs.is_empty() {
-                            remaining.push(gid);
-                        } else {
-                            let key = ThreadKey::group(gid);
-                            persist_thread_messages_and_preview(
-                                &db_preload,
-                                &client_preload,
-                                &key,
-                                false,
-                                &mut msgs,
-                                None,
-                            )
-                            .await;
-                        }
-                    }
-                    let handled: HashSet<String> = remaining.iter().cloned().collect();
-                    for gid in &empty_group_ids {
-                        let has_ts = db_preload
-                            .get_conversation(gid, thread_type::GROUP)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|c| c.last_msg_ts > 0);
-                        if !has_ts && !handled.contains(gid.as_str()) {
-                            remaining.push(gid.clone());
-                        }
-                    }
-                }
-                Err(_) => {
-                    remaining = empty_group_ids;
-                }
-            }
-
-            if !remaining.is_empty() {
-                let sem = Arc::new(tokio::sync::Semaphore::new(6));
-                let mut join_set = tokio::task::JoinSet::new();
-                for gid in remaining {
-                    let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
-                        break;
-                    };
-                    let c = client_preload.clone();
-                    let d = db_preload.clone();
-                    let cur = Arc::clone(&cursors_preload);
-                    join_set.spawn(async move {
-                        let _permit = permit;
-                        let key = ThreadKey::group(gid.clone());
-                        if let Ok(mut resp) = c
-                            .get_cloud_message(
-                                &gid,
-                                None,
-                                &GetCloudMessageOptions {
-                                    is_old: false,
-                                    local_msg_ids: Vec::new(),
-                                    is_oa: false,
-                                },
-                            )
-                            .await
-                        {
-                            let has_more = resp.has_more != 0;
-                            apply_cloud_undos(&d, &gid, thread_type::GROUP, &resp.undos);
-                            apply_delete_events(&d, &resp.deletes);
-                            persist_thread_messages_and_preview(
-                                &d,
-                                &c,
-                                &key,
-                                false,
-                                &mut resp.messages,
-                                None,
-                            )
-                            .await;
-                            set_cloud_cursor(
-                                &d,
-                                &cur,
-                                &gid,
-                                ThreadType::Group,
-                                resp.last_msg_id,
-                                has_more,
-                            )
-                            .await;
-                        }
-                    });
-                }
-                while join_set.join_next().await.is_some() {}
-            }
-            if let Ok(convs) = db_preload.list_conversations() {
-                let _ = tx_preload.send(AppEvent::ConversationsUpdated(convs));
-            }
-            ctx_preload.request_repaint();
-        });
-    }
+    sync_preview_and_stale_cloud_threads(
+        db,
+        client,
+        cloud_cursors,
+        Some(user_page_limits),
+        Some(active_thread),
+        Some(open_popout_threads),
+        event_tx,
+        egui_ctx,
+        group_ids_for_cloud,
+        true,
+        true,
+        false,
+    )
+    .await;
 
     match client.get_pin_conversations().await {
         Ok(pins) => {
@@ -14337,66 +15564,8 @@ async fn sync_account_and_bootstrap(
         }
     };
 
-    let mut all_aliases: Vec<(String, String)> = Vec::new();
-    for page in 1u32..=50 {
-        match client.list_aliases(page, 200).await {
-            Ok(alias_resp) => {
-                let count = alias_resp.items.len();
-                for a in alias_resp.items {
-                    if !a.user_id.is_empty() {
-                        all_aliases.push((a.user_id, a.alias));
-                    }
-                }
-                if !alias_resp.has_more || count == 0 {
-                    break;
-                }
-            }
-            Err(err) => {
-                tracing::warn!(page, error = %err, "list_aliases failed during bootstrap sync");
-                break;
-            }
-        }
-    }
-    log_db_err(db.bulk_sync_aliases(&all_aliases), "bootstrap bulk_sync_aliases");
-
-    {
-        let mut all_blocked_db: Vec<DbUser> = Vec::new();
-        let mut all_blocked_uids: Vec<String> = Vec::new();
-        let mut seen_blocked: HashSet<String> = HashSet::new();
-        let mut blocked_sync_complete = true;
-        for page in 1u32..=50 {
-            match client.get_blocked_users(page, 50).await {
-                Ok(blocked_resp) => {
-                    let page_empty = blocked_resp.profiles.is_empty();
-                    for u in &blocked_resp.profiles {
-                        let mut du = proto_user_to_db(u, false, now);
-                        du.is_blocked = true;
-                        if !du.uid.is_empty() && seen_blocked.insert(du.uid.clone()) {
-                            all_blocked_uids.push(du.uid.clone());
-                            all_blocked_db.push(du);
-                        }
-                    }
-                    if !blocked_resp.has_more || page_empty {
-                        break;
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(page, error = %err, "get_blocked_users failed during bootstrap sync");
-                    blocked_sync_complete = false;
-                    break;
-                }
-            }
-        }
-        if !all_blocked_db.is_empty() {
-            log_db_err(db.upsert_users(&all_blocked_db), "bootstrap upsert blocked users");
-        }
-        if blocked_sync_complete {
-            log_db_err(
-                db.sync_blocked_users(&all_blocked_uids),
-                "bootstrap sync_blocked_users",
-            );
-        }
-    }
+    let _ = sync_all_aliases(client, db, 50, "bootstrap").await;
+    let _ = sync_all_blocked_users(client, db, "bootstrap").await;
 
     let quick_messages = match client.list_quick_messages(0, 0).await {
         Ok(items) => {
@@ -14666,6 +15835,7 @@ async fn hydrate_missing_group_members_bg(
                             },
                             zalo_name: p.zalo_name,
                             avatar: p.avatar,
+                            gender: -1,
                             last_action_time: 0,
                             updated_at: now,
                             ..Default::default()
@@ -16282,11 +17452,14 @@ async fn load_thread_page_accurate(
     }
     normalize_loaded_messages(&mut rows);
     let cloud_more = {
-        let guard = cloud_cursors.lock().await;
-        if is_cloud_thread(client, key) || key.thread_type == ThreadType::Group {
-            guard.get(&cursor_key).is_some_and(|c| c.has_more)
+        let (supported, _) = thread_supports_cloud_history(db, client, key);
+        if supported {
+            let guard = cloud_cursors.lock().await;
+            guard
+                .get(&cursor_key)
+                .map_or(!rows.is_empty(), |c| c.has_more)
         } else {
-            guard.get(&cursor_key).is_none_or(|c| c.has_more)
+            false
         }
     };
     (rows, cloud_more || db_has_more)
@@ -16345,6 +17518,28 @@ async fn handle_ws_event(
             let transfers_bg = Arc::clone(&sess.active_transfers);
             let pending_seen_bg = Arc::clone(&sess.pending_seen_by_msg);
             let ws_bg = sess.ws.clone();
+            let zc_bg = sess.zcloud.clone();
+            let zc_init_bg = Arc::clone(&sess.zcloud_initial_synced);
+            let zc_started_bg = Arc::clone(&sess.zcloud_initial_sync_started);
+            let zc_filter_bg = sess.zcloud_filter.lock().ok().map(|g| *g).unwrap_or(ZCloudMediaFilter::All);
+            let zc_sort_bg = sess.zcloud_sort_by_size.load(Ordering::Acquire);
+            let zc_excl_hidden = !is_sess_hidden_unlocked(sess);
+            if need_catchup
+                || (!zc_init_bg.load(Ordering::Acquire)
+                    && !zc_started_bg.swap(true, Ordering::AcqRel))
+            {
+                spawn_zcloud_sync_and_dashboard(
+                    zc_bg,
+                    db_bg.clone(),
+                    zc_excl_hidden,
+                    false,
+                    Some(zc_init_bg),
+                    zc_filter_bg,
+                    zc_sort_bg,
+                    ev_tx_bg.clone(),
+                    ctx_bg.clone(),
+                );
+            }
             tokio::spawn(async move {
                 if need_catchup {
                     if let Ok(unreads) = client_bg.get_unread_mark().await {
@@ -16417,30 +17612,36 @@ async fn handle_ws_event(
                         );
                     }
                     let active_now = active_arc.lock().await.clone();
-                    let watched = collect_watched_threads_with_active(active_now, &open_popouts_bg);
+                    let mut watched =
+                        collect_watched_threads_with_active(active_now, &open_popouts_bg);
+                    let send2me_bg = effective_send2me_id(&client_bg, &db_bg);
+                    if !send2me_bg.is_empty() {
+                        let cloud_key = ThreadKey::user(send2me_bg);
+                        if !watched.contains(&cloud_key) {
+                            watched.push(cloud_key);
+                        }
+                    }
                     if !watched.is_empty() {
                         for key in watched {
-                            let is_cloud = is_cloud_thread(&client_bg, &key);
-                            if key.thread_type == ThreadType::Group || is_cloud {
-                                let opts = GetCloudMessageOptions {
-                                    is_old: false,
-                                    local_msg_ids: Vec::new(),
-                                    is_oa: is_cloud,
-                                };
-                                if let Ok(mut cloud_resp) = client_bg
-                                    .get_cloud_message(&key.thread_id, None, &opts)
-                                    .await
-                                {
-                                    persist_thread_messages_and_preview(
-                                        &db_bg,
-                                        &client_bg,
-                                        &key,
-                                        is_cloud,
-                                        &mut cloud_resp.messages,
-                                        Some(&pending_seen_bg),
-                                    )
-                                    .await;
-                                }
+                            let (supported, is_oa) =
+                                thread_supports_cloud_history(&db_bg, &client_bg, &key);
+                            if supported
+                                && let Err(err) = sync_recent_cloud_thread_with_gap_fill(
+                                    &db_bg,
+                                    &client_bg,
+                                    &cursors_bg,
+                                    &key,
+                                    is_oa,
+                                    Some(&pending_seen_bg),
+                                    None,
+                                )
+                                .await
+                            {
+                                tracing::warn!(
+                                    thread_id = %key.thread_id,
+                                    error = %err,
+                                    "reconnect catchup cloud sync failed"
+                                );
                             }
                             refresh_thread_and_convs(
                                 &ThreadRefreshCtx {
@@ -16460,6 +17661,27 @@ async fn handle_ws_event(
                         let _ = ev_tx_bg.send(AppEvent::ConversationsUpdated(convs));
                         ctx_bg.request_repaint();
                     }
+                    let catchup_groups: Vec<String> = db_bg
+                        .list_groups()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|g| g.group_id)
+                        .collect();
+                    sync_preview_and_stale_cloud_threads(
+                        &db_bg,
+                        &client_bg,
+                        &cursors_bg,
+                        Some(&limits_bg),
+                        Some(&active_arc),
+                        Some(&open_popouts_bg),
+                        &ev_tx_bg,
+                        &ctx_bg,
+                        catchup_groups,
+                        false,
+                        false,
+                        true,
+                    )
+                    .await;
                 }
                 if let Ok(convs_for_ws) = db_bg.list_conversations() {
                     let user_ids: Vec<String> = convs_for_ws
@@ -16557,6 +17779,42 @@ async fn handle_ws_event(
             if let Ok(mut guard) = sess.ws_e2ee_q_cmds.lock() {
                 guard.clear();
             }
+            let drain_epoch = sess.ws_drain_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            sess.ws_q_510_drained_ok.store(false, Ordering::Release);
+            sess.ws_q_511_drained_ok.store(false, Ordering::Release);
+            sess.ws_q_510_draining.store(true, Ordering::Release);
+            sess.ws_q_511_draining.store(true, Ordering::Release);
+            if let Ok(mut guard) = sess.ws_q_510_pending_live.lock() {
+                *guard = None;
+            }
+            if let Ok(mut guard) = sess.ws_q_511_pending_live.lock() {
+                *guard = None;
+            }
+            if let Ok(mut guard) = sess.ws_q_last_requested.lock() {
+                guard.clear();
+            }
+            {
+                let watch_epoch = Arc::clone(&sess.ws_drain_epoch);
+                let w_d510 = Arc::clone(&sess.ws_q_510_draining);
+                let w_d511 = Arc::clone(&sess.ws_q_511_draining);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    if watch_epoch.load(Ordering::Acquire) == drain_epoch {
+                        if w_d510.swap(false, Ordering::AcqRel) {
+                            tracing::warn!(
+                                drain_epoch,
+                                "WS 510 offline queue drain timed out; leaving cursor pinned"
+                            );
+                        }
+                        if w_d511.swap(false, Ordering::AcqRel) {
+                            tracing::warn!(
+                                drain_epoch,
+                                "WS 511 offline queue drain timed out; leaving cursor pinned"
+                            );
+                        }
+                    }
+                });
+            }
             let is_initial_e2ee = !sess.e2ee_startup_initialized.swap(true, Ordering::AcqRel);
             let e2ee_ck = sess.e2ee.clone();
             let e2ee_init_ck = Arc::clone(&sess.e2ee_startup_initialized);
@@ -16615,31 +17873,114 @@ async fn handle_ws_event(
             let flag = Arc::clone(&sess.ws_queue_cmds_received);
             let ws = sess.ws.clone();
             let db_clone = db.clone();
+            let drain_510 = Arc::clone(&sess.ws_q_510_draining);
+            let drain_511 = Arc::clone(&sess.ws_q_511_draining);
+            let sub_510 = Arc::clone(&sess.ws_q_510_sub);
+            let sub_511 = Arc::clone(&sess.ws_q_511_sub);
+            let pend_510 = Arc::clone(&sess.ws_q_510_pending_live);
+            let pend_511 = Arc::clone(&sess.ws_q_511_pending_live);
+            let last_req_q = Arc::clone(&sess.ws_q_last_requested);
+            let watch_epoch_fb = Arc::clone(&sess.ws_drain_epoch);
+            let e2ee_fb = sess.e2ee.clone();
+            let e2ee_synced_fb = Arc::clone(&sess.ws_e2ee_q_synced);
+            let e2ee_q_cmds_fb = Arc::clone(&sess.ws_e2ee_q_cmds);
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(350)).await;
-                if flag.load(Ordering::SeqCst) {
+                if flag.load(Ordering::SeqCst)
+                    || watch_epoch_fb.load(Ordering::Acquire) != drain_epoch
+                {
                     return;
                 }
-                let last_u = db_clone
-                    .get_kv("ws_q_510_action")
-                    .ok()
-                    .flatten()
-                    .or_else(|| db_clone.get_kv(&ws_queue_kv_key(510, 1)).ok().flatten())
-                    .or_else(|| db_clone.get_kv("last_user_msg_id").ok().flatten());
-                let last_g = db_clone
-                    .get_kv("ws_q_511_action")
-                    .ok()
-                    .flatten()
-                    .or_else(|| db_clone.get_kv(&ws_queue_kv_key(511, 1)).ok().flatten())
-                    .or_else(|| db_clone.get_kv("last_group_msg_id").ok().flatten());
-                let last_ru = db_clone.get_kv(&ws_queue_kv_key(610, 1)).ok().flatten();
-                let last_rg = db_clone.get_kv(&ws_queue_kv_key(611, 1)).ok().flatten();
-                let last_ctrl = db_clone.get_kv(&ws_queue_kv_key(603, 1)).ok().flatten();
-                let _ = ws.request_offline_queue(510, 1, last_u.is_none(), last_u.as_deref());
-                let _ = ws.request_offline_queue(511, 1, last_g.is_none(), last_g.as_deref());
-                let _ = ws.request_offline_queue(610, 1, last_ru.is_none(), last_ru.as_deref());
-                let _ = ws.request_offline_queue(611, 1, last_rg.is_none(), last_rg.as_deref());
-                let _ = ws.request_offline_queue(603, 1, last_ctrl.is_none(), last_ctrl.as_deref());
+                sub_510.store(1, Ordering::Release);
+                sub_511.store(1, Ordering::Release);
+                let last_u = resolve_ws_queue_cursor(&db_clone, 510, 1);
+                let last_g = resolve_ws_queue_cursor(&db_clone, 511, 1);
+                let last_ru = resolve_ws_queue_cursor(&db_clone, 610, 1);
+                let last_rg = resolve_ws_queue_cursor(&db_clone, 611, 1);
+                let last_ctrl = resolve_ws_queue_cursor(&db_clone, 603, 1);
+                let pre_u = load_ws_queue_pre_ids(&db_clone, 510, 1);
+                let pre_g = load_ws_queue_pre_ids(&db_clone, 511, 1);
+                let pre_ru = load_ws_queue_pre_ids(&db_clone, 610, 1);
+                let pre_rg = load_ws_queue_pre_ids(&db_clone, 611, 1);
+                let pre_ctrl = load_ws_queue_pre_ids(&db_clone, 603, 1);
+                if let Ok(mut guard) = pend_510.lock() {
+                    *guard = None;
+                }
+                if let Ok(mut guard) = pend_511.lock() {
+                    *guard = None;
+                }
+                if let Ok(mut guard) = last_req_q.lock() {
+                    guard.clear();
+                    for (cmd, cur) in [
+                        (510u16, &last_u),
+                        (511u16, &last_g),
+                        (610u16, &last_ru),
+                        (611u16, &last_rg),
+                        (603u16, &last_ctrl),
+                    ] {
+                        if let Some(c) = cur {
+                            guard.insert((cmd, 1), c.clone());
+                        }
+                    }
+                }
+                drain_510.store(true, Ordering::Release);
+                drain_511.store(true, Ordering::Release);
+                tracing::info!(
+                    cursor_510 = ?last_u,
+                    pre_510_len = pre_u.len(),
+                    cursor_511 = ?last_g,
+                    pre_511_len = pre_g.len(),
+                    "Fallback WS offline queue request sent (first=true)"
+                );
+                if ws
+                    .request_offline_queue_with_pre_ids(510, 1, true, last_u.as_deref(), &pre_u)
+                    .is_err()
+                {
+                    drain_510.store(false, Ordering::Release);
+                }
+                if ws
+                    .request_offline_queue_with_pre_ids(511, 1, true, last_g.as_deref(), &pre_g)
+                    .is_err()
+                {
+                    drain_511.store(false, Ordering::Release);
+                }
+                let _ = ws.request_offline_queue_with_pre_ids(
+                    610,
+                    1,
+                    true,
+                    last_ru.as_deref(),
+                    &pre_ru,
+                );
+                let _ = ws.request_offline_queue_with_pre_ids(
+                    611,
+                    1,
+                    true,
+                    last_rg.as_deref(),
+                    &pre_rg,
+                );
+                let _ = ws.request_offline_queue_with_pre_ids(
+                    603,
+                    1,
+                    true,
+                    last_ctrl.as_deref(),
+                    &pre_ctrl,
+                );
+                if e2ee_fb.last_sync_state().is_some()
+                    && !e2ee_synced_fb.swap(true, Ordering::AcqRel)
+                {
+                    let advertised = e2ee_q_cmds_fb
+                        .lock()
+                        .ok()
+                        .map(|g| g.clone())
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_else(|| {
+                            let [m1, m2, ctrl] = e2ee_fb.offline_queue_commands();
+                            vec![(m1, 0), (m2, 0), (ctrl, 0), (518, 0)]
+                        });
+                    if let Err(err) = e2ee_fb.sync_advertised_offline_queues(&advertised) {
+                        tracing::warn!(error = %err, "Fallback E2EE WS offline queue sync failed");
+                    }
+                }
             });
         }
         WsEvent::QueueCommands { q_cmds, ctrl_q_cmds } => {
@@ -16654,6 +17995,11 @@ async fn handle_ws_event(
             sess.ws_queue_cmds_received.store(true, Ordering::SeqCst);
             let mut e2ee_advertised: Vec<(u16, u8)> = Vec::new();
             let mut requested = HashSet::new();
+            if let Ok(mut guard) = sess.ws_q_last_requested.lock() {
+                guard.clear();
+            }
+            let mut saw_510 = false;
+            let mut saw_511 = false;
             for q in q_cmds.iter().chain(ctrl_q_cmds.iter()) {
                 if E2eeService::is_e2ee_offline_cmd(q.cmd) {
                     if !e2ee_advertised.contains(&(q.cmd, q.sub_cmd)) {
@@ -16664,28 +18010,72 @@ async fn handle_ws_event(
                 if !requested.insert((q.cmd, q.sub_cmd)) {
                     continue;
                 }
-                let kv_key = ws_queue_kv_key(q.cmd, q.sub_cmd);
-                let action_key = match q.cmd {
-                    510 => Some("ws_q_510_action"),
-                    511 => Some("ws_q_511_action"),
-                    _ => None,
-                };
-                let mut cursor = action_key
-                    .and_then(|ak| db.get_kv(ak).ok().flatten())
-                    .or_else(|| db.get_kv(&kv_key).ok().flatten());
-                if cursor.is_none() {
-                    if q.cmd == 510 && q.sub_cmd == 1 {
-                        cursor = db.get_kv("last_user_msg_id").ok().flatten();
-                    } else if q.cmd == 511 && q.sub_cmd == 1 {
-                        cursor = db.get_kv("last_group_msg_id").ok().flatten();
+                let cursor = resolve_ws_queue_cursor(db, q.cmd, q.sub_cmd);
+                let pre_ids = load_ws_queue_pre_ids(db, q.cmd, q.sub_cmd);
+                if q.cmd == 510 {
+                    saw_510 = true;
+                    sess.ws_q_510_sub.store(q.sub_cmd, Ordering::Release);
+                    if let Ok(mut guard) = sess.ws_q_510_pending_live.lock() {
+                        *guard = None;
                     }
+                    sess.ws_q_510_drained_ok.store(false, Ordering::Release);
+                    sess.ws_q_510_draining.store(true, Ordering::Release);
+                } else if q.cmd == 511 {
+                    saw_511 = true;
+                    sess.ws_q_511_sub.store(q.sub_cmd, Ordering::Release);
+                    if let Ok(mut guard) = sess.ws_q_511_pending_live.lock() {
+                        *guard = None;
+                    }
+                    sess.ws_q_511_drained_ok.store(false, Ordering::Release);
+                    sess.ws_q_511_draining.store(true, Ordering::Release);
                 }
-                if let Err(err) = sess
-                    .ws
-                    .request_offline_queue(q.cmd, q.sub_cmd, cursor.is_none(), cursor.as_deref())
+                if let Some(ref cur) = cursor
+                    && let Ok(mut guard) = sess.ws_q_last_requested.lock()
                 {
-                    tracing::warn!(cmd = q.cmd, sub_cmd = q.sub_cmd, error = %err, "request_offline_queue failed");
+                    guard.insert((q.cmd, q.sub_cmd), cur.clone());
                 }
+                tracing::info!(
+                    cmd = q.cmd,
+                    sub_cmd = q.sub_cmd,
+                    first = true,
+                    last_id = ?cursor,
+                    pre_ids_len = pre_ids.len(),
+                    "WS offline queue request sent"
+                );
+                if let Err(err) = sess.ws.request_offline_queue_with_pre_ids(
+                    q.cmd,
+                    q.sub_cmd,
+                    true,
+                    cursor.as_deref(),
+                    &pre_ids,
+                ) {
+                    if q.cmd == 510 {
+                        sess.ws_q_510_draining.store(false, Ordering::Release);
+                    } else if q.cmd == 511 {
+                        sess.ws_q_511_draining.store(false, Ordering::Release);
+                    }
+                    tracing::warn!(cmd = q.cmd, sub_cmd = q.sub_cmd, error = %err, "request_offline_queue_with_pre_ids failed");
+                }
+            }
+            if !saw_510 {
+                let sub = sess.ws_q_510_sub.load(Ordering::Acquire);
+                flush_ws_live_cursor(
+                    db,
+                    &sess.ws_q_510_draining,
+                    &sess.ws_q_510_drained_ok,
+                    &sess.ws_q_510_pending_live,
+                    &ws_queue_kv_key(510, sub),
+                );
+            }
+            if !saw_511 {
+                let sub = sess.ws_q_511_sub.load(Ordering::Acquire);
+                flush_ws_live_cursor(
+                    db,
+                    &sess.ws_q_511_draining,
+                    &sess.ws_q_511_drained_ok,
+                    &sess.ws_q_511_pending_live,
+                    &ws_queue_kv_key(511, sub),
+                );
             }
             if let Ok(mut guard) = sess.ws_e2ee_q_cmds.lock() {
                 *guard = e2ee_advertised.clone();
@@ -16702,12 +18092,14 @@ async fn handle_ws_event(
             tracing::info!(code, reason = %reason, "WebSocket disconnected");
             audio.stop_ringtone();
             sess.ws_connected.store(false, Ordering::Release);
+            reset_ws_drain_state(sess);
             sess.needs_reconnect_catchup.store(true, Ordering::Release);
             emit(AppEvent::WsStatusChanged(WsConnectionStatus::Disconnected));
         }
         WsEvent::Closed { code, reason } => {
             audio.stop_ringtone();
             sess.ws_connected.store(false, Ordering::Release);
+            reset_ws_drain_state(sess);
             emit(AppEvent::WsStatusChanged(WsConnectionStatus::Disconnected));
             if code == 3003 {
                 sess.keepalive_stop.store(true, Ordering::Release);
@@ -16805,6 +18197,7 @@ async fn handle_ws_event(
                     let lp_active = Arc::clone(&sess.lp_active);
                     let ws_stop = Arc::clone(&sess.ws_intentional_stop);
                     let ws_gen_atomic = Arc::clone(&sess.ws_generation_atomic);
+                    let flp_db = db.clone();
                     let ws_endpoint = flp_client
                         .login_info()
                         .zpw_ws
@@ -16832,6 +18225,7 @@ async fn handle_ws_event(
                                     {
                                         spawn_http_long_poll_fallback(
                                             flp_client,
+                                            flp_db,
                                             session.zpw_chts_new,
                                             session.zpw_ctrs_new,
                                             lp_active,
@@ -16857,6 +18251,7 @@ async fn handle_ws_event(
             sess.ws_intentional_stop.store(true, Ordering::Release);
             sess.lp_active.store(false, Ordering::Release);
             sess.ws_reconnect_pending.store(false, Ordering::Release);
+            reset_ws_drain_state(sess);
             platform::clear_all_toast_notifications();
             emit(AppEvent::WsStatusChanged(
                 WsConnectionStatus::DuplicateConnection,
@@ -16870,7 +18265,8 @@ async fn handle_ws_event(
             }
         }
         WsEvent::Message(mut msg) => {
-            normalize_send2me_msg(&mut msg, sess.client.uid(), &sess.client.login_info().send2me_id);
+            let send2me = effective_send2me_id(&sess.client, db);
+            normalize_send2me_msg(&mut msg, sess.client.uid(), &send2me);
             let key = ThreadKey {
                 thread_id: msg.thread_id.clone(),
                 thread_type: msg.thread_type,
@@ -17042,24 +18438,42 @@ async fn handle_ws_event(
             match msg.thread_type {
                 ThreadType::User => {
                     maybe_update_cursor_kv(db, "last_user_msg_id", &msg.msg_id);
-                    if !msg.action_id.is_empty() {
-                        let cursor_key = match msg.cmd {
-                            501 => "ws_q_501_0",
-                            _ => "ws_q_510_1",
-                        };
-                        maybe_update_cursor_kv(db, cursor_key, &msg.action_id);
-                        maybe_update_cursor_kv(db, "ws_q_510_action", &msg.action_id);
+                    if is_valid_cloud_cursor_id(&msg.action_id) {
+                        if sess.ws_q_510_draining.load(Ordering::Acquire) {
+                            if let Ok(mut guard) = sess.ws_q_510_pending_live.lock()
+                                && is_numeric_id_newer(&msg.action_id, guard.as_deref())
+                            {
+                                *guard = Some(msg.action_id.clone());
+                            }
+                        } else if sess.ws_q_510_drained_ok.load(Ordering::Acquire) {
+                            let active_sub = sess.ws_q_510_sub.load(Ordering::Acquire);
+                            maybe_update_cursor_kv(
+                                db,
+                                &ws_queue_kv_key(510, active_sub),
+                                &msg.action_id,
+                            );
+                            merge_ws_queue_pre_ids(db, 510, active_sub, &[], Some(&msg.action_id));
+                        }
                     }
                 }
                 ThreadType::Group => {
                     maybe_update_cursor_kv(db, "last_group_msg_id", &msg.msg_id);
-                    if !msg.action_id.is_empty() {
-                        let cursor_key = match msg.cmd {
-                            521 => "ws_q_521_0",
-                            _ => "ws_q_511_1",
-                        };
-                        maybe_update_cursor_kv(db, cursor_key, &msg.action_id);
-                        maybe_update_cursor_kv(db, "ws_q_511_action", &msg.action_id);
+                    if is_valid_cloud_cursor_id(&msg.action_id) {
+                        if sess.ws_q_511_draining.load(Ordering::Acquire) {
+                            if let Ok(mut guard) = sess.ws_q_511_pending_live.lock()
+                                && is_numeric_id_newer(&msg.action_id, guard.as_deref())
+                            {
+                                *guard = Some(msg.action_id.clone());
+                            }
+                        } else if sess.ws_q_511_drained_ok.load(Ordering::Acquire) {
+                            let active_sub = sess.ws_q_511_sub.load(Ordering::Acquire);
+                            maybe_update_cursor_kv(
+                                db,
+                                &ws_queue_kv_key(511, active_sub),
+                                &msg.action_id,
+                            );
+                            merge_ws_queue_pre_ids(db, 511, active_sub, &[], Some(&msg.action_id));
+                        }
                     }
                 }
             }
@@ -17280,30 +18694,107 @@ async fn handle_ws_event(
                 emit(AppEvent::ConversationsUpdated(convs));
             }
         }
+        WsEvent::QueueStatusUpdated {
+            cmd,
+            sub_cmd,
+            last_id,
+            ids,
+            evict,
+        } => {
+            if cmd == 501 || cmd == 510 {
+                let active_sub = sess.ws_q_510_sub.load(Ordering::Acquire);
+                if sess.ws_q_510_draining.load(Ordering::Acquire) {
+                    if let Some(ref lid) = last_id
+                        && is_valid_cloud_cursor_id(lid)
+                        && let Ok(mut guard) = sess.ws_q_510_pending_live.lock()
+                        && is_numeric_id_newer(lid, guard.as_deref())
+                    {
+                        *guard = Some(lid.clone());
+                    }
+                    if !ids.is_empty() {
+                        merge_ws_queue_pre_ids(db, 510, active_sub, &ids, None);
+                    }
+                } else if sess.ws_q_510_drained_ok.load(Ordering::Acquire) {
+                    if let Some(ref lid) = last_id
+                        && is_valid_cloud_cursor_id(lid)
+                    {
+                        maybe_update_cursor_kv(db, &ws_queue_kv_key(510, active_sub), lid);
+                    }
+                    if !ids.is_empty() || last_id.is_some() {
+                        merge_ws_queue_pre_ids(db, 510, active_sub, &ids, last_id.as_deref());
+                    }
+                }
+            } else if cmd == 521 || cmd == 511 {
+                let active_sub = sess.ws_q_511_sub.load(Ordering::Acquire);
+                if sess.ws_q_511_draining.load(Ordering::Acquire) {
+                    if let Some(ref lid) = last_id
+                        && is_valid_cloud_cursor_id(lid)
+                        && let Ok(mut guard) = sess.ws_q_511_pending_live.lock()
+                        && is_numeric_id_newer(lid, guard.as_deref())
+                    {
+                        *guard = Some(lid.clone());
+                    }
+                    if !ids.is_empty() {
+                        merge_ws_queue_pre_ids(db, 511, active_sub, &ids, None);
+                    }
+                } else if sess.ws_q_511_drained_ok.load(Ordering::Acquire) {
+                    if let Some(ref lid) = last_id
+                        && is_valid_cloud_cursor_id(lid)
+                    {
+                        maybe_update_cursor_kv(db, &ws_queue_kv_key(511, active_sub), lid);
+                    }
+                    if !ids.is_empty() || last_id.is_some() {
+                        merge_ws_queue_pre_ids(db, 511, active_sub, &ids, last_id.as_deref());
+                    }
+                }
+            }
+            if evict {
+                tracing::warn!(cmd, sub_cmd, "WS live queueStatus reported overflow (evict=1)");
+            }
+        }
         WsEvent::OldMessagesPage {
             thread_type: page_ttype,
             cmd,
             sub_cmd,
             mut messages,
-            undos,
-            deletes,
+            mut undos,
+            mut deletes,
             more,
             last_action_id,
+            reset_last_action_id,
+            queue_ids,
+            evict,
+            oa_thread_ids: _,
         } => {
+            tracing::info!(
+                cmd,
+                sub_cmd,
+                msgs = messages.len(),
+                undos = undos.len(),
+                deletes = deletes.len(),
+                more,
+                last_action_id = ?last_action_id,
+                reset_last_action_id = ?reset_last_action_id,
+                queue_ids = queue_ids.len(),
+                evict,
+                "WS offline queue page received"
+            );
             let active_now = sess.active_thread.lock().await.clone();
             let popout_now = sess.focused_popout.lock().ok().and_then(|g| g.clone());
             let win_active = sess.window_visible_and_focused.load(Ordering::Relaxed);
             let is_locked = app_lock_locked.load(Ordering::Acquire);
             let hidden_unlocked = is_sess_hidden_unlocked(sess);
             let current_settings_page = settings_state.lock().await.clone();
-            let send2me = sess.client.login_info().send2me_id.clone();
+            let send2me = effective_send2me_id(&sess.client, db);
+            let self_uid_page = sess.client.uid();
 
-            for undo in &undos {
+            for undo in &mut undos {
                 let uttype = if undo.is_group {
                     thread_type::GROUP
                 } else {
                     thread_type::USER
                 };
+                normalize_send2me_thread_id(&mut undo.thread_id, uttype, self_uid_page, &send2me);
                 log_db_err(
                     db.mark_recalled(
                         &undo.thread_id,
@@ -17318,6 +18809,7 @@ async fn handle_ws_event(
                     "ws OldMessagesPage refresh_preview",
                 );
             }
+            normalize_delete_events_send2me(&mut deletes, self_uid_page, &send2me);
             apply_delete_events(db, &deletes);
 
             if !messages.is_empty() {
@@ -17628,20 +19120,124 @@ async fn handle_ws_event(
                 apply_delete_events(db, &deletes);
             }
 
+            let mut merged_pre_ids =
+                merge_ws_queue_pre_ids(db, cmd, sub_cmd, &queue_ids, last_action_id.as_deref());
+            if let Some(ref reset_id) = reset_last_action_id
+                && is_valid_cloud_cursor_id(reset_id)
+            {
+                let cursor_kv = ws_queue_kv_key(cmd, sub_cmd);
+                let pre_kv = ws_queue_pre_ids_kv_key(cmd, sub_cmd);
+                tracing::info!(
+                    cmd,
+                    sub_cmd,
+                    reset_id = %reset_id,
+                    "WS offline queue resetLastActionId received; resetting cursor"
+                );
+                log_db_err(db.set_kv(&cursor_kv, reset_id), "reset ws_q cursor kv");
+                log_db_err(db.set_kv(&pre_kv, reset_id), "reset ws_q pre_ids kv");
+                merged_pre_ids = vec![reset_id.clone()];
+            }
+            let mut continued = false;
+            let mut send_failed = false;
             if let Some(ref action_id) = last_action_id
-                && !action_id.is_empty()
+                && is_valid_cloud_cursor_id(action_id)
             {
                 let cursor_kv = ws_queue_kv_key(cmd, sub_cmd);
                 maybe_update_cursor_kv(db, &cursor_kv, action_id);
-                if cmd == 510 {
-                    maybe_update_cursor_kv(db, "ws_q_510_action", action_id);
-                } else if cmd == 511 {
-                    maybe_update_cursor_kv(db, "ws_q_511_action", action_id);
+                let is_cycle = sess
+                    .ws_q_last_requested
+                    .lock()
+                    .ok()
+                    .is_some_and(|mut guard| {
+                        if guard.get(&(cmd, sub_cmd)).map(String::as_str) == Some(action_id.as_str())
+                        {
+                            true
+                        } else {
+                            guard.insert((cmd, sub_cmd), action_id.clone());
+                            false
+                        }
+                    });
+                if more && !is_cycle {
+                    if let Err(err) = sess.ws.request_offline_queue_with_pre_ids(
+                        cmd,
+                        sub_cmd,
+                        false,
+                        Some(action_id),
+                        &merged_pre_ids,
+                    ) {
+                        send_failed = true;
+                        tracing::warn!(cmd, sub_cmd, error = %err, "WS offline queue next page request failed");
+                    } else {
+                        continued = true;
+                    }
                 }
-                if more
-                    && let Err(err) = sess.ws.request_offline_queue(cmd, sub_cmd, false, Some(action_id))
-                {
-                    tracing::warn!(cmd, sub_cmd, error = %err, "WS offline queue next page request failed");
+            }
+            if !continued {
+                if send_failed {
+                    if cmd == 510 {
+                        sess.ws_q_510_draining.store(false, Ordering::Release);
+                    } else if cmd == 511 {
+                        sess.ws_q_511_draining.store(false, Ordering::Release);
+                    }
+                } else if cmd == 510 {
+                    flush_ws_live_cursor(
+                        db,
+                        &sess.ws_q_510_draining,
+                        &sess.ws_q_510_drained_ok,
+                        &sess.ws_q_510_pending_live,
+                        &ws_queue_kv_key(510, sub_cmd),
+                    );
+                } else if cmd == 511 {
+                    flush_ws_live_cursor(
+                        db,
+                        &sess.ws_q_511_draining,
+                        &sess.ws_q_511_drained_ok,
+                        &sess.ws_q_511_pending_live,
+                        &ws_queue_kv_key(511, sub_cmd),
+                    );
+                }
+            }
+            if evict {
+                tracing::warn!(
+                    cmd,
+                    sub_cmd,
+                    last_action_id = ?last_action_id,
+                    "WS offline queue reported overflow (evict=1)"
+                );
+                if cmd == 511 && !sess.ws_overflow_511_syncing.swap(true, Ordering::AcqRel) {
+                    let overflow_flag = Arc::clone(&sess.ws_overflow_511_syncing);
+                    let ov_db = db.clone();
+                    let ov_client = sess.client.clone();
+                    let ov_cursors = Arc::clone(&sess.cloud_cursors);
+                    let ov_limits = Arc::clone(&sess.user_page_limits);
+                    let ov_active = Arc::clone(&sess.active_thread);
+                    let ov_popouts = Arc::clone(&sess.open_popout_threads);
+                    let ov_tx = event_tx.clone();
+                    let ov_ctx = egui_ctx.clone();
+                    tokio::spawn(async move {
+                        let group_ids: Vec<String> = ov_db
+                            .list_groups()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|g| g.group_id)
+                            .collect();
+                        sync_preview_and_stale_cloud_threads(
+                            &ov_db,
+                            &ov_client,
+                            &ov_cursors,
+                            Some(&ov_limits),
+                            Some(&ov_active),
+                            Some(&ov_popouts),
+                            &ov_tx,
+                            &ov_ctx,
+                            group_ids,
+                            false,
+                            true,
+                            false,
+                        )
+                        .await;
+                        overflow_flag.store(false, Ordering::Release);
+                    });
                 }
             }
 
@@ -17685,7 +19281,9 @@ async fn handle_ws_event(
                 emit(AppEvent::ConversationsUpdated(convs));
             }
         }
-        WsEvent::Delete(deletes) => {
+        WsEvent::Delete(mut deletes) => {
+            let send2me = effective_send2me_id(&sess.client, db);
+            normalize_delete_events_send2me(&mut deletes, sess.client.uid(), &send2me);
             let active_now = sess.active_thread.lock().await.clone();
             let watched = collect_watched_threads_with_active(
                 active_now,
@@ -17721,12 +19319,14 @@ async fn handle_ws_event(
                 emit(AppEvent::ConversationsUpdated(convs));
             }
         }
-        WsEvent::Undo(undo) => {
+        WsEvent::Undo(mut undo) => {
             let ttype = if undo.is_group {
                 thread_type::GROUP
             } else {
                 thread_type::USER
             };
+            let send2me = effective_send2me_id(&sess.client, db);
+            normalize_send2me_thread_id(&mut undo.thread_id, ttype, sess.client.uid(), &send2me);
             log_db_err(
                 db.mark_recalled(
                     &undo.thread_id,
@@ -17763,13 +19363,15 @@ async fn handle_ws_event(
                 emit(AppEvent::ConversationsUpdated(convs));
             }
         }
-        WsEvent::Reaction(react) => {
-            apply_live_ws_reaction(db, &sess.recent_self_reactions, &react);
+        WsEvent::Reaction(mut react) => {
             let ttype = if react.is_group {
                 thread_type::GROUP
             } else {
                 thread_type::USER
             };
+            let send2me = effective_send2me_id(&sess.client, db);
+            normalize_send2me_thread_id(&mut react.thread_id, ttype, sess.client.uid(), &send2me);
+            apply_live_ws_reaction(db, &sess.recent_self_reactions, &react);
             let key = ThreadKey::from_db(&react.thread_id, ttype);
             let active_now = sess.active_thread.lock().await.clone();
             let is_active_view = should_emit_thread_refresh(sess, active_now.as_ref(), &key);
@@ -17830,26 +19432,54 @@ async fn handle_ws_event(
         }
         WsEvent::OldReactions {
             sub_cmd,
-            reactions,
+            mut reactions,
             is_group,
             more,
             last_action_id,
         } => {
-            for react in &reactions {
+            let send2me = effective_send2me_id(&sess.client, db);
+            let self_uid_r = sess.client.uid();
+            for react in &mut reactions {
+                if !react.is_group {
+                    normalize_send2me_thread_id(
+                        &mut react.thread_id,
+                        thread_type::USER,
+                        self_uid_r,
+                        &send2me,
+                    );
+                }
                 apply_proto_reaction(db, react, true);
             }
             if let Some(ref action_id) = last_action_id
-                && !action_id.is_empty()
+                && is_valid_cloud_cursor_id(action_id)
             {
                 let cmd = if is_group { 611u16 } else { 610u16 };
-                let eff_sub = if sub_cmd == 0 { 1 } else { sub_cmd };
-                maybe_update_cursor_kv(db, &ws_queue_kv_key(cmd, eff_sub), action_id);
+                let pre_ids = merge_ws_queue_pre_ids(db, cmd, sub_cmd, &[], Some(action_id));
+                maybe_update_cursor_kv(db, &ws_queue_kv_key(cmd, sub_cmd), action_id);
+                let is_cycle = sess
+                    .ws_q_last_requested
+                    .lock()
+                    .ok()
+                    .is_some_and(|mut guard| {
+                        if guard.get(&(cmd, sub_cmd)).map(String::as_str) == Some(action_id.as_str())
+                        {
+                            true
+                        } else {
+                            guard.insert((cmd, sub_cmd), action_id.clone());
+                            false
+                        }
+                    });
                 if more
-                    && let Err(err) = sess
-                        .ws
-                        .request_offline_queue(cmd, eff_sub, false, Some(action_id))
+                    && !is_cycle
+                    && let Err(err) = sess.ws.request_offline_queue_with_pre_ids(
+                        cmd,
+                        sub_cmd,
+                        false,
+                        Some(action_id),
+                        &pre_ids,
+                    )
                 {
-                    tracing::warn!(cmd, sub_cmd = eff_sub, error = %err, "WS old reactions next page request failed");
+                    tracing::warn!(cmd, sub_cmd, error = %err, "WS old reactions next page request failed");
                 }
             }
             let active_now = sess.active_thread.lock().await.clone();
@@ -17880,16 +19510,34 @@ async fn handle_ws_event(
             has_more,
         } => {
             if let Some(ref action_id) = last_action_id
-                && !action_id.is_empty()
+                && is_valid_cloud_cursor_id(action_id)
             {
-                let eff_sub = if sub_cmd == 0 { 1 } else { sub_cmd };
-                maybe_update_cursor_kv(db, &ws_queue_kv_key(603, eff_sub), action_id);
+                let pre_ids = merge_ws_queue_pre_ids(db, 603, sub_cmd, &[], Some(action_id));
+                maybe_update_cursor_kv(db, &ws_queue_kv_key(603, sub_cmd), action_id);
+                let is_cycle = sess
+                    .ws_q_last_requested
+                    .lock()
+                    .ok()
+                    .is_some_and(|mut guard| {
+                        if guard.get(&(603, sub_cmd)).map(String::as_str) == Some(action_id.as_str())
+                        {
+                            true
+                        } else {
+                            guard.insert((603, sub_cmd), action_id.clone());
+                            false
+                        }
+                    });
                 if has_more
-                    && let Err(err) = sess
-                        .ws
-                        .request_offline_queue(603, eff_sub, false, Some(action_id))
+                    && !is_cycle
+                    && let Err(err) = sess.ws.request_offline_queue_with_pre_ids(
+                        603,
+                        sub_cmd,
+                        false,
+                        Some(action_id),
+                        &pre_ids,
+                    )
                 {
-                    tracing::warn!(sub_cmd = eff_sub, error = %err, "WS control queue next page request failed");
+                    tracing::warn!(sub_cmd, error = %err, "WS control queue next page request failed");
                 }
             }
         }
@@ -18235,6 +19883,7 @@ async fn handle_ws_event(
                         db.delete_conversation(&gid, thread_type::GROUP),
                         "ws disperse delete_conv",
                     );
+                    clear_cloud_thread_state(db, &sess.cloud_cursors, &gid, ThreadType::Group).await;
                     let mut active_guard = sess.active_thread.lock().await;
                     if active_guard
                         .as_ref()
@@ -18725,6 +20374,7 @@ async fn handle_ws_event(
             }
             let client_bg = sess.client.clone();
             let db_bg = db.clone();
+            let media_cache_bg = media_cache.clone();
             let e2ee_bg = sess.e2ee.clone();
             let zcloud_bg = sess.zcloud.clone();
             let acct_gen_bg = sess.account_gen;
@@ -18960,43 +20610,45 @@ async fn handle_ws_event(
                         }
                     }
                     ControlSyncEvent::AliasUpdated => {
-                        let mut all_aliases = Vec::new();
-                        for page in 1u32..=20 {
-                            let Ok(alias_resp) = client_bg.list_aliases(page, 200).await else {
-                                break;
-                            };
-                            let count = alias_resp.items.len();
-                            for a in alias_resp.items {
-                                if !a.user_id.is_empty() {
-                                    all_aliases.push((a.user_id, a.alias));
-                                }
+                        if sync_all_aliases(&client_bg, &db_bg, 20, "ws sync").await {
+                            if let Ok(users) = db_bg.list_all_users() {
+                                let _ = ev_tx_bg.send(AppEvent::UsersUpdated(users));
                             }
-                            if !alias_resp.has_more || count == 0 {
-                                break;
+                            if let Ok(convs) = db_bg.list_conversations() {
+                                let _ = ev_tx_bg.send(AppEvent::ConversationsUpdated(convs));
                             }
-                        }
-                        log_db_err(
-                            db_bg.bulk_sync_aliases(&all_aliases),
-                            "ws sync bulk_sync_aliases",
-                        );
-                        if let Ok(users) = db_bg.list_all_users() {
-                            let _ = ev_tx_bg.send(AppEvent::UsersUpdated(users));
-                        }
-                        if let Ok(convs) = db_bg.list_conversations() {
-                            let _ = ev_tx_bg.send(AppEvent::ConversationsUpdated(convs));
                         }
                     }
                     ControlSyncEvent::SelfProfileUpdated => {
-                        let _ = fetch_and_save_self_profile(
+                        let (old_avatar, old_cover) = db_bg
+                            .get_user(client_bg.uid())
+                            .ok()
+                            .flatten()
+                            .map(|u| (u.avatar, u.cover))
+                            .unwrap_or_default();
+                        if let Ok(saved) = fetch_and_save_self_profile(
                             &client_bg,
                             &db_bg,
+                            Some(&media_cache_bg),
+                            Some(old_avatar.as_str()),
+                            Some(old_cover.as_str()),
                             None,
                             None,
-                            None,
-                            None,
+                            false,
+                            Some(&ctx_bg),
                             &ev_tx_bg,
                         )
-                        .await;
+                        .await
+                            && saved.avatar != old_avatar
+                        {
+                            fetch_and_emit_full_avatar(
+                                &client_bg,
+                                client_bg.uid(),
+                                &ev_tx_bg,
+                                &ctx_bg,
+                            )
+                            .await;
+                        }
                     }
                     ControlSyncEvent::QuickMessagesUpdated => {
                         let now = Utc::now().timestamp_millis();
@@ -19179,7 +20831,7 @@ async fn handle_ws_event(
                         }
                     }
                     ControlSyncEvent::CloudMediaUpdated => {
-                        let send2me = client_bg.login_info().send2me_id.clone();
+                        let send2me = effective_send2me_id(&client_bg, &db_bg);
                         if !send2me.is_empty() {
                             let cloud_key = ThreadKey::user(send2me.clone());
                             if let Ok(preview_resp) =
@@ -19879,33 +21531,8 @@ async fn handle_ws_event(
                                 db_bg.set_user_blocked(oa_id.trim(), is_blocked),
                                 "ws sync oa block",
                             );
-                        } else if let Ok(resp) = client_bg.get_blocked_users(1, 50).await {
-                            let now = Utc::now().timestamp_millis();
-                            let blocked_users: Vec<DbUser> = resp
-                                .profiles
-                                .iter()
-                                .map(|u| {
-                                    let mut du = proto_user_to_db(u, false, now);
-                                    du.is_blocked = true;
-                                    du
-                                })
-                                .collect();
-                            let blocked_uids: Vec<String> = resp
-                                .profiles
-                                .iter()
-                                .filter(|u| !u.user_id.is_empty())
-                                .map(|u| u.user_id.clone())
-                                .collect();
-                            if !blocked_users.is_empty() {
-                                log_db_err(
-                                    db_bg.upsert_users(&blocked_users),
-                                    "ws sync oa block upsert",
-                                );
-                            }
-                            log_db_err(
-                                db_bg.sync_blocked_users(&blocked_uids),
-                                "ws sync oa block sync_blocked_users",
-                            );
+                        } else {
+                            let _ = sync_all_blocked_users(&client_bg, &db_bg, "ws sync oa block").await;
                         }
                         if let Ok(list) = db_bg.list_blocked_users() {
                             let _ = ev_tx_bg.send(AppEvent::BlockedUsersLoaded(list));
@@ -20173,6 +21800,9 @@ async fn handle_ws_event(
                                         let exclude_hidden = hidden_unlocked_arc
                                             .load(Ordering::Relaxed)
                                             <= Utc::now().timestamp_millis();
+                                        if let Err(err) = zcloud_bg.sync_queue_complete(false).await {
+                                            tracing::warn!(error = %err, "ZCloud post-key-transfer sync_queue_complete failed");
+                                        }
                                         if let Ok(mut snapshot) = zcloud_bg
                                             .refresh_dashboard_with_options(exclude_hidden, 0, 501)
                                             .await
@@ -20878,6 +22508,9 @@ async fn handle_ws_event(
             let ctx_bg = egui_ctx.clone();
             tokio::spawn(async move {
                 let _ = ev_tx_bg.send(AppEvent::ZCloudBackupStatusUpdated(None));
+                if let Err(err) = zc_bg.sync_queue_complete(false).await {
+                    tracing::warn!(error = %err, "ZCloudDoneMigrate sync_queue_complete failed");
+                }
                 if let Ok(mut snapshot) = zc_bg
                     .refresh_dashboard_with_options(exclude_hidden, 0, 501)
                     .await
@@ -20910,8 +22543,10 @@ fn parse_lp_action_id(val: &serde_json::Value) -> Option<String> {
     raw.as_u64().map(|n| n.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_http_long_poll_fallback(
     client: ZaloClient,
+    db: ZaloDb,
     chat_domains: Vec<String>,
     ctrl_domains: Vec<String>,
     lp_active: Arc<AtomicBool>,
@@ -20923,13 +22558,30 @@ fn spawn_http_long_poll_fallback(
     let self_listen = true;
     if !chat_domains.is_empty() {
         let lp_client = client.clone();
+        let lp_db = db.clone();
         let lp_flag = Arc::clone(&lp_active);
         let lp_stop = Arc::clone(&ws_stop);
         let lp_gen = Arc::clone(&ws_gen_atomic);
         let lp_tx = internal_tx.clone();
         let uid = self_uid.clone();
         tokio::spawn(async move {
-            let mut last_action_id = String::new();
+            let mut initial_chat = lp_db
+                .get_kv("http_lp_chat_last_action_id")
+                .ok()
+                .flatten()
+                .filter(|s| is_valid_cloud_cursor_id(s));
+            for cand in [
+                resolve_ws_queue_cursor(&lp_db, 510, 1),
+                resolve_ws_queue_cursor(&lp_db, 511, 1),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if is_numeric_id_newer(&cand, initial_chat.as_deref()) {
+                    initial_chat = Some(cand);
+                }
+            }
+            let mut last_action_id = initial_chat.unwrap_or_default();
             let mut idx: usize = 0;
             while lp_flag.load(Ordering::Acquire) && !lp_stop.load(Ordering::Relaxed) {
                 let domain = &chat_domains[idx % chat_domains.len()];
@@ -20939,8 +22591,16 @@ fn spawn_http_long_poll_fallback(
                         if !lp_flag.load(Ordering::Acquire) || lp_stop.load(Ordering::Relaxed) {
                             break;
                         }
-                        if let Some(next_id) = parse_lp_action_id(&val) {
-                            last_action_id = next_id;
+                        if let Some(next_id) = parse_lp_action_id(&val)
+                            && is_valid_cloud_cursor_id(&next_id)
+                            && is_numeric_id_newer(&next_id, Some(&last_action_id))
+                        {
+                            last_action_id = next_id.clone();
+                            maybe_update_cursor_kv(
+                                &lp_db,
+                                "http_lp_chat_last_action_id",
+                                &next_id,
+                            );
                         }
                         let current_ws_gen = lp_gen.load(Ordering::Acquire);
                         if let Some(msgs) = val.get("msgs").and_then(|v| v.as_array()) {
@@ -21004,13 +22664,24 @@ fn spawn_http_long_poll_fallback(
     }
     if !ctrl_domains.is_empty() {
         let lp_client = client;
+        let lp_db = db;
         let lp_flag = lp_active;
         let lp_stop = ws_stop;
         let lp_gen = ws_gen_atomic;
         let lp_tx = internal_tx;
         let uid = self_uid;
         tokio::spawn(async move {
-            let mut last_action_id = String::new();
+            let mut initial_ctrl = lp_db
+                .get_kv("http_lp_ctrl_last_action_id")
+                .ok()
+                .flatten()
+                .filter(|s| is_valid_cloud_cursor_id(s));
+            if let Some(c603) = resolve_ws_queue_cursor(&lp_db, 603, 1)
+                && is_numeric_id_newer(&c603, initial_ctrl.as_deref())
+            {
+                initial_ctrl = Some(c603);
+            }
+            let mut last_action_id = initial_ctrl.unwrap_or_default();
             let mut idx: usize = 0;
             while lp_flag.load(Ordering::Acquire) && !lp_stop.load(Ordering::Relaxed) {
                 let domain = &ctrl_domains[idx % ctrl_domains.len()];
@@ -21020,13 +22691,21 @@ fn spawn_http_long_poll_fallback(
                         if !lp_flag.load(Ordering::Acquire) || lp_stop.load(Ordering::Relaxed) {
                             break;
                         }
-                        if let Some(next_id) = parse_lp_action_id(&val) {
-                            last_action_id = next_id;
+                        if let Some(next_id) = parse_lp_action_id(&val)
+                            && is_valid_cloud_cursor_id(&next_id)
+                            && is_numeric_id_newer(&next_id, Some(&last_action_id))
+                        {
+                            last_action_id = next_id.clone();
+                            maybe_update_cursor_kv(
+                                &lp_db,
+                                "http_lp_ctrl_last_action_id",
+                                &next_id,
+                            );
                         }
                         let current_ws_gen = lp_gen.load(Ordering::Acquire);
                         if let Some(controls) = val.get("controls").and_then(|v| v.as_array()) {
                             for ctrl in controls {
-                                dispatch_lp_ctrl_item(&uid, ctrl, current_ws_gen, &lp_tx);
+                                dispatch_lp_ctrl_item(&lp_client, &uid, ctrl, current_ws_gen, &lp_tx);
                             }
                         }
                         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -21117,6 +22796,7 @@ fn extract_lp_upload_done(act_type: &str, content: &serde_json::Value) -> Option
 }
 
 fn dispatch_lp_ctrl_item(
+    client: &ZaloClient,
     self_uid: &str,
     ctrl: &serde_json::Value,
     ws_gen: u64,
@@ -21138,6 +22818,7 @@ fn dispatch_lp_ctrl_item(
     match act_type {
         "file_done" | "video_done" | "voice_aac_success" | "photo_success" => {
             if let Some(done) = extract_lp_upload_done(act_type, &content) {
+                client.complete_upload(done.clone());
                 let _ = internal_tx.send(InternalEvent::Ws(
                     ws_gen,
                     Box::new(WsEvent::UploadAttachment(done)),
@@ -21287,11 +22968,14 @@ async fn compute_jump_has_more(
         return true;
     }
     let cursor_key = AppState::thread_map_key(&thread.thread_id, thread.thread_type);
-    let guard = cloud_cursors.lock().await;
-    if is_cloud_thread(client, thread) || thread.thread_type == ThreadType::Group {
-        guard.get(&cursor_key).is_some_and(|c| c.has_more)
+    let (supported, _) = thread_supports_cloud_history(db, client, thread);
+    if supported {
+        let guard = cloud_cursors.lock().await;
+        guard
+            .get(&cursor_key)
+            .map_or(!window.is_empty(), |c| c.has_more)
     } else {
-        guard.get(&cursor_key).is_none_or(|c| c.has_more)
+        false
     }
 }
 
@@ -21559,7 +23243,7 @@ async fn handle_authenticated_cmd(
                 );
             }
 
-            let is_cloud = is_cloud_thread(&sess.client, &key);
+            let is_cloud = is_cloud_thread_with_db(&sess.client, db, &key);
             let cursor_key = AppState::thread_map_key(&key.thread_id, key.thread_type);
             sess.user_page_limits
                 .lock()
@@ -21706,8 +23390,10 @@ async fn handle_authenticated_cmd(
                     ctx_clone.request_repaint();
                 }
 
+                let (supports_cloud, cloud_is_oa) =
+                    thread_supports_cloud_history(&db_clone, &client, &key_clone);
+                let mut media_has_more = false;
                 if is_cloud || is_member_group {
-                    let mut media_has_more = false;
                     if let Ok(preview_resp) = client
                         .get_media_store_preview(&key_clone.thread_id, is_cloud, 100)
                         .await
@@ -21774,60 +23460,21 @@ async fn handle_authenticated_cmd(
                             });
                         }
                     }
+                }
 
-                    match client
-                        .get_cloud_message(
-                            &key_clone.thread_id,
-                            None,
-                            &GetCloudMessageOptions {
-                                is_old: false,
-                                local_msg_ids: Vec::new(),
-                                is_oa: is_cloud,
-                            },
-                        )
-                        .await
+                if is_cloud || is_member_group || (supports_cloud && cloud_is_oa) {
+                    match sync_recent_cloud_thread_with_gap_fill(
+                        &db_clone,
+                        &client,
+                        &cloud_cursors,
+                        &key_clone,
+                        cloud_is_oa,
+                        Some(&pending_seen_bg),
+                        None,
+                    )
+                    .await
                     {
-                        Ok(mut resp) => {
-                            let has_more = resp.has_more != 0;
-                            let cursor_key_bg =
-                                AppState::thread_map_key(&key_clone.thread_id, key_clone.thread_type);
-                            let existing_cursor =
-                                cloud_cursors.lock().await.get(&cursor_key_bg).cloned();
-                            let keep_existing = existing_cursor.as_ref().is_some_and(|cur| {
-                                !cur.last_msg_id.is_empty()
-                                    && cur.last_msg_id != resp.last_msg_id
-                                    && !is_numeric_id_newer(
-                                        &cur.last_msg_id,
-                                        Some(&resp.last_msg_id),
-                                    )
-                            });
-                            if !keep_existing {
-                                set_cloud_cursor(
-                                    &db_clone,
-                                    &cloud_cursors,
-                                    &key_clone.thread_id,
-                                    key_clone.thread_type,
-                                    resp.last_msg_id.clone(),
-                                    has_more,
-                                )
-                                .await;
-                            }
-                            apply_cloud_undos(
-                                &db_clone,
-                                &key_clone.thread_id,
-                                key_clone.db_type(),
-                                &resp.undos,
-                            );
-                            apply_delete_events(&db_clone, &resp.deletes);
-                            persist_thread_messages_and_preview(
-                                &db_clone,
-                                &client,
-                                &key_clone,
-                                is_cloud,
-                                &mut resp.messages,
-                                Some(&pending_seen_bg),
-                            )
-                            .await;
+                        Ok(()) => {
                             let (msgs, exact_more) = load_thread_page_accurate(
                                 &db_clone,
                                 &client,
@@ -21850,7 +23497,8 @@ async fn handle_authenticated_cmd(
                             );
                             if !is_locked
                                 && last_peer_msg.is_none()
-                                && (prev_unread > 0 || msgs.iter().any(|m| !m.is_self && !m.msg_id.is_empty()))
+                                && (prev_unread > 0
+                                    || msgs.iter().any(|m| !m.is_self && !m.msg_id.is_empty()))
                                 && let Some(m) = msgs
                                     .iter()
                                     .rev()
@@ -21873,12 +23521,14 @@ async fn handle_authenticated_cmd(
                             if let Ok(convs) = db_clone.list_conversations() {
                                 let _ = tx_clone.send(AppEvent::ConversationsUpdated(convs));
                             }
-                            let merged = merge_thread_media_items(&db_clone, &key_clone);
-                            let _ = tx_clone.send(AppEvent::MediaStoreLoaded {
-                                thread: key_clone.clone(),
-                                items: merged,
-                                has_more: media_has_more,
-                            });
+                            if is_cloud || is_member_group {
+                                let merged = merge_thread_media_items(&db_clone, &key_clone);
+                                let _ = tx_clone.send(AppEvent::MediaStoreLoaded {
+                                    thread: key_clone.clone(),
+                                    items: merged,
+                                    has_more: media_has_more,
+                                });
+                            }
                             ctx_clone.request_repaint();
                         }
                         Err(err) => {
@@ -21890,7 +23540,8 @@ async fn handle_authenticated_cmd(
                             );
                         }
                     }
-                } else if !is_cloud && key_clone.thread_type == ThreadType::User {
+                }
+                if !is_cloud && key_clone.thread_type == ThreadType::User {
                     if let Ok(reminders) = client
                         .list_reminders(&key_clone.thread_id, ThreadType::User, 1, 50)
                         .await
@@ -21974,12 +23625,77 @@ async fn handle_authenticated_cmd(
                 },
             );
             emit(AppEvent::ThreadMessagesLoaded {
-                thread,
+                thread: thread.clone(),
                 messages: msgs,
                 has_more,
                 scroll_to_bottom: true,
                 unread_anchor: None,
             });
+            let (supports_cloud, cloud_is_oa) =
+                thread_supports_cloud_history(db, &sess.client, &thread);
+            if supports_cloud {
+                let db_bg = db.clone();
+                let client_bg = sess.client.clone();
+                let cloud_cursors_bg = Arc::clone(&sess.cloud_cursors);
+                let user_page_limits_bg = Arc::clone(&sess.user_page_limits);
+                let pending_seen_bg = Arc::clone(&sess.pending_seen_by_msg);
+                let cache_bg = media_cache.clone();
+                let sticker_meta_bg = Arc::clone(sticker_meta);
+                let waveform_bg = Arc::clone(waveform_requested);
+                let tx_bg = event_tx.clone();
+                let ctx_bg = egui_ctx.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = sync_recent_cloud_thread_with_gap_fill(
+                        &db_bg,
+                        &client_bg,
+                        &cloud_cursors_bg,
+                        &thread,
+                        cloud_is_oa,
+                        Some(&pending_seen_bg),
+                        None,
+                    )
+                    .await
+                    {
+                        tracing::warn!(
+                            thread_id = %thread.thread_id,
+                            error = %err,
+                            "ReloadLatestMessages cloud gap sync failed"
+                        );
+                        return;
+                    }
+                    let (latest_msgs, latest_more) = load_thread_page_accurate(
+                        &db_bg,
+                        &client_bg,
+                        &cloud_cursors_bg,
+                        &user_page_limits_bg,
+                        &thread,
+                    )
+                    .await;
+                    resolve_missing_media_for_messages(
+                        &latest_msgs,
+                        MediaResolveDeps {
+                            client: client_bg,
+                            db: db_bg.clone(),
+                            cache: cache_bg,
+                            sticker_meta: sticker_meta_bg,
+                            waveform_requested: waveform_bg,
+                            event_tx: tx_bg.clone(),
+                            egui_ctx: ctx_bg.clone(),
+                        },
+                    );
+                    let _ = tx_bg.send(AppEvent::ThreadMessagesLoaded {
+                        thread,
+                        messages: latest_msgs,
+                        has_more: latest_more,
+                        scroll_to_bottom: true,
+                        unread_anchor: None,
+                    });
+                    if let Ok(convs) = db_bg.list_conversations() {
+                        let _ = tx_bg.send(AppEvent::ConversationsUpdated(convs));
+                    }
+                    ctx_bg.request_repaint();
+                });
+            }
         }
         UiCommand::LoadOlderMessages(key) => {
             let client = sess.client.clone();
@@ -21994,7 +23710,7 @@ async fn handle_authenticated_cmd(
             let pending_seen_bg = Arc::clone(&sess.pending_seen_by_msg);
             let tx_clone = event_tx.clone();
             let ctx_clone = egui_ctx.clone();
-            let is_cloud = is_cloud_thread(&client, &key);
+            let is_cloud = is_cloud_thread_with_db(&client, db, &key);
             let cursor_key = AppState::thread_map_key(&key.thread_id, key.thread_type);
 
             tokio::spawn(async move {
@@ -22021,107 +23737,220 @@ async fn handle_authenticated_cmd(
                 let db_has_more = probe_rows.len() > prev_limit;
                 let next_limit = prev_limit + CHAT_PAGE_SIZE;
 
-                if !db_has_more {
+                let (supports_cloud, cloud_is_oa) =
+                    thread_supports_cloud_history(&db_clone, &client, &key);
+                if !db_has_more && supports_cloud {
                     let saved_cursor = {
                         let cursors = cloud_cursors.lock().await;
                         cursors.get(&cursor_key).cloned()
                     };
                     if saved_cursor.as_ref().is_none_or(|c| c.has_more) {
-                        let oldest_msg_id = db_clone
-                            .get_oldest_message_id(&key.thread_id, key.db_type())
-                            .ok()
-                            .flatten();
-                        let local_msg_ids: Vec<String> = probe_rows
-                            .iter()
-                            .filter(|m| !m.msg_id.is_empty())
-                            .take(50)
-                            .map(|m| m.msg_id.clone())
-                            .collect();
-                        let cursor_msg_id = saved_cursor
+                        let mut cursor_msg_id = saved_cursor
                             .as_ref()
                             .map(|c| c.last_msg_id.clone())
-                            .filter(|s| !s.is_empty())
-                            .or(oldest_msg_id);
+                            .filter(|s| is_valid_cloud_cursor_id(s))
+                            .or_else(|| {
+                                db_clone
+                                    .get_oldest_message_id(&key.thread_id, key.db_type())
+                                    .ok()
+                                    .flatten()
+                                    .filter(|s| is_valid_cloud_cursor_id(s))
+                            });
+                        let mut seen_cursors: HashSet<String> = HashSet::new();
+                        if let Some(ref c) = cursor_msg_id {
+                            seen_cursors.insert(c.clone());
+                        }
+                        let mut walk_is_old =
+                            load_cloud_is_old(&db_clone, &key.thread_id, key.db_type());
+                        for page_idx in 0..3 {
+                            let current_local_ids: Vec<String> = if page_idx == 0 {
+                                probe_rows
+                                    .iter()
+                                    .filter(|m| !m.msg_id.is_empty() && m.msg_id != "0")
+                                    .take(50)
+                                    .map(|m| m.msg_id.clone())
+                                    .collect()
+                            } else {
+                                db_clone
+                                    .get_oldest_message_ids(&key.thread_id, key.db_type(), 50)
+                                    .unwrap_or_default()
+                            };
+                            let oldest_before = db_clone
+                                .get_oldest_message_id(&key.thread_id, key.db_type())
+                                .ok()
+                                .flatten();
 
-                        match client
-                            .get_cloud_message(
+                            match fetch_cloud_page_with_is_old_fallback(
+                                &client,
                                 &key.thread_id,
                                 cursor_msg_id.as_deref(),
-                                &GetCloudMessageOptions {
-                                    is_old: true,
-                                    local_msg_ids,
-                                    is_oa: is_cloud || key.thread_type == ThreadType::User,
-                                },
+                                walk_is_old,
+                                current_local_ids,
+                                cloud_is_oa,
                             )
                             .await
-                        {
-                            Ok(mut resp) => {
-                                let more = resp.has_more != 0;
-                                set_cloud_cursor(
-                                    &db_clone,
-                                    &cloud_cursors,
-                                    &key.thread_id,
-                                    key.thread_type,
-                                    resp.last_msg_id.clone(),
-                                    more,
-                                )
-                                .await;
-                                apply_cloud_undos(
-                                    &db_clone,
-                                    &key.thread_id,
-                                    key.db_type(),
-                                    &resp.undos,
-                                );
-                                apply_delete_events(&db_clone, &resp.deletes);
-                                if is_e2ee_any_thread(&e2ee_svc, &key) {
-                                    resp.messages.retain(|m| {
-                                        !is_e2ee_placeholder_msg_type(&m.msg_type)
-                                            || db_clone
-                                                .get_message(
-                                                    &key.thread_id,
-                                                    key.db_type(),
-                                                    &m.msg_id,
-                                                    &m.cli_msg_id,
-                                                )
-                                                .ok()
-                                                .flatten()
-                                                .is_none_or(|cur| {
-                                                    is_e2ee_placeholder_msg_type(&cur.msg_type)
-                                                })
-                                    });
+                            {
+                                Ok((mut resp, next_is_old)) => {
+                                    if next_is_old != walk_is_old {
+                                        walk_is_old = next_is_old;
+                                        save_cloud_is_old(
+                                            &db_clone,
+                                            &key.thread_id,
+                                            key.db_type(),
+                                            walk_is_old,
+                                        );
+                                    }
+                                    if resp.error != 0 {
+                                        tracing::warn!(
+                                            thread_id = %key.thread_id,
+                                            is_cloud,
+                                            error = resp.error,
+                                            "get_cloud_message (LoadOlderMessages) returned non-zero error"
+                                        );
+                                        if matches!(resp.error, -69 | 114) {
+                                            let existing_id = saved_cursor
+                                                .as_ref()
+                                                .map(|c| c.last_msg_id.clone())
+                                                .filter(|s| is_valid_cloud_cursor_id(s))
+                                                .unwrap_or_default();
+                                            set_cloud_cursor(
+                                                &db_clone,
+                                                &cloud_cursors,
+                                                &key.thread_id,
+                                                key.thread_type,
+                                                existing_id,
+                                                false,
+                                            )
+                                            .await;
+                                        }
+                                        break;
+                                    }
+                                    let next_cursor = resp.effective_cursor_id();
+                                    let more = resp.has_more != 0;
+                                    let valid_next = is_valid_cloud_cursor_id(&next_cursor);
+                                    let moved_older = cursor_msg_id
+                                        .as_deref()
+                                        .filter(|s| is_valid_cloud_cursor_id(s))
+                                        .is_none_or(|cur| {
+                                            is_numeric_id_newer(cur, Some(&next_cursor))
+                                        });
+                                    if (valid_next && moved_older) || !more {
+                                        let cursor_to_save = if valid_next && moved_older {
+                                            next_cursor.clone()
+                                        } else {
+                                            cursor_msg_id.clone().unwrap_or_default()
+                                        };
+                                        set_cloud_cursor(
+                                            &db_clone,
+                                            &cloud_cursors,
+                                            &key.thread_id,
+                                            key.thread_type,
+                                            cursor_to_save,
+                                            more,
+                                        )
+                                        .await;
+                                    }
+                                    apply_cloud_undos(
+                                        &db_clone,
+                                        &key.thread_id,
+                                        key.db_type(),
+                                        &resp.undos,
+                                    );
+                                    apply_delete_events(&db_clone, &resp.deletes);
+                                    if is_e2ee_any_thread(&e2ee_svc, &key) {
+                                        resp.messages.retain(|m| {
+                                            !is_e2ee_placeholder_msg_type(&m.msg_type)
+                                                || db_clone
+                                                    .get_message(
+                                                        &key.thread_id,
+                                                        key.db_type(),
+                                                        &m.msg_id,
+                                                        &m.cli_msg_id,
+                                                    )
+                                                    .ok()
+                                                    .flatten()
+                                                    .is_none_or(|cur| {
+                                                        is_e2ee_placeholder_msg_type(&cur.msg_type)
+                                                    })
+                                        });
+                                    }
+                                    persist_thread_messages_and_preview(
+                                        &db_clone,
+                                        &client,
+                                        &key,
+                                        is_cloud,
+                                        &mut resp.messages,
+                                        Some(&pending_seen_bg),
+                                    )
+                                    .await;
+                                    let oldest_after = db_clone
+                                        .get_oldest_message_id(&key.thread_id, key.db_type())
+                                        .ok()
+                                        .flatten();
+                                    let after_count = if let Some((tail_ts, tail_id)) = tail_cursor
+                                    {
+                                        db_clone
+                                            .get_messages_before_cursor(
+                                                &key.thread_id,
+                                                key.db_type(),
+                                                Some(tail_ts),
+                                                Some(tail_id.saturating_add(1)),
+                                                prev_limit + 1,
+                                            )
+                                            .map(|r| r.len())
+                                            .unwrap_or(0)
+                                    } else {
+                                        db_clone
+                                            .get_messages(
+                                                &key.thread_id,
+                                                key.db_type(),
+                                                next_limit,
+                                                None,
+                                            )
+                                            .map(|r| r.len())
+                                            .unwrap_or(0)
+                                    };
+                                    let gained_older = oldest_after != oldest_before
+                                        || after_count > probe_rows.len();
+                                    if gained_older
+                                        || !more
+                                        || !valid_next
+                                        || !moved_older
+                                        || !seen_cursors.insert(next_cursor.clone())
+                                    {
+                                        break;
+                                    }
+                                    cursor_msg_id = Some(next_cursor);
                                 }
-                                persist_thread_messages_and_preview(
-                                    &db_clone,
-                                    &client,
-                                    &key,
-                                    is_cloud,
-                                    &mut resp.messages,
-                                    Some(&pending_seen_bg),
-                                )
-                                .await;
-                            }
-                            Err(ZaloError::Api { code: Some(-69), .. }) => {
-                                let existing_id = saved_cursor
-                                    .as_ref()
-                                    .map(|c| c.last_msg_id.clone())
-                                    .unwrap_or_default();
-                                set_cloud_cursor(
-                                    &db_clone,
-                                    &cloud_cursors,
-                                    &key.thread_id,
-                                    key.thread_type,
-                                    existing_id,
-                                    false,
-                                )
-                                .await;
-                            }
-                            Err(err) => {
-                                tracing::warn!(
-                                    thread_id = %key.thread_id,
-                                    is_cloud,
-                                    error = %err,
-                                    "get_cloud_message (LoadOlderMessages) failed"
-                                );
+                                Err(ZaloError::Api {
+                                    code: Some(-69 | 114),
+                                    ..
+                                }) => {
+                                    let existing_id = saved_cursor
+                                        .as_ref()
+                                        .map(|c| c.last_msg_id.clone())
+                                        .filter(|s| is_valid_cloud_cursor_id(s))
+                                        .unwrap_or_default();
+                                    set_cloud_cursor(
+                                        &db_clone,
+                                        &cloud_cursors,
+                                        &key.thread_id,
+                                        key.thread_type,
+                                        existing_id,
+                                        false,
+                                    )
+                                    .await;
+                                    break;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        thread_id = %key.thread_id,
+                                        is_cloud,
+                                        error = %err,
+                                        "get_cloud_message (LoadOlderMessages) failed"
+                                    );
+                                    break;
+                                }
                             }
                         }
                     }
@@ -22146,13 +23975,13 @@ async fn handle_authenticated_cmd(
                         rows.remove(0);
                     }
                     normalize_loaded_messages(&mut rows);
-                    let cloud_more = {
+                    let cloud_more = if supports_cloud {
                         let guard = cloud_cursors.lock().await;
-                        if is_cloud_thread(&client, &key) || key.thread_type == ThreadType::Group {
-                            guard.get(&cursor_key).is_some_and(|c| c.has_more)
-                        } else {
-                            guard.get(&cursor_key).is_none_or(|c| c.has_more)
-                        }
+                        guard
+                            .get(&cursor_key)
+                            .map_or(!rows.is_empty(), |c| c.has_more)
+                    } else {
+                        false
                     };
                     (rows, tail_db_more || cloud_more)
                 } else {
@@ -25290,12 +27119,27 @@ async fn handle_authenticated_cmd(
             log_db_err(db.save_recent_searches(&[]), "clear recent searches");
             emit(AppEvent::RecentSearchesLoaded(Vec::new()));
         }
-        UiCommand::FindUserByPhone(phone) => {
+        UiCommand::FindUserByPhone(query) => {
             let client = sess.client.clone();
             let tx_clone = event_tx.clone();
             let ctx_clone = egui_ctx.clone();
             tokio::spawn(async move {
-                match client.find_user(&phone, AvatarSize::Small).await {
+                let clean = query.trim();
+                let res = if clean.is_empty() {
+                    Ok(None)
+                } else if clean.starts_with('@')
+                    || clean.chars().any(|c| c.is_ascii_alphabetic())
+                {
+                    let uname = clean.trim_start_matches('@').trim();
+                    if uname.is_empty() {
+                        Ok(None)
+                    } else {
+                        client.search_user_by_username(uname).await
+                    }
+                } else {
+                    client.find_user(clean, AvatarSize::Large).await
+                };
+                match res {
                     Ok(Some(user)) => {
                         let _ = tx_clone.send(AppEvent::FindUserCompleted {
                             result: Some(user),
@@ -25305,9 +27149,7 @@ async fn handle_authenticated_cmd(
                     Ok(None) => {
                         let _ = tx_clone.send(AppEvent::FindUserCompleted {
                             result: None,
-                            error: Some(
-                                "Không tìm thấy tài khoản Zalo với số điện thoại này.".into(),
-                            ),
+                            error: Some("Không tìm thấy tài khoản Zalo phù hợp.".into()),
                         });
                     }
                     Err(err) => {
@@ -25335,32 +27177,40 @@ async fn handle_authenticated_cmd(
                         });
                     }
                     Err(err) => {
+                        let cached_sent = caches.sent.lock().await.clone();
+                        let _ = tx_clone.send(AppEvent::SentRequestsUpdated(cached_sent));
+                        refresh_friend_requests_and_suggestions(&client, &caches, &tx_clone).await;
                         let _ = tx_clone.send(AppEvent::Toast {
                             text: friendly_error_text("Không gửi được lời mời", &err),
                             is_error: true,
                         });
                     }
                 }
+                let _ = tx_clone.send(AppEvent::ProfileActionFinished(user_id));
                 ctx_clone.request_repaint();
             });
         }
         UiCommand::AcceptFriendRequest(uid) => {
-            {
+            let prev_incoming = {
                 let mut reqs = sess.incoming_requests_cache.lock().await;
+                let prev = reqs.clone();
                 let before = reqs.len();
                 reqs.retain(|r| r.uid != uid);
                 if reqs.len() != before {
                     emit(AppEvent::IncomingRequestsLoaded(reqs.clone()));
                 }
-            }
-            {
+                prev
+            };
+            let prev_incoming_raw = {
                 let mut recs = sess.incoming_friend_requests_cache.lock().await;
+                let prev = recs.clone();
                 let before = recs.len();
                 recs.retain(|r| r.user_id != uid);
                 if recs.len() != before {
                     emit(AppEvent::IncomingFriendRequestsLoaded(recs.clone()));
                 }
-            }
+                prev
+            };
             let client = sess.client.clone();
             let db_clone = db.clone();
             let caches = sess.friend_request_caches();
@@ -25390,6 +27240,13 @@ async fn handle_authenticated_cmd(
                         });
                     }
                     Err(err) => {
+                        *caches.incoming.lock().await = prev_incoming.clone();
+                        *caches.incoming_raw.lock().await = prev_incoming_raw.clone();
+                        let _ = tx_clone.send(AppEvent::IncomingRequestsLoaded(prev_incoming));
+                        let _ = tx_clone.send(AppEvent::IncomingFriendRequestsLoaded(prev_incoming_raw));
+                        if let Ok(list) = db_clone.list_all_users() {
+                            let _ = tx_clone.send(AppEvent::UsersUpdated(list));
+                        }
                         refresh_friend_requests_and_suggestions(&client, &caches, &tx_clone).await;
                         let _ = tx_clone.send(AppEvent::Toast {
                             text: friendly_error_text("Lỗi đồng ý kết bạn", &err),
@@ -25397,26 +27254,31 @@ async fn handle_authenticated_cmd(
                         });
                     }
                 }
+                let _ = tx_clone.send(AppEvent::ProfileActionFinished(uid));
                 ctx_clone.request_repaint();
             });
         }
         UiCommand::RejectFriendRequest(uid) => {
-            {
+            let prev_incoming = {
                 let mut reqs = sess.incoming_requests_cache.lock().await;
+                let prev = reqs.clone();
                 let before = reqs.len();
                 reqs.retain(|r| r.uid != uid);
                 if reqs.len() != before {
                     emit(AppEvent::IncomingRequestsLoaded(reqs.clone()));
                 }
-            }
-            {
+                prev
+            };
+            let prev_incoming_raw = {
                 let mut recs = sess.incoming_friend_requests_cache.lock().await;
+                let prev = recs.clone();
                 let before = recs.len();
                 recs.retain(|r| r.user_id != uid);
                 if recs.len() != before {
                     emit(AppEvent::IncomingFriendRequestsLoaded(recs.clone()));
                 }
-            }
+                prev
+            };
             let client = sess.client.clone();
             let caches = sess.friend_request_caches();
             let tx_clone = event_tx.clone();
@@ -25431,6 +27293,10 @@ async fn handle_authenticated_cmd(
                         });
                     }
                     Err(err) => {
+                        *caches.incoming.lock().await = prev_incoming.clone();
+                        *caches.incoming_raw.lock().await = prev_incoming_raw.clone();
+                        let _ = tx_clone.send(AppEvent::IncomingRequestsLoaded(prev_incoming));
+                        let _ = tx_clone.send(AppEvent::IncomingFriendRequestsLoaded(prev_incoming_raw));
                         refresh_friend_requests_and_suggestions(&client, &caches, &tx_clone).await;
                         let _ = tx_clone.send(AppEvent::Toast {
                             text: friendly_error_text("Lỗi từ chối lời mời", &err),
@@ -25438,6 +27304,7 @@ async fn handle_authenticated_cmd(
                         });
                     }
                 }
+                let _ = tx_clone.send(AppEvent::ProfileActionFinished(uid));
                 ctx_clone.request_repaint();
             });
         }
@@ -25457,6 +27324,8 @@ async fn handle_authenticated_cmd(
                     }
                     Err(err) => {
                         tracing::warn!(uid = %uid, error = %err, "undo_friend_request failed");
+                        let cached_sent = caches.sent.lock().await.clone();
+                        let _ = tx_clone.send(AppEvent::SentRequestsUpdated(cached_sent));
                         refresh_friend_requests_and_suggestions(&client, &caches, &tx_clone).await;
                         let _ = tx_clone.send(AppEvent::Toast {
                             text: friendly_error_text("Không thu hồi được lời mời", &err),
@@ -25464,6 +27333,7 @@ async fn handle_authenticated_cmd(
                         });
                     }
                 }
+                let _ = tx_clone.send(AppEvent::ProfileActionFinished(uid));
                 ctx_clone.request_repaint();
             });
         }
@@ -25476,6 +27346,14 @@ async fn handle_authenticated_cmd(
                 match client.remove_friend(&uid).await {
                     Ok(()) => {
                         log_db_err(db_clone.set_user_friend(&uid, false), "set_user_friend false");
+                        log_db_err(
+                            db_clone.set_user_close_friend(&uid, false),
+                            "remove_friend clear close friend",
+                        );
+                        let _ = tx_clone.send(AppEvent::CloseFriendUpdated {
+                            uid: uid.clone(),
+                            is_close: false,
+                        });
                         if let Ok(users) = db_clone.list_all_users() {
                             let _ = tx_clone.send(AppEvent::UsersUpdated(users));
                         }
@@ -25495,6 +27373,7 @@ async fn handle_authenticated_cmd(
                         });
                     }
                 }
+                let _ = tx_clone.send(AppEvent::ProfileActionFinished(uid));
                 ctx_clone.request_repaint();
             });
         }
@@ -25507,7 +27386,15 @@ async fn handle_authenticated_cmd(
                 match client.block_user(&uid).await {
                     Ok(()) => {
                         log_db_err(db_clone.set_user_friend(&uid, false), "block_user unfriend local");
+                        log_db_err(
+                            db_clone.set_user_close_friend(&uid, false),
+                            "block_user clear close friend",
+                        );
                         log_db_err(db_clone.set_user_blocked(&uid, true), "block_user local flag");
+                        let _ = tx_clone.send(AppEvent::CloseFriendUpdated {
+                            uid: uid.clone(),
+                            is_close: false,
+                        });
                         if let Ok(users) = db_clone.list_all_users() {
                             let _ = tx_clone.send(AppEvent::UsersUpdated(users));
                         }
@@ -25527,6 +27414,7 @@ async fn handle_authenticated_cmd(
                         });
                     }
                 }
+                let _ = tx_clone.send(AppEvent::ProfileActionFinished(uid));
                 ctx_clone.request_repaint();
             });
         }
@@ -25549,8 +27437,13 @@ async fn handle_authenticated_cmd(
                 let contact_user = db_clone.get_user(&contact_uid).ok().flatten();
                 let contact_name = contact_user
                     .as_ref()
-                    .map(|u| u.display_name.clone())
-                    .filter(|s| !s.is_empty())
+                    .and_then(|u| {
+                        [u.display_name.as_str(), u.zalo_name.as_str()]
+                            .into_iter()
+                            .map(str::trim)
+                            .find(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
                     .unwrap_or_else(|| contact_uid.clone());
                 let contact_avatar = contact_user
                     .as_ref()
@@ -25986,6 +27879,7 @@ async fn handle_authenticated_cmd(
         UiCommand::LeaveGroup { group_id, silent } => {
             let client = sess.client.clone();
             let db_clone = db.clone();
+            let cloud_cursors_clone = Arc::clone(&sess.cloud_cursors);
             let active_thread = Arc::clone(&sess.active_thread);
             let tx_clone = event_tx.clone();
             let ctx_clone = egui_ctx.clone();
@@ -25997,6 +27891,13 @@ async fn handle_authenticated_cmd(
                             db_clone.delete_conversation(&group_id, thread_type::GROUP),
                             "leave_group delete_conversation",
                         );
+                        clear_cloud_thread_state(
+                            &db_clone,
+                            &cloud_cursors_clone,
+                            &group_id,
+                            ThreadType::Group,
+                        )
+                        .await;
                         log_db_err(
                             db_clone.clear_thread_media_store(&group_id, thread_type::GROUP),
                             "leave_group clear_thread_media_store",
@@ -27873,6 +29774,9 @@ async fn handle_authenticated_cmd(
                         });
                     }
                     Err(err) => {
+                        if let Ok(users) = db_clone.list_all_users() {
+                            let _ = tx_clone.send(AppEvent::UsersUpdated(users));
+                        }
                         let _ = tx_clone.send(AppEvent::Toast {
                             text: friendly_error_text("Không cập nhật được tên gợi nhớ", &err),
                             is_error: true,
@@ -27883,19 +29787,45 @@ async fn handle_authenticated_cmd(
             });
         }
         UiCommand::LoadCommonGroups(uid) => {
+            let clean_uid = uid.trim().to_string();
+            if clean_uid.is_empty() {
+                return;
+            }
             let client = sess.client.clone();
+            let db_clone = db.clone();
             let tx_clone = event_tx.clone();
             let ctx_clone = egui_ctx.clone();
             tokio::spawn(async move {
-                if let Ok(entries) = client.get_common_groups(&[uid.as_str()]).await {
-                    let group_ids = entries
-                        .into_iter()
-                        .find(|e| e.user_id == uid)
-                        .map(|e| e.group_ids)
-                        .unwrap_or_default();
-                    let _ = tx_clone.send(AppEvent::CommonGroupsLoaded { uid, group_ids });
-                    ctx_clone.request_repaint();
-                }
+                let local_groups = db_clone
+                    .find_local_common_groups(&clean_uid)
+                    .unwrap_or_default();
+                let group_ids = match client.get_common_groups(&[clean_uid.as_str()]).await {
+                    Ok(entries) => {
+                        let api_groups = entries
+                            .into_iter()
+                            .find(|e| e.user_id.trim() == clean_uid)
+                            .map(|e| e.group_ids)
+                            .unwrap_or_default();
+                        let mut merged = Vec::with_capacity(api_groups.len() + local_groups.len());
+                        let mut seen = HashSet::new();
+                        for gid in api_groups.into_iter().chain(local_groups) {
+                            let clean_gid = gid.trim().to_string();
+                            if !clean_gid.is_empty() && seen.insert(clean_gid.clone()) {
+                                merged.push(clean_gid);
+                            }
+                        }
+                        merged
+                    }
+                    Err(err) => {
+                        tracing::debug!(uid = %clean_uid, error = %err, "get_common_groups failed; using local groups");
+                        local_groups
+                    }
+                };
+                let _ = tx_clone.send(AppEvent::CommonGroupsLoaded {
+                    uid: clean_uid,
+                    group_ids,
+                });
+                ctx_clone.request_repaint();
             });
         }
         UiCommand::LoadBlockedUsers => {
@@ -27904,48 +29834,13 @@ async fn handle_authenticated_cmd(
             let tx_clone = event_tx.clone();
             let ctx_clone = egui_ctx.clone();
             tokio::spawn(async move {
-                let mut all_db_users = Vec::new();
-                let mut all_blocked_uids = Vec::new();
-                let mut any_ok = false;
-                let mut first_page_has_more = false;
-                let now = Utc::now().timestamp_millis();
-                for page in 1..=50u32 {
-                    match client.get_blocked_users(page, 50).await {
-                        Ok(resp) => {
-                            any_ok = true;
-                            if page == 1 {
-                                first_page_has_more = resp.has_more;
-                            }
-                            let page_empty = resp.profiles.is_empty();
-                            for u in &resp.profiles {
-                                if !u.user_id.is_empty() {
-                                    all_blocked_uids.push(u.user_id.clone());
-                                }
-                                let mut du = proto_user_to_db(u, false, now);
-                                du.is_blocked = true;
-                                all_db_users.push(du);
-                            }
-                            if !resp.has_more || page_empty {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-                if any_ok {
-                    if !all_db_users.is_empty() {
-                        log_db_err(db_clone.upsert_users(&all_db_users), "load blocked upsert");
-                    }
-                    log_db_err(
-                        db_clone.sync_blocked_users(&all_blocked_uids),
-                        "load blocked sync_blocked_users",
-                    );
-                }
+                let (last_ok_page, last_has_more) =
+                    sync_all_blocked_users(&client, &db_clone, "load blocked").await;
                 if let Ok(list) = db_clone.list_blocked_users() {
                     let _ = tx_clone.send(AppEvent::BlockedUsersPageLoaded {
                         users: list,
-                        page: 1,
-                        has_more: first_page_has_more,
+                        page: last_ok_page.max(1),
+                        has_more: last_has_more,
                     });
                 }
                 if let Ok(users) = db_clone.list_all_users() {
@@ -27963,7 +29858,8 @@ async fn handle_authenticated_cmd(
             tokio::spawn(async move {
                 if let Ok(resp) = client.get_blocked_users(target_page as u32, 50).await {
                     let now = Utc::now().timestamp_millis();
-                    let db_users: Vec<DbUser> = resp
+                    let page_empty = resp.profiles.is_empty();
+                    let mut db_users: Vec<DbUser> = resp
                         .profiles
                         .iter()
                         .map(|u| {
@@ -27973,12 +29869,16 @@ async fn handle_authenticated_cmd(
                         })
                         .collect();
                     if !db_users.is_empty() {
-                        log_db_err(db_clone.upsert_users(&db_users), "load blocked page upsert");
+                        preserve_existing_avatars(&db_clone, &mut db_users);
+                        log_db_err(
+                            db_clone.upsert_users_preserve_friendship(&db_users),
+                            "load blocked page upsert",
+                        );
                     }
                     let _ = tx_clone.send(AppEvent::BlockedUsersPageLoaded {
                         users: db_users,
                         page: target_page,
-                        has_more: resp.has_more,
+                        has_more: resp.has_more && !page_empty,
                     });
                     if let Ok(users) = db_clone.list_all_users() {
                         let _ = tx_clone.send(AppEvent::UsersUpdated(users));
@@ -28014,30 +29914,44 @@ async fn handle_authenticated_cmd(
                         });
                     }
                 }
+                let _ = tx_clone.send(AppEvent::ProfileActionFinished(uid));
                 ctx_clone.request_repaint();
             });
         }
         UiCommand::RefreshSelfProfile => {
             let client = sess.client.clone();
             let db_clone = db.clone();
+            let cache_clone = media_cache.clone();
             let tx_clone = event_tx.clone();
             let ctx_clone = egui_ctx.clone();
             tokio::spawn(async move {
                 let uid = client.uid().to_string();
+                let (old_avatar, old_cover) = db_clone
+                    .get_user(&uid)
+                    .ok()
+                    .flatten()
+                    .map(|u| (u.avatar, u.cover))
+                    .unwrap_or_default();
                 if let Err(err) = fetch_and_save_self_profile(
                     &client,
                     &db_clone,
+                    Some(&cache_clone),
+                    Some(old_avatar.as_str()),
+                    Some(old_cover.as_str()),
                     None,
                     None,
-                    None,
-                    None,
+                    true,
+                    Some(&ctx_clone),
                     &tx_clone,
                 )
                 .await
                 {
-                    let _ = tx_clone.send(AppEvent::SelfProfileUpdateFailed(
-                        friendly_error_text("Không làm mới được hồ sơ cá nhân", &err),
-                    ));
+                    let msg = friendly_error_text("Không làm mới được hồ sơ cá nhân", &err);
+                    let _ = tx_clone.send(AppEvent::ProfileFetchFailed {
+                        uid: uid.clone(),
+                        error: msg.clone(),
+                    });
+                    let _ = tx_clone.send(AppEvent::SelfProfileUpdateFailed(msg));
                 }
                 let _ = tx_clone.send(AppEvent::UserProfileFetchFinished(uid));
                 ctx_clone.request_repaint();
@@ -28057,7 +29971,10 @@ async fn handle_authenticated_cmd(
                             None,
                             None,
                             None,
+                            None,
                             Some(mode),
+                            true,
+                            Some(&ctx_clone),
                             &tx_clone,
                         )
                         .await
@@ -28087,6 +30004,9 @@ async fn handle_authenticated_cmd(
                         }
                     }
                     Err(err) => {
+                        if let Ok(Some(local_me)) = db_clone.get_user(client.uid()) {
+                            let _ = tx_clone.send(AppEvent::SelfProfileUpdated(local_me));
+                        }
                         let _ = tx_clone.send(AppEvent::SelfProfileUpdateFailed(
                             friendly_error_text("Không cập nhật được chế độ tài khoản", &err),
                         ));
@@ -28101,6 +30021,7 @@ async fn handle_authenticated_cmd(
             dob_ymd,
             status,
             avatar_path,
+            update_core_info,
         } => {
             let client = sess.client.clone();
             let db_clone = db.clone();
@@ -28108,36 +30029,109 @@ async fn handle_authenticated_cmd(
             let tx_clone = event_tx.clone();
             let ctx_clone = egui_ctx.clone();
             tokio::spawn(async move {
-                let old_avatar = db_clone
-                    .get_user(client.uid())
-                    .ok()
-                    .flatten()
-                    .map(|u| u.avatar)
+                let prev_user = db_clone.get_user(client.uid()).ok().flatten();
+                let old_avatar = prev_user
+                    .as_ref()
+                    .map(|u| u.avatar.clone())
                     .unwrap_or_default();
-                if let Err(err) = client
-                    .update_self_profile(&name, gender, dob_ymd.as_deref())
-                    .await
-                {
-                    let _ = tx_clone.send(AppEvent::SelfProfileUpdateFailed(
-                        friendly_error_text("Không cập nhật được hồ sơ", &err),
-                    ));
-                    ctx_clone.request_repaint();
-                    return;
+                let old_cover = prev_user
+                    .as_ref()
+                    .map(|u| u.cover.clone())
+                    .unwrap_or_default();
+                let mut any_server_write = false;
+                let committed_dob = if update_core_info {
+                    dob_ymd.clone()
+                } else {
+                    None
+                };
+                let mut committed_status: Option<String> = None;
+
+                if update_core_info {
+                    let safe_gender = if matches!(gender, 0 | 1) {
+                        gender
+                    } else {
+                        prev_user
+                            .as_ref()
+                            .map(|u| u.gender)
+                            .filter(|g| matches!(g, 0 | 1))
+                            .unwrap_or(-1)
+                    };
+                    if let Err(err) = client
+                        .update_self_profile(&name, safe_gender, dob_ymd.as_deref())
+                        .await
+                    {
+                        let _ = tx_clone.send(AppEvent::SelfProfileUpdateFailed(
+                            friendly_error_text("Không cập nhật được hồ sơ", &err),
+                        ));
+                        ctx_clone.request_repaint();
+                        return;
+                    }
+                    any_server_write = true;
                 }
-                if let Some(ref bio) = status
-                    && let Err(err) = client.update_self_status(bio).await
-                {
-                    let _ = tx_clone.send(AppEvent::SelfProfileUpdateFailed(
-                        friendly_error_text("Không cập nhật được tiểu sử", &err),
-                    ));
-                    ctx_clone.request_repaint();
-                    return;
+
+                if let Some(ref bio) = status {
+                    match client.update_self_status(bio).await {
+                        Ok(_) => {
+                            any_server_write = true;
+                            committed_status = Some(bio.clone());
+                        }
+                        Err(err) => {
+                            if any_server_write
+                                && let Ok(saved) = fetch_and_save_self_profile(
+                                    &client,
+                                    &db_clone,
+                                    Some(&cache_clone),
+                                    Some(old_avatar.as_str()),
+                                    Some(old_cover.as_str()),
+                                    None,
+                                    None,
+                                    true,
+                                    Some(&ctx_clone),
+                                    &tx_clone,
+                                )
+                                .await
+                            {
+                                let _ = tx_clone.send(AppEvent::SelfProfilePartialSaved {
+                                    user: saved,
+                                    committed_dob: committed_dob.clone(),
+                                    committed_status: None,
+                                });
+                            }
+                            let _ = tx_clone.send(AppEvent::SelfProfileUpdateFailed(
+                                friendly_error_text("Không cập nhật được tiểu sử", &err),
+                            ));
+                            ctx_clone.request_repaint();
+                            return;
+                        }
+                    }
                 }
+
                 let had_avatar_upload = avatar_path.is_some();
                 if let Some(avt_path) = avatar_path {
                     let bytes = match tokio::fs::read(&avt_path).await {
                         Ok(b) => b,
                         Err(err) => {
+                            if any_server_write
+                                && let Ok(saved) = fetch_and_save_self_profile(
+                                    &client,
+                                    &db_clone,
+                                    Some(&cache_clone),
+                                    Some(old_avatar.as_str()),
+                                    Some(old_cover.as_str()),
+                                    status.as_deref(),
+                                    None,
+                                    true,
+                                    Some(&ctx_clone),
+                                    &tx_clone,
+                                )
+                                .await
+                            {
+                                let _ = tx_clone.send(AppEvent::SelfProfilePartialSaved {
+                                    user: saved,
+                                    committed_dob: committed_dob.clone(),
+                                    committed_status: committed_status.clone(),
+                                });
+                            }
                             let _ = tx_clone.send(AppEvent::SelfProfileUpdateFailed(
                                 friendly_error_text("Không đọc được tệp ảnh đại diện", &err),
                             ));
@@ -28151,6 +30145,27 @@ async fn handle_authenticated_cmd(
                         .unwrap_or("avatar.jpg")
                         .to_string();
                     if let Err(err) = client.upload_self_avatar(&bytes, &fname, 240).await {
+                        if any_server_write
+                            && let Ok(saved) = fetch_and_save_self_profile(
+                                &client,
+                                &db_clone,
+                                Some(&cache_clone),
+                                Some(old_avatar.as_str()),
+                                Some(old_cover.as_str()),
+                                status.as_deref(),
+                                None,
+                                true,
+                                Some(&ctx_clone),
+                                &tx_clone,
+                            )
+                            .await
+                        {
+                            let _ = tx_clone.send(AppEvent::SelfProfilePartialSaved {
+                                user: saved,
+                                committed_dob: committed_dob.clone(),
+                                committed_status: committed_status.clone(),
+                            });
+                        }
                         let _ = tx_clone.send(AppEvent::SelfProfileUpdateFailed(
                             friendly_error_text("Không tải lên được ảnh đại diện", &err),
                         ));
@@ -28158,20 +30173,40 @@ async fn handle_authenticated_cmd(
                         return;
                     }
                 }
+
                 let cache_opt = had_avatar_upload.then_some(&cache_clone);
                 let old_avt_opt = had_avatar_upload.then_some(old_avatar.as_str());
+                let old_cov_opt = had_avatar_upload.then_some(old_cover.as_str());
                 match fetch_and_save_self_profile(
                     &client,
                     &db_clone,
                     cache_opt,
                     old_avt_opt,
+                    old_cov_opt,
                     status.as_deref(),
                     None,
+                    !had_avatar_upload,
+                    Some(&ctx_clone),
                     &tx_clone,
                 )
                 .await
                 {
-                    Ok(_) => {
+                    Ok(saved) => {
+                        if had_avatar_upload {
+                            fetch_and_emit_full_avatar(&client, client.uid(), &tx_clone, &ctx_clone)
+                                .await;
+                            if let Ok(resp) = client.get_avatar_list(1, 30, None).await {
+                                let next_id = (!resp.next_photo_id.trim().is_empty())
+                                    .then_some(resp.next_photo_id);
+                                let _ = tx_clone.send(AppEvent::AvatarHistoryLoaded {
+                                    photos: resp.photos,
+                                    next_photo_id: next_id,
+                                    has_more: resp.has_more,
+                                    append: false,
+                                });
+                            }
+                        }
+                        let _ = tx_clone.send(AppEvent::SelfProfileSaveFinished(saved));
                         let _ = tx_clone.send(AppEvent::Toast {
                             text: "Đã cập nhật hồ sơ cá nhân.".into(),
                             is_error: false,
@@ -28199,6 +30234,95 @@ async fn handle_authenticated_cmd(
                     let _ = tx_clone.send(AppEvent::SelfAvatarPicked(file.path().to_path_buf()));
                     ctx_clone.request_repaint();
                 }
+            });
+        }
+        UiCommand::UploadSelfAvatar(avt_path) => {
+            let client = sess.client.clone();
+            let db_clone = db.clone();
+            let cache_clone = media_cache.clone();
+            let tx_clone = event_tx.clone();
+            let ctx_clone = egui_ctx.clone();
+            tokio::spawn(async move {
+                let (old_avatar, old_cover) = db_clone
+                    .get_user(client.uid())
+                    .ok()
+                    .flatten()
+                    .map(|u| (u.avatar, u.cover))
+                    .unwrap_or_default();
+                match tokio::fs::read(&avt_path).await {
+                    Ok(bytes) => {
+                        let fname = avt_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("avatar.jpg")
+                            .to_string();
+                        match client.upload_self_avatar(&bytes, &fname, 240).await {
+                            Ok(_) => {
+                                let _ = fetch_and_save_self_profile(
+                                    &client,
+                                    &db_clone,
+                                    Some(&cache_clone),
+                                    Some(old_avatar.as_str()),
+                                    Some(old_cover.as_str()),
+                                    None,
+                                    None,
+                                    false,
+                                    Some(&ctx_clone),
+                                    &tx_clone,
+                                )
+                                .await;
+                                fetch_and_emit_full_avatar(
+                                    &client,
+                                    client.uid(),
+                                    &tx_clone,
+                                    &ctx_clone,
+                                )
+                                .await;
+                                match client.get_avatar_list(1, 30, None).await {
+                                    Ok(resp) => {
+                                        let next_id = (!resp.next_photo_id.trim().is_empty())
+                                            .then_some(resp.next_photo_id);
+                                        let _ = tx_clone.send(AppEvent::AvatarHistoryLoaded {
+                                            photos: resp.photos,
+                                            next_photo_id: next_id,
+                                            has_more: resp.has_more,
+                                            append: false,
+                                        });
+                                    }
+                                    Err(err) => {
+                                        let _ = tx_clone.send(AppEvent::AvatarHistoryFailed(
+                                            friendly_error_text(
+                                                "Không tải được lịch sử ảnh đại diện",
+                                                &err,
+                                            ),
+                                        ));
+                                    }
+                                }
+                                let _ = tx_clone.send(AppEvent::Toast {
+                                    text: "Đã cập nhật ảnh đại diện.".into(),
+                                    is_error: false,
+                                });
+                            }
+                            Err(err) => {
+                                let _ = tx_clone.send(AppEvent::Toast {
+                                    text: friendly_error_text(
+                                        "Không tải lên được ảnh đại diện",
+                                        &err,
+                                    ),
+                                    is_error: true,
+                                });
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx_clone.send(AppEvent::Toast {
+                            text: friendly_error_text("Không đọc được tệp ảnh đại diện", &err),
+                            is_error: true,
+                        });
+                    }
+                }
+                let _ = tx_clone.send(AppEvent::AvatarHistoryActionFinished);
+                ctx_clone.request_repaint();
             });
         }
         UiCommand::LoadAccountSettings => {
@@ -28937,6 +31061,7 @@ async fn handle_authenticated_cmd(
         UiCommand::DisperseGroup(group_id) => {
             let client = sess.client.clone();
             let db_clone = db.clone();
+            let cloud_cursors_clone = Arc::clone(&sess.cloud_cursors);
             let active_thread = Arc::clone(&sess.active_thread);
             let tx_clone = event_tx.clone();
             let ctx_clone = egui_ctx.clone();
@@ -28948,6 +31073,13 @@ async fn handle_authenticated_cmd(
                             db_clone.delete_conversation(&group_id, thread_type::GROUP),
                             "disperse delete_conversation",
                         );
+                        clear_cloud_thread_state(
+                            &db_clone,
+                            &cloud_cursors_clone,
+                            &group_id,
+                            ThreadType::Group,
+                        )
+                        .await;
                         log_db_err(
                             db_clone.clear_thread_media_store(&group_id, thread_type::GROUP),
                             "disperse clear_thread_media_store",
@@ -29331,21 +31463,47 @@ async fn handle_authenticated_cmd(
                         extra_profile,
                         &clean_uid,
                         Utc::now().timestamp_millis(),
+                        true,
                     ) {
                         if let Some(prev) = db_clone.get_user(&clean_uid).ok().flatten() {
                             du.is_friend |= prev.is_friend;
                             du.alias = prev.alias;
                             du.is_blocked |= prev.is_blocked;
+                            if extra_profile.is_none()
+                                && du.cover.trim().is_empty()
+                                && !prev.cover.trim().is_empty()
+                            {
+                                du.cover = prev.cover;
+                            }
                         }
                         log_db_err(
                             db_clone.upsert_authoritative_profile(&du),
                             "fetch self profile upsert",
                         );
                         let saved = db_clone.get_user(&clean_uid).ok().flatten().unwrap_or(du);
+                        emit_or_fetch_biz_profile(
+                            &saved,
+                            &client,
+                            &clean_uid,
+                            &tx_clone,
+                            &ctx_clone,
+                            false,
+                        );
                         let _ = tx_clone.send(AppEvent::SelfProfileUpdated(saved));
                         if let Ok(users) = db_clone.list_all_users() {
                             let _ = tx_clone.send(AppEvent::UsersUpdated(users));
                         }
+                    } else {
+                        let err_msg = match (&acct_res, &info_res) {
+                            (Err(err), _) | (_, Err(err)) => {
+                                friendly_error_text("Không tải được thông tin cá nhân", err)
+                            }
+                            _ => "Không tải được thông tin cá nhân.".to_string(),
+                        };
+                        let _ = tx_clone.send(AppEvent::ProfileFetchFailed {
+                            uid: clean_uid.clone(),
+                            error: err_msg,
+                        });
                     }
                 } else {
                     match client
@@ -29362,6 +31520,9 @@ async fn handle_authenticated_cmd(
                                     was_friend,
                                     Utc::now().timestamp_millis(),
                                 );
+                                if du.uid.trim().is_empty() {
+                                    du.uid = clean_uid.clone();
+                                }
                                 if let Some(prev) = existing {
                                     du.alias = prev.alias;
                                     du.is_blocked = u.is_blocked != 0 || prev.is_blocked;
@@ -29388,6 +31549,21 @@ async fn handle_authenticated_cmd(
                                     "fetch user profile unchanged upsert",
                                 );
                                 updated_user = true;
+                            } else {
+                                let _ = tx_clone.send(AppEvent::ProfileFetchFailed {
+                                    uid: clean_uid.clone(),
+                                    error: "Không tìm thấy thông tin tài khoản.".into(),
+                                });
+                            }
+                            if let Some(profile_user) = db_clone.get_user(&clean_uid).ok().flatten() {
+                                emit_or_fetch_biz_profile(
+                                    &profile_user,
+                                    &client,
+                                    &clean_uid,
+                                    &tx_clone,
+                                    &ctx_clone,
+                                    true,
+                                );
                             }
                             if updated_user && let Ok(users) = db_clone.list_all_users() {
                                 let _ = tx_clone.send(AppEvent::UsersUpdated(users));
@@ -29395,26 +31571,37 @@ async fn handle_authenticated_cmd(
                         }
                         Err(err) => {
                             tracing::warn!(uid = %clean_uid, error = %err, "FetchUserProfile failed");
+                            let _ = tx_clone.send(AppEvent::ProfileFetchFailed {
+                                uid: clean_uid.clone(),
+                                error: friendly_error_text(
+                                    "Không tải được thông tin cá nhân",
+                                    &err,
+                                ),
+                            });
                         }
                     }
                 }
 
-                let conv_type = resolve_peer_conv_type(&db_clone, &clean_uid);
-                match client.last_online_with_conv_type(&clean_uid, conv_type).await {
-                    Ok(lo) => {
-                        let _ = tx_clone.send(AppEvent::LastOnlineUpdated {
-                            uid: clean_uid.clone(),
-                            show_online_status: lo.settings.show_online_status,
-                            last_online_ms: lo.last_online,
-                        });
-                    }
-                    Err(err) => {
-                        tracing::debug!(
-                            uid = %clean_uid,
-                            conv_type,
-                            error = %err,
-                            "FetchUserProfile last_online failed"
-                        );
+                if !is_self {
+                    let conv_type = resolve_peer_conv_type(&db_clone, &clean_uid);
+                    if conv_type != 2 {
+                        match client.last_online_with_conv_type(&clean_uid, conv_type).await {
+                            Ok(lo) => {
+                                let _ = tx_clone.send(AppEvent::LastOnlineUpdated {
+                                    uid: clean_uid.clone(),
+                                    show_online_status: lo.settings.show_online_status,
+                                    last_online_ms: lo.last_online,
+                                });
+                            }
+                            Err(err) => {
+                                tracing::debug!(
+                                    uid = %clean_uid,
+                                    conv_type,
+                                    error = %err,
+                                    "FetchUserProfile last_online failed"
+                                );
+                            }
+                        }
                     }
                 }
                 let _ = tx_clone.send(AppEvent::UserProfileFetchFinished(clean_uid));
@@ -29761,8 +31948,11 @@ async fn handle_authenticated_cmd(
                             &db_clone,
                             None,
                             None,
+                            None,
                             Some(&status),
                             None,
+                            true,
+                            Some(&ctx_clone),
                             &tx_clone,
                         )
                         .await
@@ -31101,10 +33291,10 @@ async fn handle_authenticated_cmd(
                         });
                     }
                     Err(err) => {
-                        let _ = tx_clone.send(AppEvent::Toast {
-                            text: friendly_error_text("Không tải được lịch sử ảnh đại diện", &err),
-                            is_error: true,
-                        });
+                        let _ = tx_clone.send(AppEvent::AvatarHistoryFailed(friendly_error_text(
+                            "Không tải được lịch sử ảnh đại diện",
+                            &err,
+                        )));
                     }
                 }
                 ctx_clone.request_repaint();
@@ -31120,11 +33310,11 @@ async fn handle_authenticated_cmd(
             let tx_clone = event_tx.clone();
             let ctx_clone = egui_ctx.clone();
             tokio::spawn(async move {
-                let old_avatar = db_clone
+                let (old_avatar, old_cover) = db_clone
                     .get_user(client.uid())
                     .ok()
                     .flatten()
-                    .map(|u| u.avatar)
+                    .map(|u| (u.avatar, u.cover))
                     .unwrap_or_default();
                 match client.reuse_avatar(&photo_id, post_social).await {
                     Ok(_) => {
@@ -31133,13 +33323,33 @@ async fn handle_authenticated_cmd(
                             &db_clone,
                             Some(&cache_clone),
                             Some(&old_avatar),
+                            Some(&old_cover),
                             None,
                             None,
+                            false,
+                            Some(&ctx_clone),
                             &tx_clone,
                         )
                         .await
                         {
                             Ok(_) => {
+                                fetch_and_emit_full_avatar(
+                                    &client,
+                                    client.uid(),
+                                    &tx_clone,
+                                    &ctx_clone,
+                                )
+                                .await;
+                                if let Ok(resp) = client.get_avatar_list(1, 30, None).await {
+                                    let next_id = (!resp.next_photo_id.trim().is_empty())
+                                        .then_some(resp.next_photo_id);
+                                    let _ = tx_clone.send(AppEvent::AvatarHistoryLoaded {
+                                        photos: resp.photos,
+                                        next_photo_id: next_id,
+                                        has_more: resp.has_more,
+                                        append: false,
+                                    });
+                                }
                                 let _ = tx_clone.send(AppEvent::Toast {
                                     text: "Đã đặt lại ảnh đại diện.".into(),
                                     is_error: false,
@@ -31161,6 +33371,7 @@ async fn handle_authenticated_cmd(
                         ));
                     }
                 }
+                let _ = tx_clone.send(AppEvent::AvatarHistoryActionFinished);
                 ctx_clone.request_repaint();
             });
         }
@@ -31169,22 +33380,34 @@ async fn handle_authenticated_cmd(
                 return;
             }
             let client = sess.client.clone();
+            let db_clone = db.clone();
+            let cache_clone = media_cache.clone();
             let tx_clone = event_tx.clone();
             let ctx_clone = egui_ctx.clone();
             tokio::spawn(async move {
                 let refs: Vec<&str> = photo_ids.iter().map(String::as_str).collect();
                 match client.delete_avatars(&refs).await {
                     Ok(_) => {
-                        if let Ok(resp) = client.get_avatar_list(1, 30, None).await {
-                            let next_id = (!resp.next_photo_id.trim().is_empty())
-                                .then_some(resp.next_photo_id);
-                            let _ = tx_clone.send(AppEvent::AvatarHistoryLoaded {
-                                photos: resp.photos,
-                                next_photo_id: next_id,
-                                has_more: resp.has_more,
-                                append: false,
-                            });
-                        }
+                        let _ = tx_clone.send(AppEvent::AvatarHistoryDeleted(photo_ids.clone()));
+                        let (old_avatar, old_cover) = db_clone
+                            .get_user(client.uid())
+                            .ok()
+                            .flatten()
+                            .map(|u| (u.avatar, u.cover))
+                            .unwrap_or_default();
+                        let _ = fetch_and_save_self_profile(
+                            &client,
+                            &db_clone,
+                            Some(&cache_clone),
+                            Some(old_avatar.as_str()),
+                            Some(old_cover.as_str()),
+                            None,
+                            None,
+                            false,
+                            Some(&ctx_clone),
+                            &tx_clone,
+                        )
+                        .await;
                         let _ = tx_clone.send(AppEvent::Toast {
                             text: "Đã xóa ảnh đại diện cũ.".into(),
                             is_error: false,
@@ -31197,6 +33420,7 @@ async fn handle_authenticated_cmd(
                         });
                     }
                 }
+                let _ = tx_clone.send(AppEvent::AvatarHistoryActionFinished);
                 ctx_clone.request_repaint();
             });
         }
@@ -31418,6 +33642,7 @@ async fn handle_authenticated_cmd(
                         });
                     }
                 }
+                let _ = tx_clone.send(AppEvent::ProfileActionFinished(oa_id));
                 ctx_clone.request_repaint();
             });
         }
@@ -32430,6 +34655,7 @@ async fn handle_authenticated_cmd(
                                 } else {
                                     m.avatar.clone()
                                 },
+                                gender: -1,
                                 updated_at: now,
                                 ..Default::default()
                             })
@@ -32478,6 +34704,7 @@ async fn handle_authenticated_cmd(
                                             display_name,
                                             zalo_name: p.zalo_name,
                                             avatar: p.avatar,
+                                            gender: -1,
                                             updated_at: now,
                                             ..Default::default()
                                         }
@@ -32716,6 +34943,13 @@ async fn handle_authenticated_cmd(
             });
         }
         UiCommand::SendCustomSticker { thread, sticker_id } => {
+            if let Err(err_msg) = check_group_send_allowed(db, sess.client.uid(), &thread) {
+                emit(AppEvent::Toast {
+                    text: err_msg.into(),
+                    is_error: true,
+                });
+                return;
+            }
             let Some(item) = load_custom_stickers_from_db(db)
                 .into_iter()
                 .find(|s| s.id == sticker_id)
@@ -32740,7 +34974,26 @@ async fn handle_authenticated_cmd(
             tokio::spawn(async move {
                 let bytes = match tokio::fs::read(&item.file_path).await {
                     Ok(b) if !b.is_empty() => b,
-                    _ => {
+                    Ok(_) => {
+                        tracing::warn!(
+                            sticker_id = %item.id,
+                            path = %item.file_path.display(),
+                            "custom sticker file is empty"
+                        );
+                        let _ = tx_clone.send(AppEvent::Toast {
+                            text: "Không đọc được tệp sticker cá nhân.".into(),
+                            is_error: true,
+                        });
+                        ctx_clone.request_repaint();
+                        return;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            sticker_id = %item.id,
+                            path = %item.file_path.display(),
+                            error = %err,
+                            "failed to read custom sticker file"
+                        );
                         let _ = tx_clone.send(AppEvent::Toast {
                             text: "Không đọc được tệp sticker cá nhân.".into(),
                             is_error: true,
@@ -32757,6 +35010,7 @@ async fn handle_authenticated_cmd(
                     .map(str::to_ascii_lowercase)
                     .filter(|s| matches!(s.as_str(), "webp" | "png" | "jpg" | "jpeg"))
                     .unwrap_or_else(|| "webp".to_string());
+                let is_webp = ext == "webp";
                 let fname = format!("{}.{ext}", item.id);
                 let sticker_props = build_no_border_sticker_properties(Some(""), Some(-1));
                 let detected_dims = if item.width == 0 || item.height == 0 {
@@ -32770,199 +35024,161 @@ async fn handle_authenticated_cmd(
                 let eff_h = (item.height > 0)
                     .then_some(item.height)
                     .or_else(|| detected_dims.map(|(_, h)| h));
+                let w = eff_w.unwrap_or(512);
+                let h = eff_h.unwrap_or(512);
                 let base_extra = build_outgoing_extra_json(&[], Some(&sticker_props), 0, &[]);
+                let is_e2ee = is_e2ee_any_thread(&e2ee_svc, &thread);
+                let cached_url = (!is_e2ee)
+                    .then(|| {
+                        item.uploaded_url
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                            .map(ToString::to_string)
+                    })
+                    .flatten();
+                let cid_str = cid.to_string();
+                let now = Utc::now().timestamp_millis();
+                let mut dbm = DbMessage {
+                    id: 0,
+                    msg_id: String::new(),
+                    cli_msg_id: cid_str.clone(),
+                    thread_id: thread.thread_id.clone(),
+                    thread_type: thread.db_type(),
+                    uid_from: client.uid().to_string(),
+                    sender_name: "Bạn".to_string(),
+                    msg_type: "chat.photo".to_string(),
+                    content_text: "[Sticker]".to_string(),
+                    content_json: build_custom_sticker_content_json(
+                        cached_url.as_deref().unwrap_or(""),
+                        raw_len,
+                        w,
+                        h,
+                        &cid_str,
+                        is_webp,
+                    ),
+                    quote: None,
+                    reactions: Vec::new(),
+                    ts: now,
+                    is_self: true,
+                    is_recalled: false,
+                    is_deleted: false,
+                    delivery_state: delivery_state::SENDING,
+                    raw_cmd: 0,
+                    raw_st: 0,
+                    raw_at: 0,
+                    extra_json: if is_e2ee {
+                        tag_e2ee_extra_json(&base_extra)
+                    } else {
+                        base_extra.clone()
+                    },
+                    ttl: ttl_i64,
+                    is_starred: false,
+                };
+                let refresh_ctx = ThreadRefreshCtx {
+                    db: &db_clone,
+                    client: &client,
+                    cloud_cursors: &cloud_cursors,
+                    user_page_limits: &user_page_limits,
+                    event_tx: &tx_clone,
+                    egui_ctx: &ctx_clone,
+                };
+                log_db_err(
+                    db_clone.upsert_message(&dbm),
+                    "optimistic custom sticker upsert",
+                );
+                refresh_thread_and_convs(&refresh_ctx, &thread, true).await;
 
-                let send_outcome: zalo_proto::Result<(String, String, String)> =
-                    if is_e2ee_any_thread(&e2ee_svc, &thread) {
-                        upload_and_send_e2ee_media_item_with_properties(
-                            &e2ee_svc,
+                let send_outcome: zalo_proto::Result<(String, String, String)> = if is_e2ee {
+                    upload_and_send_e2ee_media_item_with_properties(
+                        &e2ee_svc,
+                        &client,
+                        &thread,
+                        &bytes,
+                        &fname,
+                        eff_w,
+                        eff_h,
+                        false,
+                        "",
+                        ttl,
+                        cid,
+                        &transfers,
+                        &tx_clone,
+                        &ctx_clone,
+                        Some(&sticker_props),
+                    )
+                    .await
+                    .map(|(msg_id, content_json, _mtype, _preview)| {
+                        (msg_id, content_json, tag_e2ee_extra_json(&base_extra))
+                    })
+                } else {
+                    let mut outcome_opt = None;
+                    if let Some(ref url) = cached_url {
+                        match send_custom_sticker_via_photo_url(
                             &client,
                             &thread,
-                            &bytes,
-                            &fname,
-                            eff_w,
-                            eff_h,
-                            false,
-                            "",
+                            url,
+                            raw_len,
+                            w,
+                            h,
+                            is_webp,
                             ttl,
                             cid,
-                            &transfers,
-                            &tx_clone,
-                            &ctx_clone,
-                            Some(&sticker_props),
+                            &base_extra,
                         )
                         .await
-                        .map(|(msg_id, content_json, _mtype, _preview)| {
-                            (msg_id, content_json, tag_e2ee_extra_json(&base_extra))
-                        })
-                    } else {
-                        let input = AttachmentInput::Bytes {
-                            data: bytes,
-                            filename: fname.clone(),
-                            width: eff_w,
-                            height: eff_h,
-                        };
-                        let client_ref = &client;
-                        let thread_ref = &thread;
-                        let uploaded_res = run_tracked_upload(
-                            &transfers,
-                            format!("up:{}:{cid}", thread.thread_id),
-                            &fname,
-                            raw_len,
-                            "Tải lên sticker cá nhân thất bại",
-                            &tx_clone,
-                            &ctx_clone,
-                            |progress_cb, cancel_flag| async move {
-                                client_ref
-                                    .upload_raw_file_with_progress_cancel(
-                                        std::slice::from_ref(&input),
-                                        &thread_ref.thread_id,
-                                        thread_ref.thread_type,
-                                        Some(progress_cb),
-                                        Some(cancel_flag),
-                                    )
-                                    .await
-                            },
-                        )
-                        .await;
-                        match uploaded_res {
-                            Ok(items) => match items.into_iter().next() {
-                                Some(UploadAttachmentResult::Others(uploaded)) => {
-                                    let raw_url = uploaded.file_url.trim().to_string();
-                                    if raw_url.is_empty() {
-                                        Err(ZaloError::api(
-                                            None,
-                                            "Máy chủ không trả về URL tệp cho nhãn dán".to_string(),
-                                        ))
-                                    } else {
-                                        let w = eff_w.unwrap_or(512);
-                                        let h = eff_h.unwrap_or(512);
-                                        let content_id = cid.to_string();
-                                        let webp_url = (ext == "webp").then(|| raw_url.clone());
-                                        let opts = PhotoStickerSendOptions {
-                                            ori_url: raw_url.clone(),
-                                            hd_url: raw_url.clone(),
-                                            thumb_url: raw_url,
-                                            webp_url,
-                                            content_id: Some(content_id.clone()),
-                                            p_sticker_type: Some(1),
-                                            src_str: Some(String::new()),
-                                            src_type: Some(-1),
-                                            width: w,
-                                            height: h,
-                                            thumb_width: Some(w),
-                                            thumb_height: Some(h),
-                                            ttl,
-                                            client_id: Some(cid),
-                                            ..Default::default()
-                                        };
-                                        client
-                                            .send_photo_by_url(
-                                                &opts,
-                                                &thread.thread_id,
-                                                thread.thread_type,
-                                            )
-                                            .await
-                                            .map(|send_res| {
-                                                let msg_id = if send_res.msg_id > 0 {
-                                                    send_res.msg_id.to_string()
-                                                } else {
-                                                    cid.to_string()
-                                                };
-                                                let mut params = serde_json::Map::new();
-                                                params.insert(
-                                                    "hd".into(),
-                                                    serde_json::json!(opts.hd_url),
-                                                );
-                                                params.insert(
-                                                    "fileSize".into(),
-                                                    serde_json::json!(raw_len),
-                                                );
-                                                params
-                                                    .insert("width".into(), serde_json::json!(w));
-                                                params
-                                                    .insert("height".into(), serde_json::json!(h));
-                                                params.insert(
-                                                    "thumb_width".into(),
-                                                    serde_json::json!(w),
-                                                );
-                                                params.insert(
-                                                    "thumb_height".into(),
-                                                    serde_json::json!(h),
-                                                );
-                                                params.insert(
-                                                    "contentId".into(),
-                                                    serde_json::json!(content_id),
-                                                );
-                                                params.insert(
-                                                    "pStickerType".into(),
-                                                    serde_json::json!(1),
-                                                );
-                                                if let Some(ref wurl) = opts.webp_url {
-                                                    params.insert(
-                                                        "webp".into(),
-                                                        serde_json::json!({
-                                                            "width": w,
-                                                            "height": h,
-                                                            "url": wurl,
-                                                            "thumb": "",
-                                                        }),
-                                                    );
-                                                }
-                                                let content_json = serde_json::json!({
-                                                    "title": "",
-                                                    "description": "",
-                                                    "href": opts.ori_url,
-                                                    "thumb": opts.thumb_url,
-                                                    "params": serde_json::Value::Object(params).to_string(),
-                                                })
-                                                .to_string();
-                                                (msg_id, content_json, base_extra)
-                                            })
-                                    }
-                                }
-                                Some(_) => Err(ZaloError::InvalidArgument(
-                                    "Máy chủ không trả về tệp tải lên cho nhãn dán".into(),
-                                )),
-                                None => Err(ZaloError::InvalidArgument(
-                                    "Tải lên sticker không trả về kết quả".into(),
-                                )),
-                            },
-                            Err(err) => Err(err),
+                        {
+                            Ok(outcome) => outcome_opt = Some(Ok(outcome)),
+                            Err(err) => {
+                                tracing::warn!(
+                                    sticker_id = %item.id,
+                                    error = %err,
+                                    "cached custom sticker photo_url failed; re-uploading"
+                                );
+                                let updated =
+                                    update_custom_sticker_uploaded_url(&db_clone, &item.id, None);
+                                let _ = tx_clone.send(AppEvent::CustomStickersLoaded(updated));
+                            }
                         }
-                    };
+                    }
+                    match outcome_opt {
+                        Some(res) => res,
+                        None => {
+                            upload_and_send_fresh_custom_sticker(
+                                &client,
+                                &thread,
+                                bytes,
+                                &fname,
+                                raw_len,
+                                eff_w,
+                                eff_h,
+                                w,
+                                h,
+                                is_webp,
+                                ttl,
+                                cid,
+                                &base_extra,
+                                &transfers,
+                                &tx_clone,
+                                &ctx_clone,
+                                &db_clone,
+                                &item.id,
+                            )
+                            .await
+                        }
+                    }
+                };
 
                 match send_outcome {
                     Ok((msg_id, content_json, extra_json)) => {
-                        let now = Utc::now().timestamp_millis();
-                        let dbm = DbMessage {
-                            id: 0,
-                            msg_id: msg_id.clone(),
-                            cli_msg_id: cid.to_string(),
-                            thread_id: thread.thread_id.clone(),
-                            thread_type: thread.db_type(),
-                            uid_from: client.uid().to_string(),
-                            sender_name: "Bạn".to_string(),
-                            msg_type: "chat.photo".to_string(),
-                            content_text: "[Sticker]".to_string(),
-                            content_json,
-                            quote: None,
-                            reactions: Vec::new(),
-                            ts: now,
-                            is_self: true,
-                            is_recalled: false,
-                            is_deleted: false,
-                            delivery_state: delivery_state::SENT,
-                            raw_cmd: 0,
-                            raw_st: 0,
-                            raw_at: 0,
-                            extra_json,
-                            ttl: ttl_i64,
-                            is_starred: false,
-                        };
+                        dbm.msg_id = msg_id.clone();
+                        dbm.content_json = content_json;
+                        dbm.extra_json = extra_json;
+                        dbm.delivery_state = delivery_state::SENT;
+                        clear_msg_send_failed(&mut dbm);
                         log_db_err(db_clone.upsert_message(&dbm), "send custom sticker upsert");
                         let pid = if msg_id.is_empty() {
-                            cid.to_string()
+                            cid_str
                         } else {
                             msg_id
                         };
@@ -32977,21 +35193,17 @@ async fn handle_authenticated_cmd(
                             ),
                             "send custom sticker preview",
                         );
-                        refresh_thread_and_convs(
-                            &ThreadRefreshCtx {
-                                db: &db_clone,
-                                client: &client,
-                                cloud_cursors: &cloud_cursors,
-                                user_page_limits: &user_page_limits,
-                                event_tx: &tx_clone,
-                                egui_ctx: &ctx_clone,
-                            },
-                            &thread,
-                            true,
-                        )
-                        .await;
+                        refresh_thread_and_convs(&refresh_ctx, &thread, true).await;
                     }
                     Err(err) => {
+                        tracing::warn!(
+                            thread_id = %thread.thread_id,
+                            sticker_id = %item.id,
+                            error = %err,
+                            "send custom sticker failed"
+                        );
+                        mark_msg_send_failed(&db_clone, &mut dbm);
+                        refresh_thread_and_convs(&refresh_ctx, &thread, false).await;
                         let _ = tx_clone.send(AppEvent::Toast {
                             text: friendly_error_text("Không gửi được sticker cá nhân", &err),
                             is_error: true,
@@ -36201,10 +38413,21 @@ async fn handle_authenticated_cmd(
         }
         UiCommand::OpenZCloudManager | UiCommand::RefreshZCloudDashboard => {
             let zc = sess.zcloud.clone();
+            let db_clone = db.clone();
             let exclude_hidden = !is_sess_hidden_unlocked(sess);
+            let zcloud_filter = sess
+                .zcloud_filter
+                .lock()
+                .ok()
+                .map(|g| *g)
+                .unwrap_or(ZCloudMediaFilter::All);
+            let sort_by_size = sess.zcloud_sort_by_size.load(Ordering::Relaxed);
             let tx_clone = event_tx.clone();
             let ctx_clone = egui_ctx.clone();
             tokio::spawn(async move {
+                if let Err(err) = zc.sync_queue_complete(false).await {
+                    tracing::warn!(error = %err, "ZCloud manager sync_queue_complete failed");
+                }
                 match zc.refresh_dashboard_with_options(exclude_hidden, 0, 501).await {
                     Ok(mut snapshot) => {
                         let mut items = std::mem::take(&mut snapshot.items);
@@ -36219,10 +38442,38 @@ async fn handle_authenticated_cmd(
                         });
                     }
                     Err(err) => {
-                        let _ = tx_clone.send(AppEvent::ZCloudError(friendly_error_text(
-                            "Không tải được thông tin zCloud",
-                            &err,
-                        )));
+                        let mut items = db_clone
+                            .list_zcloud_items_filtered(
+                                None,
+                                None,
+                                zcloud_filter_type_prefix(zcloud_filter),
+                                sort_by_size,
+                                true,
+                                exclude_hidden,
+                                0,
+                                501,
+                            )
+                            .unwrap_or_default();
+                        let has_more = items.len() > 500;
+                        if has_more {
+                            items.truncate(500);
+                        }
+                        let (local_usage_bytes, local_item_count) = db_clone
+                            .get_zcloud_local_usage_filtered(exclude_hidden)
+                            .unwrap_or((0, 0));
+                        if !items.is_empty() || local_item_count > 0 {
+                            let _ = tx_clone.send(AppEvent::ZCloudItemsUpdated {
+                                items,
+                                local_usage_bytes,
+                                local_item_count,
+                                has_more,
+                            });
+                        } else {
+                            let _ = tx_clone.send(AppEvent::ZCloudError(friendly_error_text(
+                                "Không tải được thông tin zCloud",
+                                &err,
+                            )));
+                        }
                     }
                 }
                 ctx_clone.request_repaint();
@@ -36247,7 +38498,7 @@ async fn handle_authenticated_cmd(
                     None,
                     zcloud_filter_type_prefix(filter),
                     sort_by_size,
-                    !sort_by_size,
+                    true,
                     exclude_hidden,
                     0,
                     501,
@@ -36291,7 +38542,7 @@ async fn handle_authenticated_cmd(
             let tx_clone = event_tx.clone();
             let ctx_clone = egui_ctx.clone();
             tokio::spawn(async move {
-                match zc.sync_queue(force_reset).await {
+                match zc.sync_queue_complete(force_reset).await {
                     Ok(count) => {
                         let mut items = db_clone
                             .list_zcloud_items_filtered(
@@ -36644,7 +38895,7 @@ async fn handle_authenticated_cmd(
                     None,
                     zcloud_filter_type_prefix(filter),
                     sort_by_size,
-                    !sort_by_size,
+                    true,
                     exclude_hidden,
                     offset,
                     PAGE_LIMIT + 1,
@@ -40344,7 +42595,7 @@ fn normalize_send2me_msg(
 ) {
     if msg.thread_type == ThreadType::User
         && msg.uid_from == self_uid
-        && msg.id_to == self_uid
+        && (msg.id_to == self_uid || msg.id_to.is_empty())
         && !send2me_id.is_empty()
     {
         msg.thread_id = send2me_id.to_string();
@@ -40581,7 +42832,10 @@ async fn update_conv_from_msg(
         log_db_err(db.upsert_users(&[du]), "update_conv_from_msg upsert user");
     }
 
-    let is_cloud = msg.thread_id == client.login_info().send2me_id;
+    let send2me = effective_send2me_id(client, db);
+    let is_cloud = !send2me.is_empty()
+        && msg.thread_type == ThreadType::User
+        && msg.thread_id == send2me;
     if is_cloud {
         title = "Cloud của tôi".to_string();
     } else if title.is_empty() {
@@ -40845,26 +43099,53 @@ fn merge_self_profile_user(
     user_info: Option<&User>,
     self_uid: &str,
     now: i64,
+    prefer_extra_avatar: bool,
 ) -> Option<DbUser> {
     let mut merged = match (account_info, user_info) {
         (Some(me), Some(extra)) => {
             let mut out = me.clone();
             fill_non_empty_field(&mut out.display_name, &extra.display_name);
             fill_non_empty_field(&mut out.zalo_name, &extra.zalo_name);
-            fill_non_empty_field(&mut out.avatar, &extra.avatar);
+            if !extra.avatar.trim().is_empty()
+                && (prefer_extra_avatar || out.avatar.trim().is_empty())
+            {
+                out.avatar = extra.avatar.clone();
+            }
             fill_non_empty_field(&mut out.cover, &extra.cover);
             fill_non_empty_field(&mut out.phone_number, &extra.phone_number);
             fill_non_empty_field(&mut out.sdob, &extra.sdob);
             fill_non_empty_field(&mut out.username, &extra.username);
             fill_non_empty_field(&mut out.bgavatar, &extra.bgavatar);
-            if out.dob <= 0 && extra.dob > 0 {
+            if out.dob == 0 && extra.dob != 0 {
                 out.dob = extra.dob;
+            }
+            if out.gender < 0 && extra.gender >= 0 {
+                out.gender = extra.gender;
             }
             if out.oa_info.is_none() {
                 out.oa_info = extra.oa_info.clone();
             }
-            if out.biz_pkg.is_none() {
-                out.biz_pkg = extra.biz_pkg.clone();
+            match (&mut out.biz_pkg, &extra.biz_pkg) {
+                (None, Some(ext_val)) => {
+                    out.biz_pkg = Some(ext_val.clone());
+                }
+                (
+                    Some(serde_json::Value::Object(dst_obj)),
+                    Some(serde_json::Value::Object(src_obj)),
+                ) => {
+                    for (k, v) in src_obj {
+                        if !v.is_null()
+                            && dst_obj.get(k).is_none_or(|cur| {
+                                cur.is_null()
+                                    || cur.as_str().is_some_and(|s| s.trim().is_empty())
+                                    || cur.as_object().is_some_and(|o| o.is_empty())
+                            })
+                        {
+                            dst_obj.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                _ => {}
             }
             if out.user_type == 0 && extra.user_type != 0 {
                 out.user_type = extra.user_type;
@@ -40877,9 +43158,6 @@ fn merge_self_profile_user(
             }
             if out.account_status == 0 && extra.account_status != 0 {
                 out.account_status = extra.account_status;
-            }
-            if out.user_mode == 0 && extra.user_mode != 0 {
-                out.user_mode = extra.user_mode;
             }
             if out.last_action_time <= 0 && extra.last_action_time > 0 {
                 out.last_action_time = extra.last_action_time;
@@ -40898,34 +43176,241 @@ fn merge_self_profile_user(
     Some(db_me)
 }
 
-fn evict_avatar_caches_for_urls(
+fn preserve_existing_avatars(db: &ZaloDb, users: &mut [DbUser]) {
+    for du in users {
+        if !du.uid.is_empty()
+            && let Ok(Some(existing)) = db.get_user(&du.uid)
+            && !existing.avatar.trim().is_empty()
+        {
+            du.avatar = existing.avatar;
+        }
+    }
+}
+
+async fn sync_all_aliases(
+    client: &ZaloClient,
+    db: &ZaloDb,
+    max_pages: u32,
+    context_label: &str,
+) -> bool {
+    let mut all_aliases: Vec<(String, String)> = Vec::new();
+    let mut alias_sync_complete = true;
+    for page in 1u32..=max_pages {
+        match client.list_aliases(page, 200).await {
+            Ok(alias_resp) => {
+                let count = alias_resp.items.len();
+                for a in alias_resp.items {
+                    if !a.user_id.is_empty() {
+                        all_aliases.push((a.user_id, a.alias));
+                    }
+                }
+                if !alias_resp.has_more || count == 0 {
+                    break;
+                }
+                if page == max_pages {
+                    alias_sync_complete = false;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(page, error = %err, context = context_label, "list_aliases failed");
+                alias_sync_complete = false;
+                break;
+            }
+        }
+    }
+    if alias_sync_complete {
+        log_db_err(
+            db.bulk_sync_aliases(&all_aliases),
+            &format!("{context_label} bulk_sync_aliases"),
+        );
+    }
+    alias_sync_complete
+}
+
+async fn sync_all_blocked_users(
+    client: &ZaloClient,
+    db: &ZaloDb,
+    context_label: &str,
+) -> (i32, bool) {
+    let mut all_blocked_db: Vec<DbUser> = Vec::new();
+    let mut all_blocked_uids: Vec<String> = Vec::new();
+    let mut seen_blocked: HashSet<String> = HashSet::new();
+    let mut blocked_sync_complete = true;
+    let mut any_ok = false;
+    let mut last_ok_page = 0i32;
+    let mut last_has_more = false;
+    let now = Utc::now().timestamp_millis();
+
+    for page in 1u32..=50 {
+        match client.get_blocked_users(page, 50).await {
+            Ok(resp) => {
+                any_ok = true;
+                last_ok_page = page as i32;
+                let page_empty = resp.profiles.is_empty();
+                last_has_more = resp.has_more && !page_empty;
+                for u in &resp.profiles {
+                    let mut du = proto_user_to_db(u, false, now);
+                    du.is_blocked = true;
+                    if !du.uid.is_empty() && seen_blocked.insert(du.uid.clone()) {
+                        all_blocked_uids.push(du.uid.clone());
+                        all_blocked_db.push(du);
+                    }
+                }
+                if !resp.has_more || page_empty {
+                    break;
+                }
+                if page == 50 {
+                    blocked_sync_complete = false;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(page, error = %err, context = context_label, "get_blocked_users failed");
+                blocked_sync_complete = false;
+                break;
+            }
+        }
+    }
+    if any_ok && !all_blocked_db.is_empty() {
+        preserve_existing_avatars(db, &mut all_blocked_db);
+        log_db_err(
+            db.upsert_users_preserve_friendship(&all_blocked_db),
+            &format!("{context_label} upsert blocked users"),
+        );
+    }
+    if blocked_sync_complete && any_ok {
+        log_db_err(
+            db.sync_blocked_users(&all_blocked_uids),
+            &format!("{context_label} sync_blocked_users"),
+        );
+    }
+    (last_ok_page, last_has_more)
+}
+
+fn is_non_oa_biz_user(user: &DbUser) -> bool {
+    if is_oa_account_type(user.account_type) {
+        return false;
+    }
+    if !user.oa_info_json.trim().is_empty()
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&user.oa_info_json)
+        && !val.is_null()
+        && val.as_object().is_none_or(|o| !o.is_empty())
+    {
+        return false;
+    }
+    let raw = user.biz_pkg_json.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    if zalo_proto::extract_biz_profile_from_pkg_json(raw).is_some() {
+        return true;
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return false;
+    };
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    let pkg_id_nonzero = obj
+        .get("pkgId")
+        .or_else(|| obj.get("pkg_id"))
+        .and_then(|v| v.as_i64())
+        .is_some_and(|id| id > 0);
+    let has_label = obj
+        .get("label")
+        .or_else(|| obj.get("pkgName"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_truthy = |key: &str| {
+        obj.get(key)
+            .is_some_and(|v| v.as_bool().unwrap_or(false) || v.as_i64().is_some_and(|n| n != 0))
+    };
+    pkg_id_nonzero || has_label || has_truthy("isBiz") || has_truthy("active")
+}
+
+fn emit_or_fetch_biz_profile(
+    user: &DbUser,
+    client: &ZaloClient,
+    uid: &str,
+    tx: &mpsc::UnboundedSender<AppEvent>,
+    ctx: &egui::Context,
+    fetch_when_extracted: bool,
+) {
+    if !is_non_oa_biz_user(user) {
+        return;
+    }
+    let extracted = zalo_proto::extract_biz_profile_from_pkg_json(&user.biz_pkg_json);
+    if let Some(ref biz) = extracted {
+        let _ = tx.send(AppEvent::BizProfileLoaded {
+            uid: uid.to_string(),
+            info: biz.clone(),
+        });
+    }
+    if extracted.is_none() || fetch_when_extracted {
+        let c_biz = client.clone();
+        let uid_biz = uid.to_string();
+        let tx_biz = tx.clone();
+        let ctx_biz = ctx.clone();
+        tokio::spawn(async move {
+            match c_biz.get_biz_profile_info(&uid_biz).await {
+                Ok(Some(biz)) => {
+                    let _ = tx_biz.send(AppEvent::BizProfileLoaded {
+                        uid: uid_biz,
+                        info: biz,
+                    });
+                    ctx_biz.request_repaint();
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::debug!(uid = %uid_biz, error = %err, "get_biz_profile_info failed");
+                }
+            }
+        });
+    }
+}
+
+fn evict_profile_media_caches(
     cache: &MediaCache,
     tx: &mpsc::UnboundedSender<AppEvent>,
-    urls: &[&str],
+    avatar_urls: &[&str],
+    cover_urls: &[&str],
 ) {
     let mut seen = HashSet::new();
     let mut evict = Vec::new();
-    for raw in urls {
+    for raw in avatar_urls {
         let url = raw.trim();
-        if url.is_empty() || !seen.insert(url.to_string()) {
+        if url.is_empty() || !seen.insert(format!("avt:{url}")) {
             continue;
         }
         let _ = std::fs::remove_file(cache.cached_path(url));
         evict.push(format!("avt:{url}"));
         evict.push(format!("scan_avt:{url}"));
+        evict.push(format!("msg_hd:{url}"));
+    }
+    for raw in cover_urls {
+        let url = raw.trim();
+        if url.is_empty() || !seen.insert(format!("cov:{url}")) {
+            continue;
+        }
+        let _ = std::fs::remove_file(cache.cached_path(url));
+        evict.push(format!("cov:{url}"));
+        evict.push(format!("msg_hd:{url}"));
     }
     if !evict.is_empty() {
         let _ = tx.send(AppEvent::EvictTextureKeys(evict));
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_and_save_self_profile(
     client: &ZaloClient,
     db: &ZaloDb,
     media_cache: Option<&MediaCache>,
     old_avatar: Option<&str>,
+    old_cover: Option<&str>,
     status_override: Option<&str>,
     user_mode_override: Option<i32>,
+    prefer_extra_avatar: bool,
+    egui_ctx: Option<&egui::Context>,
     tx: &mpsc::UnboundedSender<AppEvent>,
 ) -> anyhow::Result<DbUser> {
     let uid = client.uid().to_string();
@@ -40934,7 +43419,13 @@ async fn fetch_and_save_self_profile(
         client.fetch_account_info(),
         client.get_user_info(&uid_slice, AvatarSize::Large),
     );
-    let acct = acct_res?;
+    if let Err(ref err) = acct_res {
+        tracing::debug!(
+            uid = %uid,
+            error = %err,
+            "fetch_account_info failed while refreshing self profile"
+        );
+    }
     if let Err(ref err) = info_res {
         tracing::debug!(
             uid = %uid,
@@ -40943,13 +43434,36 @@ async fn fetch_and_save_self_profile(
         );
     }
     let extra = info_res.as_ref().ok().and_then(|info| info.find_profile(&uid));
+    if acct_res.is_err() && extra.is_none() {
+        return Err(acct_res
+            .err()
+            .map(Into::into)
+            .unwrap_or_else(|| anyhow::anyhow!("Không tải được hồ sơ cá nhân")));
+    }
     let mut db_me = merge_self_profile_user(
-        Some(&acct),
+        acct_res.as_ref().ok(),
         extra,
         &uid,
         Utc::now().timestamp_millis(),
+        prefer_extra_avatar,
     )
     .ok_or_else(|| anyhow::anyhow!("Không tạo được dữ liệu hồ sơ cá nhân"))?;
+    if let Some(prev) = db.get_user(&uid).ok().flatten() {
+        db_me.is_friend |= prev.is_friend;
+        db_me.alias = prev.alias;
+        db_me.is_blocked |= prev.is_blocked;
+        if extra.is_none() && db_me.cover.trim().is_empty() && !prev.cover.trim().is_empty() {
+            db_me.cover = prev.cover;
+        }
+        if acct_res.is_err() {
+            if db_me.phone.trim().is_empty() && !prev.phone.trim().is_empty() {
+                db_me.phone = prev.phone;
+            }
+            if db_me.status.trim().is_empty() && !prev.status.trim().is_empty() {
+                db_me.status = prev.status;
+            }
+        }
+    }
     if let Some(desired_status) = status_override {
         db_me.status = desired_status.to_string();
     }
@@ -40961,9 +43475,18 @@ async fn fetch_and_save_self_profile(
         "upsert authoritative self profile",
     );
     let saved = db.get_user(&uid).ok().flatten().unwrap_or(db_me);
+    if let Some(ctx) = egui_ctx {
+        emit_or_fetch_biz_profile(&saved, client, &uid, tx, ctx, false);
+    }
     if let Some(cache) = media_cache {
-        let old_url = old_avatar.unwrap_or_default();
-        evict_avatar_caches_for_urls(cache, tx, &[old_url, &saved.avatar]);
+        let old_avt = old_avatar.unwrap_or_default();
+        let old_cov = old_cover.unwrap_or_default();
+        evict_profile_media_caches(
+            cache,
+            tx,
+            &[old_avt, &saved.avatar],
+            &[old_cov, &saved.cover],
+        );
     }
     let _ = tx.send(AppEvent::SelfProfileUpdated(saved.clone()));
     Ok(saved)
@@ -44130,6 +46653,7 @@ async fn resolve_zalo_uri_target(
                 uid: fu.uid.clone(),
                 display_name: dname,
                 zalo_name: fu.zalo_name,
+                username: fu.username.trim().to_string(),
                 avatar: fu.avatar,
                 cover: fu.cover,
                 phone: clean_phone.to_string(),
@@ -44169,6 +46693,11 @@ async fn resolve_zalo_uri_target(
             uid: fu.uid.clone(),
             display_name: dname,
             zalo_name: fu.zalo_name,
+            username: if !fu.username.trim().is_empty() {
+                fu.username.trim().to_string()
+            } else {
+                clean_uname.to_string()
+            },
             avatar: fu.avatar,
             cover: fu.cover,
             status: fu.status,
@@ -45268,6 +47797,7 @@ mod tests {
             Some(&user_info),
             "u_self",
             1_700_000_000_000,
+            true,
         )
         .expect("merged self profile");
         assert_eq!(merged.display_name, "Hien");
@@ -45885,5 +48415,359 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn merge_recent_cloud_cursor_preserves_older_pagination_and_rejects_empty_or_zero() {
+        let existing = CloudCursor {
+            last_msg_id: "100".to_string(),
+            has_more: true,
+        };
+        assert_eq!(merge_recent_cloud_cursor(Some(&existing), "", true), None);
+        assert_eq!(merge_recent_cloud_cursor(Some(&existing), "0", false), None);
+        assert_eq!(
+            merge_recent_cloud_cursor(Some(&existing), "200", true),
+            None,
+            "newer fetched cursor must not erase older pagination cursor"
+        );
+        assert_eq!(
+            merge_recent_cloud_cursor(Some(&existing), "90", true),
+            Some(CloudCursor {
+                last_msg_id: "90".to_string(),
+                has_more: true,
+            })
+        );
+        let invalid_existing = CloudCursor {
+            last_msg_id: "0".to_string(),
+            has_more: true,
+        };
+        assert_eq!(
+            merge_recent_cloud_cursor(Some(&invalid_existing), "150", false),
+            Some(CloudCursor {
+                last_msg_id: "150".to_string(),
+                has_more: false,
+            })
+        );
+        assert_eq!(
+            merge_recent_cloud_cursor(None, "", false),
+            Some(CloudCursor {
+                last_msg_id: String::new(),
+                has_more: false,
+            })
+        );
+    }
+
+    #[test]
+    fn resolve_ws_queue_cursor_and_flush_live_cursor_handle_zero_and_ordering() {
+        let db = ZaloDb::open_in_memory().expect("open in-memory db");
+        db.set_kv("ws_q_510_1", "1479").expect("set 510 queue");
+        db.set_kv("ws_q_510_action", "0").expect("set zero action");
+        assert_eq!(
+            resolve_ws_queue_cursor(&db, 510, 1).as_deref(),
+            Some("1479"),
+            "invalid zero action cursor should fall back to queue cursor"
+        );
+
+        db.set_kv("ws_q_510_action", "1485")
+            .expect("set newer action");
+        assert_eq!(
+            resolve_ws_queue_cursor(&db, 510, 1).as_deref(),
+            Some("1479"),
+            "canonical ws_q_510_1 cursor must take precedence over legacy ws_q_510_action"
+        );
+
+        db.set_kv("ws_q_510_1", "0").expect("invalidate queue key");
+        assert_eq!(
+            resolve_ws_queue_cursor(&db, 510, 1).as_deref(),
+            Some("1485"),
+            "absent/zero canonical cursor falls back to legacy action cursor"
+        );
+
+        let draining = AtomicBool::new(true);
+        let drained_ok = AtomicBool::new(false);
+        let pending_live = std::sync::Mutex::new(Some("1500".to_string()));
+        flush_ws_live_cursor(&db, &draining, &drained_ok, &pending_live, "ws_q_510_1");
+        assert!(!draining.load(Ordering::Acquire));
+        assert!(drained_ok.load(Ordering::Acquire));
+        assert_eq!(
+            db.get_kv("ws_q_510_1").expect("read queue cursor").as_deref(),
+            Some("1500")
+        );
+
+        *pending_live.lock().expect("lock pending") = Some("1490".to_string());
+        flush_ws_live_cursor(&db, &draining, &drained_ok, &pending_live, "ws_q_510_1");
+        assert_eq!(
+            db.get_kv("ws_q_510_1").expect("read queue cursor").as_deref(),
+            Some("1500"),
+            "older live id must not regress queue cursor"
+        );
+
+        *pending_live.lock().expect("lock pending") = Some("0".to_string());
+        flush_ws_live_cursor(&db, &draining, &drained_ok, &pending_live, "ws_q_510_1");
+        assert_eq!(
+            db.get_kv("ws_q_510_1").expect("read queue cursor").as_deref(),
+            Some("1500"),
+            "zero live id must not overwrite queue cursor"
+        );
+    }
+
+    #[test]
+    fn merge_ws_queue_pre_ids_deduplicates_filters_zero_sorts_desc_and_caps_at_ten() {
+        let db = ZaloDb::open_in_memory().expect("open in-memory db");
+        let seed = vec![
+            "0".into(),
+            "".into(),
+            "9".into(),
+            "100".into(),
+            "20".into(),
+            "100".into(),
+        ];
+        let first = merge_ws_queue_pre_ids(&db, 510, 1, &seed, Some("55"));
+        assert_eq!(first, vec!["100", "55", "20", "9"]);
+
+        let more: Vec<String> = (101..=112).map(|n| n.to_string()).collect();
+        let capped = merge_ws_queue_pre_ids(&db, 510, 1, &more, Some("0"));
+        assert_eq!(capped.len(), 10);
+        assert_eq!(
+            capped,
+            vec!["112", "111", "110", "109", "108", "107", "106", "105", "104", "103"]
+        );
+        assert_eq!(load_ws_queue_pre_ids(&db, 510, 1), capped);
+    }
+
+    #[test]
+    fn cloud_sync_gap_encode_decode_and_merge_keep_older_anchor() {
+        let gap = CloudSyncGap {
+            anchor_id: "100".to_string(),
+            cursor_id: "500".to_string(),
+            is_old: true,
+        };
+        let encoded = encode_cloud_sync_gap(&gap);
+        assert_eq!(encoded, "100,500,1");
+        assert_eq!(decode_cloud_sync_gap(&encoded), Some(gap.clone()));
+        assert_eq!(decode_cloud_sync_gap("500,100,0"), None);
+        assert_eq!(decode_cloud_sync_gap("0,500,0"), None);
+
+        let merged = merge_cloud_sync_gap(
+            Some(&gap),
+            CloudSyncGap {
+                anchor_id: "350".to_string(),
+                cursor_id: "800".to_string(),
+                is_old: false,
+            },
+        );
+        assert_eq!(
+            merged,
+            CloudSyncGap {
+                anchor_id: "100".to_string(),
+                cursor_id: "800".to_string(),
+                is_old: false,
+            }
+        );
+
+        let db = ZaloDb::open_in_memory().expect("open in-memory db");
+        save_cloud_sync_gap(&db, "g1", thread_type::GROUP, &merged);
+        assert_eq!(load_cloud_sync_gap(&db, "g1", thread_type::GROUP), Some(merged));
+        clear_cloud_sync_gap(&db, "g1", thread_type::GROUP);
+        assert_eq!(load_cloud_sync_gap(&db, "g1", thread_type::GROUP), None);
+    }
+
+    #[test]
+    fn normalize_send2me_msg_handles_empty_id_to() {
+        let mut msg = ZaloMessage {
+            action_id: String::new(),
+            msg_id: "1001".into(),
+            cli_msg_id: "c1001".into(),
+            msg_type: "webchat".into(),
+            uid_from: "self_uid".into(),
+            id_to: String::new(),
+            thread_id: "self_uid".into(),
+            thread_type: ThreadType::User,
+            d_name: "Me".into(),
+            ts: 1_700_000_000_000,
+            status: 0,
+            content: zalo_proto::models::MessageContent::Text("hi".into()),
+            raw_content: serde_json::json!("hi"),
+            notify: String::new(),
+            property_ext: None,
+            params_ext: None,
+            text_properties: None,
+            quote: None,
+            mentions: Vec::new(),
+            is_self: true,
+            cmd: 501,
+            st: 0,
+            at: 0,
+            ttl: 0,
+            real_msg_id: "1001".into(),
+        };
+        normalize_send2me_msg(&mut msg, "self_uid", "send2me_999");
+        assert_eq!(msg.thread_id, "send2me_999");
+
+        let mut peer_msg = msg.clone();
+        peer_msg.uid_from = "peer_uid".into();
+        peer_msg.thread_id = "peer_uid".into();
+        normalize_send2me_msg(&mut peer_msg, "self_uid", "send2me_999");
+        assert_eq!(peer_msg.thread_id, "peer_uid");
+    }
+
+    #[test]
+    fn thread_supports_cloud_history_matches_official_group_and_send2me_only() {
+        let db = ZaloDb::open_in_memory().expect("open in-memory db");
+        let client = test_client_for_att_tests("10001");
+        db.set_kv("send2me_id", "send2me_10001")
+            .expect("save send2me_id");
+        db.upsert_users(&[DbUser {
+            uid: "oa_4353".into(),
+            display_name: "Zalo".into(),
+            account_type: 7,
+            oa_info_json: "{\"name\":\"Zalo\"}".into(),
+            ..Default::default()
+        }])
+        .expect("upsert oa user");
+
+        assert_eq!(
+            thread_supports_cloud_history(&db, &client, &ThreadKey::user("send2me_10001")),
+            (true, true)
+        );
+        assert_eq!(
+            thread_supports_cloud_history(&db, &client, &ThreadKey::group("g_1")),
+            (true, false)
+        );
+        assert_eq!(
+            thread_supports_cloud_history(&db, &client, &ThreadKey::user("peer_20002")),
+            (false, false)
+        );
+        assert_eq!(
+            thread_supports_cloud_history(&db, &client, &ThreadKey::user("oa_4353")),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn merge_self_profile_user_handles_negative_pre_1970_dob_and_prefers_extra_large_avatar() {
+        use crate::state::{USER_MODE_AVAILABLE, USER_MODE_BUSY};
+        let account_info = User {
+            user_id: "u_self".into(),
+            display_name: "Minh".into(),
+            avatar: "https://cdn.example/s160/avt.jpg".into(),
+            dob: 0,
+            gender: -1,
+            user_mode: USER_MODE_AVAILABLE,
+            ..Default::default()
+        };
+        let user_info = User {
+            user_id: "u_self".into(),
+            avatar: "https://cdn.example/s240/avt.jpg".into(),
+            dob: -315_619_200,
+            gender: 0,
+            user_mode: USER_MODE_BUSY,
+            ..Default::default()
+        };
+        let merged = merge_self_profile_user(
+            Some(&account_info),
+            Some(&user_info),
+            "u_self",
+            1_700_000_000_000,
+            true,
+        )
+        .expect("merged self profile");
+        assert_eq!(merged.dob, -315_619_200);
+        assert_eq!(merged.gender, 0);
+        assert_eq!(merged.user_mode, USER_MODE_AVAILABLE);
+        assert_eq!(merged.avatar, "https://cdn.example/s240/avt.jpg");
+
+        let keep_fresh_account_avt = merge_self_profile_user(
+            Some(&account_info),
+            Some(&user_info),
+            "u_self",
+            1_700_000_000_000,
+            false,
+        )
+        .expect("merged self profile");
+        assert_eq!(
+            keep_fresh_account_avt.avatar,
+            "https://cdn.example/s160/avt.jpg"
+        );
+
+        let keep_existing_neg_dob = User {
+            user_id: "u_self".into(),
+            avatar: "https://cdn.example/s160/avt.jpg".into(),
+            dob: -100_000,
+            ..Default::default()
+        };
+        let blank_extra = User {
+            user_id: "u_self".into(),
+            avatar: "   ".into(),
+            dob: 500_000,
+            ..Default::default()
+        };
+        let preserved = merge_self_profile_user(
+            Some(&keep_existing_neg_dob),
+            Some(&blank_extra),
+            "u_self",
+            1_700_000_000_000,
+            true,
+        )
+        .expect("merged self profile");
+        assert_eq!(preserved.dob, -100_000);
+        assert_eq!(preserved.avatar, "https://cdn.example/s160/avt.jpg");
+    }
+
+    #[test]
+    fn custom_sticker_storage_supports_legacy_and_cached_uploaded_url() {
+        let db = ZaloDb::open_in_memory().expect("open in-memory db");
+        let legacy_json = serde_json::json!([
+            {
+                "id": "cs_legacy",
+                "name": "Legacy",
+                "file_path": "C:/stickers/cs_legacy.webp",
+                "width": 320,
+                "height": 320
+            },
+            {
+                "id": "cs_cached",
+                "name": "Cached",
+                "file_path": "C:/stickers/cs_cached.webp",
+                "width": 512,
+                "height": 512,
+                "uploaded_url": "https://ot145.dlfl.vn/cached/cs_cached.webp"
+            }
+        ])
+        .to_string();
+        db.set_kv(CUSTOM_STICKERS_KV_KEY, &legacy_json)
+            .expect("save legacy custom stickers json");
+
+        let loaded = load_custom_stickers_from_db(&db);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].uploaded_url, None);
+        assert_eq!(
+            loaded[1].uploaded_url.as_deref(),
+            Some("https://ot145.dlfl.vn/cached/cs_cached.webp")
+        );
+
+        let updated = update_custom_sticker_uploaded_url(
+            &db,
+            "cs_legacy",
+            Some("  https://fg41.dlfl.vn/new/cs_legacy.webp  ".into()),
+        );
+        assert_eq!(
+            updated[0].uploaded_url.as_deref(),
+            Some("https://fg41.dlfl.vn/new/cs_legacy.webp")
+        );
+        assert_eq!(
+            load_custom_stickers_from_db(&db)[0].uploaded_url.as_deref(),
+            Some("https://fg41.dlfl.vn/new/cs_legacy.webp")
+        );
+
+        let cleared = update_custom_sticker_uploaded_url(&db, "cs_legacy", Some("  ".into()));
+        assert_eq!(cleared[0].uploaded_url, None);
+        let raw_after = db.get_kv(CUSTOM_STICKERS_KV_KEY).unwrap().unwrap();
+        let parsed: Vec<serde_json::Value> = serde_json::from_str(&raw_after).unwrap();
+        assert!(parsed[0].get("uploaded_url").is_none());
+        assert_eq!(
+            parsed[1].get("uploaded_url").and_then(|v| v.as_str()),
+            Some("https://ot145.dlfl.vn/cached/cs_cached.webp")
+        );
     }
 }

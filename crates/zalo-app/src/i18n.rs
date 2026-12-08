@@ -1958,6 +1958,62 @@ pub fn tr<'a>(lang: &str, vi: &'a str) -> &'a str {
         "Đã xem bởi tất cả" => "Seen by everyone",
         "Không hiển thị trạng thái truy cập" => "Online status hidden",
 
+        // Profile, Business Info & Search
+        "Địa chỉ" => "Address",
+        "Giờ mở cửa" => "Opening hours",
+        "Hotline" => "Hotline",
+        "Website" => "Website",
+        "Không tìm thấy liên hệ phù hợp" => "No matching contacts found",
+        "Hồ sơ kinh doanh" => "Business profile",
+        "Mô tả" => "Description",
+        "Email" => "Email",
+        "Chặn tin nhắn và cuộc gọi" => "Block messages and calls",
+        "Người này sẽ không thể nhắn tin hoặc gọi cho bạn." => "This user won't be able to message or call you.",
+        "Xóa khỏi danh sách bạn bè" => "Remove from friends",
+        "Đang tải lịch sử ảnh đại diện..." => "Loading avatar history...",
+        "Đang tải thông tin..." => "Loading profile info...",
+        "Chắc chắn?" => "Sure?",
+        "Số điện thoại hoặc @username..." => "Phone number or @username...",
+        "Không tìm thấy tài khoản Zalo phù hợp." => "No matching Zalo account found.",
+        "Ngày sinh không hợp lệ (từ năm 1900 đến hiện tại)" => "Invalid date of birth (1900 to today)",
+        "Đổi ảnh đại diện" => "Change profile photo",
+        "Không tải được thông tin cá nhân" => "Could not load profile info",
+        "Xem ảnh bìa" => "View cover photo",
+        "Ảnh bìa" => "Cover photo",
+        "Xem ảnh đại diện" => "View profile photo",
+        "Ảnh đại diện" => "Profile photo",
+        "Ngoại tuyến" => "Offline",
+        "Trạng thái truy cập" => "Online status",
+        "Ẩn truy cập" => "Invisible",
+        "Tên người dùng" => "Username",
+        "Đã sao chép tên người dùng" => "Username copied",
+        "Đã sao chép số điện thoại" => "Phone number copied",
+        "Giới thiệu" => "Bio",
+        "Đã gửi lời mời kết bạn cho bạn" => "Sent you a friend request",
+        "nhóm khác" => "more groups",
+        "Chọn từ lịch sử ảnh" => "Choose from photo history",
+        "Chia sẻ lên nhật ký" => "Share to timeline",
+        "Không thể sao chép" => "Failed to copy",
+        "Cập nhật thông tin cá nhân" => "Update personal information",
+        "Cập nhật ảnh đại diện" => "Update profile photo",
+        "Dùng lại" => "Use photo",
+        "Hiện tại" => "Current",
+        "Tải lên từ máy tính" => "Upload from computer",
+        "Ảnh đại diện của tôi" => "My profile photos",
+        "Bỏ chọn tất cả" => "Clear selection",
+        "Thông tin doanh nghiệp" => "Business information",
+        "Chưa có ảnh nào được chia sẻ" => "No shared images",
+        "Bỏ chặn để gửi tin nhắn và gọi cho người này." => "Unblock to send messages and calls to this person.",
+        "Chỉ bạn bè có lưu số của bạn trong danh bạ máy xem được số này" => "Only friends who have saved your number in their contacts can see this number",
+        "Ngày" => "Day",
+        "Năm" => "Year",
+        "Chưa có thay đổi nào" => "No changes made",
+        "Xóa ảnh đã chọn" => "Delete selected",
+        "Đang cập nhật..." => "Updating...",
+        "Gọi điện" => "Call",
+        "Nhập tên hiển thị" => "Enter display name",
+        "Gửi lời mời" => "Send request",
+
         _ => vi,
     }
 }
@@ -2044,6 +2100,24 @@ mod tests {
             "Hủy",
             "Quản lý tải xuống",
             "Trình xem tài liệu",
+            // Profile, Business Info & Search
+            "Địa chỉ",
+            "Giờ mở cửa",
+            "Không tìm thấy liên hệ phù hợp",
+            "Hồ sơ kinh doanh",
+            "Mô tả",
+            "Chưa có nhóm chung",
+            "Chặn tin nhắn và cuộc gọi",
+            "Người này sẽ không thể nhắn tin hoặc gọi cho bạn.",
+            "Xóa khỏi danh sách bạn bè",
+            "Đang tải lịch sử ảnh đại diện...",
+            "Đang tải thông tin...",
+            "Chắc chắn?",
+            "Số điện thoại hoặc @username...",
+            "Không tìm thấy tài khoản Zalo phù hợp.",
+            "Ngày sinh không hợp lệ (từ năm 1900 đến hiện tại)",
+            "Đổi ảnh đại diện",
+            "Không tải được thông tin cá nhân",
         ];
 
         for phrase in core_phrases {
@@ -2053,6 +2127,63 @@ mod tests {
                 translated, phrase,
                 "expected distinct English translation for {phrase}"
             );
+        }
+    }
+
+    #[test]
+    fn profile_and_status_phrases_translate_cleanly() {
+        let cases = [
+            ("Xem ảnh bìa", "View cover photo"),
+            ("Ảnh bìa", "Cover photo"),
+            ("Xem ảnh đại diện", "View profile photo"),
+            ("Ảnh đại diện", "Profile photo"),
+            ("Ngoại tuyến", "Offline"),
+            ("Trạng thái truy cập", "Online status"),
+            ("Ẩn truy cập", "Invisible"),
+            ("Tên người dùng", "Username"),
+            ("Đã sao chép tên người dùng", "Username copied"),
+            ("Đã sao chép số điện thoại", "Phone number copied"),
+            ("Giới thiệu", "Bio"),
+            ("Đã gửi lời mời kết bạn cho bạn", "Sent you a friend request"),
+            ("nhóm khác", "more groups"),
+            ("Chọn từ lịch sử ảnh", "Choose from photo history"),
+            ("Chia sẻ lên nhật ký", "Share to timeline"),
+            ("Không thể sao chép", "Failed to copy"),
+            ("Cập nhật thông tin cá nhân", "Update personal information"),
+            ("Cập nhật ảnh đại diện", "Update profile photo"),
+            ("Dùng lại", "Use photo"),
+            ("Hiện tại", "Current"),
+            ("Tải lên từ máy tính", "Upload from computer"),
+            ("Ảnh đại diện của tôi", "My profile photos"),
+            ("Chọn nhiều", "Select multiple"),
+            ("Bỏ chọn tất cả", "Clear selection"),
+            ("Thông tin doanh nghiệp", "Business information"),
+            ("Chưa có ảnh nào được chia sẻ", "No shared images"),
+            (
+                "Bỏ chặn để gửi tin nhắn và gọi cho người này.",
+                "Unblock to send messages and calls to this person.",
+            ),
+            (
+                "Chỉ bạn bè có lưu số của bạn trong danh bạ máy xem được số này",
+                "Only friends who have saved your number in their contacts can see this number",
+            ),
+            ("Ngày", "Day"),
+            ("Tháng", "Month"),
+            ("Năm", "Year"),
+            ("Chưa có thay đổi nào", "No changes made"),
+            ("Mã QR", "QR code"),
+            ("Xóa ảnh đã chọn", "Delete selected"),
+            ("Đang cập nhật...", "Updating..."),
+            ("Trạng thái", "Status"),
+            ("Gọi điện", "Call"),
+            ("Nhập tên hiển thị", "Enter display name"),
+            ("Gửi lời mời", "Send request"),
+            ("thành viên", "members"),
+        ];
+
+        for (vi, en) in cases {
+            assert_eq!(tr("en", vi), en);
+            assert_eq!(tr("vi", vi), vi);
         }
     }
 }

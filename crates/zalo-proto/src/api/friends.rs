@@ -7,11 +7,11 @@ use crate::client::ZaloClient;
 use crate::crypto;
 use crate::error::{Result, ZaloError};
 use crate::models::{
-    AccountSettings, AliasListResponse, AvatarListResponse, AvatarSize, BlockedUsersResponse,
-    ClientUpdateInfo, CommonGroupsEntry, EmojiStatusConfigItem, EmojiStatusFriendsResponse,
-    FindUserResult, FriendOnlinesResponse, FullAvatarInfo, LastOnlineResponse,
-    LinkedDevicesResponse, ProfileExtraInfo, RecommendedFriendItem, SentFriendRequestItem,
-    StatusResponse, User, UserInfoResponse, ZpwServiceMap,
+    AccountSettings, AliasListResponse, AvatarListResponse, AvatarSize, BizProfileInfo,
+    BlockedUsersResponse, ClientUpdateInfo, CommonGroupsEntry, EmojiStatusConfigItem,
+    EmojiStatusFriendsResponse, FindUserResult, FriendOnlinesResponse, FullAvatarInfo,
+    LastOnlineResponse, LinkedDevicesResponse, ProfileExtraInfo, RecommendedFriendItem,
+    SentFriendRequestItem, StatusResponse, User, UserInfoResponse, ZpwServiceMap,
 };
 
 impl ZaloClient {
@@ -25,12 +25,7 @@ impl ZaloClient {
             .get_encrypted_value(&url_str, &params, &[("os", os_code)])
             .await?;
 
-        let parsed = parse_value_if_json_str(val)?.unwrap_or(serde_json::Value::Null);
-        if let Some(profile) = parsed.get("profile") {
-            Ok(serde_json::from_value(profile.clone())?)
-        } else {
-            Ok(serde_json::from_value(parsed)?)
-        }
+        parse_me_v2_user(val)
     }
 
     /// Fetches all friends for the authenticated account.
@@ -968,6 +963,15 @@ impl ZaloClient {
         parse_profile_extra(val)
     }
 
+    /// Fetches business profile details for user ID `fid` (`POST /api/social/friend/get-bizacc`).
+    pub async fn get_biz_profile_info(&self, fid: &str) -> Result<Option<BizProfileInfo>> {
+        let params = build_biz_profile_params(fid)?;
+        let base = ZpwServiceMap::pick(&self.service_map().profile, "profile")?;
+        let url_str = format!("{base}/api/social/friend/get-bizacc");
+        let val = self.post_encrypted_value(&url_str, &params, &[]).await?;
+        parse_biz_profile_response(val)
+    }
+
     /// Updates the authenticated account's mode (`GET /api/social/profile/mode`).
     pub async fn update_user_mode(&self, mode: i32) -> Result<()> {
         let base = ZpwServiceMap::pick(&self.service_map().profile, "profile")?;
@@ -1067,7 +1071,9 @@ fn build_update_profile_params(
     }
     let mut params = serde_json::Map::new();
     params.insert("name".into(), serde_json::json!(trimmed_name));
-    params.insert("gender".into(), serde_json::json!(gender));
+    if gender >= 0 {
+        params.insert("gender".into(), serde_json::json!(gender));
+    }
     if let Some(raw_dob) = dob_ymd.map(str::trim).filter(|s| !s.is_empty()) {
         NaiveDate::parse_from_str(raw_dob, "%Y-%m-%d").map_err(|_| {
             ZaloError::InvalidArgument(format!("Invalid dob_ymd date (expected YYYY-MM-DD): {raw_dob}"))
@@ -1603,6 +1609,47 @@ fn build_profile_extra_params(profile_id: &str, imei: &str) -> serde_json::Value
     })
 }
 
+fn build_biz_profile_params(fid: &str) -> Result<serde_json::Value> {
+    let clean_fid = fid.trim();
+    if clean_fid.is_empty() {
+        return Err(ZaloError::InvalidArgument("Missing fid".into()));
+    }
+    Ok(serde_json::json!({
+        "fid": clean_fid,
+    }))
+}
+
+fn parse_me_v2_user(val: serde_json::Value) -> Result<User> {
+    let parsed = parse_value_if_json_str(val)?.unwrap_or(serde_json::Value::Null);
+    let biz_opt = parsed
+        .get("biz")
+        .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+        .cloned();
+    let mut user: User = if let Some(profile) = parsed.get("profile") {
+        serde_json::from_value(profile.clone())?
+    } else {
+        serde_json::from_value(parsed)?
+    };
+    if let Some(biz_val) = biz_opt {
+        match &mut user.biz_pkg {
+            Some(serde_json::Value::Object(map)) => {
+                map.insert("biz".to_string(), biz_val);
+            }
+            _ => {
+                user.biz_pkg = Some(serde_json::json!({ "biz": biz_val }));
+            }
+        }
+    }
+    Ok(user)
+}
+
+fn parse_biz_profile_response(val: serde_json::Value) -> Result<Option<BizProfileInfo>> {
+    let Some(parsed) = parse_value_if_json_str(val)? else {
+        return Ok(None);
+    };
+    Ok(BizProfileInfo::from_pkg_value(&parsed)?)
+}
+
 fn build_update_user_mode_params(mode: i32) -> serde_json::Value {
     serde_json::json!({
         "mode": mode,
@@ -1863,6 +1910,18 @@ mod tests {
         assert!(blank_dob.get("dob").is_none());
 
         assert!(build_update_profile_params("Alice", 1, Some("10/05/2000"), "vi").is_err());
+    }
+
+    #[test]
+    fn build_update_profile_params_omits_negative_gender() {
+        let omitted = build_update_profile_params("Alice", -1, None, "vi").unwrap();
+        assert!(omitted.get("gender").is_none());
+
+        let gender_zero = build_update_profile_params("Alice", 0, None, "vi").unwrap();
+        assert_eq!(gender_zero["gender"], 0);
+
+        let gender_one = build_update_profile_params("Alice", 1, None, "vi").unwrap();
+        assert_eq!(gender_one["gender"], 1);
     }
 
     #[test]
@@ -3001,6 +3060,242 @@ mod tests {
             assert_eq!(dec_chunk1.len(), 200);
             assert_eq!(dec_chunk2.len(), 5);
         }
+
+        let _ = srv.await;
+    }
+
+    #[test]
+    fn parse_me_v2_user_merges_biz_and_find_user_accepts_camel_case() {
+        let user_with_existing_pkg = parse_me_v2_user(serde_json::json!({
+            "profile": {
+                "userId": "10001",
+                "displayName": "Shop Owner",
+                "bizPkg": { "pkgId": 2 }
+            },
+            "biz": {
+                "desc": "Cửa hàng A",
+                "addr": "10 Nguyễn Huệ",
+                "website": "https://shop.example.com",
+                "email": "contact@shop.example.com"
+            }
+        }))
+        .unwrap();
+        assert_eq!(user_with_existing_pkg.user_id, "10001");
+        let pkg = user_with_existing_pkg.biz_pkg.unwrap();
+        assert_eq!(pkg["pkgId"], 2);
+        assert_eq!(pkg["biz"]["desc"], "Cửa hàng A");
+        assert_eq!(pkg["biz"]["addr"], "10 Nguyễn Huệ");
+        assert_eq!(pkg["biz"]["website"], "https://shop.example.com");
+        assert_eq!(pkg["biz"]["email"], "contact@shop.example.com");
+
+        let extracted = crate::extract_biz_profile_from_pkg_json(&pkg.to_string()).unwrap();
+        assert_eq!(extracted.desc, "Cửa hàng A");
+
+        let user_without_pkg = parse_me_v2_user(serde_json::json!({
+            "profile": {
+                "userId": "10002"
+            },
+            "biz": {
+                "desc": "Only Biz"
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            user_without_pkg.biz_pkg,
+            Some(serde_json::json!({ "biz": { "desc": "Only Biz" } }))
+        );
+
+        let user_empty_biz = parse_me_v2_user(serde_json::json!({
+            "profile": {
+                "userId": "10003",
+                "bizPkg": { "pkgId": 0 }
+            },
+            "biz": {}
+        }))
+        .unwrap();
+        assert_eq!(
+            user_empty_biz.biz_pkg,
+            Some(serde_json::json!({ "pkgId": 0 }))
+        );
+
+        assert!(build_biz_profile_params("   ").is_err());
+        assert_eq!(
+            build_biz_profile_params("  20002  ").unwrap(),
+            serde_json::json!({ "fid": "20002" })
+        );
+
+        let nested_biz: crate::BizProfileInfo = parse_biz_profile_response(serde_json::json!({
+            "biz": {
+                "desc": "Studio",
+                "cate": 12,
+                "cateName": "Design",
+                "addr": "Q1",
+                "website": "https://studio.vn",
+                "email": "hi@studio.vn"
+            }
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(nested_biz.cate, Some(12));
+        assert_eq!(nested_biz.cate_name, "Design");
+
+        let root_biz = parse_biz_profile_response(serde_json::json!({
+            "desc": "Root Desc"
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(root_biz.desc, "Root Desc");
+
+        assert!(
+            parse_biz_profile_response(serde_json::json!({}))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            parse_biz_profile_response(serde_json::json!({ "biz": null }))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            parse_biz_profile_response(serde_json::Value::Null)
+                .unwrap()
+                .is_none()
+        );
+
+        let found: FindUserResult = serde_json::from_value(serde_json::json!({
+            "userId": 99001,
+            "zaloName": "Lan Z",
+            "displayName": "Lan Nguyễn",
+            "username": "lan_nguyen",
+            "gender": 1
+        }))
+        .unwrap();
+        assert_eq!(found.uid, "99001");
+        assert_eq!(found.zalo_name, "Lan Z");
+        assert_eq!(found.display_name, "Lan Nguyễn");
+        assert_eq!(found.username, "lan_nguyen");
+        assert_eq!(found.gender, 1);
+    }
+
+    #[tokio::test]
+    async fn get_biz_profile_info_roundtrips_post_encrypted_over_http() {
+        use base64::Engine as _;
+        use percent_encoding::percent_decode_str;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let key_b64 = base64::engine::general_purpose::STANDARD.encode(b"0123456789abcdef");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured: Arc<Mutex<Option<(String, String, serde_json::Value)>>> =
+            Arc::new(Mutex::new(None));
+        let cap_srv = Arc::clone(&captured);
+        let key_srv = key_b64.clone();
+
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::with_capacity(4096);
+            let mut tmp = [0u8; 2048];
+            let header_end;
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = pos + 4;
+                    break;
+                }
+            }
+            let header = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let mut first = header.lines().next().unwrap_or("").split_whitespace();
+            let method = first.next().unwrap_or("").to_string();
+            let pq = first.next().unwrap_or("").to_string();
+            let path = url::Url::parse(&format!("http://localhost{pq}"))
+                .unwrap()
+                .path()
+                .to_string();
+            let clen = header
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + clen {
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let body = String::from_utf8_lossy(&buf[header_end..header_end + clen]).to_string();
+            let enc_param = body
+                .split('&')
+                .find_map(|p| {
+                    p.strip_prefix("params=")
+                        .map(|enc| percent_decode_str(enc).decode_utf8().unwrap().into_owned())
+                })
+                .unwrap();
+            let decoded: serde_json::Value =
+                serde_json::from_str(&crypto::decode_aes(&key_srv, &enc_param).unwrap()).unwrap();
+            *cap_srv.lock().unwrap() = Some((method, path, decoded));
+
+            let inner = serde_json::json!({
+                "error_code": 0,
+                "error_message": "",
+                "data": {
+                    "biz": {
+                        "desc": "Tiệm Bánh",
+                        "addr": "55 Hai Bà Trưng"
+                    }
+                }
+            });
+            let outer = serde_json::json!({
+                "error_code": 0,
+                "error_message": "",
+                "data": crypto::encode_aes(&key_srv, &inner.to_string()).unwrap(),
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                outer.len(),
+                outer
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+        });
+
+        let mut session = crate::auth::ZaloSession {
+            uid: "10001".into(),
+            imei: "imei-biz".into(),
+            secret_key: key_b64,
+            language: "vi".into(),
+            user_agent: "ua".into(),
+            api_version: crate::version::ApiVersionInfo::default(),
+            computer_name: String::new(),
+            cookies: Vec::new(),
+            login_info: crate::models::LoginInfo::default(),
+            server_info: crate::models::ServerInfo::default(),
+            zpw_chts_new: Vec::new(),
+            zpw_ctrs_new: Vec::new(),
+        };
+        session.login_info.zpw_service_map_v3.profile = vec![format!("http://{addr}")];
+        let client = ZaloClient::from_session(session).unwrap();
+
+        assert!(client.get_biz_profile_info("  ").await.is_err());
+        let info = client
+            .get_biz_profile_info(" 20002 ")
+            .await
+            .unwrap()
+            .expect("biz profile");
+        assert_eq!(info.desc, "Tiệm Bánh");
+        assert_eq!(info.addr, "55 Hai Bà Trưng");
+
+        let (method, path, payload) = captured.lock().unwrap().take().unwrap();
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/api/social/friend/get-bizacc");
+        assert_eq!(payload, serde_json::json!({ "fid": "20002" }));
 
         let _ = srv.await;
     }

@@ -9,8 +9,9 @@ use zalo_proto::models::ThreadType;
 use crate::i18n::tr;
 use crate::runtime::RuntimeHandle;
 use crate::state::{
-    AppState, AuthPhase, ConfirmAction, ModalKind, NavTab, SettingsTab, ThreadKey, UiCommand,
-    WsConnectionStatus,
+    AppState, AuthPhase, ConfirmAction, ModalKind, NavTab, SettingsTab, ThreadKey,
+    USER_MODE_AVAILABLE, USER_MODE_INVISIBLE, UiCommand, UserPresenceStatus, WsConnectionStatus,
+    presence_dot_color,
 };
 use crate::theme::{self, FONT_BOLD, ThemeMode, ZaloPalette};
 use crate::ui::avatar;
@@ -114,6 +115,82 @@ fn resolve_self_nav_profile(state: &AppState, lang: &str) -> (String, String) {
     (avatar, name)
 }
 
+fn resolve_self_nav_user_mode(state: &AppState) -> i32 {
+    let db_me = (!state.self_uid.is_empty())
+        .then(|| state.users.get(&state.self_uid))
+        .flatten();
+    state
+        .self_user
+        .as_ref()
+        .map(|u| u.user_mode)
+        .or_else(|| db_me.map(|u| u.user_mode))
+        .unwrap_or(USER_MODE_AVAILABLE)
+}
+
+fn should_show_self_online_dot(state: &AppState) -> bool {
+    matches!(state.ws_status, WsConnectionStatus::Connected)
+        && resolve_self_nav_user_mode(state) != USER_MODE_INVISIBLE
+        && !(state.account_settings_loaded && state.account_settings.show_online_status == 0)
+}
+
+fn self_online_dot_color(state: &AppState, pal: &ZaloPalette) -> Option<Color32> {
+    if !should_show_self_online_dot(state) {
+        return None;
+    }
+    presence_dot_color(
+        &UserPresenceStatus::Online {
+            on_pc: true,
+            on_web: false,
+            user_mode: resolve_self_nav_user_mode(state),
+        },
+        pal,
+    )
+}
+
+fn draw_self_account_menu(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    runtime: &RuntimeHandle,
+    pal: &ZaloPalette,
+    self_name: &str,
+    include_quick_tools: bool,
+) {
+    let lang_owned = state.settings.ui_language.clone();
+    let lang = lang_owned.as_str();
+    ui.label(theme::semibold(self_name, 14.0, pal.text_primary));
+    ui.separator();
+    if ui.button(tr(lang, "Hồ sơ của bạn")).clicked() {
+        state.clear_profile_return();
+        state.modal = ModalKind::ProfileAndLogout;
+        ui.close();
+    }
+    if ui.button(tr(lang, "Cài đặt")).clicked() {
+        state.clear_profile_return();
+        state.modal = ModalKind::Settings {
+            tab: SettingsTab::General,
+        };
+        ui.close();
+    }
+    if include_quick_tools {
+        ui.separator();
+        draw_nav_quick_tools_menu(ui, state, runtime);
+    } else if ui.button(tr(lang, "Chuyển tài khoản")).clicked() {
+        state.clear_profile_return();
+        runtime.send(UiCommand::RefreshSavedAccounts);
+        state.modal = ModalKind::AccountSwitcher;
+        ui.close();
+    }
+    ui.separator();
+    if ui
+        .button(RichText::new(tr(lang, "Đăng xuất")).color(pal.danger_red))
+        .clicked()
+    {
+        state.clear_profile_return();
+        state.modal = ModalKind::Confirm(ConfirmAction::Logout);
+        ui.close();
+    }
+}
+
 pub fn draw(ui: &mut egui::Ui, state: &mut AppState, runtime: &RuntimeHandle) {
     let pal = theme::resolve_palette(
         state.theme,
@@ -132,11 +209,13 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, runtime: &RuntimeHandle) {
         )
         .show(ui, |ui| {
             ui.vertical_centered(|ui| {
+                let dark = theme::resolve_dark_mode(state.theme);
                 let lang_owned = state.settings.ui_language.clone();
                 let lang = lang_owned.as_str();
                 let (self_avatar, self_name) = resolve_self_nav_profile(state, lang);
+                let dot_color = self_online_dot_color(state, &pal);
 
-                let av_resp = avatar::draw_avatar_on(
+                let av_resp = avatar::draw_avatar_with_status(
                     ui,
                     state,
                     runtime,
@@ -144,14 +223,10 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, runtime: &RuntimeHandle) {
                     &self_avatar,
                     &self_name,
                     44.0,
-                    matches!(state.ws_status, WsConnectionStatus::Connected),
+                    dot_color,
                     false,
                     pal.nav_rail_bg,
-                );
-                ui.painter().circle_stroke(
-                    av_resp.rect.center(),
-                    22.0,
-                    Stroke::new(1.5, Color32::from_white_alpha(190)),
+                    Some(Stroke::new(1.5, Color32::from_white_alpha(190))),
                 );
                 av_resp.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::Role::Button, true, &self_name)
@@ -160,37 +235,21 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, runtime: &RuntimeHandle) {
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .on_hover_text(&self_name);
 
-                if av_resp.clicked() {
-                    state.modal = ModalKind::ProfileAndLogout;
-                }
+                let self_menu_id = ui.make_persistent_id("nav_self_account_popup");
+                Popup::menu(&av_resp)
+                    .id(self_menu_id)
+                    .frame(
+                        Frame::menu(ui.style())
+                            .fill(pal.card_bg)
+                            .stroke(Stroke::new(1.0, pal.border))
+                            .shadow(theme::popover_shadow(dark)),
+                    )
+                    .width(224.0)
+                    .show(|ui| {
+                        draw_self_account_menu(ui, state, runtime, &pal, &self_name, false);
+                    });
                 av_resp.context_menu(|ui| {
-                    let lang_owned = state.settings.ui_language.clone();
-                let lang = lang_owned.as_str();
-                    ui.label(theme::semibold(&self_name, 14.0, pal.text_primary));
-                    ui.separator();
-                    if ui.button(tr(lang, "Hồ sơ của bạn")).clicked() {
-                        state.modal = ModalKind::ProfileAndLogout;
-                        ui.close();
-                    }
-                    if ui.button(tr(lang, "Cài đặt")).clicked() {
-                        state.modal = ModalKind::Settings {
-                            tab: SettingsTab::General,
-                        };
-                        ui.close();
-                    }
-                    ui.separator();
-                    draw_nav_quick_tools_menu(ui, state, runtime);
-                    ui.separator();
-                    if ui
-                        .button(
-                            RichText::new(tr(&state.settings.ui_language, "Đăng xuất"))
-                                .color(pal.danger_red),
-                        )
-                        .clicked()
-                    {
-                        state.modal = ModalKind::Confirm(ConfirmAction::Logout);
-                        ui.close();
-                    }
+                    draw_self_account_menu(ui, state, runtime, &pal, &self_name, true);
                 });
 
                 ui.add_space(16.0);
@@ -863,5 +922,76 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(contacts_badge_count(&state), 3);
+    }
+
+    #[test]
+    fn self_online_dot_respects_connection_invisible_mode_and_privacy_setting() {
+        let mut state = AppState::new(ThemeMode::Light);
+        state.self_uid = "me".into();
+        assert!(!should_show_self_online_dot(&state));
+
+        state.ws_status = WsConnectionStatus::Connected;
+        assert!(should_show_self_online_dot(&state));
+
+        state.users.insert(
+            "me".into(),
+            zalo_store::DbUser {
+                uid: "me".into(),
+                user_mode: USER_MODE_INVISIBLE,
+                ..Default::default()
+            },
+        );
+        assert!(!should_show_self_online_dot(&state));
+
+        if let Some(me) = state.users.get_mut("me") {
+            me.user_mode = USER_MODE_AVAILABLE;
+        }
+        assert!(should_show_self_online_dot(&state));
+
+        state.account_settings_loaded = true;
+        state.account_settings.show_online_status = 0;
+        assert!(!should_show_self_online_dot(&state));
+
+        state.account_settings.show_online_status = 1;
+        assert!(should_show_self_online_dot(&state));
+    }
+
+    #[test]
+    fn self_online_dot_color_tracks_user_mode_and_privacy_setting() {
+        let pal = theme::LIGHT_PALETTE;
+        let mut state = AppState::new(ThemeMode::Light);
+        state.self_uid = "me".into();
+        state.ws_status = WsConnectionStatus::Disconnected;
+        assert_eq!(self_online_dot_color(&state, &pal), None);
+
+        state.ws_status = WsConnectionStatus::Connected;
+        assert_eq!(self_online_dot_color(&state, &pal), Some(pal.online_green));
+
+        state.users.insert(
+            "me".into(),
+            zalo_store::DbUser {
+                uid: "me".into(),
+                user_mode: crate::state::USER_MODE_AWAY,
+                ..Default::default()
+            },
+        );
+        assert_eq!(self_online_dot_color(&state, &pal), Some(pal.pin_amber));
+
+        if let Some(me) = state.users.get_mut("me") {
+            me.user_mode = crate::state::USER_MODE_BUSY;
+        }
+        assert_eq!(self_online_dot_color(&state, &pal), Some(pal.danger_red));
+
+        if let Some(me) = state.users.get_mut("me") {
+            me.user_mode = USER_MODE_INVISIBLE;
+        }
+        assert_eq!(self_online_dot_color(&state, &pal), None);
+
+        if let Some(me) = state.users.get_mut("me") {
+            me.user_mode = USER_MODE_AVAILABLE;
+        }
+        state.account_settings_loaded = true;
+        state.account_settings.show_online_status = 0;
+        assert_eq!(self_online_dot_color(&state, &pal), None);
     }
 }

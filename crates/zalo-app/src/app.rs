@@ -9,7 +9,7 @@ use egui::{
     text::{CCursor, CCursorRange},
 };
 use zalo_proto::models::{MuteDuration, OutgoingMention, OutgoingStyle, TextStyle, ThreadType};
-use zalo_store::{DbMessage, ZaloDb, thread_type};
+use zalo_store::{DbMessage, DbUser, ZaloDb, thread_type};
 
 use crate::platform::{self, ToastAction, TrayEvent, WindowGeometry};
 use crate::runtime::RuntimeHandle;
@@ -403,6 +403,94 @@ impl ZaloApp {
                 Self::evict_texture_key(state, &format!("{prefix}:{clean}"));
             }
         }
+    }
+
+    fn apply_self_profile_updated(&mut self, db_user: DbUser) {
+        let prev_avatar = self
+            .state
+            .self_user
+            .as_ref()
+            .map(|m| m.avatar.clone())
+            .or_else(|| self.state.users.get(&db_user.uid).map(|u| u.avatar.clone()))
+            .unwrap_or_default();
+        let prev_cover = self
+            .state
+            .self_user
+            .as_ref()
+            .map(|m| m.cover.clone())
+            .or_else(|| self.state.users.get(&db_user.uid).map(|u| u.cover.clone()))
+            .unwrap_or_default();
+
+        let mut next_me = self.state.self_user.take().unwrap_or_default();
+        next_me.user_id = db_user.uid.clone();
+        next_me.username = db_user.username.clone();
+        next_me.display_name = db_user.display_name.clone();
+        next_me.zalo_name = db_user.zalo_name.clone();
+        next_me.avatar = db_user.avatar.clone();
+        next_me.bgavatar = db_user.bgavatar.clone();
+        next_me.cover = db_user.cover.clone();
+        next_me.status = db_user.status.clone();
+        next_me.gender = db_user.gender;
+        next_me.dob = db_user.dob;
+        next_me.sdob = db_user.sdob.clone();
+        next_me.phone_number = db_user.phone.clone();
+        next_me.user_mode = db_user.user_mode;
+        next_me.account_status = db_user.account_status;
+        next_me.is_active_pc = i32::from(db_user.is_active_pc);
+        next_me.is_active_web = i32::from(db_user.is_active_web);
+        next_me.oa_info = (!db_user.oa_info_json.trim().is_empty())
+            .then(|| serde_json::from_str(&db_user.oa_info_json).ok())
+            .flatten();
+        next_me.biz_pkg = (!db_user.biz_pkg_json.trim().is_empty())
+            .then(|| serde_json::from_str(&db_user.biz_pkg_json).ok())
+            .flatten();
+        next_me.user_type = db_user.account_type;
+        self.state.self_user = Some(next_me);
+
+        if prev_avatar != db_user.avatar {
+            Self::evict_profile_media_urls(
+                &mut self.state,
+                &["avt", "scan_avt", "msg_hd"],
+                &[&prev_avatar, &db_user.avatar],
+            );
+            self.state.full_avatar_by_uid.remove(&db_user.uid);
+        }
+        if prev_cover != db_user.cover {
+            Self::evict_profile_media_urls(
+                &mut self.state,
+                &["cov", "msg_hd"],
+                &[&prev_cover, &db_user.cover],
+            );
+        }
+        if db_user.biz_pkg_json.trim().is_empty() {
+            self.state.biz_profile_by_uid.remove(&db_user.uid);
+        } else if let Some(biz) = zalo_proto::extract_biz_profile_from_pkg_json(&db_user.biz_pkg_json) {
+            self.state
+                .biz_profile_by_uid
+                .insert(db_user.uid.clone(), biz);
+        }
+        if !matches!(self.state.modal, ModalKind::EditSelfProfile { .. }) {
+            for m in &mut self.state.profile_return_stack {
+                if let ModalKind::EditSelfProfile { avatar_path, .. } = m {
+                    *avatar_path = None;
+                }
+            }
+        }
+        self.state.profile_fetched_uids.insert(db_user.uid.clone());
+        self.state.profile_fetch_errors.remove(&db_user.uid);
+
+        if !db_user.avatar.is_empty() {
+            for conv in &mut self.state.conversations {
+                if conv.is_cloud
+                    || (!self.state.send2me_id.is_empty()
+                        && conv.thread_id == self.state.send2me_id
+                        && conv.thread_type == thread_type::USER)
+                {
+                    conv.avatar = db_user.avatar.clone();
+                }
+            }
+        }
+        self.state.users.insert(db_user.uid.clone(), db_user);
     }
 
     fn sync_popout_focus(&mut self) {
@@ -1052,6 +1140,30 @@ impl ZaloApp {
                 }
                 AppEvent::UsersUpdated(users) => {
                     for u in users {
+                        if let Some(prev) = self.state.users.get(&u.uid).cloned() {
+                            if prev.avatar != u.avatar {
+                                Self::evict_profile_media_urls(
+                                    &mut self.state,
+                                    &["avt", "scan_avt", "msg_hd"],
+                                    &[&prev.avatar, &u.avatar],
+                                );
+                                self.state.full_avatar_by_uid.remove(&u.uid);
+                            }
+                            if prev.cover != u.cover {
+                                Self::evict_profile_media_urls(
+                                    &mut self.state,
+                                    &["cov", "msg_hd"],
+                                    &[&prev.cover, &u.cover],
+                                );
+                            }
+                        }
+                        if u.biz_pkg_json.trim().is_empty() {
+                            self.state.biz_profile_by_uid.remove(&u.uid);
+                        } else if let Some(biz) =
+                            zalo_proto::extract_biz_profile_from_pkg_json(&u.biz_pkg_json)
+                        {
+                            self.state.biz_profile_by_uid.insert(u.uid.clone(), biz);
+                        }
                         self.state.users.insert(u.uid.clone(), u);
                     }
                 }
@@ -1592,6 +1704,7 @@ impl ZaloApp {
                     }
                 }
                 AppEvent::CommonGroupsLoaded { uid, group_ids } => {
+                    self.state.common_groups_loaded_uids.insert(uid.clone());
                     self.state.common_groups_by_uid.insert(uid, group_ids);
                 }
                 AppEvent::BlockedUsersLoaded(list) => {
@@ -1710,94 +1823,46 @@ impl ZaloApp {
                     }
                 }
                 AppEvent::SelfAvatarPicked(path) => {
-                    if let ModalKind::EditSelfProfile { avatar_path, .. } = &mut self.state.modal {
-                        *avatar_path = Some(path);
+                    match &mut self.state.modal {
+                        ModalKind::EditSelfProfile { avatar_path, .. } => {
+                            *avatar_path = Some(path);
+                        }
+                        ModalKind::AvatarHistory { .. } => {
+                            self.state.avatar_history_upload_path = Some(path);
+                        }
+                        _ => {}
                     }
                 }
                 AppEvent::SelfProfileUpdated(db_user) => {
-                    let prev_avatar = self
-                        .state
-                        .self_user
-                        .as_ref()
-                        .map(|m| m.avatar.clone())
-                        .or_else(|| {
-                            self.state
-                                .users
-                                .get(&db_user.uid)
-                                .map(|u| u.avatar.clone())
-                        })
-                        .unwrap_or_default();
-                    let prev_cover = self
-                        .state
-                        .self_user
-                        .as_ref()
-                        .map(|m| m.cover.clone())
-                        .or_else(|| {
-                            self.state
-                                .users
-                                .get(&db_user.uid)
-                                .map(|u| u.cover.clone())
-                        })
-                        .unwrap_or_default();
-
-                    let mut next_me = self.state.self_user.take().unwrap_or_default();
-                    next_me.user_id = db_user.uid.clone();
-                    next_me.username = db_user.username.clone();
-                    next_me.display_name = db_user.display_name.clone();
-                    next_me.zalo_name = db_user.zalo_name.clone();
-                    next_me.avatar = db_user.avatar.clone();
-                    next_me.bgavatar = db_user.bgavatar.clone();
-                    next_me.cover = db_user.cover.clone();
-                    next_me.status = db_user.status.clone();
-                    next_me.gender = db_user.gender;
-                    next_me.dob = db_user.dob;
-                    next_me.sdob = db_user.sdob.clone();
-                    next_me.phone_number = db_user.phone.clone();
-                    next_me.user_mode = db_user.user_mode;
-                    next_me.account_status = db_user.account_status;
-                    next_me.is_active_pc = i32::from(db_user.is_active_pc);
-                    next_me.is_active_web = i32::from(db_user.is_active_web);
-                    next_me.oa_info = (!db_user.oa_info_json.trim().is_empty())
-                        .then(|| serde_json::from_str(&db_user.oa_info_json).ok())
-                        .flatten();
-                    next_me.biz_pkg = (!db_user.biz_pkg_json.trim().is_empty())
-                        .then(|| serde_json::from_str(&db_user.biz_pkg_json).ok())
-                        .flatten();
-                    next_me.user_type = db_user.account_type;
-                    self.state.self_user = Some(next_me);
-
-                    if prev_avatar != db_user.avatar {
-                        Self::evict_profile_media_urls(
-                            &mut self.state,
-                            &["avt", "scan_avt"],
-                            &[&prev_avatar, &db_user.avatar],
-                        );
-                    }
-                    if prev_cover != db_user.cover {
-                        Self::evict_profile_media_urls(
-                            &mut self.state,
-                            &["cov"],
-                            &[&prev_cover, &db_user.cover],
-                        );
-                    }
-
-                    if !db_user.avatar.is_empty() {
-                        for conv in &mut self.state.conversations {
-                            if conv.is_cloud
-                                || (!self.state.send2me_id.is_empty()
-                                    && conv.thread_id == self.state.send2me_id
-                                    && conv.thread_type == thread_type::USER)
-                            {
-                                conv.avatar = db_user.avatar.clone();
-                            }
+                    self.apply_self_profile_updated(db_user);
+                }
+                AppEvent::SelfProfilePartialSaved {
+                    user,
+                    committed_dob,
+                    committed_status,
+                } => {
+                    self.apply_self_profile_updated(user);
+                    if let ModalKind::EditSelfProfile {
+                        initial_dob_str,
+                        initial_status,
+                        ..
+                    } = &mut self.state.modal
+                    {
+                        if let Some(dob) = committed_dob {
+                            *initial_dob_str = dob;
+                        }
+                        if let Some(st) = committed_status {
+                            *initial_status = st;
                         }
                     }
-                    self.state.users.insert(db_user.uid.clone(), db_user);
-                    if matches!(
-                        self.state.modal,
-                        ModalKind::EditSelfProfile { saving: true, .. }
-                    ) {
-                        self.state.modal = ModalKind::None;
+                }
+                AppEvent::SelfProfileSaveFinished(db_user) => {
+                    self.apply_self_profile_updated(db_user);
+                    if matches!(self.state.modal, ModalKind::EditSelfProfile { .. }) {
+                        self.state.modal = self
+                            .state
+                            .pop_profile_return()
+                            .unwrap_or(ModalKind::None);
                     }
                 }
                 AppEvent::SelfProfileUpdateFailed(err) => {
@@ -1810,9 +1875,22 @@ impl ZaloApp {
                 }
                 AppEvent::UserProfileFetchFinished(uid) => {
                     self.state.profile_loading_uids.remove(&uid);
+                    if !self.state.profile_fetch_errors.contains_key(&uid) {
+                        self.state.profile_fetched_uids.insert(uid);
+                    }
+                }
+                AppEvent::ProfileFetchFailed { uid, error } => {
+                    self.state.profile_loading_uids.remove(&uid);
+                    self.state.profile_fetch_errors.insert(uid, error);
+                }
+                AppEvent::ProfileActionFinished(uid) => {
+                    self.state.profile_action_busy_uids.remove(&uid);
                 }
                 AppEvent::ProfileExtraLoaded { uid, extra } => {
                     self.state.profile_extra_by_uid.insert(uid, extra);
+                }
+                AppEvent::BizProfileLoaded { uid, info } => {
+                    self.state.biz_profile_by_uid.insert(uid, info);
                 }
                 AppEvent::FullAvatarLoaded { uid, info } => {
                     self.state.full_avatar_by_uid.insert(uid, info);
@@ -1937,10 +2015,13 @@ impl ZaloApp {
                 AppEvent::EvictTextureKeys(keys) => {
                     for key in keys {
                         Self::evict_texture_key(&mut self.state, &key);
+                        self.state.failed_image_timestamps.remove(&key);
                         if !self.state.cached_media_file_paths.is_empty() {
                             let raw_url = key
                                 .strip_prefix("avt:")
                                 .or_else(|| key.strip_prefix("scan_avt:"))
+                                .or_else(|| key.strip_prefix("cov:"))
+                                .or_else(|| key.strip_prefix("msg_hd:"))
                                 .unwrap_or(&key);
                             self.state.invalidate_cached_media_path(Some(raw_url));
                         }
@@ -2413,6 +2494,9 @@ impl ZaloApp {
                     has_more,
                     append,
                 } => {
+                    self.state.avatar_history_loading = false;
+                    self.state.avatar_history_error = None;
+                    self.state.avatar_history_busy = false;
                     self.state.avatar_history_next_id = next_photo_id;
                     self.state.avatar_history_has_more = has_more;
                     if append {
@@ -2429,6 +2513,25 @@ impl ZaloApp {
                     } else {
                         self.state.avatar_history = photos;
                     }
+                }
+                AppEvent::AvatarHistoryFailed(err) => {
+                    self.state.avatar_history_loading = false;
+                    self.state.avatar_history_busy = false;
+                    if !err.trim().is_empty() {
+                        self.state.avatar_history_error = Some(err.clone());
+                        self.state.show_toast(err, true);
+                    }
+                }
+                AppEvent::AvatarHistoryDeleted(photo_ids) => {
+                    self.state.avatar_history_busy = false;
+                    let deleted: HashSet<String> = photo_ids.into_iter().collect();
+                    self.state
+                        .avatar_history
+                        .retain(|item| !deleted.contains(&item.photo_id));
+                }
+                AppEvent::AvatarHistoryActionFinished => {
+                    self.state.avatar_history_busy = false;
+                    self.state.avatar_history_upload_path = None;
                 }
                 AppEvent::LinkedDevicesLoaded(resp) => {
                     self.state.linked_devices = Some(resp);

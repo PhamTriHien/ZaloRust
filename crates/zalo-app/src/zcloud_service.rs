@@ -31,6 +31,7 @@ const BACKUP_CHUNK_SIZE: usize = 1024 * 1024;
 const BULK_DOWNLOAD_BATCH_SIZE: usize = 100;
 const DASHBOARD_ITEMS_LIMIT: usize = 500;
 const MAX_SYNC_PAGES: usize = 50;
+const MAX_SYNC_BATCHES: usize = 6;
 const ZCLOUD_QUEUE_CURSOR_KEY: &str = "sync_queue";
 const BACKUP_NOT_CREATED_CODE: i64 = 1001;
 
@@ -46,6 +47,7 @@ struct ZCloudInner {
     grace_cancel: Arc<AtomicBool>,
     bulk_running: AtomicBool,
     pc2mb_backup_running: AtomicBool,
+    sync_lock: tokio::sync::Mutex<()>,
 }
 
 struct RunningGuard<'a>(&'a AtomicBool);
@@ -104,6 +106,7 @@ impl ZCloudService {
                 grace_cancel: Arc::new(AtomicBool::new(false)),
                 bulk_running: AtomicBool::new(false),
                 pc2mb_backup_running: AtomicBool::new(false),
+                sync_lock: tokio::sync::Mutex::new(()),
             }),
         }
     }
@@ -345,9 +348,33 @@ impl ZCloudService {
         })
     }
 
-    /// Paginates `/cloudmedia/queue/pc/verify` and upserts all returned ZCloud items into SQLite.
+    /// Paginates `/cloudmedia/queue/pc/verify` (single batch up to `MAX_SYNC_PAGES`) and upserts returned ZCloud items.
     pub async fn sync_queue(&self, force_reset: bool) -> Result<usize> {
-        self.sync_queue_with_params(force_reset, 1, &[], 2).await
+        self.sync_queue_batch_with_params(force_reset, 1, &[], 2, force_reset)
+            .await
+            .map(|(n, _)| n)
+    }
+
+    /// Paginates `/cloudmedia/queue/pc/verify` across multiple continuation batches until drained
+    /// or `MAX_SYNC_BATCHES` is reached.
+    pub async fn sync_queue_complete(&self, force_reset: bool) -> Result<usize> {
+        let mut total_synced = 0usize;
+        for batch_idx in 0..MAX_SYNC_BATCHES {
+            let (batch_synced, hit_page_cap) = self
+                .sync_queue_batch_with_params(batch_idx == 0 && force_reset, 1, &[], 2, false)
+                .await?;
+            total_synced += batch_synced;
+            if !hit_page_cap {
+                break;
+            }
+        }
+        if force_reset {
+            self.client()
+                .submit_cloud_verify_action("cloud_queue")
+                .await
+                .context("Failed to acknowledge ZCloud queue reset")?;
+        }
+        Ok(total_synced)
     }
 
     async fn sync_queue_with_params(
@@ -357,21 +384,35 @@ impl ZCloudService {
         list_noise_ids: &[String],
         tracking_source: i32,
     ) -> Result<usize> {
+        self.sync_queue_batch_with_params(
+            force_reset,
+            load_type,
+            list_noise_ids,
+            tracking_source,
+            force_reset,
+        )
+        .await
+        .map(|(n, _)| n)
+    }
+
+    async fn sync_queue_batch_with_params(
+        &self,
+        force_reset: bool,
+        load_type: i32,
+        list_noise_ids: &[String],
+        tracking_source: i32,
+        ack_reset: bool,
+    ) -> Result<(usize, bool)> {
+        let _sync_guard = self.inner.sync_lock.lock().await;
         let client = self.client();
         let my_uid = self.my_uid();
         let targeted_verify = !list_noise_ids.is_empty();
 
-        if force_reset {
-            if let Err(err) = client.reset_zcloud_queue().await {
-                tracing::warn!(
-                    error = %err,
-                    "Failed to reset remote ZCloud queue; continuing local reset and sync"
-                );
-            }
-            self.inner
-                .db
-                .set_zcloud_cursor(ZCLOUD_QUEUE_CURSOR_KEY, "")
-                .context("Failed to reset ZCloud sync cursor")?;
+        if force_reset && let Err(err) = client.reset_zcloud_queue().await {
+            tracing::warn!(
+                error = %err,
+                "Failed to reset remote ZCloud queue; continuing local reset and sync"
+            );
         }
 
         let mut last_noise_id = if force_reset {
@@ -388,6 +429,7 @@ impl ZCloudService {
 
         let mut total_synced = 0usize;
         let mut reset_applied = false;
+        let mut hit_page_cap = false;
         let mut request_ids = list_noise_ids;
         let mut seen_cursors = HashSet::new();
         if !last_noise_id.is_empty() {
@@ -415,11 +457,39 @@ impl ZCloudService {
 
             let mut upserts = Vec::new();
             let mut delete_noise_ids = Vec::new();
+            let mut delete_threads = Vec::new();
             for raw in &page.items {
                 if raw.action == 2 {
                     let clean_id = raw.noise_id.trim();
                     if !clean_id.is_empty() {
                         delete_noise_ids.push(clean_id.to_string());
+                    }
+                } else if raw.action == 3 {
+                    let msg_info = normalize_json_value(&raw.msg_info);
+                    let src_id = json_str(
+                        msg_info.as_ref(),
+                        &["srcId", "uidFrom", "fromUid", "src_id", "from_uid"],
+                    );
+                    let dest_id = json_str(
+                        msg_info.as_ref(),
+                        &["destId", "idTo", "toUid", "dest_id", "to_uid"],
+                    );
+                    let dest_type = json_i32(msg_info.as_ref(), &["destType", "dest_type"]);
+                    let (tid, tt) = resolve_thread_identity(
+                        &my_uid,
+                        &src_id,
+                        &dest_id,
+                        dest_type,
+                        msg_info.as_ref(),
+                    );
+                    if !tid.is_empty() {
+                        let raw_ts = if raw.ts > 0 { raw.ts } else { raw.cli_ts };
+                        let max_ts = if raw_ts > 0 {
+                            normalize_ts_ms(raw_ts)
+                        } else {
+                            i64::MAX
+                        };
+                        delete_threads.push((tid, tt, max_ts));
                     }
                 } else if let Some(db_item) = raw_item_to_db_item(&my_uid, raw) {
                     upserts.push(db_item);
@@ -438,6 +508,12 @@ impl ZCloudService {
                     .db
                     .delete_zcloud_items_by_noise_ids(&delete_noise_ids)
                     .context("Failed to delete removed ZCloud items during queue sync")?;
+            }
+            for (tid, tt, max_ts) in delete_threads {
+                self.inner
+                    .db
+                    .delete_zcloud_items_for_thread_before(&tid, tt, max_ts)
+                    .context("Failed to delete thread ZCloud items during queue sync")?;
             }
 
             let next_cursor = if !page.last_noise_id.trim().is_empty() {
@@ -469,6 +545,7 @@ impl ZCloudService {
                 break;
             }
             if page_idx + 1 == MAX_SYNC_PAGES {
+                hit_page_cap = true;
                 tracing::warn!(
                     max_pages = MAX_SYNC_PAGES,
                     cursor = %next_cursor,
@@ -478,14 +555,14 @@ impl ZCloudService {
             last_noise_id = next_cursor;
         }
 
-        if force_reset {
+        if ack_reset {
             client
                 .submit_cloud_verify_action("cloud_queue")
                 .await
                 .context("Failed to acknowledge ZCloud queue reset")?;
         }
 
-        Ok(total_synced)
+        Ok((total_synced, hit_page_cap))
     }
 
     /// Processes real-time `cmd = 620` ZCloud push events (add, delete, delete thread, reset cloud).
@@ -5105,6 +5182,316 @@ mod tests {
         let failed_res = service.create_and_upload_pc2mb_backup(|_, _| {}).await;
         assert!(failed_res.is_err());
         assert!(!service.inner.pc2mb_backup_running.load(Ordering::Acquire));
+
+        ws.stop();
+        let _ = vault.clear();
+    }
+
+    #[tokio::test]
+    async fn sync_queue_complete_drains_past_max_pages_handles_action3_and_preserves_cursor_on_reset_failure() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let secret_key = encode_base64(&[0x61u8; 16]);
+        let enk = encode_base64(&[0x62u8; 32]);
+        let vault_path = temp_vault_path("sync_complete_action3");
+        let vault = PCloudKeyVault::new(&vault_path);
+        let db = ZaloDb::open_in_memory().unwrap();
+        db.set_zcloud_cursor(ZCLOUD_QUEUE_CURSOR_KEY, "existing_cur").unwrap();
+        db.upsert_zcloud_items(&[
+            DbZCloudItem {
+                noise_id: "old_keep".into(),
+                z_key: "zk_keep".into(),
+                thread_id: "20002".into(),
+                thread_type: thread_type::USER,
+                msg_type: "chat.photo".into(),
+                ts: 1_000,
+                cli_ts: 1_000,
+                ..Default::default()
+            },
+            DbZCloudItem {
+                noise_id: "old_del_thread".into(),
+                z_key: "zk_del".into(),
+                thread_id: "30003".into(),
+                thread_type: thread_type::USER,
+                msg_type: "chat.photo".into(),
+                ts: 1_500,
+                cli_ts: 1_500,
+                ..Default::default()
+            },
+        ])
+        .unwrap();
+
+        let (closed_client, closed_ws) =
+            make_loopback_client_and_ws("10001", "http://127.0.0.1:1", "ws://127.0.0.1:1", secret_key.clone());
+        let fail_svc = ZCloudService::new("10001".into(), db.clone(), vault.clone(), closed_client, closed_ws.clone());
+        assert!(fail_svc.sync_queue(true).await.is_err());
+        assert_eq!(
+            db.get_zcloud_cursor(ZCLOUD_QUEUE_CURSOR_KEY).unwrap().as_deref(),
+            Some("existing_cur")
+        );
+        assert_eq!(db.list_zcloud_items(None, None, None, false, true, 10).unwrap().len(), 2);
+        closed_ws.stop();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let sk_srv = secret_key.clone();
+        let enk_srv = enk.clone();
+        let total_pages = MAX_SYNC_PAGES + 2;
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (req_line, _, _) = read_http_request(&mut sock).await;
+            assert!(req_line.starts_with("GET /api/getCloudViewerKey?"));
+            let inner = serde_json::json!({
+                "error_code": 0,
+                "error_message": "",
+                "data": { "viewerKey": "vk-sync", "enk": enk_srv }
+            });
+            let body = serde_json::json!({
+                "error_code": 0,
+                "error_message": "",
+                "data": zalo_proto::crypto::encode_aes(&sk_srv, &inner.to_string()).unwrap()
+            })
+            .to_string();
+            sock.write_all(http_json_response(200, "OK", &body).as_bytes())
+                .await
+                .unwrap();
+
+            for idx in 0..total_pages {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (req_line, _, _) = read_http_request(&mut sock).await;
+                assert!(req_line.contains("/cloudmedia/queue/pc/verify"));
+                let is_last = idx + 1 == total_pages;
+                let items = if is_last {
+                    serde_json::json!([
+                        {
+                            "noiseId": format!("item_{idx}"),
+                            "action": 1,
+                            "ts": 3_000 + idx as i64,
+                            "msgInfo": { "cliMsgId": format!("cli_{idx}"), "srcId": "20002", "destId": "10001", "destType": 3 }
+                        },
+                        {
+                            "noiseId": "del_thread_evt",
+                            "action": 3,
+                            "ts": 2_000,
+                            "msgInfo": { "srcId": "30003", "destId": "10001", "destType": 3 }
+                        }
+                    ])
+                } else {
+                    serde_json::json!([{
+                        "noiseId": format!("item_{idx}"),
+                        "action": 1,
+                        "ts": 3_000 + idx as i64,
+                        "msgInfo": { "cliMsgId": format!("cli_{idx}"), "srcId": "20002", "destId": "10001", "destType": 3 }
+                    }])
+                };
+                let payload = serde_json::json!({
+                    "mediaItems": items,
+                    "lastNoiseId": format!("cur_{idx}"),
+                    "hasMore": !is_last
+                });
+                let enc_resp = zalo_proto::encrypt_zcloud_envelope(&enk_srv, &payload.to_string()).unwrap();
+                let resp_body = serde_json::json!({ "error_code": 0, "error_message": "", "data": enc_resp }).to_string();
+                sock.write_all(http_json_response(200, "OK", &resp_body).as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let (client, ws) = make_loopback_client_and_ws("10001", &base_url, "ws://127.0.0.1:1", secret_key);
+        let service = ZCloudService::new("10001".into(), db.clone(), vault.clone(), client, ws.clone());
+
+        let synced = service.sync_queue_complete(false).await.unwrap();
+        assert_eq!(synced, total_pages);
+        let stored = db.list_zcloud_items(None, None, None, false, true, 200).unwrap();
+        assert!(stored.iter().any(|i| i.noise_id == format!("item_{}", total_pages - 1)));
+        assert!(!stored.iter().any(|i| i.noise_id == "old_del_thread"));
+        assert_eq!(
+            db.get_zcloud_cursor(ZCLOUD_QUEUE_CURSOR_KEY).unwrap().as_deref(),
+            Some(format!("cur_{}", total_pages - 1).as_str())
+        );
+
+        srv.await.unwrap();
+        ws.stop();
+        let _ = vault.clear();
+    }
+
+    #[tokio::test]
+    async fn sync_queue_complete_force_reset_acks_once_after_final_batch() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let secret_key = encode_base64(&[0x63u8; 16]);
+        let enk = encode_base64(&[0x64u8; 32]);
+        let vault_path = temp_vault_path("sync_complete_reset_ack");
+        let vault = PCloudKeyVault::new(&vault_path);
+        let db = ZaloDb::open_in_memory().unwrap();
+        db.set_zcloud_cursor(ZCLOUD_QUEUE_CURSOR_KEY, "stale_cur").unwrap();
+        db.upsert_zcloud_items(&[DbZCloudItem {
+            noise_id: "stale_before_reset".into(),
+            z_key: "zk_stale".into(),
+            thread_id: "20002".into(),
+            thread_type: thread_type::USER,
+            msg_type: "chat.photo".into(),
+            ts: 1_000,
+            cli_ts: 1_000,
+            ..Default::default()
+        }])
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let sk_srv = secret_key.clone();
+        let enk_srv = enk.clone();
+        let total_pages = MAX_SYNC_PAGES + 2;
+        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let srv = tokio::spawn(async move {
+            let mut events = Vec::new();
+            let mut verify_last_ids = Vec::new();
+            let mut acked = Vec::new();
+            let mut page_idx = 0usize;
+
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (req_line, _, _) = read_http_request(&mut sock).await;
+            assert!(req_line.starts_with("GET /api/getCloudViewerKey?"));
+            let inner = serde_json::json!({
+                "error_code": 0,
+                "error_message": "",
+                "data": { "viewerKey": "vk-reset", "enk": enk_srv }
+            });
+            let body = serde_json::json!({
+                "error_code": 0,
+                "error_message": "",
+                "data": zalo_proto::crypto::encode_aes(&sk_srv, &inner.to_string()).unwrap()
+            })
+            .to_string();
+            sock.write_all(http_json_response(200, "OK", &body).as_bytes())
+                .await
+                .unwrap();
+
+            loop {
+                let mut sock = tokio::select! {
+                    _ = &mut done_rx => break,
+                    accepted = listener.accept() => accepted.unwrap().0,
+                };
+                let (req_line, _, body) = read_http_request(&mut sock).await;
+                let decode_req_params = || {
+                    let enc_val = extract_encrypted_params_from_req(&req_line, &body);
+                    let dec_str = zalo_proto::decrypt_zcloud_envelope(
+                        &enk_srv,
+                        enc_val.as_str().unwrap(),
+                    )
+                    .unwrap();
+                    serde_json::from_str::<serde_json::Value>(&dec_str).unwrap()
+                };
+
+                if req_line.contains("/cloudmedia/queue/pc/reset") {
+                    events.push("reset".to_string());
+                    let enc_resp = zalo_proto::encrypt_zcloud_envelope(&enk_srv, "{}").unwrap();
+                    let resp_body = serde_json::json!({
+                        "error_code": 0,
+                        "error_message": "",
+                        "data": enc_resp
+                    })
+                    .to_string();
+                    sock.write_all(http_json_response(200, "OK", &resp_body).as_bytes())
+                        .await
+                        .unwrap();
+                } else if req_line.contains("/cloudmedia/queue/pc/verify") {
+                    let dec_json = decode_req_params();
+                    verify_last_ids.push(
+                        dec_json["lastNoiseId"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string(),
+                    );
+                    events.push("verify".to_string());
+                    let has_more = page_idx + 1 < total_pages;
+                    let payload = serde_json::json!({
+                        "mediaItems": [{
+                            "noiseId": format!("reset_item_{page_idx}"),
+                            "action": 1,
+                            "ts": 5_000 + page_idx as i64,
+                            "msgInfo": {
+                                "cliMsgId": format!("reset_cli_{page_idx}"),
+                                "srcId": "20002",
+                                "destId": "10001",
+                                "destType": 3
+                            }
+                        }],
+                        "lastNoiseId": format!("cur_{page_idx}"),
+                        "hasMore": has_more
+                    });
+                    page_idx += 1;
+                    let enc_resp =
+                        zalo_proto::encrypt_zcloud_envelope(&enk_srv, &payload.to_string()).unwrap();
+                    let resp_body = serde_json::json!({
+                        "error_code": 0,
+                        "error_message": "",
+                        "data": enc_resp
+                    })
+                    .to_string();
+                    sock.write_all(http_json_response(200, "OK", &resp_body).as_bytes())
+                        .await
+                        .unwrap();
+                } else if req_line.contains("/cloudmedia/onboarding/pc/ack/v2") {
+                    let dec_json = decode_req_params();
+                    acked.push(dec_json);
+                    events.push("ack".to_string());
+                    let enc_resp = zalo_proto::encrypt_zcloud_envelope(&enk_srv, "{}").unwrap();
+                    let resp_body = serde_json::json!({
+                        "error_code": 0,
+                        "error_message": "",
+                        "data": enc_resp
+                    })
+                    .to_string();
+                    sock.write_all(http_json_response(200, "OK", &resp_body).as_bytes())
+                        .await
+                        .unwrap();
+                } else {
+                    panic!("Unexpected request: {req_line}");
+                }
+            }
+
+            (events, verify_last_ids, acked)
+        });
+
+        let (client, ws) = make_loopback_client_and_ws("10001", &base_url, "ws://127.0.0.1:1", secret_key);
+        let service = ZCloudService::new("10001".into(), db.clone(), vault.clone(), client, ws.clone());
+
+        let synced = service.sync_queue_complete(true).await.unwrap();
+        let _ = done_tx.send(());
+        let (events, verify_last_ids, acked) = srv.await.unwrap();
+
+        assert_eq!(synced, total_pages);
+        assert!(db.get_zcloud_item_by_noise_id("stale_before_reset").unwrap().is_none());
+        assert!(
+            db.get_zcloud_item_by_noise_id(&format!("reset_item_{}", total_pages - 1))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            db.get_zcloud_cursor(ZCLOUD_QUEUE_CURSOR_KEY).unwrap().as_deref(),
+            Some(format!("cur_{}", total_pages - 1).as_str())
+        );
+
+        assert_eq!(verify_last_ids.len(), total_pages);
+        assert_eq!(verify_last_ids[0], "");
+        assert_eq!(
+            verify_last_ids[MAX_SYNC_PAGES],
+            format!("cur_{}", MAX_SYNC_PAGES - 1)
+        );
+        assert_eq!(acked.len(), 1);
+        assert_eq!(acked[0]["type"], "cloud_queue");
+
+        let mut expected_events = Vec::with_capacity(total_pages + 2);
+        expected_events.push("reset".to_string());
+        expected_events.extend(std::iter::repeat_n("verify".to_string(), total_pages));
+        expected_events.push("ack".to_string());
+        assert_eq!(events, expected_events);
 
         ws.stop();
         let _ = vault.clear();
