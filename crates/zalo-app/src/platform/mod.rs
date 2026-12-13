@@ -157,6 +157,7 @@ impl WindowGeometry {
 pub enum ToastAction {
     FocusThread { thread_id: String, thread_type: i32 },
     QuickReply { thread_id: String, thread_type: i32, text: String },
+    MarkRead { thread_id: String, thread_type: i32 },
     OpenCloud,
     LockApp,
     OpenFriendRequests,
@@ -165,6 +166,7 @@ pub enum ToastAction {
         phone: Option<String>,
         username: Option<String>,
     },
+    OpenGroupInviteLink { link: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -256,6 +258,13 @@ pub fn parse_toast_activation_args(args: &str, reply_text: Option<&str>) -> Opti
             },
         });
     }
+    if let Some(rest) = trimmed.strip_prefix("mark_read=") {
+        let (thread_type, thread_id) = parse_thread_spec(rest)?;
+        return Some(ToastAction::MarkRead {
+            thread_id,
+            thread_type,
+        });
+    }
     if let Some(rest) = trimmed.strip_prefix("thread=") {
         let (thread_type, thread_id) = parse_thread_spec(rest)?;
         return Some(ToastAction::FocusThread {
@@ -326,25 +335,95 @@ fn non_empty_decoded_param(raw: &str) -> Option<String> {
     }
 }
 
+fn canonical_zalo_host(host: &str) -> Option<&'static str> {
+    if host.eq_ignore_ascii_case("zaloapp.com")
+        || host.eq_ignore_ascii_case("www.zaloapp.com")
+        || host.eq_ignore_ascii_case("chat.zaloapp.com")
+    {
+        Some("zaloapp.com")
+    } else if host.eq_ignore_ascii_case("zalo.me")
+        || host.eq_ignore_ascii_case("www.zalo.me")
+        || host.eq_ignore_ascii_case("chat.zalo.me")
+    {
+        Some("zalo.me")
+    } else {
+        None
+    }
+}
+
+fn clean_group_invite_code(raw: &str) -> Option<String> {
+    let code = non_empty_decoded_param(raw)?;
+    if code.contains('/') || code.contains('\\') || code.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(code)
+}
+
+pub fn normalize_group_invite_link(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let (default_host, path_with_query, allow_domain_prefix) =
+        if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "zalo://") {
+            ("zalo.me", rest, true)
+        } else if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "https://")
+            .or_else(|| strip_prefix_ignore_ascii_case(trimmed, "http://"))
+        {
+            let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            let canonical = canonical_zalo_host(&rest[..host_end])?;
+            (canonical, &rest[host_end..], false)
+        } else {
+            let host_end = trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len());
+            let canonical = canonical_zalo_host(&trimmed[..host_end])?;
+            (canonical, &trimmed[host_end..], false)
+        };
+
+    let without_frag = path_with_query.split('#').next().unwrap_or(path_with_query);
+    let path_raw = without_frag.split('?').next().unwrap_or(without_frag);
+    let segments: Vec<&str> = path_raw
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let (canonical_host, rem_segments) = if allow_domain_prefix
+        && let Some(first) = segments.first()
+        && let Some(host_from_seg) = canonical_zalo_host(first)
+    {
+        (host_from_seg, &segments[1..])
+    } else {
+        (default_host, segments.as_slice())
+    };
+
+    let code = if rem_segments.len() == 2 && rem_segments[0].eq_ignore_ascii_case("g") {
+        clean_group_invite_code(rem_segments[1])?
+    } else if rem_segments.len() == 1
+        && let Some(raw_code) = strip_prefix_ignore_ascii_case(rem_segments[0], "g=")
+    {
+        clean_group_invite_code(raw_code)?
+    } else {
+        return None;
+    };
+
+    Some(format!("https://{canonical_host}/g/{code}"))
+}
+
 fn parse_zalo_uri_action(raw: &str) -> Option<ToastAction> {
-    let trimmed = raw.trim().trim_matches('"');
+    if let Some(link) = normalize_group_invite_link(raw) {
+        return Some(ToastAction::OpenGroupInviteLink { link });
+    }
+
+    let trimmed = raw.trim().trim_matches('"').trim();
     let (after_scheme, is_web_zalo_me) =
         if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "zalo://") {
             (rest, false)
-        } else if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "https://") {
-            let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-            let host = &rest[..host_end];
-            if !host.eq_ignore_ascii_case("zalo.me") && !host.eq_ignore_ascii_case("www.zalo.me") {
-                return None;
-            }
-            (&rest[host_end..], true)
         } else {
-            let rest = strip_prefix_ignore_ascii_case(trimmed, "http://")?;
+            let rest = strip_prefix_ignore_ascii_case(trimmed, "https://")
+                .or_else(|| strip_prefix_ignore_ascii_case(trimmed, "http://"))?;
             let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-            let host = &rest[..host_end];
-            if !host.eq_ignore_ascii_case("zalo.me") && !host.eq_ignore_ascii_case("www.zalo.me") {
-                return None;
-            }
+            canonical_zalo_host(&rest[..host_end])?;
             (&rest[host_end..], true)
         };
 
@@ -386,42 +465,72 @@ fn parse_zalo_uri_action(raw: &str) -> Option<ToastAction> {
         .split('/')
         .filter(|s| !s.is_empty())
         .collect();
-    if segments.len() >= 2 {
-        let head = segments[0].to_ascii_lowercase();
-        if matches!(
-            head.as_str(),
-            "conversation" | "chat" | "user" | "group" | "u" | "g"
-        ) && id.is_none()
-        {
-            id = non_empty_decoded_param(segments[1]);
-        }
-    } else if segments.len() == 1 {
-        let head = segments[0].to_ascii_lowercase();
-        if is_web_zalo_me {
-            if !matches!(
-                head.as_str(),
-                "pc" | "download" | "about" | "help" | "privacy" | "terms" | "g" | "group" | "open"
-                    | "qr" | "profile"
-            ) && let Some(slug) = non_empty_decoded_param(segments[0])
-            {
-                let looks_like_phone = slug.starts_with('+')
-                    || (slug.len() >= 8 && slug.bytes().all(|b| b.is_ascii_digit()));
-                if looks_like_phone {
-                    if phone.is_none() {
-                        phone = Some(slug);
-                    }
-                } else if username.is_none() {
-                    username = Some(slug);
-                }
+    let (is_domain_prefixed, rem_segments) = if !is_web_zalo_me
+        && let Some(first) = segments.first()
+        && canonical_zalo_host(first).is_some()
+    {
+        (true, &segments[1..])
+    } else {
+        (false, segments.as_slice())
+    };
+
+    if rem_segments.len() >= 2 {
+        let head = rem_segments[0].to_ascii_lowercase();
+        match head.as_str() {
+            "phone" if phone.is_none() => {
+                phone = non_empty_decoded_param(rem_segments[1]);
             }
-        } else if !matches!(
-            head.as_str(),
-            "conversation" | "chat" | "user" | "group" | "g" | "u" | "open" | "qr" | "profile"
-        ) && id.is_none()
-            && phone.is_none()
-            && username.is_none()
+            "alias" | "username" if username.is_none() => {
+                username = non_empty_decoded_param(rem_segments[1]);
+            }
+            "conversation" | "chat" | "user" | "group" | "u" | "g" if id.is_none() => {
+                id = non_empty_decoded_param(rem_segments[1]);
+            }
+            _ => {}
+        }
+    } else if rem_segments.len() == 1 {
+        let seg = rem_segments[0];
+        if let Some(val) = strip_prefix_ignore_ascii_case(seg, "phone=") {
+            if phone.is_none() {
+                phone = non_empty_decoded_param(val);
+            }
+        } else if let Some(val) = strip_prefix_ignore_ascii_case(seg, "alias=")
+            .or_else(|| strip_prefix_ignore_ascii_case(seg, "username="))
         {
-            id = non_empty_decoded_param(segments[0]);
+            if username.is_none() {
+                username = non_empty_decoded_param(val);
+            }
+        } else {
+            let head = seg.to_ascii_lowercase();
+            if is_web_zalo_me || is_domain_prefixed {
+                if !matches!(
+                    head.as_str(),
+                    "pc" | "download" | "about" | "help" | "privacy" | "terms" | "g" | "group"
+                        | "open" | "qr" | "profile" | "creategroup" | "phone" | "alias"
+                        | "username"
+                ) && let Some(slug) = non_empty_decoded_param(seg)
+                {
+                    let looks_like_phone = slug.starts_with('+')
+                        || (slug.len() >= 8 && slug.bytes().all(|b| b.is_ascii_digit()));
+                    if looks_like_phone {
+                        if phone.is_none() {
+                            phone = Some(slug);
+                        }
+                    } else if username.is_none() {
+                        username = Some(slug);
+                    }
+                }
+            } else if !matches!(
+                head.as_str(),
+                "conversation" | "chat" | "user" | "group" | "g" | "u" | "open" | "qr" | "profile"
+                    | "pc" | "download" | "about" | "help" | "privacy" | "terms" | "creategroup"
+                    | "phone" | "alias" | "username"
+            ) && id.is_none()
+                && phone.is_none()
+                && username.is_none()
+            {
+                id = non_empty_decoded_param(seg);
+            }
         }
     }
 
@@ -2515,10 +2624,11 @@ pub use windows::{
     check_spelling_windows, cleanup_tray_icon, clear_all_toast_notifications,
     clear_toast_notifications_for_group, detect_windows_system_proxy,
     ensure_start_menu_aumid_shortcut, find_window_hwnd_by_title_for_current_pid,
-    init_toast_com_activator, init_tray_icon, is_main_window_foreground, is_system_dark_mode,
-    is_windows_high_contrast, is_zalo_uri_protocol_registered, list_windows_recent_files,
-    load_vietnamese_fonts, notify_friend_request_toast, notify_incoming_message,
-    notify_incoming_message_for_thread, notify_incoming_message_for_thread_with_media,
+    flash_taskbar_window, init_toast_com_activator, init_tray_icon, is_main_window_foreground,
+    is_system_dark_mode, is_windows_high_contrast, is_zalo_uri_protocol_registered,
+    list_windows_recent_files, load_vietnamese_fonts, notify_friend_request_toast,
+    notify_incoming_message, notify_incoming_message_for_thread,
+    notify_incoming_message_for_thread_with_media, notify_incoming_message_for_thread_with_options,
     poll_screenshot_hotkey, poll_toggle_window_hotkey, poll_tray_event,
     read_clipboard_excel_payload, read_clipboard_file_paths, read_clipboard_image_png,
     read_clipboard_paths_with_dirs, read_clipboard_plain_text, read_clipboard_rich_text,
@@ -2526,7 +2636,7 @@ pub use windows::{
     set_main_window_visible, set_taskbar_download_progress, set_taskbar_unread_badge,
     set_ui_language, set_window_capture_protection, set_zalo_uri_protocol_registered,
     show_winrt_toast, show_winrt_toast_for_thread, shutdown_toast_com_activator,
-    start_file_drag_out, take_os_session_locked_event, take_power_resumed,
+    start_file_drag_out, stop_taskbar_flash, take_os_session_locked_event, take_power_resumed,
     take_toggle_window_hotkey_pressed, thread_toast_group, trim_process_memory,
     update_global_screenshot_hotkey,
     update_global_toggle_window_hotkey, update_tray_status, update_windows_jump_list,
@@ -2859,11 +2969,30 @@ pub fn notify_incoming_message_for_thread(_title: &str, _body: &str, _thread: Op
 
 #[cfg(not(windows))]
 pub fn notify_incoming_message_for_thread_with_media(
+    title: &str,
+    body: &str,
+    thread: Option<(&str, u8)>,
+    avatar_path: Option<&Path>,
+    hero_image_path: Option<&Path>,
+) {
+    notify_incoming_message_for_thread_with_options(
+        title,
+        body,
+        thread,
+        avatar_path,
+        hero_image_path,
+        true,
+    );
+}
+
+#[cfg(not(windows))]
+pub fn notify_incoming_message_for_thread_with_options(
     _title: &str,
     _body: &str,
     _thread: Option<(&str, u8)>,
     _avatar_path: Option<&Path>,
     _hero_image_path: Option<&Path>,
+    _allow_quick_reply: bool,
 ) {
 }
 
@@ -2908,6 +3037,12 @@ pub fn show_winrt_toast_for_thread(
 
 #[cfg(not(windows))]
 pub fn set_taskbar_unread_badge(_unread_count: i32) {}
+
+#[cfg(not(windows))]
+pub fn flash_taskbar_window() {}
+
+#[cfg(not(windows))]
+pub fn stop_taskbar_flash() {}
 
 #[cfg(not(windows))]
 pub fn ensure_start_menu_aumid_shortcut() {}
@@ -3460,6 +3595,23 @@ mod tests {
                 thread_type: 1,
             })
         );
+        assert_eq!(
+            parse_toast_activation_args("mark_read=0:u_42", None),
+            Some(ToastAction::MarkRead {
+                thread_id: "u_42".into(),
+                thread_type: 0,
+            })
+        );
+        assert_eq!(
+            parse_toast_activation_args("mark_read=1:g_9", None),
+            Some(ToastAction::MarkRead {
+                thread_id: "g_9".into(),
+                thread_type: 1,
+            })
+        );
+        assert_eq!(parse_toast_activation_args("mark_read=bad", None), None);
+        assert_eq!(parse_toast_activation_args("mark_read=0:", None), None);
+        assert_eq!(parse_toast_activation_args("mark_read=", None), None);
         assert_eq!(parse_toast_activation_args("cloud", None), Some(ToastAction::OpenCloud));
         assert_eq!(parse_toast_activation_args("lock", None), Some(ToastAction::LockApp));
         assert_eq!(
@@ -3556,15 +3708,11 @@ mod tests {
                     phone: None,
                     username: None,
                 },
-                ToastAction::OpenZaloUri {
-                    id: Some("invite_abc".into()),
-                    phone: None,
-                    username: None,
+                ToastAction::OpenGroupInviteLink {
+                    link: "https://zalo.me/g/invite_abc".into(),
                 },
-                ToastAction::OpenZaloUri {
-                    id: Some("invite_xyz".into()),
-                    phone: None,
-                    username: None,
+                ToastAction::OpenGroupInviteLink {
+                    link: "https://zalo.me/g/invite_xyz".into(),
                 },
                 ToastAction::OpenZaloUri {
                     id: None,
@@ -3582,6 +3730,112 @@ mod tests {
                     username: None,
                 },
                 ToastAction::OpenCloud,
+            ]
+        );
+    }
+
+    #[test]
+    fn normalize_group_invite_link_and_domain_prefixed_uri_parsing() {
+        assert_eq!(
+            normalize_group_invite_link("zalo://zalo.me/g/zmwbtfgtpdvufwqipfco"),
+            Some("https://zalo.me/g/zmwbtfgtpdvufwqipfco".into())
+        );
+        assert_eq!(
+            normalize_group_invite_link("zalo://zaloapp.com/g/abc123?utm_source=web#top"),
+            Some("https://zaloapp.com/g/abc123".into())
+        );
+        assert_eq!(
+            normalize_group_invite_link("zalo://zalo.me/g=xyz789"),
+            Some("https://zalo.me/g/xyz789".into())
+        );
+        assert_eq!(
+            normalize_group_invite_link("https://chat.zalo.me/g/xyz789"),
+            Some("https://zalo.me/g/xyz789".into())
+        );
+        assert_eq!(
+            normalize_group_invite_link("https://chat.zaloapp.com/g=xyz789"),
+            Some("https://zaloapp.com/g/xyz789".into())
+        );
+        assert_eq!(
+            normalize_group_invite_link("zalo.me/g/bare_code"),
+            Some("https://zalo.me/g/bare_code".into())
+        );
+        assert_eq!(
+            normalize_group_invite_link("https://evil.example/g/abc"),
+            None
+        );
+        assert_eq!(normalize_group_invite_link("https://zalo.me/g/"), None);
+        assert_eq!(
+            normalize_group_invite_link("zalo://zalo.me/g/a/b"),
+            None
+        );
+        assert_eq!(
+            normalize_group_invite_link("zalo://zalo.me/phone/0901234567"),
+            None
+        );
+
+        let parsed = parse_launch_action_args([
+            "zalo://zalo.me/g/zmwbtfgtpdvufwqipfco",
+            "zalo://zaloapp.com/g/abc123?utm_source=web#top",
+            "zalo://zalo.me/g=xyz789",
+            "https://chat.zalo.me/g/xyz789",
+            "https://chat.zaloapp.com/g=xyz789",
+            "zalo.me/g/bare_code",
+            "zalo://zalo.me/phone/0901234567",
+            "zalo://zaloapp.com/phone=+84901234567",
+            "zalo://zalo.me/alias/myalias",
+            "zalo://zaloapp.com/alias=myalias",
+            "zalo://zalo.me/0901234567",
+            "--",
+            "https://evil.example/g/abc",
+            "https://zalo.me/g/",
+        ]);
+        assert_eq!(
+            parsed,
+            vec![
+                ToastAction::OpenGroupInviteLink {
+                    link: "https://zalo.me/g/zmwbtfgtpdvufwqipfco".into(),
+                },
+                ToastAction::OpenGroupInviteLink {
+                    link: "https://zaloapp.com/g/abc123".into(),
+                },
+                ToastAction::OpenGroupInviteLink {
+                    link: "https://zalo.me/g/xyz789".into(),
+                },
+                ToastAction::OpenGroupInviteLink {
+                    link: "https://zalo.me/g/xyz789".into(),
+                },
+                ToastAction::OpenGroupInviteLink {
+                    link: "https://zaloapp.com/g/xyz789".into(),
+                },
+                ToastAction::OpenGroupInviteLink {
+                    link: "https://zalo.me/g/bare_code".into(),
+                },
+                ToastAction::OpenZaloUri {
+                    id: None,
+                    phone: Some("0901234567".into()),
+                    username: None,
+                },
+                ToastAction::OpenZaloUri {
+                    id: None,
+                    phone: Some("+84901234567".into()),
+                    username: None,
+                },
+                ToastAction::OpenZaloUri {
+                    id: None,
+                    phone: None,
+                    username: Some("myalias".into()),
+                },
+                ToastAction::OpenZaloUri {
+                    id: None,
+                    phone: None,
+                    username: Some("myalias".into()),
+                },
+                ToastAction::OpenZaloUri {
+                    id: None,
+                    phone: Some("0901234567".into()),
+                    username: None,
+                },
             ]
         );
     }

@@ -4,7 +4,7 @@ use std::io::Cursor;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, UNIX_EPOCH};
@@ -102,7 +102,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, BringWindowToTop, CreateIconFromResourceEx,
     CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, DispatchMessageW, DrawIconEx, EnumThreadWindows, EnumWindows,
-    FLASHW_ALL, FLASHW_TIMERNOFG, FLASHWINFO, FlashWindowEx, GW_OWNER, GetClassNameW,
+    FLASHW_ALL, FLASHW_STOP, FLASHW_TIMERNOFG, FLASHWINFO, FlashWindowEx, GW_OWNER, GetClassNameW,
     GetCursorPos, GetForegroundWindow, GetIconInfo, GetMessageW, GetWindow, GetWindowTextW,
     GetWindowThreadProcessId, HICON, HWND_MESSAGE, ICONINFO, IDI_APPLICATION, IsIconic, IsWindow,
     IsWindowVisible, LR_DEFAULTCOLOR, LoadIconW,
@@ -168,6 +168,7 @@ const PKEY_APP_USER_MODEL_TOAST_ACTIVATOR_CLSID: PROPERTYKEY = PROPERTYKEY {
 const ZALO_TOAST_ACTIVATOR_CLSID: GUID = GUID::from_u128(0xA7D94B2E_6F31_4C8B_9E12_5D4A8C3F210B);
 const ZALO_TOAST_ACTIVATOR_CLSID_STR: &str = "{A7D94B2E-6F31-4C8B-9E12-5D4A8C3F210B}";
 const ZALO_URI_SCHEME_KEY: PCWSTR = w!("Software\\Classes\\zalo");
+const ZALO_URI_DEFAULT_ICON_KEY: PCWSTR = w!("Software\\Classes\\zalo\\DefaultIcon");
 const ZALO_URI_COMMAND_KEY: PCWSTR = w!("Software\\Classes\\zalo\\shell\\open\\command");
 
 const MENU_ID_SHOW: usize = 1001;
@@ -191,6 +192,9 @@ static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static MAIN_UI_TID: AtomicU32 = AtomicU32::new(0);
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 static TOAST_TAG_SEQ: AtomicU64 = AtomicU64::new(1);
+static LAST_TASKBAR_UNREAD: AtomicI32 = AtomicI32::new(0);
+type ToastActivationRecord = (String, Option<String>, std::time::Instant);
+static LAST_TOAST_ACTIVATION: OnceLock<Mutex<Option<ToastActivationRecord>>> = OnceLock::new();
 static DESIRED_SCREENSHOT_HOTKEY: AtomicU64 =
     AtomicU64::new(((MOD_CONTROL.0 | MOD_ALT.0 | MOD_NOREPEAT.0) as u64) << 32 | (b'S' as u64));
 static DESIRED_TOGGLE_WINDOW_HOTKEY: AtomicU64 = AtomicU64::new(0);
@@ -249,6 +253,7 @@ struct TrayInnerState {
     shown_balloons: VecDeque<Option<(String, u8)>>,
     pending_screenshot_hotkey: bool,
     pending_toggle_window_hotkey: bool,
+    last_dblclk_at: Option<std::time::Instant>,
     events: VecDeque<TrayEvent>,
 }
 
@@ -285,6 +290,10 @@ impl TrayInnerState {
 
     /// Processes a shell notification callback event and returns `true` when the main window should be shown.
     fn handle_callback_event(&mut self, event: u32) -> bool {
+        self.handle_callback_event_at(event, std::time::Instant::now())
+    }
+
+    fn handle_callback_event_at(&mut self, event: u32, now: std::time::Instant) -> bool {
         if event == NIN_BALLOONUSERCLICK {
             let target_thread = self
                 .shown_balloons
@@ -303,6 +312,14 @@ impl TrayInnerState {
             return false;
         }
         if event == WM_LBUTTONUP {
+            if self
+                .last_dblclk_at
+                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(600))
+            {
+                self.last_dblclk_at = None;
+                return false;
+            }
+            self.last_dblclk_at = None;
             if !self.shown_balloons.is_empty() || !self.pending_balloons.is_empty() {
                 let target_thread = self
                     .shown_balloons
@@ -319,6 +336,7 @@ impl TrayInnerState {
             return false;
         }
         if event == WM_LBUTTONDBLCLK {
+            self.last_dblclk_at = Some(now);
             self.events.push_back(TrayEvent::ShowWindow);
             return true;
         }
@@ -734,18 +752,8 @@ fn sync_tray_icon(shared: &TrayShared, with_balloon: bool) {
     let (hicon, retired_badge) = shared.resolve_active_hicon(unread_count > 0);
 
     if let Some((title, body)) = balloon {
-        if let Some(main_hwnd) = find_own_main_hwnd_with_tray(Some(hwnd))
-            && unsafe { IsWindowVisible(main_hwnd).as_bool() }
-            && unsafe { GetForegroundWindow() } != main_hwnd
-        {
-            let info = FLASHWINFO {
-                cbSize: u32::try_from(std::mem::size_of::<FLASHWINFO>()).unwrap_or(0),
-                hwnd: main_hwnd,
-                dwFlags: FLASHW_ALL | FLASHW_TIMERNOFG,
-                uCount: 3,
-                dwTimeout: 0,
-            };
-            let _ = unsafe { FlashWindowEx(&info) };
+        if let Some(main_hwnd) = find_own_main_hwnd_with_tray(Some(hwnd)) {
+            flash_hwnd_if_background(main_hwnd);
         }
 
         let mut nid = NOTIFYICONDATAW {
@@ -963,6 +971,25 @@ fn current_exe_clean_path() -> Result<String> {
     Ok(clean)
 }
 
+fn format_zalo_uri_command(exe_clean: &str) -> String {
+    format!("\"{exe_clean}\" \"--\" \"%1\"")
+}
+
+fn format_zalo_uri_default_icon(exe_clean: &str) -> String {
+    format!("\"{exe_clean}\",0")
+}
+
+fn is_zalo_uri_command_for_exe(cmd: &str, exe_clean: &str) -> bool {
+    let trimmed = cmd.trim();
+    let exe_trimmed = exe_clean.trim();
+    if trimmed.is_empty() || exe_trimmed.is_empty() {
+        return false;
+    }
+    let expected_new = format_zalo_uri_command(exe_trimmed);
+    let expected_legacy = format!("\"{exe_trimmed}\" \"%1\"");
+    trimmed.eq_ignore_ascii_case(&expected_new) || trimmed.eq_ignore_ascii_case(&expected_legacy)
+}
+
 pub fn is_zalo_uri_protocol_registered() -> bool {
     let mut root_key = HKEY::default();
     if unsafe {
@@ -1002,16 +1029,17 @@ pub fn is_zalo_uri_protocol_registered() -> bool {
     let Ok(exe_clean) = current_exe_clean_path() else {
         return !cmd.trim().is_empty();
     };
-    let expected = format!("\"{exe_clean}\" \"%1\"");
-    cmd.trim().eq_ignore_ascii_case(&expected)
+    is_zalo_uri_command_for_exe(&cmd, &exe_clean)
 }
 
 pub fn set_zalo_uri_protocol_registered(enabled: bool) -> Result<()> {
     if enabled {
         let exe_clean = current_exe_clean_path()?;
-        let command = format!("\"{exe_clean}\" \"%1\"");
+        let command = format_zalo_uri_command(&exe_clean);
+        let icon_val = format_zalo_uri_default_icon(&exe_clean);
         reg_write_sz(ZALO_URI_SCHEME_KEY, PCWSTR::null(), "URL:Zalo Protocol")?;
         reg_write_sz(ZALO_URI_SCHEME_KEY, w!("URL Protocol"), "")?;
+        reg_write_sz(ZALO_URI_DEFAULT_ICON_KEY, PCWSTR::null(), &icon_val)?;
         reg_write_sz(ZALO_URI_COMMAND_KEY, PCWSTR::null(), &command)?;
         Ok(())
     } else {
@@ -1086,6 +1114,24 @@ pub fn notify_incoming_message_for_thread_with_media(
     avatar_path: Option<&Path>,
     hero_image_path: Option<&Path>,
 ) {
+    notify_incoming_message_for_thread_with_options(
+        title,
+        body,
+        thread,
+        avatar_path,
+        hero_image_path,
+        true,
+    );
+}
+
+pub fn notify_incoming_message_for_thread_with_options(
+    title: &str,
+    body: &str,
+    thread: Option<(&str, u8)>,
+    avatar_path: Option<&Path>,
+    hero_image_path: Option<&Path>,
+    allow_quick_reply: bool,
+) {
     let shown = match thread {
         Some((tid, ttype)) => show_winrt_toast_for_thread(
             title,
@@ -1094,7 +1140,7 @@ pub fn notify_incoming_message_for_thread_with_media(
             hero_image_path,
             Some(tid),
             i32::from(ttype),
-            true,
+            allow_quick_reply,
         ),
         None => show_winrt_toast_for_thread(
             title,
@@ -1107,6 +1153,7 @@ pub fn notify_incoming_message_for_thread_with_media(
         ),
     };
     if shown {
+        flash_taskbar_window();
         return;
     }
     let Ok(mut slot) = global_tray_slot().lock() else {
@@ -1131,6 +1178,7 @@ pub fn notify_friend_request_toast(title: &str, body: &str, avatar_path: Option<
     );
     let tag = sanitize_toast_id(&format!("fr_{}", TOAST_TAG_SEQ.fetch_add(1, Ordering::Relaxed)));
     if dispatch_winrt_toast_xml(&xml, Some("friend_requests"), Some(&tag)) {
+        flash_taskbar_window();
         return true;
     }
     if let Ok(mut slot) = global_tray_slot().lock() {
@@ -1371,8 +1419,11 @@ fn build_quick_reply_actions_xml(thread_type: i32, thread_id: &str, background: 
     } else {
         "foreground"
     };
+    let placeholder = sanitize_and_escape_xml(win_tr("Trả lời nhanh...", "Quick reply..."));
+    let send = sanitize_and_escape_xml(win_tr("Gửi", "Send"));
+    let mark_read = sanitize_and_escape_xml(win_tr("Đánh dấu đã đọc", "Mark as read"));
     format!(
-        r#"<actions><input id="reply" type="text" placeHolderContent="Trả lời nhanh..."/><action content="Gửi" arguments="reply={thread_type}:{esc_tid}" activationType="{activation_type}" hint-inputId="reply"/></actions>"#
+        r#"<actions><input id="reply" type="text" placeHolderContent="{placeholder}"/><action content="{send}" arguments="reply={thread_type}:{esc_tid}" activationType="{activation_type}" hint-inputId="reply"/><action content="{mark_read}" arguments="mark_read={thread_type}:{esc_tid}" activationType="{activation_type}"/></actions>"#
     )
 }
 
@@ -1525,17 +1576,11 @@ fn process_toast_activation_with_queue(
         action,
         ToastAction::FocusThread { .. }
             | ToastAction::OpenCloud
-            | ToastAction::LockApp
             | ToastAction::OpenFriendRequests
+            | ToastAction::OpenZaloUri { .. }
+            | ToastAction::OpenGroupInviteLink { .. }
     );
     enqueue_toast_action(action);
-    if should_focus {
-        if let Some(queue) = tray_events {
-            queue.push_back(TrayEvent::ShowWindow);
-        } else {
-            push_tray_event(TrayEvent::ShowWindow);
-        }
-    }
     (true, should_focus)
 }
 
@@ -1552,7 +1597,36 @@ fn is_toast_com_activator_registered() -> bool {
     TOAST_ACTIVATOR_READY.load(Ordering::Acquire)
 }
 
+fn is_duplicate_toast_activation(
+    args: &str,
+    reply_text: Option<&str>,
+    now: std::time::Instant,
+) -> bool {
+    let norm_args = args.trim();
+    let norm_reply = reply_text.map(str::trim).filter(|s| !s.is_empty());
+    let slot = LAST_TOAST_ACTIVATION.get_or_init(|| Mutex::new(None));
+    let Ok(mut guard) = slot.lock() else {
+        return false;
+    };
+    if let Some((prev_args, prev_reply, prev_at)) = guard.as_ref()
+        && prev_args == norm_args
+        && prev_reply.as_deref() == norm_reply
+        && now.saturating_duration_since(*prev_at) < Duration::from_millis(500)
+    {
+        return true;
+    }
+    *guard = Some((
+        norm_args.to_string(),
+        norm_reply.map(str::to_string),
+        now,
+    ));
+    false
+}
+
 fn handle_toast_activation(args: &str, reply_text: Option<&str>) -> bool {
+    if is_duplicate_toast_activation(args, reply_text, std::time::Instant::now()) {
+        return false;
+    }
     let (handled, should_focus) = process_toast_activation_with_queue(args, reply_text, None);
     if handled {
         request_ui_repaint();
@@ -1742,23 +1816,25 @@ fn dispatch_winrt_toast_xml(xml: &str, group: Option<&str>, tag: Option<&str>) -
         let _ = toast.SetTag(&HSTRING::from(sanitize_toast_id(t)));
     }
 
-    let handler = TypedEventHandler::<ToastNotification, IInspectable>::new(|_sender, args| {
-        if let Some(inspectable) = args.as_ref()
-            && let Ok(activated) = inspectable.cast::<ToastActivatedEventArgs>()
-        {
-            let arg_str = activated.Arguments().map(|h| h.to_string()).unwrap_or_default();
-            let reply_text = activated
-                .UserInput()
-                .ok()
-                .and_then(|inputs| inputs.Lookup(&HSTRING::from("reply")).ok())
-                .and_then(|val| val.cast::<IPropertyValue>().ok())
-                .and_then(|pv| pv.GetString().ok())
-                .map(|h| h.to_string());
-            let _ = handle_toast_activation(&arg_str, reply_text.as_deref());
-        }
-        Ok(())
-    });
-    let _ = toast.Activated(&handler);
+    if !is_toast_com_activator_registered() {
+        let handler = TypedEventHandler::<ToastNotification, IInspectable>::new(|_sender, args| {
+            if let Some(inspectable) = args.as_ref()
+                && let Ok(activated) = inspectable.cast::<ToastActivatedEventArgs>()
+            {
+                let arg_str = activated.Arguments().map(|h| h.to_string()).unwrap_or_default();
+                let reply_text = activated
+                    .UserInput()
+                    .ok()
+                    .and_then(|inputs| inputs.Lookup(&HSTRING::from("reply")).ok())
+                    .and_then(|val| val.cast::<IPropertyValue>().ok())
+                    .and_then(|pv| pv.GetString().ok())
+                    .map(|h| h.to_string());
+                let _ = handle_toast_activation(&arg_str, reply_text.as_deref());
+            }
+            Ok(())
+        });
+        let _ = toast.Activated(&handler);
+    }
 
     let Ok(notifier) =
         ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(ZALO_TOAST_AUMID))
@@ -1782,6 +1858,17 @@ fn dispatch_winrt_toast_xml(xml: &str, group: Option<&str>, tag: Option<&str>) -
     true
 }
 
+fn thread_toast_group_and_tag(thread_type: i32, thread_id: Option<&str>) -> (String, String) {
+    match thread_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(tid) => {
+            let group = thread_toast_group(thread_type, tid);
+            let tag = sanitize_toast_id(&group);
+            (group, tag)
+        }
+        None => ("general".to_string(), sanitize_toast_id("general_msg")),
+    }
+}
+
 pub fn show_winrt_toast_for_thread(
     title: &str,
     body: &str,
@@ -1800,12 +1887,7 @@ pub fn show_winrt_toast_for_thread(
         thread_type,
         allow_quick_reply,
     );
-    let group = thread_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|tid| thread_toast_group(thread_type, tid))
-        .unwrap_or_else(|| "general".to_string());
-    let tag = sanitize_toast_id(&format!("m_{}", TOAST_TAG_SEQ.fetch_add(1, Ordering::Relaxed)));
+    let (group, tag) = thread_toast_group_and_tag(thread_type, thread_id);
     dispatch_winrt_toast_xml(&xml, Some(&group), Some(&tag))
 }
 
@@ -3199,7 +3281,47 @@ fn with_main_taskbar_list(action: impl FnOnce(&ITaskbarList3, HWND)) {
     action(&taskbar, main_hwnd);
 }
 
+fn flash_hwnd_if_background(main_hwnd: HWND) {
+    if unsafe { IsWindowVisible(main_hwnd).as_bool() }
+        && unsafe { GetForegroundWindow() } != main_hwnd
+    {
+        let info = FLASHWINFO {
+            cbSize: u32::try_from(std::mem::size_of::<FLASHWINFO>()).unwrap_or(0),
+            hwnd: main_hwnd,
+            dwFlags: FLASHW_ALL | FLASHW_TIMERNOFG,
+            uCount: 3,
+            dwTimeout: 0,
+        };
+        let _ = unsafe { FlashWindowEx(&info) };
+    }
+}
+
+pub fn flash_taskbar_window() {
+    let Some(main_hwnd) = cached_main_hwnd(None).or_else(find_main_app_hwnd) else {
+        return;
+    };
+    flash_hwnd_if_background(main_hwnd);
+}
+
+pub fn stop_taskbar_flash() {
+    let Some(main_hwnd) = cached_main_hwnd(None).or_else(find_main_app_hwnd) else {
+        return;
+    };
+    if !unsafe { IsWindow(Some(main_hwnd)).as_bool() } {
+        return;
+    }
+    let info = FLASHWINFO {
+        cbSize: u32::try_from(std::mem::size_of::<FLASHWINFO>()).unwrap_or(0),
+        hwnd: main_hwnd,
+        dwFlags: FLASHW_STOP,
+        uCount: 0,
+        dwTimeout: 0,
+    };
+    let _ = unsafe { FlashWindowEx(&info) };
+}
+
 pub fn set_taskbar_unread_badge(unread_count: i32) {
+    LAST_TASKBAR_UNREAD.store(unread_count.max(0), Ordering::Release);
     with_main_taskbar_list(|taskbar, main_hwnd| {
         if unread_count <= 0 {
             let _ = unsafe {
@@ -3947,6 +4069,10 @@ unsafe extern "system" fn tray_wnd_proc(
         if let Some(shared) = lookup_tray_shared(hwnd) {
             shared.icon_added.store(false, Ordering::Release);
             sync_tray_icon(&shared, false);
+            let unread = LAST_TASKBAR_UNREAD.load(Ordering::Acquire);
+            if unread > 0 {
+                set_taskbar_unread_badge(unread);
+            }
         }
         return LRESULT(0);
     }
@@ -5571,6 +5697,8 @@ mod tests {
 
     #[test]
     fn interactive_toast_xml_includes_launch_and_quick_reply_actions() {
+        let _lang_guard = ui_lang_test_guard();
+        set_ui_language("vi");
         let xml = build_winrt_toast_xml_for_thread(
             "Minh",
             "Đi ăn không?",
@@ -5583,6 +5711,22 @@ mod tests {
         assert!(xml.contains(r#"<toast launch="thread=0:u_42">"#));
         assert!(xml.contains(r#"<input id="reply" type="text" placeHolderContent="Trả lời nhanh..."/>"#));
         assert!(xml.contains(r#"arguments="reply=0:u_42" activationType="foreground" hint-inputId="reply""#));
+        assert!(xml.contains(r#"content="Đánh dấu đã đọc" arguments="mark_read=0:u_42" activationType="foreground""#));
+
+        set_ui_language("en");
+        let xml_en = build_winrt_toast_xml_for_thread(
+            "Minh",
+            "Lunch?",
+            None,
+            None,
+            Some("u_42"),
+            0,
+            true,
+        );
+        assert!(xml_en.contains(r#"placeHolderContent="Quick reply...""#));
+        assert!(xml_en.contains(r#"content="Send""#));
+        assert!(xml_en.contains(r#"content="Mark as read" arguments="mark_read=0:u_42""#));
+        set_ui_language("vi");
 
         let no_reply = build_winrt_toast_xml_for_thread(
             "Nhóm",
@@ -5665,10 +5809,16 @@ mod tests {
         let _ = instance;
         unsafe { factory.LockServer(true) }.expect("LockServer must succeed");
 
+        let _lang_guard = ui_lang_test_guard();
+        set_ui_language("vi");
         let bg_actions = build_quick_reply_actions_xml(0, "u_42", true);
         assert!(bg_actions.contains(r#"activationType="background""#));
+        assert!(bg_actions.contains(r#"arguments="reply=0:u_42""#));
+        assert!(bg_actions.contains(r#"arguments="mark_read=0:u_42""#));
         let fg_actions = build_quick_reply_actions_xml(0, "u_42", false);
         assert!(fg_actions.contains(r#"activationType="foreground""#));
+        assert!(fg_actions.contains(r#"arguments="reply=0:u_42""#));
+        assert!(fg_actions.contains(r#"arguments="mark_read=0:u_42""#));
     }
 
     #[test]
@@ -5952,5 +6102,138 @@ mod tests {
 
         // Missing IEND: valid signature + IHDR + IDAT truncated before IEND.
         assert!(trim_png_to_iend(&valid_png[..valid_png.len() - 12]).is_none());
+    }
+
+    #[test]
+    fn thread_toast_tag_replaces_per_thread_and_uses_general_msg_fallback() {
+        assert_eq!(
+            thread_toast_group_and_tag(0, Some("u_42")),
+            ("t0_u_42".to_string(), "t0_u_42".to_string())
+        );
+        assert_eq!(
+            thread_toast_group_and_tag(1, Some("  g_9  ")),
+            ("t1_g_9".to_string(), "t1_g_9".to_string())
+        );
+        assert_eq!(
+            thread_toast_group_and_tag(0, None),
+            ("general".to_string(), "general_msg".to_string())
+        );
+        assert_eq!(
+            thread_toast_group_and_tag(0, Some("   ")),
+            ("general".to_string(), "general_msg".to_string())
+        );
+    }
+
+    #[test]
+    fn toast_activation_queue_focus_and_mark_read_behavior() {
+        let mut queue = VecDeque::new();
+        assert_eq!(
+            process_toast_activation_with_queue("mark_read=0:u_42", None, Some(&mut queue)),
+            (true, false)
+        );
+        assert!(queue.is_empty());
+
+        assert_eq!(
+            process_toast_activation_with_queue("reply=0:u_42", Some("OK"), Some(&mut queue)),
+            (true, false)
+        );
+        assert!(queue.is_empty());
+
+        assert_eq!(
+            process_toast_activation_with_queue("lock", None, Some(&mut queue)),
+            (true, false)
+        );
+        assert!(queue.is_empty());
+
+        assert_eq!(
+            process_toast_activation_with_queue("thread=0:u_42", None, Some(&mut queue)),
+            (true, true)
+        );
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn duplicate_toast_activation_suppresses_within_500ms_and_allows_after() {
+        let t0 = std::time::Instant::now();
+        assert!(!is_duplicate_toast_activation("mark_read=0:dedup_u1", None, t0));
+        assert!(is_duplicate_toast_activation(
+            "  mark_read=0:dedup_u1 ",
+            None,
+            t0 + Duration::from_millis(200)
+        ));
+        assert!(!is_duplicate_toast_activation(
+            "mark_read=0:dedup_u1",
+            None,
+            t0 + Duration::from_millis(500)
+        ));
+        assert!(!is_duplicate_toast_activation(
+            "thread=0:dedup_u2",
+            None,
+            t0 + Duration::from_millis(550)
+        ));
+        assert!(!is_duplicate_toast_activation(
+            "reply=0:dedup_u3",
+            Some("  hi  "),
+            t0 + Duration::from_millis(600)
+        ));
+        assert!(is_duplicate_toast_activation(
+            "reply=0:dedup_u3",
+            Some("hi"),
+            t0 + Duration::from_millis(750)
+        ));
+        assert!(!is_duplicate_toast_activation(
+            "reply=0:dedup_u3",
+            Some("different"),
+            t0 + Duration::from_millis(760)
+        ));
+    }
+
+    #[test]
+    fn tray_double_click_suppresses_trailing_lbuttonup_within_600ms() {
+        let mut state = TrayInnerState::default();
+        let t0 = std::time::Instant::now();
+
+        assert!(state.handle_callback_event_at(WM_LBUTTONDBLCLK, t0));
+        assert_eq!(state.events.pop_front(), Some(TrayEvent::ShowWindow));
+
+        assert!(!state.handle_callback_event_at(WM_LBUTTONUP, t0 + Duration::from_millis(120)));
+        assert!(state.events.is_empty());
+
+        assert!(state.handle_callback_event_at(WM_LBUTTONDBLCLK, t0 + Duration::from_millis(1000)));
+        assert_eq!(state.events.pop_front(), Some(TrayEvent::ShowWindow));
+
+        assert!(!state.handle_callback_event_at(WM_LBUTTONUP, t0 + Duration::from_millis(1600)));
+        assert_eq!(state.events.pop_front(), Some(TrayEvent::ToggleWindow));
+    }
+
+    #[test]
+    fn zalo_uri_protocol_registry_helpers_accept_new_and_legacy_commands() {
+        let exe = r"C:\Program Files\ZaloRust\ZaloRust.exe";
+        assert_eq!(
+            unsafe { ZALO_URI_DEFAULT_ICON_KEY.to_string() }.expect("default icon key"),
+            r"Software\Classes\zalo\DefaultIcon"
+        );
+        assert_eq!(
+            format_zalo_uri_default_icon(exe),
+            r#""C:\Program Files\ZaloRust\ZaloRust.exe",0"#
+        );
+        assert_eq!(
+            format_zalo_uri_command(exe),
+            r#""C:\Program Files\ZaloRust\ZaloRust.exe" "--" "%1""#
+        );
+        assert!(is_zalo_uri_command_for_exe(
+            r#"  "C:\PROGRAM FILES\ZaloRust\ZaloRust.exe" "--" "%1"  "#,
+            exe
+        ));
+        assert!(is_zalo_uri_command_for_exe(
+            r#""C:\Program Files\ZaloRust\ZaloRust.exe" "%1""#,
+            exe
+        ));
+        assert!(!is_zalo_uri_command_for_exe(
+            r#""C:\Other\ZaloRust.exe" "--" "%1""#,
+            exe
+        ));
+        assert!(!is_zalo_uri_command_for_exe("", exe));
+        assert!(!is_zalo_uri_command_for_exe(r#""C:\Program Files\ZaloRust\ZaloRust.exe" "--" "%1""#, ""));
     }
 }

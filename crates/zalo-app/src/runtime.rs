@@ -27,6 +27,7 @@ use zalo_proto::signal::{
 use zalo_proto::version::{DESKTOP_USER_AGENT, DESKTOP_WIN_API_VERSION, desktop_computer_name};
 use zalo_proto::models::{
     AccountSettings, ArchivedChatItem, AttachmentInput, AutoReplyItem, AvatarSize, BoardTopic,
+    CLOUD_MSG_SRC_BACKGROUND, CLOUD_MSG_SRC_LOADMORE, CLOUD_MSG_SRC_OVERFLOW,
     ControlSyncEvent, ConversationLabel, CreateBankCardInput, CreateGroupOptions,
     CreateProductInput, DeleteMessageEvent, DeleteMessageTarget, DestType, ForwardMessageInput,
     ForwardReference, FriendEvent, FriendEventType, GetCloudMessageOptions,
@@ -67,7 +68,8 @@ use crate::state::{
     TodoFilterTab, TransferItem, UiCommand, WsConnectionStatus, ZCloudMediaFilter,
     account_setting_value, apply_account_setting_value, bake_annotations_onto_rgba,
     best_sticker_detail_url, crop_rgba_bytes, db_msg_key, decode_animated_image,
-    decode_rgba_image, is_image_filename, parse_message_attachment, sticker_animation_meta,
+    decode_rgba_image, is_image_filename, normalize_epoch_ms, parse_message_attachment,
+    sticker_animation_meta,
 };
 use crate::theme::ThemeMode;
 use crate::ui::emoticons::slice_sprite_sheet_frames;
@@ -350,26 +352,121 @@ fn extract_group_event_member_uids(data: &serde_json::Value) -> Vec<String> {
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotificationMentionKind {
+    None,
+    Me,
+    All,
+}
+
+fn detect_group_mention_kind(
+    thread_type: ThreadType,
+    thread_id: &str,
+    mentions: &[MentionInfo],
+    content_text: &str,
+    self_uid: &str,
+) -> NotificationMentionKind {
+    if thread_type != ThreadType::Group {
+        return NotificationMentionKind::None;
+    }
+    if !self_uid.is_empty() && mentions.iter().any(|m| m.uid == self_uid) {
+        return NotificationMentionKind::Me;
+    }
+    let all_gid = format!("-{thread_id}");
+    let lower_text = content_text.to_lowercase();
+    if mentions.iter().any(|m| {
+        m.mention_type == 1
+            || m.uid == "-1"
+            || m.uid == all_gid
+            || m.uid.eq_ignore_ascii_case("all")
+    }) || lower_text.contains("@all")
+        || lower_text.contains("@tất cả")
+    {
+        return NotificationMentionKind::All;
+    }
+    NotificationMentionKind::None
+}
+
+#[cfg(test)]
 fn is_group_message_mentioning_user(
     msg: &ZaloMessage,
     content_text: &str,
     self_uid: &str,
 ) -> bool {
-    if msg.thread_type != ThreadType::Group {
-        return false;
+    detect_group_mention_kind(
+        msg.thread_type,
+        &msg.thread_id,
+        &msg.mentions,
+        content_text,
+        self_uid,
+    ) != NotificationMentionKind::None
+}
+
+fn detect_db_msg_mention_kind(msg: &DbMessage, self_uid: &str) -> NotificationMentionKind {
+    if msg.thread_type != thread_type::GROUP {
+        return NotificationMentionKind::None;
     }
-    let all_gid = format!("-{}", msg.thread_id);
-    if msg.mentions.iter().any(|m| {
-        m.uid == self_uid
-            || m.mention_type == 1
-            || m.uid == "-1"
-            || m.uid == all_gid
-            || m.uid.eq_ignore_ascii_case("all")
-    }) {
+    let parsed_mentions: Vec<MentionInfo> = serde_json::from_str::<serde_json::Value>(&msg.extra_json)
+        .ok()
+        .and_then(|val| match val.get("mentions") {
+            Some(serde_json::Value::Array(arr)) => Some(arr.clone()),
+            Some(serde_json::Value::String(raw)) => {
+                serde_json::from_str::<Vec<serde_json::Value>>(raw).ok()
+            }
+            _ => None,
+        })
+        .map(|items| {
+            items
+                .into_iter()
+                .map(|item| {
+                    let uid = json_id_str(item.get("uid").or_else(|| item.get("id")))
+                        .unwrap_or_default();
+                    let mention_type = item
+                        .get("type")
+                        .or_else(|| item.get("mentionType"))
+                        .and_then(|v| {
+                            v.as_i64()
+                                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+                        })
+                        .unwrap_or(0) as i32;
+                    MentionInfo {
+                        uid,
+                        mention_type,
+                        ..Default::default()
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    detect_group_mention_kind(
+        ThreadType::Group,
+        &msg.thread_id,
+        &parsed_mentions,
+        &msg.content_text,
+        self_uid,
+    )
+}
+
+fn should_replace_notify_candidate(
+    existing: Option<&(DbMessage, NotificationMentionKind)>,
+    new_ts: i64,
+    new_mention: NotificationMentionKind,
+    is_muted: bool,
+) -> bool {
+    let Some((cur_msg, cur_mention)) = existing else {
         return true;
+    };
+    if is_muted {
+        let cur_has_mention = *cur_mention != NotificationMentionKind::None;
+        let new_has_mention = new_mention != NotificationMentionKind::None;
+        if !cur_has_mention && new_has_mention {
+            return true;
+        }
+        if cur_has_mention && !new_has_mention {
+            return false;
+        }
     }
-    let lower_text = content_text.to_lowercase();
-    lower_text.contains("@all") || lower_text.contains("@tất cả")
+    new_ts >= cur_msg.ts
 }
 
 fn clear_runtime_transient_caches(
@@ -1727,19 +1824,30 @@ async fn emit_backup_restored_refresh(
         local_item_count,
         has_more: zc_has_more,
     });
+    let send2me_restore = effective_send2me_id_from_db(db);
+    let saved_cloud_cursors = load_healed_cloud_cursors(db);
     for tk in &ctx.watched_threads {
         let mut messages = db
             .get_messages(&tk.thread_id, tk.db_type(), CHAT_PAGE_SIZE + 1, None)
             .unwrap_or_default();
-        let has_more = messages.len() > CHAT_PAGE_SIZE;
-        if has_more {
+        let db_more = messages.len() > CHAT_PAGE_SIZE;
+        if db_more {
             messages.remove(0);
         }
         normalize_loaded_messages(&mut messages);
+        let is_cloud_or_group = tk.thread_type == ThreadType::Group
+            || (!send2me_restore.is_empty() && tk.thread_id == send2me_restore);
+        let cloud_more = if is_cloud_or_group {
+            saved_cloud_cursors
+                .get(&AppState::thread_map_key(&tk.thread_id, tk.thread_type))
+                .is_none_or(|c| c.has_more)
+        } else {
+            false
+        };
         let _ = tx.send(AppEvent::ThreadMessagesLoaded {
             thread: tk.clone(),
             messages,
-            has_more,
+            has_more: db_more || cloud_more,
             scroll_to_bottom: false,
             unread_anchor: None,
         });
@@ -3145,6 +3253,323 @@ fn play_chime_with_settings(audio: &AudioEngine, settings: &AppSettings) {
     audio.play_notification_chime_with(settings.notification_tone, settings.notification_volume);
 }
 
+#[derive(Debug, Default)]
+struct NotificationSoundThrottle {
+    last_global_ms: Option<i64>,
+    last_by_thread: HashMap<(String, i32), i64>,
+}
+
+impl NotificationSoundThrottle {
+    const GLOBAL_SOUND_MIN_INTERVAL_MS: i64 = 500;
+    const PER_THREAD_SOUND_MIN_INTERVAL_MS: i64 = 5_000;
+
+    fn should_play_and_record(&mut self, thread: Option<(&str, i32)>, now_ms: i64) -> bool {
+        if let Some(prev) = self.last_global_ms
+            && prev <= now_ms
+            && now_ms.saturating_sub(prev) < Self::GLOBAL_SOUND_MIN_INTERVAL_MS
+        {
+            return false;
+        }
+        if let Some((tid, tt)) = thread
+            && let Some(&prev) = self.last_by_thread.get(&(tid.to_string(), tt))
+            && prev <= now_ms
+            && now_ms.saturating_sub(prev) < Self::PER_THREAD_SOUND_MIN_INTERVAL_MS
+        {
+            return false;
+        }
+        self.last_global_ms = Some(now_ms);
+        if let Some((tid, tt)) = thread {
+            self.last_by_thread.insert((tid.to_string(), tt), now_ms);
+            if self.last_by_thread.len() > 256 {
+                self.last_by_thread
+                    .retain(|_, ts| *ts <= now_ms && now_ms.saturating_sub(*ts) <= 60_000);
+            }
+        }
+        true
+    }
+}
+
+fn play_throttled_chime(
+    throttle: &Arc<std::sync::Mutex<NotificationSoundThrottle>>,
+    audio: &AudioEngine,
+    settings: &AppSettings,
+    thread: Option<(&str, i32)>,
+    now_ms: i64,
+) {
+    if !settings.sound_enabled {
+        return;
+    }
+    let hour = chrono::Local::now().hour() as u8;
+    if settings.is_in_dnd_window(hour) {
+        return;
+    }
+    if throttle
+        .lock()
+        .ok()
+        .is_some_and(|mut t| t.should_play_and_record(thread, now_ms))
+    {
+        play_chime_with_settings(audio, settings);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn should_emit_desktop_notification(
+    settings: &AppSettings,
+    local_hour: u8,
+    is_locked: bool,
+    is_hidden_conv: bool,
+    is_muted: bool,
+    mention_kind: NotificationMentionKind,
+    win_active: bool,
+    has_focused_popout: bool,
+    is_thread_popout_focused: bool,
+) -> Option<bool> {
+    if !settings.notifications_enabled || settings.is_in_dnd_window(local_hour) || is_hidden_conv {
+        return None;
+    }
+    if is_muted && mention_kind == NotificationMentionKind::None {
+        return None;
+    }
+    if !is_locked && (is_thread_popout_focused || (win_active && !has_focused_popout)) {
+        return None;
+    }
+    Some(!is_muted)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_incoming_notification_text(
+    lang: &str,
+    hide_preview: bool,
+    is_group: bool,
+    conv_or_peer_title: &str,
+    sender_label: &str,
+    content_text: &str,
+    msg_type: &str,
+    uid_from: &str,
+    mention_kind: NotificationMentionKind,
+    urgency: i32,
+) -> (String, String) {
+    if hide_preview {
+        return (
+            "Zalo".to_string(),
+            crate::i18n::tr(lang, "Bạn có tin nhắn mới").to_string(),
+        );
+    }
+    let urgency_prefix = match urgency {
+        1 => format!("{} - ", crate::i18n::tr(lang, "Quan trọng")),
+        2 => format!("{} - ", crate::i18n::tr(lang, "Khẩn cấp")),
+        _ => String::new(),
+    };
+    let gtitle = if conv_or_peer_title.trim().is_empty() {
+        sender_label
+    } else {
+        conv_or_peer_title.trim()
+    };
+    let title = if is_group {
+        format!("{urgency_prefix}{} {gtitle}", crate::i18n::tr(lang, "Nhóm:"))
+    } else {
+        format!("{urgency_prefix}{gtitle}")
+    };
+    let body = if is_group {
+        if uid_from == "0" || msg_type.starts_with("group.") || sender_label.trim().is_empty() {
+            content_text.to_string()
+        } else {
+            match mention_kind {
+                NotificationMentionKind::All => format!(
+                    "{sender_label} {}: {content_text}",
+                    crate::i18n::tr(lang, "nhắc cả nhóm")
+                ),
+                NotificationMentionKind::Me => format!(
+                    "{sender_label} {}: {content_text}",
+                    crate::i18n::tr(lang, "nhắc đến bạn")
+                ),
+                NotificationMentionKind::None => format!("{sender_label}: {content_text}"),
+            }
+        }
+    } else {
+        content_text.to_string()
+    };
+    (title, body)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_notify_incoming_message(
+    db: &ZaloDb,
+    media_cache: &MediaCache,
+    audio: &AudioEngine,
+    sound_throttle: &Arc<std::sync::Mutex<NotificationSoundThrottle>>,
+    settings: &AppSettings,
+    self_uid: &str,
+    db_msg: &DbMessage,
+    conv_opt: Option<&DbConversation>,
+    mention_kind: NotificationMentionKind,
+    is_locked: bool,
+    win_active: bool,
+    focused_popout: Option<&ThreadKey>,
+) {
+    let is_hidden_conv = conv_opt.is_some_and(|c| c.is_hidden);
+    let is_muted = conv_opt.is_some_and(|c| c.is_muted);
+    let has_focused_popout = focused_popout.is_some();
+    let is_thread_popout_focused = focused_popout
+        .is_some_and(|p| p.thread_id == db_msg.thread_id && p.db_type() == db_msg.thread_type);
+    let local_hour = chrono::Local::now().hour() as u8;
+    let Some(play_sound) = should_emit_desktop_notification(
+        settings,
+        local_hour,
+        is_locked,
+        is_hidden_conv,
+        is_muted,
+        mention_kind,
+        win_active,
+        has_focused_popout,
+        is_thread_popout_focused,
+    ) else {
+        return;
+    };
+    if play_sound {
+        play_throttled_chime(
+            sound_throttle,
+            audio,
+            settings,
+            Some((db_msg.thread_id.as_str(), db_msg.thread_type)),
+            Utc::now().timestamp_millis(),
+        );
+    }
+    let hide_preview = settings.hide_notification_preview || is_locked;
+    let urgency = crate::state::message_urgency(db_msg);
+    let is_group = db_msg.thread_type == thread_type::GROUP;
+    let sender_label = resolve_label_from_db(db, self_uid, &db_msg.uid_from, &db_msg.sender_name);
+    let conv_or_peer_title = if is_group {
+        conv_opt
+            .map(|c| c.title.clone())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| sender_label.clone())
+    } else {
+        let fallback_title = conv_opt
+            .map(|c| c.title.clone())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| db_msg.sender_name.clone());
+        resolve_label_from_db(db, self_uid, &db_msg.thread_id, &fallback_title)
+    };
+    let (title, body) = format_incoming_notification_text(
+        &settings.ui_language,
+        hide_preview,
+        is_group,
+        &conv_or_peer_title,
+        &sender_label,
+        &db_msg.content_text,
+        &db_msg.msg_type,
+        &db_msg.uid_from,
+        mention_kind,
+        urgency,
+    );
+    let (avatar_path, hero_path) = if hide_preview {
+        (None, None)
+    } else {
+        let conv_avatar_url = conv_opt
+            .map(|c| c.avatar.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let avatar_url = conv_avatar_url.or_else(|| {
+            db.get_user(&db_msg.uid_from)
+                .ok()
+                .flatten()
+                .map(|u| u.avatar)
+                .filter(|s| !s.is_empty())
+        });
+        let avt = avatar_url
+            .as_deref()
+            .map(|u| media_cache.cached_path(u))
+            .filter(|p| p.is_file());
+        let hero = if matches!(
+            db_msg.msg_type.as_str(),
+            "chat.photo" | "chat.video.msg" | "chat.gif"
+        ) {
+            let att = parse_message_attachment(db_msg);
+            [att.thumb_url.as_str(), att.url.as_str()]
+                .into_iter()
+                .filter(|u| !u.trim().is_empty())
+                .map(|u| media_cache.cached_path(u))
+                .find(|p| p.is_file())
+        } else {
+            None
+        };
+        (avt, hero)
+    };
+    platform::notify_incoming_message_for_thread_with_options(
+        &title,
+        &body,
+        (!is_locked).then_some((db_msg.thread_id.as_str(), db_msg.thread_type as u8)),
+        avatar_path.as_deref(),
+        hero_path.as_deref(),
+        !hide_preview,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_friend_request_notification(
+    audio: &AudioEngine,
+    sound_throttle: &Arc<std::sync::Mutex<NotificationSoundThrottle>>,
+    settings: &AppSettings,
+    is_locked: bool,
+    notif_sender: &str,
+    message: &str,
+    avatar_path: Option<&Path>,
+) {
+    play_throttled_chime(
+        sound_throttle,
+        audio,
+        settings,
+        Some(("friend_requests", 0)),
+        Utc::now().timestamp_millis(),
+    );
+    let lang = settings.ui_language.as_str();
+    let hide_preview = is_locked || settings.hide_notification_preview;
+    let title = if hide_preview {
+        "Zalo".to_string()
+    } else {
+        crate::i18n::tr(lang, "Lời mời kết bạn").to_string()
+    };
+    let body = if hide_preview {
+        crate::i18n::tr(lang, "Bạn có lời mời kết bạn mới").to_string()
+    } else if message.trim().is_empty() {
+        format!(
+            "{notif_sender} {}",
+            crate::i18n::tr(lang, "đã gửi lời mời kết bạn")
+        )
+    } else {
+        format!("{notif_sender}: {message}")
+    };
+    let _ = platform::notify_friend_request_toast(
+        &title,
+        &body,
+        (!hide_preview).then_some(avatar_path).flatten(),
+    );
+}
+
+fn notify_incoming_voip_window(
+    settings: &AppSettings,
+    is_locked: bool,
+    hidden_locked: bool,
+    window_visible: bool,
+) {
+    let local_hour = chrono::Local::now().hour() as u8;
+    if hidden_locked || !settings.notifications_enabled || settings.is_in_dnd_window(local_hour) {
+        return;
+    }
+    if is_locked {
+        let _ = platform::show_winrt_toast(
+            "Zalo",
+            crate::i18n::tr(&settings.ui_language, "Bạn có cuộc gọi đến"),
+            None,
+            None,
+        );
+        platform::flash_taskbar_window();
+    } else if !window_visible {
+        platform::flash_taskbar_window();
+    }
+}
+
 type RichDraftEntry = (String, Vec<OutgoingStyle>, Vec<OutgoingMention>, i32);
 type ParsedDraftsTuple = (HashMap<ThreadKey, String>, HashMap<ThreadKey, RichDraftEntry>);
 type MediaRenewTuple = (
@@ -4478,6 +4903,7 @@ struct ActiveSession {
     recent_self_reactions: Arc<std::sync::Mutex<HashMap<(String, String), usize>>>,
     media_renewing_ids: Arc<std::sync::Mutex<HashSet<String>>>,
     fired_reminder_ids: Arc<std::sync::Mutex<HashSet<String>>>,
+    notification_sound_throttle: Arc<std::sync::Mutex<NotificationSoundThrottle>>,
     v2t_pending: Arc<std::sync::Mutex<HashMap<String, String>>>,
     pending_suggest_translates: Arc<std::sync::Mutex<HashMap<String, (ThreadKey, String)>>>,
     pending_auto_translates: Arc<std::sync::Mutex<AutoTranslateBatchMap>>,
@@ -5453,6 +5879,7 @@ async fn run_coordinator(
                         &db,
                         &media_cache,
                         &sess.fired_reminder_ids,
+                        &sess.notification_sound_throttle,
                         &current_settings,
                         hide_locked,
                         hidden_chats_locked,
@@ -5983,23 +6410,40 @@ async fn run_coordinator(
                                 guard.insert(thread.clone());
                             }
                             mark_thread_viewed_and_seen(sess, &db, &thread, &emit);
+                            let (messages, has_more) = load_thread_page_accurate(
+                                &db,
+                                &sess.client,
+                                &sess.cloud_cursors,
+                                &sess.user_page_limits,
+                                &thread,
+                            )
+                            .await;
+                            emit(AppEvent::ThreadMessagesLoaded {
+                                thread: thread.clone(),
+                                messages,
+                                has_more,
+                                scroll_to_bottom: true,
+                                unread_anchor: None,
+                            });
+                            emit(AppEvent::PopoutThreadRequested(thread));
+                        } else {
+                            let mut messages = db
+                                .get_messages(&thread.thread_id, thread.db_type(), 61, None)
+                                .unwrap_or_default();
+                            let has_more = messages.len() > 60;
+                            if has_more {
+                                messages.remove(0);
+                            }
+                            normalize_loaded_messages(&mut messages);
+                            emit(AppEvent::ThreadMessagesLoaded {
+                                thread: thread.clone(),
+                                messages,
+                                has_more,
+                                scroll_to_bottom: true,
+                                unread_anchor: None,
+                            });
+                            emit(AppEvent::PopoutThreadRequested(thread));
                         }
-                        let mut messages = db
-                            .get_messages(&thread.thread_id, thread.db_type(), 61, None)
-                            .unwrap_or_default();
-                        let has_more = messages.len() > 60;
-                        if has_more {
-                            messages.remove(0);
-                        }
-                        normalize_loaded_messages(&mut messages);
-                        emit(AppEvent::ThreadMessagesLoaded {
-                            thread: thread.clone(),
-                            messages,
-                            has_more,
-                            scroll_to_bottom: true,
-                            unread_anchor: None,
-                        });
-                        emit(AppEvent::PopoutThreadRequested(thread));
                     }
                     UiCommand::ClosePopoutThread(thread) => {
                         if let Some(sess) = active.as_ref() {
@@ -7089,14 +7533,22 @@ async fn run_coordinator(
                             emit(AppEvent::TransferFinished(transfer_id));
                         }
                     }
-                    UiCommand::WindowVisibilityChanged { visible, focused } => {
+                    UiCommand::WindowVisibilityChanged {
+                        visible,
+                        focused,
+                        pinned_to_bottom,
+                    } => {
                         let was_visible = window_visible.swap(visible, Ordering::AcqRel);
                         let now_active = visible && focused;
                         let was_active =
                             window_visible_and_focused.swap(now_active, Ordering::Relaxed);
+                        if !was_active && now_active {
+                            platform::stop_taskbar_flash();
+                        }
                         let need_last_online_refresh = !was_visible && visible;
                         let need_unread_reset = !was_active
                             && now_active
+                            && pinned_to_bottom
                             && !app_lock_locked.load(Ordering::Acquire);
                         if (need_last_online_refresh || need_unread_reset)
                             && let Some(sess) = active.as_ref()
@@ -7141,58 +7593,81 @@ async fn run_coordinator(
                                 });
                             }
                             if need_unread_reset {
-                                let is_manual_unread = sess
-                                    .manual_unread_threads
-                                    .lock()
-                                    .ok()
-                                    .is_some_and(|g| g.contains(&thread));
-                                let has_unread = db
+                                let conv_opt = db
                                     .get_conversation(&thread.thread_id, thread.db_type())
                                     .ok()
-                                    .flatten()
-                                    .is_some_and(|c| c.unread_count > 0 || c.unread_mentions > 0);
-                                if !is_manual_unread && has_unread {
-                                    log_db_err(
-                                        db.set_unread_count(&thread.thread_id, thread.db_type(), 0),
-                                        "window focus reset unread",
-                                    );
-                                    log_db_err(
-                                        db.clear_unread_mentions(
-                                            &thread.thread_id,
+                                    .flatten();
+                                let is_locked_hidden = conv_opt
+                                    .as_ref()
+                                    .is_some_and(|c| c.is_hidden)
+                                    && !is_sess_hidden_unlocked(sess);
+                                if !is_locked_hidden {
+                                    platform::clear_toast_notifications_for_group(
+                                        &platform::thread_toast_group(
                                             thread.db_type(),
+                                            &thread.thread_id,
                                         ),
-                                        "window focus clear unread_mentions",
                                     );
-                                    if let Ok(convs) = db.list_conversations() {
-                                        emit(AppEvent::ConversationsUpdated(convs));
-                                    }
-                                    let last_peer_msg = db
-                                        .get_messages(&thread.thread_id, thread.db_type(), 30, None)
+                                    let is_manual_unread = sess
+                                        .manual_unread_threads
+                                        .lock()
                                         .ok()
-                                        .and_then(|msgs| {
-                                            msgs.into_iter()
-                                                .rev()
-                                                .find(|m| !m.is_self && !m.msg_id.is_empty())
-                                        });
-                                    let client_bg = sess.client.clone();
-                                    let e2ee_bg = sess.e2ee.clone();
-                                    tokio::spawn(async move {
-                                        let _ = client_bg
-                                            .remove_unread_mark(
-                                                &thread.thread_id,
-                                                thread.thread_type,
-                                            )
-                                            .await;
-                                        if let Some(m) = last_peer_msg {
-                                            send_thread_seen_receipt(
-                                                &client_bg,
-                                                &e2ee_bg,
-                                                &thread,
-                                                &m,
-                                            )
-                                            .await;
-                                        }
+                                        .is_some_and(|g| g.contains(&thread));
+                                    let has_unread = conv_opt.as_ref().is_some_and(|c| {
+                                        c.unread_count > 0 || c.unread_mentions > 0
                                     });
+                                    if !is_manual_unread && has_unread {
+                                        log_db_err(
+                                            db.set_unread_count(
+                                                &thread.thread_id,
+                                                thread.db_type(),
+                                                0,
+                                            ),
+                                            "window focus reset unread",
+                                        );
+                                        log_db_err(
+                                            db.clear_unread_mentions(
+                                                &thread.thread_id,
+                                                thread.db_type(),
+                                            ),
+                                            "window focus clear unread_mentions",
+                                        );
+                                        if let Ok(convs) = db.list_conversations() {
+                                            emit(AppEvent::ConversationsUpdated(convs));
+                                        }
+                                        let last_peer_msg = db
+                                            .get_messages(
+                                                &thread.thread_id,
+                                                thread.db_type(),
+                                                30,
+                                                None,
+                                            )
+                                            .ok()
+                                            .and_then(|msgs| {
+                                                msgs.into_iter()
+                                                    .rev()
+                                                    .find(|m| !m.is_self && !m.msg_id.is_empty())
+                                            });
+                                        let client_bg = sess.client.clone();
+                                        let e2ee_bg = sess.e2ee.clone();
+                                        tokio::spawn(async move {
+                                            let _ = client_bg
+                                                .remove_unread_mark(
+                                                    &thread.thread_id,
+                                                    thread.thread_type,
+                                                )
+                                                .await;
+                                            if let Some(m) = last_peer_msg {
+                                                send_thread_seen_receipt(
+                                                    &client_bg,
+                                                    &e2ee_bg,
+                                                    &thread,
+                                                    &m,
+                                                )
+                                                .await;
+                                            }
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -8491,22 +8966,9 @@ async fn run_coordinator(
                             .await;
                             match res {
                                 Ok(Ok((db_done, (restored_conversations, restored_messages)))) => {
-                                    if let Some(ref cursors_arc) = cursors_opt
-                                        && let Ok(rows) = db_done.load_all_cloud_cursors()
-                                    {
-                                        let mut next_map = HashMap::new();
-                                        for (tid, ttype, last_msg_id, has_more) in rows {
-                                            if !tid.trim().is_empty() {
-                                                next_map.insert(
-                                                    format!("{ttype}:{tid}"),
-                                                    CloudCursor {
-                                                        last_msg_id,
-                                                        has_more,
-                                                    },
-                                                );
-                                            }
-                                        }
-                                        *cursors_arc.lock().await = next_map;
+                                    if let Some(ref cursors_arc) = cursors_opt {
+                                        *cursors_arc.lock().await =
+                                            load_healed_cloud_cursors(&db_done);
                                     }
                                     let refresh_ctx = BackupRestoreRefreshCtx {
                                         settings_state: &settings_arc,
@@ -12211,7 +12673,7 @@ fn effective_send2me_id(client: &ZaloClient, db: &ZaloDb) -> String {
 
 fn is_valid_cloud_cursor_id(raw: &str) -> bool {
     let trimmed = raw.trim();
-    !trimmed.is_empty() && trimmed != "0"
+    !trimmed.is_empty() && trimmed != "0" && trimmed.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn cloud_synced_tip_kv_key(thread_id: &str, ttype: i32) -> String {
@@ -12253,6 +12715,74 @@ fn save_cloud_is_old(db: &ZaloDb, thread_id: &str, ttype: i32, is_old: bool) {
         db.set_kv(&cloud_is_old_kv_key(thread_id, ttype), val),
         "save cloud_is_old kv",
     );
+}
+
+fn cloud_old_exhausted_kv_key(thread_id: &str, ttype: i32) -> String {
+    format!("cloud_history_exhausted_v2:{ttype}:{}", thread_id.trim())
+}
+
+fn load_cloud_old_exhausted(db: &ZaloDb, thread_id: &str, ttype: i32) -> bool {
+    db.get_kv(&cloud_old_exhausted_kv_key(thread_id, ttype))
+        .ok()
+        .flatten()
+        .is_some_and(|v| v.trim() == "1")
+}
+
+fn save_cloud_old_exhausted(db: &ZaloDb, thread_id: &str, ttype: i32, exhausted: bool) {
+    let val = if exhausted { "1" } else { "0" };
+    log_db_err(
+        db.set_kv(&cloud_old_exhausted_kv_key(thread_id, ttype), val),
+        "save cloud_old_exhausted kv",
+    );
+}
+
+fn resolve_loaded_cloud_cursor(
+    last_id: &str,
+    has_more: bool,
+    old_exhausted: bool,
+    oldest_numeric_db_id: Option<&str>,
+) -> CloudCursor {
+    let last_msg_id = if is_valid_cloud_cursor_id(last_id) {
+        last_id.trim().to_string()
+    } else {
+        String::new()
+    };
+    let cursor_newer_than_oldest_db = !last_msg_id.is_empty()
+        && oldest_numeric_db_id.is_some_and(|old| {
+            is_valid_cloud_cursor_id(old) && is_numeric_id_newer(&last_msg_id, Some(old))
+        });
+    let has_more = has_more || !old_exhausted || cursor_newer_than_oldest_db;
+    CloudCursor {
+        last_msg_id,
+        has_more,
+    }
+}
+
+fn load_healed_cloud_cursors(db: &ZaloDb) -> HashMap<String, CloudCursor> {
+    let mut cursors = HashMap::new();
+    let Ok(rows) = db.load_all_cloud_cursors() else {
+        return cursors;
+    };
+    for (tid, ttype, last_id, has_more) in rows {
+        if tid.trim().is_empty() {
+            continue;
+        }
+        let old_exhausted = load_cloud_old_exhausted(db, &tid, ttype);
+        let oldest_db = db
+            .get_oldest_numeric_message_id(&tid, ttype)
+            .ok()
+            .flatten();
+        let resolved =
+            resolve_loaded_cloud_cursor(&last_id, has_more, old_exhausted, oldest_db.as_deref());
+        if resolved.has_more != has_more || resolved.last_msg_id != last_id {
+            log_db_err(
+                db.upsert_cloud_cursor(&tid, ttype, &resolved.last_msg_id, resolved.has_more),
+                "heal cloud cursor",
+            );
+        }
+        cursors.insert(format!("{ttype}:{tid}"), resolved);
+    }
+    cursors
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12350,6 +12880,17 @@ async fn clear_cloud_thread_state(
         "clear cloud_is_old kv",
     );
     log_db_err(
+        db.set_kv(&cloud_old_exhausted_kv_key(thread_id, ttype), ""),
+        "clear cloud_old_exhausted kv",
+    );
+    log_db_err(
+        db.set_kv(
+            &format!("cloud_old_exhausted:{ttype}:{}", thread_id.trim()),
+            "",
+        ),
+        "clear legacy cloud_old_exhausted kv",
+    );
+    log_db_err(
         db.set_kv(&cloud_synced_tip_kv_key(thread_id, ttype), ""),
         "clear cloud_synced_tip kv",
     );
@@ -12383,7 +12924,14 @@ fn merge_recent_cloud_cursor(
     if let Some(cur) = existing_valid
         && !is_numeric_id_newer(&cur.last_msg_id, Some(fetched_clean))
     {
-        return None;
+        return if !cur.has_more && fetched_has_more {
+            Some(CloudCursor {
+                last_msg_id: cur.last_msg_id.clone(),
+                has_more: true,
+            })
+        } else {
+            None
+        };
     }
 
     Some(CloudCursor {
@@ -12408,6 +12956,40 @@ fn thread_supports_cloud_history(db: &ZaloDb, client: &ZaloClient, key: &ThreadK
     (false, false)
 }
 
+fn effective_send2me_id_from_db(db: &ZaloDb) -> String {
+    db.get_kv("send2me_id")
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default()
+}
+
+fn choose_cloud_gap_anchor(
+    explicit_anchor: Option<&str>,
+    local_continuous: Option<&str>,
+    saved_tip: Option<&str>,
+) -> Option<String> {
+    if let Some(exp) = explicit_anchor
+        .map(str::trim)
+        .filter(|s| is_valid_cloud_cursor_id(s))
+    {
+        return Some(exp.to_string());
+    }
+    let local_valid = local_continuous
+        .map(str::trim)
+        .filter(|s| is_valid_cloud_cursor_id(s));
+    let tip_valid = saved_tip
+        .map(str::trim)
+        .filter(|s| is_valid_cloud_cursor_id(s));
+    match (local_valid, tip_valid) {
+        (Some(local), Some(tip)) if is_numeric_id_newer(local, Some(tip)) => Some(tip.to_string()),
+        (Some(local), _) => Some(local.to_string()),
+        (None, Some(tip)) => Some(tip.to_string()),
+        (None, None) => None,
+    }
+}
+
 async fn fetch_cloud_page_with_is_old_fallback(
     client: &ZaloClient,
     thread_id: &str,
@@ -12415,6 +12997,7 @@ async fn fetch_cloud_page_with_is_old_fallback(
     is_old: bool,
     local_msg_ids: Vec<String>,
     is_oa: bool,
+    src: i32,
 ) -> zalo_proto::Result<(GetCloudMessageResponse, bool)> {
     let resp = client
         .get_cloud_message(
@@ -12424,6 +13007,7 @@ async fn fetch_cloud_page_with_is_old_fallback(
                 is_old,
                 local_msg_ids: local_msg_ids.clone(),
                 is_oa,
+                src,
             },
         )
         .await?;
@@ -12444,6 +13028,7 @@ async fn fetch_cloud_page_with_is_old_fallback(
                     is_old: true,
                     local_msg_ids,
                     is_oa,
+                    src,
                 },
             )
             .await?;
@@ -12468,17 +13053,22 @@ async fn sync_recent_cloud_thread_with_gap_fill(
             .ok()
             .flatten()
             .is_some_and(|c| c.is_cloud);
-    let effective_anchor = explicit_anchor
-        .map(str::trim)
-        .filter(|s| is_valid_cloud_cursor_id(s))
-        .map(str::to_string)
-        .or_else(|| {
-            db.get_newest_continuous_message_id(&key.thread_id, key.db_type())
-                .ok()
-                .flatten()
-                .filter(|s| is_valid_cloud_cursor_id(s))
-        });
+    let local_continuous = db
+        .get_newest_continuous_numeric_message_id(&key.thread_id, key.db_type())
+        .ok()
+        .flatten();
+    let saved_tip = load_cloud_synced_tip(db, &key.thread_id, key.db_type());
+    let effective_anchor = choose_cloud_gap_anchor(
+        explicit_anchor,
+        local_continuous.as_deref(),
+        saved_tip.as_deref(),
+    );
     let existing_gap = load_cloud_sync_gap(db, &key.thread_id, key.db_type());
+    let cloud_src = if is_oa {
+        CLOUD_MSG_SRC_BACKGROUND
+    } else {
+        CLOUD_MSG_SRC_OVERFLOW
+    };
 
     let (mut resp, mut walk_is_old) = fetch_cloud_page_with_is_old_fallback(
         client,
@@ -12487,6 +13077,7 @@ async fn sync_recent_cloud_thread_with_gap_fill(
         false,
         Vec::new(),
         is_oa,
+        cloud_src,
     )
     .await?;
 
@@ -12500,6 +13091,7 @@ async fn sync_recent_cloud_thread_with_gap_fill(
         return Ok(());
     }
 
+    let mut last_resp_is_old = resp.is_old != 0;
     apply_cloud_undos(db, &key.thread_id, key.db_type(), &resp.undos);
     apply_delete_events(db, &resp.deletes);
     let initial_empty = resp.messages.is_empty();
@@ -12515,13 +13107,13 @@ async fn sync_recent_cloud_thread_with_gap_fill(
     .await;
 
     let mut walk_cursor = resp.effective_cursor_id();
-    let mut walk_has_more = resp.has_more != 0;
+    let mut gap_loop_can_continue = resp.has_more != 0;
     let mut used_pages = 0usize;
     let mut gap_pages_fetched = 0usize;
     let mut walk_stopped_unfinished = false;
 
     if let Some(ref anchor) = effective_anchor
-        && walk_has_more
+        && gap_loop_can_continue
         && !initial_empty
         && is_valid_cloud_cursor_id(&walk_cursor)
         && is_numeric_id_newer(&walk_cursor, Some(anchor))
@@ -12537,6 +13129,7 @@ async fn sync_recent_cloud_thread_with_gap_fill(
                 walk_is_old,
                 Vec::new(),
                 is_oa,
+                cloud_src,
             )
             .await
             {
@@ -12551,6 +13144,7 @@ async fn sync_recent_cloud_thread_with_gap_fill(
                         walk_stopped_unfinished = true;
                         break;
                     }
+                    last_resp_is_old = page.is_old != 0;
                     gap_pages_fetched += 1;
                     apply_cloud_undos(db, &key.thread_id, key.db_type(), &page.undos);
                     apply_delete_events(db, &page.deletes);
@@ -12564,12 +13158,15 @@ async fn sync_recent_cloud_thread_with_gap_fill(
                         pending_seen,
                     )
                     .await;
-                    walk_has_more = page.has_more != 0;
+                    gap_loop_can_continue = page.has_more != 0;
                     let next_cursor = page.effective_cursor_id();
                     if !is_valid_cloud_cursor_id(&next_cursor)
                         || !is_numeric_id_newer(&walk_cursor, Some(&next_cursor))
                         || !seen_cursors.insert(next_cursor.clone())
                     {
+                        if gap_loop_can_continue && is_numeric_id_newer(&walk_cursor, Some(anchor)) {
+                            walk_stopped_unfinished = true;
+                        }
                         break;
                     }
                     walk_cursor = next_cursor;
@@ -12577,7 +13174,7 @@ async fn sync_recent_cloud_thread_with_gap_fill(
                         walk_stopped_unfinished = false;
                         break;
                     }
-                    if page_empty || !walk_has_more {
+                    if page_empty || !gap_loop_can_continue {
                         walk_stopped_unfinished = false;
                         break;
                     }
@@ -12598,9 +13195,10 @@ async fn sync_recent_cloud_thread_with_gap_fill(
         }
     }
 
+    let mut resumed_gap_unfinished = false;
     if walk_stopped_unfinished
         && let Some(ref anchor) = effective_anchor
-        && walk_has_more
+        && gap_loop_can_continue
         && is_valid_cloud_cursor_id(&walk_cursor)
         && is_numeric_id_newer(&walk_cursor, Some(anchor))
     {
@@ -12637,6 +13235,7 @@ async fn sync_recent_cloud_thread_with_gap_fill(
                 gap_is_old,
                 Vec::new(),
                 is_oa,
+                cloud_src,
             )
             .await
             {
@@ -12646,6 +13245,7 @@ async fn sync_recent_cloud_thread_with_gap_fill(
                         gap_unfinished = true;
                         break;
                     }
+                    last_resp_is_old = page.is_old != 0;
                     gap_pages_fetched += 1;
                     apply_cloud_undos(db, &key.thread_id, key.db_type(), &page.undos);
                     apply_delete_events(db, &page.deletes);
@@ -12665,7 +13265,8 @@ async fn sync_recent_cloud_thread_with_gap_fill(
                         || !is_numeric_id_newer(&gap_cur, Some(&next_cursor))
                         || !gap_seen.insert(next_cursor.clone())
                     {
-                        gap_unfinished = false;
+                        gap_unfinished =
+                            gap_has_more && is_numeric_id_newer(&gap_cur, Some(&gap.anchor_id));
                         break;
                     }
                     gap_cur = next_cursor;
@@ -12692,6 +13293,7 @@ async fn sync_recent_cloud_thread_with_gap_fill(
             }
         }
         if gap_unfinished && is_numeric_id_newer(&gap_cur, Some(&gap.anchor_id)) {
+            resumed_gap_unfinished = true;
             save_cloud_sync_gap(
                 db,
                 &key.thread_id,
@@ -12713,15 +13315,15 @@ async fn sync_recent_cloud_thread_with_gap_fill(
             initial_count,
             gap_pages = gap_pages_fetched,
             walk_cursor = %walk_cursor,
-            walk_has_more,
+            gap_loop_can_continue,
             walk_is_old,
             "Cloud history gap-fill completed"
         );
     }
 
-    if !walk_stopped_unfinished {
+    if !walk_stopped_unfinished && !resumed_gap_unfinished {
         let mut tip = db
-            .get_newest_message_id(&key.thread_id, key.db_type())
+            .get_newest_numeric_message_id(&key.thread_id, key.db_type())
             .ok()
             .flatten()
             .filter(|s| is_valid_cloud_cursor_id(s));
@@ -12736,12 +13338,46 @@ async fn sync_recent_cloud_thread_with_gap_fill(
         }
     }
 
+    let confirmed_cloud_end = !gap_loop_can_continue
+        && !walk_stopped_unfinished
+        && !resumed_gap_unfinished
+        && !last_resp_is_old;
     let cursor_key = AppState::thread_map_key(&key.thread_id, key.thread_type);
     let existing = cloud_cursors.lock().await.get(&cursor_key).cloned();
-    if let Some(merged) = merge_recent_cloud_cursor(existing.as_ref(), &walk_cursor, walk_has_more) {
-        if walk_is_old {
-            save_cloud_is_old(db, &key.thread_id, key.db_type(), true);
-        } else if existing.is_none() {
+    let already_old_exhausted = load_cloud_old_exhausted(db, &key.thread_id, key.db_type());
+    let oldest_numeric_db = db
+        .get_oldest_numeric_message_id(&key.thread_id, key.db_type())
+        .ok()
+        .flatten()
+        .filter(|s| is_valid_cloud_cursor_id(s));
+    let existing_is_older_and_has_more = existing.as_ref().is_some_and(|cur| {
+        cur.has_more
+            && is_valid_cloud_cursor_id(&cur.last_msg_id)
+            && (!is_valid_cloud_cursor_id(&walk_cursor)
+                || is_numeric_id_newer(&walk_cursor, Some(&cur.last_msg_id)))
+    });
+    let blocked_by_older_db = match (
+        is_valid_cloud_cursor_id(&walk_cursor),
+        oldest_numeric_db.as_deref(),
+    ) {
+        (true, Some(old)) => is_numeric_id_newer(&walk_cursor, Some(old)),
+        (false, Some(_)) => true,
+        _ => false,
+    };
+    let persisted_has_more = gap_loop_can_continue
+        || walk_stopped_unfinished
+        || resumed_gap_unfinished
+        || last_resp_is_old
+        || existing_is_older_and_has_more
+        || blocked_by_older_db
+        || (!confirmed_cloud_end && !already_old_exhausted);
+    if walk_is_old {
+        save_cloud_is_old(db, &key.thread_id, key.db_type(), true);
+    }
+    if let Some(merged) =
+        merge_recent_cloud_cursor(existing.as_ref(), &walk_cursor, persisted_has_more)
+    {
+        if !walk_is_old && existing.is_none() {
             save_cloud_is_old(db, &key.thread_id, key.db_type(), false);
         }
         set_cloud_cursor(
@@ -12753,6 +13389,26 @@ async fn sync_recent_cloud_thread_with_gap_fill(
             merged.has_more,
         )
         .await;
+    } else if confirmed_cloud_end
+        && !existing_is_older_and_has_more
+        && !blocked_by_older_db
+        && existing.as_ref().is_some_and(|cur| cur.has_more)
+    {
+        set_cloud_cursor(
+            db,
+            cloud_cursors,
+            &key.thread_id,
+            key.thread_type,
+            existing
+                .as_ref()
+                .map(|c| c.last_msg_id.clone())
+                .unwrap_or_default(),
+            false,
+        )
+        .await;
+    }
+    if confirmed_cloud_end && !existing_is_older_and_has_more && !blocked_by_older_db {
+        save_cloud_old_exhausted(db, &key.thread_id, key.db_type(), true);
     }
 
     Ok(())
@@ -12788,52 +13444,91 @@ fn ws_queue_pre_ids_kv_key(cmd: u16, sub_cmd: u8) -> String {
     format!("ws_q_{cmd}_{sub_cmd}_pre_ids")
 }
 
-fn parse_valid_ws_pre_ids_iter<'a>(iter: impl IntoIterator<Item = &'a str>) -> Vec<String> {
-    let mut unique: Vec<String> = Vec::new();
-    let mut seen = HashSet::new();
-    for raw in iter {
+fn max_valid_numeric_cursor(candidates: &[Option<String>]) -> Option<String> {
+    let mut best: Option<(u128, String)> = None;
+    for raw in candidates.iter().flatten() {
         let clean = raw.trim();
-        if is_valid_cloud_cursor_id(clean) && seen.insert(clean.to_string()) {
-            unique.push(clean.to_string());
+        if is_valid_cloud_cursor_id(clean)
+            && let Ok(num) = clean.parse::<u128>()
+            && best.as_ref().is_none_or(|(cur_num, _)| num > *cur_num)
+        {
+            best = Some((num, clean.to_string()));
         }
     }
-    unique.sort_by(|a, b| match (b.parse::<u128>(), a.parse::<u128>()) {
-        (Ok(nb), Ok(na)) => nb.cmp(&na),
-        _ => b.len().cmp(&a.len()).then_with(|| b.cmp(a)),
-    });
-    unique.truncate(10);
-    unique
+    best.map(|(_, s)| s)
 }
 
-fn load_ws_queue_pre_ids(db: &ZaloDb, cmd: u16, sub_cmd: u8) -> Vec<String> {
-    db.get_kv(&ws_queue_pre_ids_kv_key(cmd, sub_cmd))
-        .ok()
-        .flatten()
-        .map(|raw| parse_valid_ws_pre_ids_iter(raw.split(',')))
-        .unwrap_or_default()
-}
+fn sanitize_poisoned_ws_queue_cursors(db: &ZaloDb) {
+    let ref_user = db.get_kv("last_user_msg_id").ok().flatten();
+    let ref_group = db.get_kv("last_group_msg_id").ok().flatten();
+    let ref_react_u = db.get_kv("ws_q_610_1").ok().flatten();
+    let ref_react_g = db.get_kv("ws_q_611_1").ok().flatten();
 
-fn merge_ws_queue_pre_ids(
-    db: &ZaloDb,
-    cmd: u16,
-    sub_cmd: u8,
-    new_ids: &[String],
-    extra_id: Option<&str>,
-) -> Vec<String> {
-    let existing = load_ws_queue_pre_ids(db, cmd, sub_cmd);
-    let combined = existing
-        .iter()
-        .map(String::as_str)
-        .chain(new_ids.iter().map(String::as_str))
-        .chain(extra_id);
-    let merged = parse_valid_ws_pre_ids_iter(combined);
-    if !merged.is_empty() {
-        log_db_err(
-            db.set_kv(&ws_queue_pre_ids_kv_key(cmd, sub_cmd), &merged.join(",")),
-            "save ws_q pre_ids",
-        );
+    let checks: [(u16, &str, [&str; 2]); 2] = [
+        (510, "last_user_msg_id", ["ws_q_510_action", "ws_q_501_0"]),
+        (511, "last_group_msg_id", ["ws_q_511_action", "ws_q_521_0"]),
+    ];
+
+    for (cmd, primary_msg_kv, legacy_keys) in checks {
+        let cursor_key = format!("ws_q_{cmd}_1");
+        let Some(cur) = db
+            .get_kv(&cursor_key)
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| is_valid_cloud_cursor_id(s))
+        else {
+            continue;
+        };
+
+        let primary_ref = db.get_kv(primary_msg_kv).ok().flatten();
+        let ref_msg_id = max_valid_numeric_cursor(&[
+            primary_ref,
+            if cmd == 510 {
+                ref_react_u.clone()
+            } else {
+                ref_react_g.clone()
+            },
+            ref_user.clone(),
+            ref_group.clone(),
+        ]);
+
+        let matches_legacy = legacy_keys.iter().any(|lk| {
+            db.get_kv(lk)
+                .ok()
+                .flatten()
+                .map(|v| v.trim().to_string())
+                .is_some_and(|v| v == cur)
+        });
+
+        let exceeded_msg_space = match (
+            cur.parse::<u128>(),
+            ref_msg_id.as_deref().and_then(|r| r.parse::<u128>().ok()),
+        ) {
+            (Ok(c), Some(r)) if r >= 1_000_000_000_000 => {
+                cur.len() > ref_msg_id.as_ref().map_or(0, String::len)
+                    || c > r.saturating_add(r / 4)
+            }
+            _ => false,
+        };
+
+        if matches_legacy || exceeded_msg_space {
+            tracing::warn!(
+                cmd,
+                poisoned_cursor = %cur,
+                ref_msg_id = ?ref_msg_id,
+                matches_legacy,
+                exceeded_msg_space,
+                "Detected poisoned actionId-space cursor in {}; resetting to recover missed offline messages",
+                cursor_key
+            );
+            log_db_err(db.delete_kv(&cursor_key), "clear poisoned ws_q cursor kv");
+            log_db_err(
+                db.delete_kv(&ws_queue_pre_ids_kv_key(cmd, 1)),
+                "clear poisoned ws_q pre_ids kv",
+            );
+        }
     }
-    merged
 }
 
 fn resolve_ws_queue_cursor(db: &ZaloDb, cmd: u16, sub_cmd: u8) -> Option<String> {
@@ -12846,6 +13541,9 @@ fn resolve_ws_queue_cursor(db: &ZaloDb, cmd: u16, sub_cmd: u8) -> Option<String>
         .filter(|s| is_valid_cloud_cursor_id(s));
     if queue_val.is_some() {
         return queue_val;
+    }
+    if sub_cmd != 0 {
+        return None;
     }
     let action_key = match cmd {
         510 => Some("ws_q_510_action"),
@@ -12933,7 +13631,7 @@ async fn sync_preview_and_stale_cloud_threads(
             let (supports_cloud, _) = thread_supports_cloud_history(db, client, &key);
             if supports_cloud {
                 let anchor = db
-                    .get_newest_continuous_message_id(&c.thread_id, c.thread_type)
+                    .get_newest_continuous_numeric_message_id(&c.thread_id, c.thread_type)
                     .ok()
                     .flatten()
                     .filter(|s| is_valid_cloud_cursor_id(s));
@@ -12953,7 +13651,7 @@ async fn sync_preview_and_stale_cloud_threads(
         pre_preview_anchors
             .entry((thread_type::GROUP, gid.clone()))
             .or_insert_with(|| {
-                db.get_newest_continuous_message_id(gid, thread_type::GROUP)
+                db.get_newest_continuous_numeric_message_id(gid, thread_type::GROUP)
                     .ok()
                     .flatten()
                     .filter(|s| is_valid_cloud_cursor_id(s))
@@ -12963,12 +13661,20 @@ async fn sync_preview_and_stale_cloud_threads(
         pre_preview_anchors
             .entry((thread_type::USER, send2me.clone()))
             .or_insert_with(|| {
-                db.get_newest_continuous_message_id(&send2me, thread_type::USER)
+                db.get_newest_continuous_numeric_message_id(&send2me, thread_type::USER)
                     .ok()
                     .flatten()
                     .filter(|s| is_valid_cloud_cursor_id(s))
             });
     }
+
+    let mut preview_mutated = false;
+    let mut preview_threads: Vec<ThreadKey> = Vec::new();
+    let mut push_preview_thread = |tk: ThreadKey| {
+        if !preview_threads.contains(&tk) {
+            preview_threads.push(tk);
+        }
+    };
 
     match client
         .get_last_messages_for_preview_with_cursors(&preview_cursors)
@@ -12990,8 +13696,10 @@ async fn sync_preview_and_stale_cloud_threads(
                 .chain(preview.page_msgs.iter_mut())
             {
                 normalize_send2me_msg(m, client.uid(), &send2me);
-                let dbm = proto_msg_to_db(m, db, client.uid());
+                let mut dbm = proto_msg_to_db(m, db, client.uid());
+                dbm.raw_cmd = 122;
                 let sender_name = dbm.sender_name.clone();
+                push_preview_thread(ThreadKey::from_db(m.thread_id.clone(), m.thread_type.as_i32()));
                 db_msgs.push(dbm);
 
                 let tkey = (m.thread_type.as_i32(), m.thread_id.clone());
@@ -13006,18 +13714,21 @@ async fn sync_preview_and_stale_cloud_threads(
             }
 
             if !db_msgs.is_empty() {
+                preview_mutated = true;
                 log_db_err(db.upsert_messages_batch(&db_msgs), "upsert preview messages");
             }
             for (_, (m, sender_name)) in newest_by_thread {
                 update_conv_from_msg(db, client, &m, sender_name, false).await;
             }
             for mut undo in preview.undos {
+                preview_mutated = true;
                 let uttype = if undo.is_group {
                     thread_type::GROUP
                 } else {
                     thread_type::USER
                 };
                 normalize_send2me_thread_id(&mut undo.thread_id, uttype, client.uid(), &send2me);
+                push_preview_thread(ThreadKey::from_db(undo.thread_id.clone(), uttype));
                 log_db_err(
                     db.mark_recalled(
                         &undo.thread_id,
@@ -13033,8 +13744,18 @@ async fn sync_preview_and_stale_cloud_threads(
                 );
             }
             normalize_delete_events_send2me(&mut preview.deletes, client.uid(), &send2me);
+            if !preview.deletes.is_empty() {
+                preview_mutated = true;
+                for d in &preview.deletes {
+                    push_preview_thread(ThreadKey {
+                        thread_id: d.thread_id.clone(),
+                        thread_type: d.thread_type,
+                    });
+                }
+            }
             apply_delete_events(db, &preview.deletes);
             if !preview.clear_unreads.is_empty() {
+                preview_mutated = true;
                 let clear_entries: Vec<(String, i32, String)> = preview
                     .clear_unreads
                     .into_iter()
@@ -13107,7 +13828,15 @@ async fn sync_preview_and_stale_cloud_threads(
                         .ok()
                         .flatten()
                         .map_or(i64::MAX, |c| c.last_msg_ts);
-                    non_empty_stale_candidates.push((ts, cloud_key, true, anchor_opt));
+                    let tip_opt = load_cloud_synced_tip(db, &tid, ttype);
+                    let anchor_for_sync =
+                        match (anchor_opt.as_deref(), tip_opt.as_deref()) {
+                            (Some(a), Some(s)) if is_numeric_id_newer(a, Some(s)) => {
+                                Some(s.to_string())
+                            }
+                            _ => anchor_opt,
+                        };
+                    non_empty_stale_candidates.push((ts, cloud_key, true, anchor_for_sync));
                 }
             }
             continue;
@@ -13124,7 +13853,7 @@ async fn sync_preview_and_stale_cloud_threads(
             .as_ref()
             .map(|c| c.last_msg_id.clone())
             .filter(|id| is_valid_cloud_cursor_id(id))
-            .or_else(|| db.get_newest_message_id(&tid, ttype).ok().flatten());
+            .or_else(|| db.get_newest_numeric_message_id(&tid, ttype).ok().flatten());
         let synced_tip_opt = load_cloud_synced_tip(db, &tid, ttype);
         let effective_seen = match (anchor_opt.as_deref(), synced_tip_opt.as_deref()) {
             (Some(a), Some(s)) => Some(if is_numeric_id_newer(s, Some(a)) { s } else { a }),
@@ -13135,8 +13864,17 @@ async fn sync_preview_and_stale_cloud_threads(
         let has_newer = cur_id
             .as_deref()
             .is_some_and(|cid| is_numeric_id_newer(cid, effective_seen));
-        if has_saved_gap || (last_msg_ts > 0 && has_newer) {
-            non_empty_stale_candidates.push((last_msg_ts, key, is_oa, anchor_opt));
+        let gap_between_anchor_and_tip = matches!(
+            (anchor_opt.as_deref(), synced_tip_opt.as_deref()),
+            (Some(a), Some(s)) if is_numeric_id_newer(a, Some(s))
+        );
+        let anchor_for_sync = if gap_between_anchor_and_tip {
+            synced_tip_opt
+        } else {
+            anchor_opt
+        };
+        if has_saved_gap || gap_between_anchor_and_tip || (last_msg_ts > 0 && has_newer) {
+            non_empty_stale_candidates.push((last_msg_ts, key, is_oa, anchor_for_sync));
         }
     }
     non_empty_stale_candidates.sort_by_key(|item| std::cmp::Reverse(item.0));
@@ -13168,6 +13906,43 @@ async fn sync_preview_and_stale_cloud_threads(
         .collect();
 
     if empty_group_ids.is_empty() && non_empty_stale_candidates.is_empty() {
+        if preview_mutated {
+            if !preview_threads.is_empty() {
+                let _ = event_tx.send(AppEvent::InvalidateCachedThreads(preview_threads));
+            }
+            if let Ok(convs) = db.list_conversations() {
+                let _ = event_tx.send(AppEvent::ConversationsUpdated(convs));
+            }
+            if let Some(limits_arc) = user_page_limits {
+                let active_now = match active_thread {
+                    Some(arc) => arc.lock().await.clone(),
+                    None => None,
+                };
+                let watched = if let Some(popouts_arc) = open_popout_threads {
+                    collect_watched_threads_with_active(active_now, popouts_arc)
+                } else {
+                    active_now.into_iter().collect()
+                };
+                for key in watched {
+                    let (msgs, has_more) = load_thread_page_accurate(
+                        db,
+                        client,
+                        cloud_cursors,
+                        limits_arc,
+                        &key,
+                    )
+                    .await;
+                    let _ = event_tx.send(AppEvent::ThreadMessagesLoaded {
+                        thread: key,
+                        messages: msgs,
+                        has_more,
+                        scroll_to_bottom: false,
+                        unread_anchor: None,
+                    });
+                }
+            }
+            egui_ctx.request_repaint();
+        }
         return;
     }
 
@@ -13205,8 +13980,8 @@ async fn sync_preview_and_stale_cloud_threads(
                             let ckey = AppState::thread_map_key(&gid, ThreadType::Group);
                             let has_cursor = cursors_preload.lock().await.contains_key(&ckey);
                             if !has_cursor
-                                && let Ok(Some(oldest_id)) =
-                                    db_preload.get_oldest_message_id(&gid, thread_type::GROUP)
+                                && let Ok(Some(oldest_id)) = db_preload
+                                    .get_oldest_numeric_message_id(&gid, thread_type::GROUP)
                             {
                                 set_cloud_cursor(
                                     &db_preload,
@@ -13233,7 +14008,7 @@ async fn sync_preview_and_stale_cloud_threads(
                     }
                 }
                 Err(_) => {
-                    remaining_empty = empty_group_ids;
+                    remaining_empty = empty_group_ids.clone();
                 }
             }
         }
@@ -13249,6 +14024,19 @@ async fn sync_preview_and_stale_cloud_threads(
             let key = ThreadKey::group(gid);
             if queued_keys.insert(key.clone()) {
                 to_sync.push((key, false, None));
+            }
+        }
+
+        let mut synced_thread_keys: Vec<ThreadKey> = preview_threads;
+        for (key, _, _) in &to_sync {
+            if !synced_thread_keys.contains(key) {
+                synced_thread_keys.push(key.clone());
+            }
+        }
+        for gid in &empty_group_ids {
+            let key = ThreadKey::group(gid.clone());
+            if !synced_thread_keys.contains(&key) {
+                synced_thread_keys.push(key);
             }
         }
 
@@ -13279,6 +14067,9 @@ async fn sync_preview_and_stale_cloud_threads(
             while join_set.join_next().await.is_some() {}
         }
 
+        if !synced_thread_keys.is_empty() {
+            let _ = tx_preload.send(AppEvent::InvalidateCachedThreads(synced_thread_keys));
+        }
         if let Ok(convs) = db_preload.list_conversations() {
             let _ = tx_preload.send(AppEvent::ConversationsUpdated(convs));
         }
@@ -14723,21 +15514,7 @@ async fn activate_client(
     let ws_connected = Arc::new(AtomicBool::new(false));
     let needs_reconnect_catchup = Arc::new(AtomicBool::new(false));
     let lp_active = Arc::new(AtomicBool::new(false));
-    let mut initial_cursors = HashMap::new();
-    if let Ok(rows) = db.load_all_cloud_cursors() {
-        for (tid, ttype, last_msg_id, has_more) in rows {
-            if !tid.trim().is_empty() {
-                initial_cursors.insert(
-                    format!("{ttype}:{tid}"),
-                    CloudCursor {
-                        last_msg_id,
-                        has_more,
-                    },
-                );
-            }
-        }
-    }
-    let cloud_cursors = Arc::new(Mutex::new(initial_cursors));
+    let cloud_cursors = Arc::new(Mutex::new(load_healed_cloud_cursors(db)));
     let user_page_limits = Arc::new(Mutex::new(HashMap::new()));
     let open_popout_threads = Arc::new(std::sync::Mutex::new(HashSet::new()));
     let ws_queue_cmds_received = Arc::new(AtomicBool::new(false));
@@ -15252,6 +16029,7 @@ async fn activate_client(
         recent_self_reactions: Arc::new(std::sync::Mutex::new(HashMap::new())),
         media_renewing_ids: Arc::new(std::sync::Mutex::new(HashSet::new())),
         fired_reminder_ids: Arc::new(std::sync::Mutex::new(HashSet::new())),
+        notification_sound_throttle: Default::default(),
         v2t_pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
         pending_suggest_translates: Arc::new(std::sync::Mutex::new(HashMap::new())),
         pending_auto_translates: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -15293,6 +16071,7 @@ async fn sync_account_and_bootstrap(
 ) -> anyhow::Result<SyncPayload> {
     let now = Utc::now().timestamp_millis();
     log_db_err(db.cleanup_chat_delete_rows(), "bootstrap cleanup_chat_delete_rows");
+    sanitize_poisoned_ws_queue_cursors(db);
 
     let mut self_user = match client.fetch_account_info().await {
         Ok(me) => Some(me),
@@ -17455,9 +18234,7 @@ async fn load_thread_page_accurate(
         let (supported, _) = thread_supports_cloud_history(db, client, key);
         if supported {
             let guard = cloud_cursors.lock().await;
-            guard
-                .get(&cursor_key)
-                .map_or(!rows.is_empty(), |c| c.has_more)
+            guard.get(&cursor_key).is_none_or(|c| c.has_more)
         } else {
             false
         }
@@ -17831,11 +18608,15 @@ async fn handle_ws_event(
                             if !q_flag_ck.load(Ordering::Acquire) {
                                 tokio::time::sleep(Duration::from_millis(50)).await;
                             }
-                            let advertised = e2ee_q_cmds_ck
+                            let mut advertised = e2ee_q_cmds_ck
                                 .lock()
                                 .ok()
                                 .map(|g| g.clone())
                                 .unwrap_or_default();
+                            if advertised.is_empty() && !q_flag_ck.load(Ordering::Acquire) {
+                                let [m1, m2, ctrl] = e2ee_ck.offline_queue_commands();
+                                advertised = vec![(m1, 0), (m2, 0), (ctrl, 0), (518, 0)];
+                            }
                             if !advertised.is_empty()
                                 && !e2ee_synced_ck.swap(true, Ordering::AcqRel)
                                 && let Err(err) = e2ee_ck.sync_advertised_offline_queues(&advertised)
@@ -17891,6 +18672,7 @@ async fn handle_ws_event(
                 {
                     return;
                 }
+                sanitize_poisoned_ws_queue_cursors(&db_clone);
                 sub_510.store(1, Ordering::Release);
                 sub_511.store(1, Ordering::Release);
                 let last_u = resolve_ws_queue_cursor(&db_clone, 510, 1);
@@ -17898,11 +18680,6 @@ async fn handle_ws_event(
                 let last_ru = resolve_ws_queue_cursor(&db_clone, 610, 1);
                 let last_rg = resolve_ws_queue_cursor(&db_clone, 611, 1);
                 let last_ctrl = resolve_ws_queue_cursor(&db_clone, 603, 1);
-                let pre_u = load_ws_queue_pre_ids(&db_clone, 510, 1);
-                let pre_g = load_ws_queue_pre_ids(&db_clone, 511, 1);
-                let pre_ru = load_ws_queue_pre_ids(&db_clone, 610, 1);
-                let pre_rg = load_ws_queue_pre_ids(&db_clone, 611, 1);
-                let pre_ctrl = load_ws_queue_pre_ids(&db_clone, 603, 1);
                 if let Ok(mut guard) = pend_510.lock() {
                     *guard = None;
                 }
@@ -17927,19 +18704,17 @@ async fn handle_ws_event(
                 drain_511.store(true, Ordering::Release);
                 tracing::info!(
                     cursor_510 = ?last_u,
-                    pre_510_len = pre_u.len(),
                     cursor_511 = ?last_g,
-                    pre_511_len = pre_g.len(),
                     "Fallback WS offline queue request sent (first=true)"
                 );
                 if ws
-                    .request_offline_queue_with_pre_ids(510, 1, true, last_u.as_deref(), &pre_u)
+                    .request_offline_queue_with_pre_ids(510, 1, true, last_u.as_deref(), &[])
                     .is_err()
                 {
                     drain_510.store(false, Ordering::Release);
                 }
                 if ws
-                    .request_offline_queue_with_pre_ids(511, 1, true, last_g.as_deref(), &pre_g)
+                    .request_offline_queue_with_pre_ids(511, 1, true, last_g.as_deref(), &[])
                     .is_err()
                 {
                     drain_511.store(false, Ordering::Release);
@@ -17949,21 +18724,21 @@ async fn handle_ws_event(
                     1,
                     true,
                     last_ru.as_deref(),
-                    &pre_ru,
+                    &[],
                 );
                 let _ = ws.request_offline_queue_with_pre_ids(
                     611,
                     1,
                     true,
                     last_rg.as_deref(),
-                    &pre_rg,
+                    &[],
                 );
                 let _ = ws.request_offline_queue_with_pre_ids(
                     603,
                     1,
                     true,
                     last_ctrl.as_deref(),
-                    &pre_ctrl,
+                    &[],
                 );
                 if e2ee_fb.last_sync_state().is_some()
                     && !e2ee_synced_fb.swap(true, Ordering::AcqRel)
@@ -17993,11 +18768,22 @@ async fn handle_ws_event(
                 "WebSocket QueueCommands received"
             );
             sess.ws_queue_cmds_received.store(true, Ordering::SeqCst);
+            sanitize_poisoned_ws_queue_cursors(db);
             let mut e2ee_advertised: Vec<(u16, u8)> = Vec::new();
             let mut requested = HashSet::new();
             if let Ok(mut guard) = sess.ws_q_last_requested.lock() {
                 guard.clear();
             }
+            let preferred_510_sub = q_cmds
+                .iter()
+                .filter(|q| q.cmd == 510)
+                .map(|q| q.sub_cmd)
+                .max();
+            let preferred_511_sub = q_cmds
+                .iter()
+                .filter(|q| q.cmd == 511)
+                .map(|q| q.sub_cmd)
+                .max();
             let mut saw_510 = false;
             let mut saw_511 = false;
             for q in q_cmds.iter().chain(ctrl_q_cmds.iter()) {
@@ -18007,11 +18793,16 @@ async fn handle_ws_event(
                     }
                     continue;
                 }
+                if q.cmd == 510 && preferred_510_sub.is_some_and(|pref| q.sub_cmd != pref) {
+                    continue;
+                }
+                if q.cmd == 511 && preferred_511_sub.is_some_and(|pref| q.sub_cmd != pref) {
+                    continue;
+                }
                 if !requested.insert((q.cmd, q.sub_cmd)) {
                     continue;
                 }
                 let cursor = resolve_ws_queue_cursor(db, q.cmd, q.sub_cmd);
-                let pre_ids = load_ws_queue_pre_ids(db, q.cmd, q.sub_cmd);
                 if q.cmd == 510 {
                     saw_510 = true;
                     sess.ws_q_510_sub.store(q.sub_cmd, Ordering::Release);
@@ -18039,7 +18830,6 @@ async fn handle_ws_event(
                     sub_cmd = q.sub_cmd,
                     first = true,
                     last_id = ?cursor,
-                    pre_ids_len = pre_ids.len(),
                     "WS offline queue request sent"
                 );
                 if let Err(err) = sess.ws.request_offline_queue_with_pre_ids(
@@ -18047,7 +18837,7 @@ async fn handle_ws_event(
                     q.sub_cmd,
                     true,
                     cursor.as_deref(),
-                    &pre_ids,
+                    &[],
                 ) {
                     if q.cmd == 510 {
                         sess.ws_q_510_draining.store(false, Ordering::Release);
@@ -18058,24 +18848,66 @@ async fn handle_ws_event(
                 }
             }
             if !saw_510 {
-                let sub = sess.ws_q_510_sub.load(Ordering::Acquire);
-                flush_ws_live_cursor(
-                    db,
-                    &sess.ws_q_510_draining,
-                    &sess.ws_q_510_drained_ok,
-                    &sess.ws_q_510_pending_live,
-                    &ws_queue_kv_key(510, sub),
+                let cursor_510 = resolve_ws_queue_cursor(db, 510, 1);
+                sess.ws_q_510_sub.store(1, Ordering::Release);
+                if let Ok(mut guard) = sess.ws_q_510_pending_live.lock() {
+                    *guard = None;
+                }
+                sess.ws_q_510_drained_ok.store(false, Ordering::Release);
+                sess.ws_q_510_draining.store(true, Ordering::Release);
+                if let Some(ref cur) = cursor_510
+                    && let Ok(mut guard) = sess.ws_q_last_requested.lock()
+                {
+                    guard.insert((510, 1), cur.clone());
+                }
+                tracing::info!(
+                    cmd = 510u16,
+                    sub_cmd = 1u8,
+                    first = true,
+                    last_id = ?cursor_510,
+                    "QueueCommands omitted 510; sending fallback WS offline queue request"
                 );
+                if let Err(err) = sess.ws.request_offline_queue_with_pre_ids(
+                    510,
+                    1,
+                    true,
+                    cursor_510.as_deref(),
+                    &[],
+                ) {
+                    sess.ws_q_510_draining.store(false, Ordering::Release);
+                    tracing::warn!(cmd = 510u16, sub_cmd = 1u8, error = %err, "fallback 510 offline queue request failed");
+                }
             }
             if !saw_511 {
-                let sub = sess.ws_q_511_sub.load(Ordering::Acquire);
-                flush_ws_live_cursor(
-                    db,
-                    &sess.ws_q_511_draining,
-                    &sess.ws_q_511_drained_ok,
-                    &sess.ws_q_511_pending_live,
-                    &ws_queue_kv_key(511, sub),
+                let cursor_511 = resolve_ws_queue_cursor(db, 511, 1);
+                sess.ws_q_511_sub.store(1, Ordering::Release);
+                if let Ok(mut guard) = sess.ws_q_511_pending_live.lock() {
+                    *guard = None;
+                }
+                sess.ws_q_511_drained_ok.store(false, Ordering::Release);
+                sess.ws_q_511_draining.store(true, Ordering::Release);
+                if let Some(ref cur) = cursor_511
+                    && let Ok(mut guard) = sess.ws_q_last_requested.lock()
+                {
+                    guard.insert((511, 1), cur.clone());
+                }
+                tracing::info!(
+                    cmd = 511u16,
+                    sub_cmd = 1u8,
+                    first = true,
+                    last_id = ?cursor_511,
+                    "QueueCommands omitted 511; sending fallback WS offline queue request"
                 );
+                if let Err(err) = sess.ws.request_offline_queue_with_pre_ids(
+                    511,
+                    1,
+                    true,
+                    cursor_511.as_deref(),
+                    &[],
+                ) {
+                    sess.ws_q_511_draining.store(false, Ordering::Release);
+                    tracing::warn!(cmd = 511u16, sub_cmd = 1u8, error = %err, "fallback 511 offline queue request failed");
+                }
             }
             if let Ok(mut guard) = sess.ws_e2ee_q_cmds.lock() {
                 *guard = e2ee_advertised.clone();
@@ -18292,6 +19124,10 @@ async fn handle_ws_event(
                 if let Ok(mut manual) = sess.manual_unread_threads.lock() {
                     manual.remove(&key);
                 }
+                platform::clear_toast_notifications_for_group(&platform::thread_toast_group(
+                    msg.thread_type.as_i32(),
+                    &msg.thread_id,
+                ));
                 log_db_err(
                     db.clear_unread(&msg.thread_id, msg.thread_type.as_i32()),
                     "ws self msg clear_unread",
@@ -18400,21 +19236,22 @@ async fn handle_ws_event(
             }
 
             let win_active = sess.window_visible_and_focused.load(Ordering::Relaxed);
-            let is_popout_focused = sess
-                .focused_popout
-                .lock()
-                .ok()
-                .and_then(|g| g.clone())
-                .as_ref()
-                == Some(&key);
+            let focused_popout = sess.focused_popout.lock().ok().and_then(|g| g.clone());
+            let is_popout_focused = focused_popout.as_ref() == Some(&key);
             let actively_viewing =
                 !is_locked && !is_locked_hidden && ((is_open && win_active) || is_popout_focused);
             if actively_viewing && let Ok(mut manual) = sess.manual_unread_threads.lock() {
                 manual.remove(&key);
             }
             let self_uid = sess.client.uid();
-            let mentioned_me =
-                is_group_message_mentioning_user(&msg, &db_msg.content_text, self_uid);
+            let mention_kind = detect_group_mention_kind(
+                msg.thread_type,
+                &msg.thread_id,
+                &msg.mentions,
+                &db_msg.content_text,
+                self_uid,
+            );
+            let mentioned_me = mention_kind != NotificationMentionKind::None;
             let should_inc_unread = !msg.is_self
                 && msg.should_count_unread()
                 && !db_msg.is_recalled
@@ -18438,43 +19275,9 @@ async fn handle_ws_event(
             match msg.thread_type {
                 ThreadType::User => {
                     maybe_update_cursor_kv(db, "last_user_msg_id", &msg.msg_id);
-                    if is_valid_cloud_cursor_id(&msg.action_id) {
-                        if sess.ws_q_510_draining.load(Ordering::Acquire) {
-                            if let Ok(mut guard) = sess.ws_q_510_pending_live.lock()
-                                && is_numeric_id_newer(&msg.action_id, guard.as_deref())
-                            {
-                                *guard = Some(msg.action_id.clone());
-                            }
-                        } else if sess.ws_q_510_drained_ok.load(Ordering::Acquire) {
-                            let active_sub = sess.ws_q_510_sub.load(Ordering::Acquire);
-                            maybe_update_cursor_kv(
-                                db,
-                                &ws_queue_kv_key(510, active_sub),
-                                &msg.action_id,
-                            );
-                            merge_ws_queue_pre_ids(db, 510, active_sub, &[], Some(&msg.action_id));
-                        }
-                    }
                 }
                 ThreadType::Group => {
                     maybe_update_cursor_kv(db, "last_group_msg_id", &msg.msg_id);
-                    if is_valid_cloud_cursor_id(&msg.action_id) {
-                        if sess.ws_q_511_draining.load(Ordering::Acquire) {
-                            if let Ok(mut guard) = sess.ws_q_511_pending_live.lock()
-                                && is_numeric_id_newer(&msg.action_id, guard.as_deref())
-                            {
-                                *guard = Some(msg.action_id.clone());
-                            }
-                        } else if sess.ws_q_511_drained_ok.load(Ordering::Acquire) {
-                            let active_sub = sess.ws_q_511_sub.load(Ordering::Acquire);
-                            maybe_update_cursor_kv(
-                                db,
-                                &ws_queue_kv_key(511, active_sub),
-                                &msg.action_id,
-                            );
-                            merge_ws_queue_pre_ids(db, 511, active_sub, &[], Some(&msg.action_id));
-                        }
-                    }
                 }
             }
 
@@ -18494,94 +19297,26 @@ async fn handle_ws_event(
             }
 
             if !msg.is_self {
-                let is_muted = conv_opt.as_ref().is_some_and(|c| c.is_muted);
-                if msg.should_notify()
-                    && (!is_muted || mentioned_me)
-                    && !is_locked_hidden
-                    && already_exists.is_none()
-                {
-                    let current_settings = current_settings_msg.clone();
-                    if !actively_viewing {
-                        let local_hour = chrono::Local::now().hour() as u8;
-                        if !is_locked
-                            && current_settings.notifications_enabled
-                            && !current_settings.is_in_dnd_window(local_hour)
-                        {
-                            play_chime_with_settings(audio, &current_settings);
-                            let is_hidden_conv = conv_opt.as_ref().is_some_and(|c| c.is_hidden);
-                            let hide_preview = current_settings.hide_notification_preview
-                                || is_locked
-                                || is_hidden_conv;
-                            let sender_label =
-                                resolve_label_from_db(db, self_uid, &msg.uid_from, &db_msg.sender_name);
-                            let conv_avatar_url = conv_opt
-                                .as_ref()
-                                .map(|c| c.avatar.as_str())
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_string);
-                            let title = if hide_preview {
-                                "Zalo".to_string()
-                            } else if msg.thread_type == ThreadType::Group {
-                                conv_opt
-                                    .map(|c| c.title)
-                                    .filter(|t| !t.is_empty())
-                                    .unwrap_or_else(|| sender_label.clone())
-                            } else {
-                                let fallback_title = conv_opt
-                                    .map(|c| c.title)
-                                    .filter(|t| !t.is_empty())
-                                    .unwrap_or_else(|| db_msg.sender_name.clone());
-                                resolve_label_from_db(db, self_uid, &msg.thread_id, &fallback_title)
-                            };
-                            let body = if hide_preview {
-                                "Bạn có tin nhắn mới".to_string()
-                            } else if msg.thread_type == ThreadType::Group {
-                                format!("{sender_label}: {}", db_msg.content_text)
-                            } else {
-                                db_msg.content_text.clone()
-                            };
-                            let avatar_url = if hide_preview {
-                                None
-                            } else {
-                                conv_avatar_url.or_else(|| {
-                                    db.get_user(&msg.uid_from)
-                                        .ok()
-                                        .flatten()
-                                        .map(|u| u.avatar)
-                                        .filter(|s| !s.is_empty())
-                                })
-                            };
-                            let avatar_path = avatar_url
-                                .as_deref()
-                                .map(|u| media_cache.cached_path(u))
-                                .filter(|p| p.is_file());
-                            let hero_path = if !hide_preview
-                                && matches!(
-                                    db_msg.msg_type.as_str(),
-                                    "chat.photo" | "chat.video.msg" | "chat.gif"
-                                )
-                            {
-                                let att = parse_message_attachment(&db_msg);
-                                [att.thumb_url.as_str(), att.url.as_str()]
-                                    .into_iter()
-                                    .filter(|u| !u.trim().is_empty())
-                                    .map(|u| media_cache.cached_path(u))
-                                    .find(|p| p.is_file())
-                            } else {
-                                None
-                            };
-                            platform::notify_incoming_message_for_thread_with_media(
-                                &title,
-                                &body,
-                                (!hide_preview).then_some((
-                                    msg.thread_id.as_str(),
-                                    msg.thread_type.as_i32() as u8,
-                                )),
-                                avatar_path.as_deref(),
-                                hero_path.as_deref(),
-                            );
-                        }
-                    }
+                if msg.should_notify() && !db_msg.is_recalled && already_exists.is_none() {
+                    let notify_conv = conv_opt.or_else(|| {
+                        db.get_conversation(&msg.thread_id, msg.thread_type.as_i32())
+                            .ok()
+                            .flatten()
+                    });
+                    maybe_notify_incoming_message(
+                        db,
+                        media_cache,
+                        audio,
+                        &sess.notification_sound_throttle,
+                        &current_settings_msg,
+                        self_uid,
+                        &db_msg,
+                        notify_conv.as_ref(),
+                        mention_kind,
+                        is_locked,
+                        win_active,
+                        focused_popout.as_ref(),
+                    );
                 }
 
                 if already_exists.is_none()
@@ -18698,53 +19433,43 @@ async fn handle_ws_event(
             cmd,
             sub_cmd,
             last_id,
-            ids,
+            ids: _,
             evict,
         } => {
-            if cmd == 501 || cmd == 510 {
+            if cmd == 510 {
                 let active_sub = sess.ws_q_510_sub.load(Ordering::Acquire);
-                if sess.ws_q_510_draining.load(Ordering::Acquire) {
-                    if let Some(ref lid) = last_id
-                        && is_valid_cloud_cursor_id(lid)
-                        && let Ok(mut guard) = sess.ws_q_510_pending_live.lock()
-                        && is_numeric_id_newer(lid, guard.as_deref())
-                    {
-                        *guard = Some(lid.clone());
-                    }
-                    if !ids.is_empty() {
-                        merge_ws_queue_pre_ids(db, 510, active_sub, &ids, None);
-                    }
-                } else if sess.ws_q_510_drained_ok.load(Ordering::Acquire) {
-                    if let Some(ref lid) = last_id
+                if sub_cmd == active_sub {
+                    if sess.ws_q_510_draining.load(Ordering::Acquire) {
+                        if let Some(ref lid) = last_id
+                            && is_valid_cloud_cursor_id(lid)
+                            && let Ok(mut guard) = sess.ws_q_510_pending_live.lock()
+                            && is_numeric_id_newer(lid, guard.as_deref())
+                        {
+                            *guard = Some(lid.clone());
+                        }
+                    } else if sess.ws_q_510_drained_ok.load(Ordering::Acquire)
+                        && let Some(ref lid) = last_id
                         && is_valid_cloud_cursor_id(lid)
                     {
                         maybe_update_cursor_kv(db, &ws_queue_kv_key(510, active_sub), lid);
                     }
-                    if !ids.is_empty() || last_id.is_some() {
-                        merge_ws_queue_pre_ids(db, 510, active_sub, &ids, last_id.as_deref());
-                    }
                 }
-            } else if cmd == 521 || cmd == 511 {
+            } else if cmd == 511 {
                 let active_sub = sess.ws_q_511_sub.load(Ordering::Acquire);
-                if sess.ws_q_511_draining.load(Ordering::Acquire) {
-                    if let Some(ref lid) = last_id
-                        && is_valid_cloud_cursor_id(lid)
-                        && let Ok(mut guard) = sess.ws_q_511_pending_live.lock()
-                        && is_numeric_id_newer(lid, guard.as_deref())
-                    {
-                        *guard = Some(lid.clone());
-                    }
-                    if !ids.is_empty() {
-                        merge_ws_queue_pre_ids(db, 511, active_sub, &ids, None);
-                    }
-                } else if sess.ws_q_511_drained_ok.load(Ordering::Acquire) {
-                    if let Some(ref lid) = last_id
+                if sub_cmd == active_sub {
+                    if sess.ws_q_511_draining.load(Ordering::Acquire) {
+                        if let Some(ref lid) = last_id
+                            && is_valid_cloud_cursor_id(lid)
+                            && let Ok(mut guard) = sess.ws_q_511_pending_live.lock()
+                            && is_numeric_id_newer(lid, guard.as_deref())
+                        {
+                            *guard = Some(lid.clone());
+                        }
+                    } else if sess.ws_q_511_drained_ok.load(Ordering::Acquire)
+                        && let Some(ref lid) = last_id
                         && is_valid_cloud_cursor_id(lid)
                     {
                         maybe_update_cursor_kv(db, &ws_queue_kv_key(511, active_sub), lid);
-                    }
-                    if !ids.is_empty() || last_id.is_some() {
-                        merge_ws_queue_pre_ids(db, 511, active_sub, &ids, last_id.as_deref());
                     }
                 }
             }
@@ -18756,29 +19481,51 @@ async fn handle_ws_event(
             thread_type: page_ttype,
             cmd,
             sub_cmd,
+            error_code,
             mut messages,
             mut undos,
             mut deletes,
             more,
             last_action_id,
+            queue_last_id,
             reset_last_action_id,
             queue_ids,
             evict,
+            clear_unreads,
             oa_thread_ids: _,
         } => {
             tracing::info!(
                 cmd,
                 sub_cmd,
+                error_code,
                 msgs = messages.len(),
                 undos = undos.len(),
                 deletes = deletes.len(),
                 more,
                 last_action_id = ?last_action_id,
+                queue_last_id = ?queue_last_id,
                 reset_last_action_id = ?reset_last_action_id,
                 queue_ids = queue_ids.len(),
+                clear_unreads = clear_unreads.len(),
                 evict,
                 "WS offline queue page received"
             );
+            if error_code != 0 {
+                tracing::warn!(
+                    cmd,
+                    sub_cmd,
+                    error_code,
+                    more,
+                    last_action_id = ?last_action_id,
+                    "WS offline queue page returned non-zero error_code; keeping queue cursor & drained_ok=false"
+                );
+                if cmd == 510 {
+                    sess.ws_q_510_draining.store(false, Ordering::Release);
+                } else if cmd == 511 {
+                    sess.ws_q_511_draining.store(false, Ordering::Release);
+                }
+                return;
+            }
             let active_now = sess.active_thread.lock().await.clone();
             let popout_now = sess.focused_popout.lock().ok().and_then(|g| g.clone());
             let win_active = sess.window_visible_and_focused.load(Ordering::Relaxed);
@@ -18787,6 +19534,7 @@ async fn handle_ws_event(
             let current_settings_page = settings_state.lock().await.clone();
             let send2me = effective_send2me_id(&sess.client, db);
             let self_uid_page = sess.client.uid();
+            let mut affected_threads: HashSet<ThreadKey> = HashSet::new();
 
             for undo in &mut undos {
                 let uttype = if undo.is_group {
@@ -18795,6 +19543,7 @@ async fn handle_ws_event(
                     thread_type::USER
                 };
                 normalize_send2me_thread_id(&mut undo.thread_id, uttype, self_uid_page, &send2me);
+                affected_threads.insert(ThreadKey::from_db(undo.thread_id.clone(), uttype));
                 log_db_err(
                     db.mark_recalled(
                         &undo.thread_id,
@@ -18810,16 +19559,92 @@ async fn handle_ws_event(
                 );
             }
             normalize_delete_events_send2me(&mut deletes, self_uid_page, &send2me);
+            for d in &deletes {
+                affected_threads.insert(ThreadKey {
+                    thread_id: d.thread_id.clone(),
+                    thread_type: d.thread_type,
+                });
+            }
             apply_delete_events(db, &deletes);
 
+            let mut clear_unread_by_thread: HashMap<(String, i32), String> = HashMap::new();
+            if !clear_unreads.is_empty() {
+                let mut normalized_clear_unreads = Vec::with_capacity(clear_unreads.len());
+                for (mut tid, ttype, last_msg_id) in clear_unreads {
+                    normalize_send2me_thread_id(&mut tid, ttype, self_uid_page, &send2me);
+                    let clean_id = last_msg_id.trim().to_string();
+                    if tid.is_empty() || clean_id.is_empty() || clean_id == "0" {
+                        continue;
+                    }
+                    affected_threads.insert(ThreadKey::from_db(tid.clone(), ttype));
+                    clear_unread_by_thread
+                        .entry((tid.clone(), ttype))
+                        .and_modify(|cur| {
+                            if is_numeric_id_newer(&clean_id, Some(cur)) {
+                                *cur = clean_id.clone();
+                            }
+                        })
+                        .or_insert_with(|| clean_id.clone());
+                    normalized_clear_unreads.push((tid, ttype, clean_id));
+                }
+                if !normalized_clear_unreads.is_empty() {
+                    log_db_err(
+                        db.clear_unread_if_last_msg(&normalized_clear_unreads),
+                        "ws OldMessagesPage clear_unreads",
+                    );
+                    for (tid, ttype, _) in &normalized_clear_unreads {
+                        platform::clear_toast_notifications_for_group(
+                            &platform::thread_toast_group(*ttype, tid),
+                        );
+                    }
+                }
+            }
+
+            let mut pre_evict_anchors: HashMap<String, String> = HashMap::new();
             if !messages.is_empty() {
                 let self_uid = sess.client.uid();
                 let mut highest_self_ts_by_thread: HashMap<(String, i32), i64> = HashMap::new();
+                let mut existing_conv_last_ts: HashMap<(String, i32), i64> = HashMap::new();
                 let mut prepared = Vec::with_capacity(messages.len());
                 for m in &mut messages {
                     normalize_send2me_msg(m, self_uid, &send2me);
-                    let mut dbm = proto_msg_to_db(m, db, self_uid);
+                    affected_threads.insert(ThreadKey {
+                        thread_id: m.thread_id.clone(),
+                        thread_type: m.thread_type,
+                    });
                     let m_ttype = m.thread_type.as_i32();
+                    let tk_pair = (m.thread_id.clone(), m_ttype);
+                    existing_conv_last_ts.entry(tk_pair.clone()).or_insert_with(|| {
+                        db.get_conversation(&m.thread_id, m_ttype)
+                            .ok()
+                            .flatten()
+                            .map_or(0, |c| c.last_msg_ts)
+                    });
+                    if evict
+                        && cmd == 511
+                        && m.thread_type == ThreadType::Group
+                        && !m.thread_id.is_empty()
+                        && m.thread_id != "0"
+                        && !pre_evict_anchors.contains_key(&m.thread_id)
+                    {
+                        let local_cont = db
+                            .get_newest_continuous_numeric_message_id(
+                                &m.thread_id,
+                                thread_type::GROUP,
+                            )
+                            .ok()
+                            .flatten();
+                        let saved_tip =
+                            load_cloud_synced_tip(db, &m.thread_id, thread_type::GROUP);
+                        if let Some(anchor) = choose_cloud_gap_anchor(
+                            None,
+                            local_cont.as_deref(),
+                            saved_tip.as_deref(),
+                        ) {
+                            pre_evict_anchors.insert(m.thread_id.clone(), anchor);
+                        }
+                    }
+                    let mut dbm = proto_msg_to_db(m, db, self_uid);
                     let undone_in_page = undos.iter().any(|u| {
                         let utt = if u.is_group {
                             thread_type::GROUP
@@ -18855,9 +19680,8 @@ async fn handle_ws_event(
                         .flatten()
                         .is_some();
                     if m.is_self {
-                        let tk = (m.thread_id.clone(), m_ttype);
                         highest_self_ts_by_thread
-                            .entry(tk)
+                            .entry(tk_pair)
                             .and_modify(|cur| *cur = (*cur).max(m.ts))
                             .or_insert(m.ts);
                     }
@@ -18871,6 +19695,11 @@ async fn handle_ws_event(
                 > = HashMap::new();
                 let mut unread_adds_by_thread: HashMap<(String, i32), usize> = HashMap::new();
                 let mut mention_adds_by_thread: HashMap<(String, i32), usize> = HashMap::new();
+                let mut latest_notify_by_thread: HashMap<
+                    (String, i32),
+                    (DbMessage, NotificationMentionKind),
+                > = HashMap::new();
+                let now_ts_page = Utc::now().timestamp_millis();
                 let mut max_msg_id: Option<String> = None;
                 let mut max_ts = 0i64;
                 let tr_map_snapshot = auto_translate_map.lock().await.clone();
@@ -18878,7 +19707,7 @@ async fn handle_ws_event(
                     HashMap::new();
                 let mut seen_receipts_by_thread: HashMap<ThreadKey, Vec<ReceiptMessageParam>> =
                     HashMap::new();
-                let mut locked_hidden_cache: HashMap<(String, i32), bool> = HashMap::new();
+                let mut conv_flags_cache: HashMap<(String, i32), (bool, bool)> = HashMap::new();
                 let mut poll_ids: Vec<i64> = Vec::new();
                 let mut seen_poll_ids: HashSet<i64> = HashSet::new();
 
@@ -18890,15 +19719,30 @@ async fn handle_ws_event(
                         }
                     }
                     let tk = (m.thread_id.clone(), m.thread_type.as_i32());
-                    let is_locked_hidden = *locked_hidden_cache.entry(tk.clone()).or_insert_with(|| {
-                        !hidden_unlocked
-                            && db
-                                .get_conversation(&tk.0, tk.1)
+                    let covered_by_clear_unread = clear_unread_by_thread
+                        .get(&tk)
+                        .is_some_and(|cid| {
+                            !m.msg_id.is_empty()
+                                && m.msg_id != "0"
+                                && !is_numeric_id_newer(&m.msg_id, Some(cid))
+                        });
+                    let msg_ts_ms = normalize_epoch_ms(m.ts);
+                    let existing_last_ts = existing_conv_last_ts.get(&tk).copied().unwrap_or(0);
+                    let is_historical_backfill =
+                        existing_last_ts > 0 && msg_ts_ms > 0 && msg_ts_ms < existing_last_ts;
+                    let suppress_backfill_side_effects =
+                        covered_by_clear_unread || is_historical_backfill;
+                    let (is_locked_hidden, is_muted) =
+                        *conv_flags_cache.entry(tk.clone()).or_insert_with(|| {
+                            db.get_conversation(&tk.0, tk.1)
                                 .ok()
                                 .flatten()
-                                .is_some_and(|c| c.is_hidden)
-                    });
+                                .map_or((false, false), |c| {
+                                    (!hidden_unlocked && c.is_hidden, c.is_muted)
+                                })
+                        });
                     if !already_exists
+                        && !suppress_backfill_side_effects
                         && !dbm.is_recalled
                         && !dbm.is_deleted
                         && !is_locked
@@ -18919,16 +19763,17 @@ async fn handle_ws_event(
                         let covered_by_self = highest_self_ts_by_thread
                             .get(&tk)
                             .is_some_and(|&self_ts| m.ts <= self_ts);
-                        let receipt = ReceiptMessageParam::from(&m);
-                        delivered_receipts_by_thread
-                            .entry(key_t.clone())
-                            .or_default()
-                            .push(receipt.clone());
-                        if actively_viewing {
+                        if !suppress_backfill_side_effects {
+                            delivered_receipts_by_thread
+                                .entry(key_t.clone())
+                                .or_default()
+                                .push(ReceiptMessageParam::from(&m));
+                        }
+                        if actively_viewing && !covered_by_clear_unread {
                             seen_receipts_by_thread
                                 .entry(key_t.clone())
                                 .or_default()
-                                .push(receipt);
+                                .push(ReceiptMessageParam::from(&m));
                         }
                         if !dbm.is_recalled
                             && !dbm.is_deleted
@@ -18984,25 +19829,38 @@ async fn handle_ws_event(
                                 }
                             });
                         }
-                        if !actively_viewing
+                        if !suppress_backfill_side_effects
+                            && !actively_viewing
                             && !covered_by_self
                             && m.should_count_unread()
                             && !dbm.is_recalled
                             && !dbm.is_deleted
                         {
                             *unread_adds_by_thread.entry(tk.clone()).or_insert(0) += 1;
-                            if m.thread_type == ThreadType::Group {
-                                let lower_text = dbm.content_text.to_lowercase();
-                                let mentioned_me = m.mentions.iter().any(|mt| {
-                                    mt.uid == self_uid
-                                        || mt.mention_type == 1
-                                        || mt.uid == "-1"
-                                        || mt.uid.eq_ignore_ascii_case("all")
-                                }) || lower_text.contains("@all")
-                                    || lower_text.contains("@tất cả");
-                                if mentioned_me {
-                                    *mention_adds_by_thread.entry(tk.clone()).or_insert(0) += 1;
-                                }
+                            let mention_kind = detect_group_mention_kind(
+                                m.thread_type,
+                                &m.thread_id,
+                                &m.mentions,
+                                &dbm.content_text,
+                                self_uid,
+                            );
+                            if mention_kind != NotificationMentionKind::None {
+                                *mention_adds_by_thread.entry(tk.clone()).or_insert(0) += 1;
+                            }
+                            let recent_or_known = existing_last_ts > 0
+                                || msg_ts_ms <= 0
+                                || now_ts_page.saturating_sub(msg_ts_ms) <= 300_000;
+                            if recent_or_known
+                                && m.should_notify()
+                                && should_replace_notify_candidate(
+                                    latest_notify_by_thread.get(&tk),
+                                    dbm.ts,
+                                    mention_kind,
+                                    is_muted,
+                                )
+                            {
+                                latest_notify_by_thread
+                                    .insert(tk.clone(), (dbm.clone(), mention_kind));
                             }
                         }
                     }
@@ -19069,6 +19927,9 @@ async fn handle_ws_event(
                     {
                         manual.remove(&ThreadKey::from_db(tid.clone(), *ttype));
                     }
+                    platform::clear_toast_notifications_for_group(&platform::thread_toast_group(
+                        *ttype, tid,
+                    ));
                     log_db_err(
                         db.clear_unread(tid, *ttype),
                         "ws OldMessagesPage self clear_unread",
@@ -19093,6 +19954,23 @@ async fn handle_ws_event(
                             "ws OldMessagesPage increment_unread_mentions",
                         );
                     }
+                }
+                for ((tid, ttype), (dbm, mention_kind)) in latest_notify_by_thread {
+                    let conv_opt = db.get_conversation(&tid, ttype).ok().flatten();
+                    maybe_notify_incoming_message(
+                        db,
+                        media_cache,
+                        audio,
+                        &sess.notification_sound_throttle,
+                        &current_settings_page,
+                        self_uid,
+                        &dbm,
+                        conv_opt.as_ref(),
+                        mention_kind,
+                        is_locked,
+                        win_active,
+                        popout_now.as_ref(),
+                    );
                 }
                 if let Some(id) = max_msg_id {
                     let kv_key = match page_ttype {
@@ -19120,60 +19998,125 @@ async fn handle_ws_event(
                 apply_delete_events(db, &deletes);
             }
 
-            let mut merged_pre_ids =
-                merge_ws_queue_pre_ids(db, cmd, sub_cmd, &queue_ids, last_action_id.as_deref());
+            let mut continued = false;
+            let mut send_failed = false;
+            let mut stalled_incomplete = false;
+            let cursor_kv = ws_queue_kv_key(cmd, sub_cmd);
+            let pre_kv = ws_queue_pre_ids_kv_key(cmd, sub_cmd);
             if let Some(ref reset_id) = reset_last_action_id
                 && is_valid_cloud_cursor_id(reset_id)
             {
-                let cursor_kv = ws_queue_kv_key(cmd, sub_cmd);
-                let pre_kv = ws_queue_pre_ids_kv_key(cmd, sub_cmd);
                 tracing::info!(
                     cmd,
                     sub_cmd,
                     reset_id = %reset_id,
-                    "WS offline queue resetLastActionId received; resetting cursor"
+                    "WS offline queue resetLastActionId received; resetting cursor and re-pulling"
                 );
                 log_db_err(db.set_kv(&cursor_kv, reset_id), "reset ws_q cursor kv");
-                log_db_err(db.set_kv(&pre_kv, reset_id), "reset ws_q pre_ids kv");
-                merged_pre_ids = vec![reset_id.clone()];
-            }
-            let mut continued = false;
-            let mut send_failed = false;
-            if let Some(ref action_id) = last_action_id
-                && is_valid_cloud_cursor_id(action_id)
-            {
-                let cursor_kv = ws_queue_kv_key(cmd, sub_cmd);
-                maybe_update_cursor_kv(db, &cursor_kv, action_id);
+                log_db_err(db.delete_kv(&pre_kv), "clear ws_q pre_ids kv on reset");
                 let is_cycle = sess
                     .ws_q_last_requested
                     .lock()
                     .ok()
                     .is_some_and(|mut guard| {
-                        if guard.get(&(cmd, sub_cmd)).map(String::as_str) == Some(action_id.as_str())
-                        {
+                        if guard.get(&(cmd, sub_cmd)).map(String::as_str) == Some(reset_id.as_str()) {
                             true
                         } else {
-                            guard.insert((cmd, sub_cmd), action_id.clone());
+                            guard.insert((cmd, sub_cmd), reset_id.clone());
                             false
                         }
                     });
-                if more && !is_cycle {
-                    if let Err(err) = sess.ws.request_offline_queue_with_pre_ids(
+                if is_cycle {
+                    stalled_incomplete = true;
+                    tracing::warn!(
+                        cmd,
+                        sub_cmd,
+                        reset_id = %reset_id,
+                        "WS offline queue resetLastActionId matched last requested cursor; stopping cycle"
+                    );
+                } else if let Err(err) = sess.ws.request_offline_queue_with_pre_ids(
+                    cmd,
+                    sub_cmd,
+                    false,
+                    Some(reset_id),
+                    &[],
+                ) {
+                    send_failed = true;
+                    tracing::warn!(
+                        cmd,
+                        sub_cmd,
+                        error = %err,
+                        "WS offline queue resetLastActionId re-pull request failed"
+                    );
+                } else {
+                    continued = true;
+                }
+            } else if more {
+                if let Some(ref action_id) = last_action_id
+                    && is_valid_cloud_cursor_id(action_id)
+                {
+                    maybe_update_cursor_kv(db, &cursor_kv, action_id);
+                    let is_cycle = sess
+                        .ws_q_last_requested
+                        .lock()
+                        .ok()
+                        .is_some_and(|mut guard| {
+                            if guard.get(&(cmd, sub_cmd)).map(String::as_str)
+                                == Some(action_id.as_str())
+                            {
+                                true
+                            } else {
+                                guard.insert((cmd, sub_cmd), action_id.clone());
+                                false
+                            }
+                        });
+                    if is_cycle {
+                        stalled_incomplete = true;
+                        tracing::warn!(
+                            cmd,
+                            sub_cmd,
+                            action_id = %action_id,
+                            "WS offline queue pagination hit cursor cycle while more=true"
+                        );
+                    } else if let Err(err) = sess.ws.request_offline_queue_with_pre_ids(
                         cmd,
                         sub_cmd,
                         false,
                         Some(action_id),
-                        &merged_pre_ids,
+                        &[],
                     ) {
                         send_failed = true;
-                        tracing::warn!(cmd, sub_cmd, error = %err, "WS offline queue next page request failed");
+                        tracing::warn!(
+                            cmd,
+                            sub_cmd,
+                            error = %err,
+                            "WS offline queue next page request failed"
+                        );
                     } else {
                         continued = true;
                     }
+                } else {
+                    stalled_incomplete = true;
+                    tracing::warn!(
+                        cmd,
+                        sub_cmd,
+                        last_action_id = ?last_action_id,
+                        "WS offline queue reported more=true without valid pagination cursor"
+                    );
                 }
+            } else if let Some(final_cursor) = queue_last_id
+                .as_deref()
+                .filter(|s| is_valid_cloud_cursor_id(s))
+                .or_else(|| {
+                    last_action_id
+                        .as_deref()
+                        .filter(|s| is_valid_cloud_cursor_id(s))
+                })
+            {
+                maybe_update_cursor_kv(db, &cursor_kv, final_cursor);
             }
             if !continued {
-                if send_failed {
+                if send_failed || stalled_incomplete || more {
                     if cmd == 510 {
                         sess.ws_q_510_draining.store(false, Ordering::Release);
                     } else if cmd == 511 {
@@ -19198,12 +20141,21 @@ async fn handle_ws_event(
                 }
             }
             if evict {
-                tracing::warn!(
-                    cmd,
-                    sub_cmd,
-                    last_action_id = ?last_action_id,
-                    "WS offline queue reported overflow (evict=1)"
-                );
+                if cmd == 510 {
+                    tracing::warn!(
+                        cmd,
+                        sub_cmd,
+                        last_action_id = ?last_action_id,
+                        "WS 510 DM offline queue overflowed (evict=1); older offline DM messages exceeded server queue depth"
+                    );
+                } else {
+                    tracing::warn!(
+                        cmd,
+                        sub_cmd,
+                        last_action_id = ?last_action_id,
+                        "WS offline queue reported overflow (evict=1)"
+                    );
+                }
                 if cmd == 511 && !sess.ws_overflow_511_syncing.swap(true, Ordering::AcqRel) {
                     let overflow_flag = Arc::clone(&sess.ws_overflow_511_syncing);
                     let ov_db = db.clone();
@@ -19215,6 +20167,24 @@ async fn handle_ws_event(
                     let ov_tx = event_tx.clone();
                     let ov_ctx = egui_ctx.clone();
                     tokio::spawn(async move {
+                        let mut pre_evict_keys = Vec::with_capacity(pre_evict_anchors.len());
+                        for (gid, anchor) in pre_evict_anchors {
+                            let gkey = ThreadKey::group(gid);
+                            pre_evict_keys.push(gkey.clone());
+                            let _ = sync_recent_cloud_thread_with_gap_fill(
+                                &ov_db,
+                                &ov_client,
+                                &ov_cursors,
+                                &gkey,
+                                false,
+                                None,
+                                Some(&anchor),
+                            )
+                            .await;
+                        }
+                        if !pre_evict_keys.is_empty() {
+                            let _ = ov_tx.send(AppEvent::InvalidateCachedThreads(pre_evict_keys));
+                        }
                         let group_ids: Vec<String> = ov_db
                             .list_groups()
                             .unwrap_or_default()
@@ -19245,6 +20215,13 @@ async fn handle_ws_event(
                 active_now,
                 &sess.open_popout_threads,
             );
+            let non_watched_affected: Vec<ThreadKey> = affected_threads
+                .into_iter()
+                .filter(|k| !watched.contains(k))
+                .collect();
+            if !non_watched_affected.is_empty() {
+                emit(AppEvent::InvalidateCachedThreads(non_watched_affected));
+            }
             for key in watched {
                 if key.thread_type != page_ttype {
                     continue;
@@ -19383,7 +20360,14 @@ async fn handle_ws_event(
                 .and_then(|g| g.clone())
                 .as_ref()
                 == Some(&key);
+            let is_locked_hidden = !is_sess_hidden_unlocked(sess)
+                && db
+                    .get_conversation(&react.thread_id, ttype)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|c| c.is_hidden);
             let send_seen = !app_lock_locked.load(Ordering::Acquire)
+                && !is_locked_hidden
                 && ((active_now.as_ref() == Some(&key) && win_active) || popout_focused);
             if !react.is_self {
                 let react_client = sess.client.clone();
@@ -19454,7 +20438,6 @@ async fn handle_ws_event(
                 && is_valid_cloud_cursor_id(action_id)
             {
                 let cmd = if is_group { 611u16 } else { 610u16 };
-                let pre_ids = merge_ws_queue_pre_ids(db, cmd, sub_cmd, &[], Some(action_id));
                 maybe_update_cursor_kv(db, &ws_queue_kv_key(cmd, sub_cmd), action_id);
                 let is_cycle = sess
                     .ws_q_last_requested
@@ -19476,7 +20459,7 @@ async fn handle_ws_event(
                         sub_cmd,
                         false,
                         Some(action_id),
-                        &pre_ids,
+                        &[],
                     )
                 {
                     tracing::warn!(cmd, sub_cmd, error = %err, "WS old reactions next page request failed");
@@ -19512,7 +20495,6 @@ async fn handle_ws_event(
             if let Some(ref action_id) = last_action_id
                 && is_valid_cloud_cursor_id(action_id)
             {
-                let pre_ids = merge_ws_queue_pre_ids(db, 603, sub_cmd, &[], Some(action_id));
                 maybe_update_cursor_kv(db, &ws_queue_kv_key(603, sub_cmd), action_id);
                 let is_cycle = sess
                     .ws_q_last_requested
@@ -19534,7 +20516,7 @@ async fn handle_ws_event(
                         sub_cmd,
                         false,
                         Some(action_id),
-                        &pre_ids,
+                        &[],
                     )
                 {
                     tracing::warn!(sub_cmd, error = %err, "WS control queue next page request failed");
@@ -19666,6 +20648,10 @@ async fn handle_ws_event(
                     if let Ok(mut manual) = sess.manual_unread_threads.lock() {
                         manual.remove(&key);
                     }
+                    platform::clear_toast_notifications_for_group(&platform::thread_toast_group(
+                        item.thread_type.as_i32(),
+                        &item.thread_id,
+                    ));
                     if let Ok(Some(conv)) =
                         db.get_conversation(&item.thread_id, item.thread_type.as_i32())
                         && (conv.unread_count > 0 || conv.unread_mentions > 0)
@@ -20175,36 +21161,45 @@ async fn handle_ws_event(
                     emit(AppEvent::IncomingFriendRequest(req));
                 }
                 let current_settings = settings_state.lock().await.clone();
+                let win_active = sess.window_visible_and_focused.load(Ordering::Relaxed);
+                let has_focused_popout = sess
+                    .focused_popout
+                    .lock()
+                    .ok()
+                    .is_some_and(|g| g.is_some());
                 let is_locked = app_lock_locked.load(Ordering::Acquire);
                 let local_hour = chrono::Local::now().hour() as u8;
-                if !is_locked && current_settings.notifications_enabled && !current_settings.is_in_dnd_window(local_hour) {
-                    play_chime_with_settings(audio, &current_settings);
-                    let hide_preview = current_settings.hide_notification_preview;
-                    let title = if hide_preview {
-                        "Zalo".to_string()
+                let allow_desktop_notif = (is_locked || !win_active || has_focused_popout)
+                    && current_settings.notifications_enabled
+                    && !current_settings.is_in_dnd_window(local_hour);
+                let hide_preview = is_locked || current_settings.hide_notification_preview;
+                if allow_desktop_notif && (!need_lookup || hide_preview) {
+                    let avatar_path = if hide_preview {
+                        None
                     } else {
-                        "Lời mời kết bạn".to_string()
+                        db.get_user(&from_uid)
+                            .ok()
+                            .flatten()
+                            .map(|u| media_cache.cached_path(&u.avatar))
+                            .filter(|p| p.is_file())
                     };
-                    let body = if hide_preview {
-                        "Bạn có lời mời kết bạn mới".to_string()
-                    } else if message.trim().is_empty() {
-                        format!("{notif_sender} đã gửi lời mời kết bạn")
-                    } else {
-                        format!("{notif_sender}: {message}")
-                    };
-                    let avatar_path = db
-                        .get_user(&from_uid)
-                        .ok()
-                        .flatten()
-                        .map(|u| media_cache.cached_path(&u.avatar))
-                        .filter(|p| p.is_file());
-                    let _ = platform::notify_friend_request_toast(
-                        &title,
-                        &body,
+                    emit_friend_request_notification(
+                        audio,
+                        &sess.notification_sound_throttle,
+                        &current_settings,
+                        is_locked,
+                        &notif_sender,
+                        &message,
                         avatar_path.as_deref(),
                     );
                 }
+                let notify_after_lookup = allow_desktop_notif && need_lookup && !hide_preview;
+                let audio_bg = Arc::clone(audio);
+                let throttle_bg = Arc::clone(&sess.notification_sound_throttle);
+                let media_cache_bg = media_cache.clone();
                 tokio::spawn(async move {
+                    let mut resolved_sender = notif_sender;
+                    let mut resolved_avatar_url = String::new();
                     if need_lookup
                         && let Ok(info) = client_bg
                             .get_user_info(&[from_uid.as_str()], AvatarSize::Small)
@@ -20218,12 +21213,15 @@ async fn handle_ws_event(
                             db_bg.upsert_users(&[du]),
                             "ws friend request upsert user",
                         );
+                        resolved_sender =
+                            resolve_label_from_db(&db_bg, client_bg.uid(), &from_uid, &dname);
+                        resolved_avatar_url = avt.clone();
                         let _ = int_tx_bg.send(InternalEvent::WsRefreshUsers(acct_gen_bg));
                         let req = IncomingFriendRequest {
-                            uid: from_uid,
+                            uid: from_uid.clone(),
                             display_name: dname,
                             avatar: avt,
-                            message,
+                            message: message.clone(),
                             ts: Utc::now().timestamp_millis(),
                         };
                         {
@@ -20232,6 +21230,31 @@ async fn handle_ws_event(
                             guard.insert(0, req.clone());
                         }
                         let _ = ev_tx_bg.send(AppEvent::IncomingFriendRequest(req));
+                    }
+                    if notify_after_lookup {
+                        let avatar_path = if resolved_avatar_url.trim().is_empty() {
+                            None
+                        } else {
+                            let cached = media_cache_bg.cached_path(&resolved_avatar_url);
+                            if cached.is_file() {
+                                Some(cached)
+                            } else {
+                                media_cache_bg
+                                    .fetch_to_path_or_cached(&resolved_avatar_url)
+                                    .await
+                                    .ok()
+                                    .filter(|p| p.is_file())
+                            }
+                        };
+                        emit_friend_request_notification(
+                            &audio_bg,
+                            &throttle_bg,
+                            &current_settings,
+                            is_locked,
+                            &resolved_sender,
+                            &message,
+                            avatar_path.as_deref(),
+                        );
                     }
                     refresh_friend_requests_and_suggestions(&client_bg, &caches_bg, &ev_tx_bg).await;
                     ctx_bg.request_repaint();
@@ -20398,6 +21421,7 @@ async fn handle_ws_event(
             let manual_unread_bg = Arc::clone(&sess.manual_unread_threads);
             let app_lock_bg = Arc::clone(app_lock_locked);
             let win_vis_bg = Arc::clone(&sess.window_visible_and_focused);
+            let window_visible_bg = Arc::clone(&sess.window_visible);
             let hidden_unlocked_bg = Arc::clone(&sess.hidden_unlocked_until_ms);
             let todo_filter_arc = Arc::clone(&sess.active_todo_filter);
             let todos_cache_arc = Arc::clone(&sess.todos_cache);
@@ -20749,6 +21773,9 @@ async fn handle_ws_event(
                             if clean_tid.is_empty() {
                                 continue;
                             }
+                            platform::clear_toast_notifications_for_group(
+                                &platform::thread_toast_group(tt, clean_tid),
+                            );
                             cleared_keys.push(ThreadKey::from_db(clean_tid, tt));
                             log_db_err(
                                 db_bg.set_unread_count(clean_tid, tt, 0),
@@ -21013,6 +22040,13 @@ async fn handle_ws_event(
                                 let sidecar_available = discover_zalo_call_exe().is_some();
                                 if locked {
                                     audio_bg.stop_ringtone();
+                                    let s = settings_bg.lock().await.clone();
+                                    notify_incoming_voip_window(
+                                        &s,
+                                        true,
+                                        hidden_locked,
+                                        window_visible_bg.load(Ordering::Relaxed),
+                                    );
                                 } else if sidecar_available {
                                     let peer_uid = call_peer_uid.map(str::to_string);
                                     let group_id = call_group_id.map(str::to_string);
@@ -21095,6 +22129,12 @@ async fn handle_ws_event(
                                             {
                                                 audio_bg.start_ringtone(s.notification_volume);
                                             }
+                                            notify_incoming_voip_window(
+                                                &s,
+                                                app_lock_locked_bg.load(Ordering::Acquire),
+                                                hidden_locked,
+                                                window_visible_bg.load(Ordering::Relaxed),
+                                            );
                                             drop(s);
                                             let _ = ev_tx_bg.send(
                                                 AppEvent::VoipSidecarHandlingIncoming {
@@ -21120,6 +22160,12 @@ async fn handle_ws_event(
                                     {
                                         audio_bg.start_ringtone(s.notification_volume);
                                     }
+                                    notify_incoming_voip_window(
+                                        &s,
+                                        app_lock_locked_bg.load(Ordering::Acquire),
+                                        hidden_locked,
+                                        window_visible_bg.load(Ordering::Relaxed),
+                                    );
                                     drop(s);
                                     let _ = ev_tx_bg
                                         .send(AppEvent::VoipSidecarHandlingIncoming { active: false });
@@ -21203,7 +22249,41 @@ async fn handle_ws_event(
                             if let Some(bridge) = existing_bridge {
                                 bridge.send_control_event(&raw);
                             }
-                        } else if !app_lock_locked_bg.load(Ordering::Acquire) {
+                        } else if app_lock_locked_bg.load(Ordering::Acquire) {
+                            audio_bg.stop_ringtone();
+                            if is_voip_incoming_offer_action(&act_lower)
+                                && ControlSyncEvent::parse_voip_call_event(&raw).is_none()
+                            {
+                                let raw_uid = json_id_str(
+                                    raw_data
+                                        .get("uidN")
+                                        .or_else(|| raw_data.get("uid"))
+                                        .or_else(|| raw_data.get("userId"))
+                                        .or_else(|| raw.get("uid")),
+                                );
+                                let raw_gid = json_id_str(
+                                    raw_data
+                                        .get("grid")
+                                        .or_else(|| raw_data.get("groupId"))
+                                        .or_else(|| raw_data.get("gid"))
+                                        .or_else(|| raw.get("grid")),
+                                );
+                                let hidden_locked = is_voip_thread_hidden_and_locked(
+                                    &db_bg,
+                                    raw_gid.as_deref(),
+                                    caller_id.as_deref().or(raw_uid.as_deref()),
+                                    &hidden_pin_arc,
+                                    &hidden_unlocked_arc,
+                                );
+                                let s = settings_bg.lock().await.clone();
+                                notify_incoming_voip_window(
+                                    &s,
+                                    true,
+                                    hidden_locked,
+                                    window_visible_bg.load(Ordering::Relaxed),
+                                );
+                            }
+                        } else {
                             if let Ok(mut guard) = voip_last_raw_bg.lock() {
                                 *guard = Some((now_ms, raw.clone()));
                             }
@@ -21336,6 +22416,12 @@ async fn handle_ws_event(
                                         {
                                             audio_bg.start_ringtone(s.notification_volume);
                                         }
+                                        notify_incoming_voip_window(
+                                            &s,
+                                            app_lock_locked_bg.load(Ordering::Acquire),
+                                            hidden_locked,
+                                            window_visible_bg.load(Ordering::Relaxed),
+                                        );
                                         drop(s);
                                         let _ = ev_tx_bg.send(AppEvent::IncomingVoipCall(
                                             VoipCallDetail {
@@ -21894,15 +22980,16 @@ async fn handle_ws_event(
             more,
             last_action_id,
         } => {
-            if matches!(cmd, 513 | 514 | 515 | 713 | 715) {
-                let _ = sess.e2ee.request_next_offline_page(
-                    cmd,
-                    sub_cmd,
-                    more,
-                    last_action_id.as_deref(),
-                );
-            }
-            if !items.is_empty() {
+            if items.is_empty() {
+                if matches!(cmd, 513 | 514 | 515 | 713 | 715) {
+                    let _ = sess.e2ee.request_next_offline_page(
+                        cmd,
+                        sub_cmd,
+                        more,
+                        last_action_id.as_deref(),
+                    );
+                }
+            } else {
                 let e2ee_bg = sess.e2ee.clone();
                 let client_bg = sess.client.clone();
                 let db_bg = db.clone();
@@ -21910,6 +22997,7 @@ async fn handle_ws_event(
                 let sticker_meta_bg = Arc::clone(sticker_meta);
                 let waveform_bg = Arc::clone(waveform_requested);
                 let audio_bg = Arc::clone(audio);
+                let sound_throttle_bg = Arc::clone(&sess.notification_sound_throttle);
                 let settings_bg = Arc::clone(settings_state);
                 let write_cnt_bg = Arc::clone(cache_write_counter);
                 let last_prune_bg = Arc::clone(last_cache_prune_ms);
@@ -21934,6 +23022,14 @@ async fn handle_ws_event(
                         e2ee_bg.decrypt_incoming_items(cmd, &items).await
                     };
                     if decrypted.is_empty() {
+                        if matches!(cmd, 513 | 514 | 515 | 713 | 715) {
+                            let _ = e2ee_bg.request_next_offline_page(
+                                cmd,
+                                sub_cmd,
+                                more,
+                                last_action_id.as_deref(),
+                            );
+                        }
                         return;
                     }
                     let current_settings = settings_bg.lock().await.clone();
@@ -21958,6 +23054,14 @@ async fn handle_ws_event(
                         Vec<zalo_proto::api::e2ee::E2eeDeliveredItem>,
                     > = HashMap::new();
                     let mut seen_group_items: Vec<serde_json::Value> = Vec::new();
+                    let mut existing_conv_last_ts: HashMap<(String, i32), i64> = HashMap::new();
+                    let mut highest_self_ts_by_thread: HashMap<(String, i32), i64> = HashMap::new();
+                    let mut self_cleared_threads: HashSet<(String, i32)> = HashSet::new();
+                    let mut latest_notify_by_thread: HashMap<
+                        (String, i32),
+                        (DbMessage, NotificationMentionKind),
+                    > = HashMap::new();
+                    let is_offline_e2ee_cmd = matches!(cmd, 513 | 514 | 515 | 713 | 715);
                     for msg in decrypted {
                         let already_exists = db_bg
                             .get_message(
@@ -21968,6 +23072,14 @@ async fn handle_ws_event(
                             )
                             .ok()
                             .flatten();
+                        let tk_pair = (msg.thread_id.clone(), msg.thread_type);
+                        existing_conv_last_ts.entry(tk_pair.clone()).or_insert_with(|| {
+                            db_bg
+                                .get_conversation(&msg.thread_id, msg.thread_type)
+                                .ok()
+                                .flatten()
+                                .map_or(0, |c| c.last_msg_ts)
+                        });
                         if msg.is_recalled {
                             log_db_err(
                                 db_bg.mark_recalled(
@@ -22109,11 +23221,39 @@ async fn handle_ws_event(
                                 }
                             }
                         }
-                        if !msg.is_self && !msg.is_recalled {
+                        if msg.is_self {
+                            highest_self_ts_by_thread
+                                .entry(tk_pair.clone())
+                                .and_modify(|cur| *cur = (*cur).max(msg.ts))
+                                .or_insert(msg.ts);
+                            self_cleared_threads.insert(tk_pair.clone());
+                            if let Ok(mut manual) = manual_unread_bg.lock() {
+                                manual.remove(&tk);
+                            }
+                            log_db_err(
+                                db_bg.clear_unread(&msg.thread_id, msg.thread_type),
+                                "e2ee self clear_unread",
+                            );
+                            log_db_err(
+                                db_bg.clear_unread_mentions(&msg.thread_id, msg.thread_type),
+                                "e2ee self clear_unread_mentions",
+                            );
+                            if let Some((pending_msg, _)) = latest_notify_by_thread.get(&tk_pair)
+                                && pending_msg.ts <= msg.ts
+                            {
+                                latest_notify_by_thread.remove(&tk_pair);
+                            }
+                        } else if !msg.is_recalled {
                             if actively_viewing {
                                 if let Ok(mut manual) = manual_unread_bg.lock() {
                                     manual.remove(&tk);
                                 }
+                                platform::clear_toast_notifications_for_group(
+                                    &platform::thread_toast_group(
+                                        msg.thread_type,
+                                        &msg.thread_id,
+                                    ),
+                                );
                                 if !msg.msg_id.is_empty() {
                                     if msg.thread_type == thread_type::GROUP {
                                         seen_group_items.push(build_e2ee_group_seen_item(
@@ -22132,73 +23272,46 @@ async fn handle_ws_event(
                                     }
                                 }
                             } else if already_exists.is_none() && db_msg_should_count_unread(&msg) {
-                                log_db_err(
-                                    db_bg.increment_unread(&msg.thread_id, msg.thread_type),
-                                    "e2ee increment unread",
-                                );
-                                let is_muted = conv_opt.as_ref().is_some_and(|c| c.is_muted);
-                                if !is_muted && !is_locked_hidden {
-                                    let local_hour = chrono::Local::now().hour() as u8;
-                                    if !is_locked
-                                        && current_settings.notifications_enabled
-                                        && !current_settings.is_in_dnd_window(local_hour)
-                                    {
-                                        play_chime_with_settings(&audio_bg, &current_settings);
-                                        let hide_preview = current_settings
-                                            .hide_notification_preview
-                                            || is_locked
-                                            || is_hidden_conv;
-                                        let title = if hide_preview {
-                                            "Zalo".to_string()
-                                        } else {
-                                            let fallback_title = conv_opt
-                                                .as_ref()
-                                                .map(|c| c.title.clone())
-                                                .filter(|t| !t.is_empty())
-                                                .unwrap_or_else(|| msg.sender_name.clone());
-                                            resolve_label_from_db(
-                                                &db_bg,
-                                                self_uid,
+                                let covered_by_self = highest_self_ts_by_thread
+                                    .get(&tk_pair)
+                                    .is_some_and(|&self_ts| msg.ts <= self_ts);
+                                if !covered_by_self {
+                                    log_db_err(
+                                        db_bg.increment_unread(&msg.thread_id, msg.thread_type),
+                                        "e2ee increment unread",
+                                    );
+                                    let mention_kind = detect_db_msg_mention_kind(&msg, self_uid);
+                                    if mention_kind != NotificationMentionKind::None {
+                                        log_db_err(
+                                            db_bg.increment_unread_mentions(
                                                 &msg.thread_id,
-                                                &fallback_title,
-                                            )
-                                        };
-                                        let body = if hide_preview {
-                                            "Bạn có tin nhắn mới".to_string()
-                                        } else {
-                                            msg.content_text.clone()
-                                        };
-                                        let avatar_url = if hide_preview {
-                                            None
-                                        } else {
-                                            conv_opt
-                                                .as_ref()
-                                                .map(|c| c.avatar.as_str())
-                                                .filter(|s| !s.is_empty())
-                                                .map(str::to_string)
-                                                .or_else(|| {
-                                                    db_bg
-                                                        .get_user(&msg.uid_from)
-                                                        .ok()
-                                                        .flatten()
-                                                        .map(|u| u.avatar)
-                                                        .filter(|s| !s.is_empty())
-                                                })
-                                        };
-                                        let avatar_path = avatar_url
-                                            .as_deref()
-                                            .map(|u| cache_bg.cached_path(u))
-                                            .filter(|p| p.is_file());
-                                        platform::notify_incoming_message_for_thread_with_media(
-                                            &title,
-                                            &body,
-                                            (!hide_preview).then_some((
-                                                msg.thread_id.as_str(),
-                                                msg.thread_type as u8,
-                                            )),
-                                            avatar_path.as_deref(),
-                                            None,
+                                                msg.thread_type,
+                                            ),
+                                            "e2ee increment unread_mentions",
                                         );
+                                    }
+                                    let existing_last_ts =
+                                        existing_conv_last_ts.get(&tk_pair).copied().unwrap_or(0);
+                                    let msg_ts_ms = normalize_epoch_ms(msg.ts);
+                                    let is_historical_e2ee = is_offline_e2ee_cmd
+                                        && ((existing_last_ts > 0
+                                            && msg_ts_ms > 0
+                                            && msg_ts_ms < existing_last_ts)
+                                            || (existing_last_ts == 0
+                                                && msg_ts_ms > 0
+                                                && now_ts.saturating_sub(msg_ts_ms) > 300_000));
+                                    let is_muted = conv_opt.as_ref().is_some_and(|c| c.is_muted);
+                                    if !msg.is_deleted
+                                        && !is_historical_e2ee
+                                        && should_replace_notify_candidate(
+                                            latest_notify_by_thread.get(&tk_pair),
+                                            msg.ts,
+                                            mention_kind,
+                                            is_muted,
+                                        )
+                                    {
+                                        latest_notify_by_thread
+                                            .insert(tk_pair, (msg.clone(), mention_kind));
                                     }
                                 }
                             }
@@ -22207,6 +23320,30 @@ async fn handle_ws_event(
                             touched_threads.push(tk.clone());
                         }
                         arrived_by_thread.entry(tk).or_default().push(msg);
+                    }
+                    for (tid, ttype) in self_cleared_threads {
+                        if !latest_notify_by_thread.contains_key(&(tid.clone(), ttype)) {
+                            platform::clear_toast_notifications_for_group(
+                                &platform::thread_toast_group(ttype, &tid),
+                            );
+                        }
+                    }
+                    for ((tid, ttype), (notify_msg, mention_kind)) in latest_notify_by_thread {
+                        let conv_opt = db_bg.get_conversation(&tid, ttype).ok().flatten();
+                        maybe_notify_incoming_message(
+                            &db_bg,
+                            &cache_bg,
+                            &audio_bg,
+                            &sound_throttle_bg,
+                            &current_settings,
+                            self_uid,
+                            &notify_msg,
+                            conv_opt.as_ref(),
+                            mention_kind,
+                            is_locked,
+                            win_active,
+                            popout_now.as_ref(),
+                        );
                     }
                     for (peer_uid, seen_items) in seen_by_peer {
                         if !seen_items.is_empty() {
@@ -22243,6 +23380,14 @@ async fn handle_ws_event(
                             false,
                         )
                         .await;
+                    }
+                    if matches!(cmd, 513 | 514 | 515 | 713 | 715) {
+                        let _ = e2ee_bg.request_next_offline_page(
+                            cmd,
+                            sub_cmd,
+                            more,
+                            last_action_id.as_deref(),
+                        );
                     }
                     ctx_bg.request_repaint();
                 });
@@ -23209,6 +24354,58 @@ async fn handle_authenticated_cmd(
     };
 
     match cmd {
+        UiCommand::ReloadThreadFromDb {
+            thread,
+            preserve_scroll,
+        } => {
+            if sess.app_lock_locked.load(Ordering::Acquire) {
+                return;
+            }
+            let conv_opt = db
+                .get_conversation(&thread.thread_id, thread.db_type())
+                .ok()
+                .flatten();
+            if conv_opt.as_ref().is_some_and(|c| c.is_hidden) && !is_sess_hidden_unlocked(sess) {
+                return;
+            }
+            let (cached, has_more) = load_thread_page_accurate(
+                db,
+                &sess.client,
+                &sess.cloud_cursors,
+                &sess.user_page_limits,
+                &thread,
+            )
+            .await;
+            resolve_missing_media_for_messages(
+                &cached,
+                MediaResolveDeps {
+                    client: sess.client.clone(),
+                    db: db.clone(),
+                    cache: media_cache.clone(),
+                    sticker_meta: Arc::clone(sticker_meta),
+                    waveform_requested: Arc::clone(waveform_requested),
+                    event_tx: event_tx.clone(),
+                    egui_ctx: egui_ctx.clone(),
+                },
+            );
+            emit(AppEvent::ThreadMessagesLoaded {
+                thread: thread.clone(),
+                messages: cached,
+                has_more,
+                scroll_to_bottom: !preserve_scroll,
+                unread_anchor: None,
+            });
+            emit_cached_thread_metadata(db, &thread, event_tx, egui_ctx);
+            if thread.thread_type == ThreadType::Group {
+                let cached_receipts = load_cached_thread_receipts(db, &thread);
+                if !cached_receipts.is_empty() {
+                    emit(AppEvent::ThreadMemberReceiptsUpdated {
+                        thread,
+                        receipts: cached_receipts,
+                    });
+                }
+            }
+        }
         UiCommand::SelectConversation(key) => {
             let conv_opt = db
                 .get_conversation(&key.thread_id, key.db_type())
@@ -23284,6 +24481,7 @@ async fn handle_authenticated_cmd(
             } else {
                 None
             };
+            let cached_was_empty = cached.is_empty();
 
             emit(AppEvent::ThreadMessagesLoaded {
                 thread: key.clone(),
@@ -23348,6 +24546,7 @@ async fn handle_authenticated_cmd(
             let open_popouts = Arc::clone(&sess.open_popout_threads);
             let cloud_cursors = Arc::clone(&sess.cloud_cursors);
             let user_page_limits = Arc::clone(&sess.user_page_limits);
+            let history_tails_select = Arc::clone(&sess.history_tail_cursors);
             let board_versions_select = Arc::clone(&sess.board_versions);
             let pending_seen_bg = Arc::clone(&sess.pending_seen_by_msg);
             let tx_clone = event_tx.clone();
@@ -23462,7 +24661,7 @@ async fn handle_authenticated_cmd(
                     }
                 }
 
-                if is_cloud || is_member_group || (supports_cloud && cloud_is_oa) {
+                if supports_cloud {
                     match sync_recent_cloud_thread_with_gap_fill(
                         &db_clone,
                         &client,
@@ -23511,13 +24710,28 @@ async fn handle_authenticated_cmd(
                                     .then(|| compute_unread_anchor_non_self(&msgs, prev_unread))
                                     .flatten()
                             });
-                            let _ = tx_clone.send(AppEvent::ThreadMessagesLoaded {
-                                thread: key_clone.clone(),
-                                messages: msgs,
-                                has_more: exact_more,
-                                scroll_to_bottom: final_unread_anchor.is_none(),
-                                unread_anchor: final_unread_anchor,
-                            });
+                            let still_active =
+                                active_arc.lock().await.as_ref() == Some(&key_clone);
+                            let in_popout = open_popouts
+                                .lock()
+                                .ok()
+                                .is_some_and(|g| g.contains(&key_clone));
+                            let in_history_window =
+                                history_tails_select.lock().await.contains_key(&key_clone);
+                            if (still_active || in_popout) && !in_history_window {
+                                let _ = tx_clone.send(AppEvent::ThreadMessagesLoaded {
+                                    thread: key_clone.clone(),
+                                    messages: msgs,
+                                    has_more: exact_more,
+                                    scroll_to_bottom: cached_was_empty
+                                        && final_unread_anchor.is_none(),
+                                    unread_anchor: final_unread_anchor,
+                                });
+                            } else {
+                                let _ = tx_clone.send(AppEvent::InvalidateCachedThreads(vec![
+                                    key_clone.clone(),
+                                ]));
+                            }
                             if let Ok(convs) = db_clone.list_conversations() {
                                 let _ = tx_clone.send(AppEvent::ConversationsUpdated(convs));
                             }
@@ -23739,44 +24953,168 @@ async fn handle_authenticated_cmd(
 
                 let (supports_cloud, cloud_is_oa) =
                     thread_supports_cloud_history(&db_clone, &client, &key);
+                if supports_cloud
+                    && let Some(gap) = load_cloud_sync_gap(&db_clone, &key.thread_id, key.db_type())
+                {
+                    let mut gap_cur = gap.cursor_id.clone();
+                    let mut gap_is_old = gap.is_old;
+                    let mut gap_has_more = is_numeric_id_newer(&gap_cur, Some(&gap.anchor_id));
+                    let mut gap_seen = HashSet::new();
+                    gap_seen.insert(gap_cur.clone());
+                    let mut gap_unfinished = gap_has_more;
+                    let e2ee_thread = is_e2ee_any_thread(&e2ee_svc, &key);
+                    for _ in 0..3 {
+                        if !gap_has_more {
+                            gap_unfinished = false;
+                            break;
+                        }
+                        let local_ids = db_clone
+                            .get_oldest_numeric_message_ids(&key.thread_id, key.db_type(), 50)
+                            .unwrap_or_default();
+                        match fetch_cloud_page_with_is_old_fallback(
+                            &client,
+                            &key.thread_id,
+                            Some(&gap_cur),
+                            gap_is_old,
+                            local_ids,
+                            cloud_is_oa,
+                            CLOUD_MSG_SRC_LOADMORE,
+                        )
+                        .await
+                        {
+                            Ok((mut page, next_is_old)) => {
+                                gap_is_old = next_is_old;
+                                if page.error != 0 {
+                                    gap_unfinished = true;
+                                    break;
+                                }
+                                apply_cloud_undos(&db_clone, &key.thread_id, key.db_type(), &page.undos);
+                                apply_delete_events(&db_clone, &page.deletes);
+                                if e2ee_thread {
+                                    page.messages.retain(|m| {
+                                        !is_e2ee_placeholder_msg_type(&m.msg_type)
+                                            || db_clone
+                                                .get_message(
+                                                    &key.thread_id,
+                                                    key.db_type(),
+                                                    &m.msg_id,
+                                                    &m.cli_msg_id,
+                                                )
+                                                .ok()
+                                                .flatten()
+                                                .is_none_or(|cur| {
+                                                    is_e2ee_placeholder_msg_type(&cur.msg_type)
+                                                })
+                                    });
+                                }
+                                let page_empty = page.messages.is_empty();
+                                persist_thread_messages_and_preview(
+                                    &db_clone,
+                                    &client,
+                                    &key,
+                                    is_cloud,
+                                    &mut page.messages,
+                                    Some(&pending_seen_bg),
+                                )
+                                .await;
+                                gap_has_more = page.has_more != 0;
+                                let next_cursor = page.effective_cursor_id();
+                                if !is_valid_cloud_cursor_id(&next_cursor)
+                                    || !is_numeric_id_newer(&gap_cur, Some(&next_cursor))
+                                    || !gap_seen.insert(next_cursor.clone())
+                                {
+                                    gap_unfinished = gap_has_more
+                                        && is_numeric_id_newer(&gap_cur, Some(&gap.anchor_id));
+                                    break;
+                                }
+                                gap_cur = next_cursor;
+                                if !is_numeric_id_newer(&gap_cur, Some(&gap.anchor_id))
+                                    || page_empty
+                                    || !gap_has_more
+                                {
+                                    gap_unfinished = false;
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    thread_id = %key.thread_id,
+                                    error = %err,
+                                    "get_cloud_message gap resume (LoadOlderMessages) failed"
+                                );
+                                gap_unfinished = true;
+                                break;
+                            }
+                        }
+                    }
+                    if gap_unfinished && is_numeric_id_newer(&gap_cur, Some(&gap.anchor_id)) {
+                        save_cloud_sync_gap(
+                            &db_clone,
+                            &key.thread_id,
+                            key.db_type(),
+                            &CloudSyncGap {
+                                anchor_id: gap.anchor_id,
+                                cursor_id: gap_cur,
+                                is_old: gap_is_old,
+                            },
+                        );
+                    } else {
+                        clear_cloud_sync_gap(&db_clone, &key.thread_id, key.db_type());
+                    }
+                }
                 if !db_has_more && supports_cloud {
                     let saved_cursor = {
                         let cursors = cloud_cursors.lock().await;
                         cursors.get(&cursor_key).cloned()
                     };
-                    if saved_cursor.as_ref().is_none_or(|c| c.has_more) {
-                        let mut cursor_msg_id = saved_cursor
+                    let already_old_exhausted =
+                        load_cloud_old_exhausted(&db_clone, &key.thread_id, key.db_type());
+                    let oldest_numeric_db_start = db_clone
+                        .get_oldest_numeric_message_id(&key.thread_id, key.db_type())
+                        .ok()
+                        .flatten()
+                        .filter(|s| is_valid_cloud_cursor_id(s));
+                    let healed_cursor = saved_cursor.as_ref().map(|c| {
+                        resolve_loaded_cloud_cursor(
+                            &c.last_msg_id,
+                            c.has_more,
+                            already_old_exhausted,
+                            oldest_numeric_db_start.as_deref(),
+                        )
+                    });
+                    if let (Some(orig), Some(healed)) =
+                        (saved_cursor.as_ref(), healed_cursor.as_ref())
+                        && healed != orig
+                    {
+                        set_cloud_cursor(
+                            &db_clone,
+                            &cloud_cursors,
+                            &key.thread_id,
+                            key.thread_type,
+                            healed.last_msg_id.clone(),
+                            healed.has_more,
+                        )
+                        .await;
+                    }
+                    if healed_cursor.as_ref().is_none_or(|c| c.has_more) {
+                        let mut cursor_msg_id = healed_cursor
                             .as_ref()
                             .map(|c| c.last_msg_id.clone())
                             .filter(|s| is_valid_cloud_cursor_id(s))
-                            .or_else(|| {
-                                db_clone
-                                    .get_oldest_message_id(&key.thread_id, key.db_type())
-                                    .ok()
-                                    .flatten()
-                                    .filter(|s| is_valid_cloud_cursor_id(s))
-                            });
+                            .or(oldest_numeric_db_start);
                         let mut seen_cursors: HashSet<String> = HashSet::new();
                         if let Some(ref c) = cursor_msg_id {
                             seen_cursors.insert(c.clone());
                         }
                         let mut walk_is_old =
                             load_cloud_is_old(&db_clone, &key.thread_id, key.db_type());
-                        for page_idx in 0..3 {
-                            let current_local_ids: Vec<String> = if page_idx == 0 {
-                                probe_rows
-                                    .iter()
-                                    .filter(|m| !m.msg_id.is_empty() && m.msg_id != "0")
-                                    .take(50)
-                                    .map(|m| m.msg_id.clone())
-                                    .collect()
-                            } else {
-                                db_clone
-                                    .get_oldest_message_ids(&key.thread_id, key.db_type(), 50)
-                                    .unwrap_or_default()
-                            };
+                        let mut old_exhausted = already_old_exhausted;
+                        for _ in 0..5 {
+                            let current_local_ids = db_clone
+                                .get_oldest_numeric_message_ids(&key.thread_id, key.db_type(), 50)
+                                .unwrap_or_default();
                             let oldest_before = db_clone
-                                .get_oldest_message_id(&key.thread_id, key.db_type())
+                                .get_oldest_numeric_message_id(&key.thread_id, key.db_type())
                                 .ok()
                                 .flatten();
 
@@ -23787,10 +25125,12 @@ async fn handle_authenticated_cmd(
                                 walk_is_old,
                                 current_local_ids,
                                 cloud_is_oa,
+                                CLOUD_MSG_SRC_LOADMORE,
                             )
                             .await
                             {
                                 Ok((mut resp, next_is_old)) => {
+                                    let transitioned_to_old = next_is_old && !walk_is_old;
                                     if next_is_old != walk_is_old {
                                         walk_is_old = next_is_old;
                                         save_cloud_is_old(
@@ -23801,32 +25141,25 @@ async fn handle_authenticated_cmd(
                                         );
                                     }
                                     if resp.error != 0 {
-                                        tracing::warn!(
-                                            thread_id = %key.thread_id,
-                                            is_cloud,
-                                            error = resp.error,
-                                            "get_cloud_message (LoadOlderMessages) returned non-zero error"
-                                        );
-                                        if matches!(resp.error, -69 | 114) {
-                                            let existing_id = saved_cursor
-                                                .as_ref()
-                                                .map(|c| c.last_msg_id.clone())
-                                                .filter(|s| is_valid_cloud_cursor_id(s))
-                                                .unwrap_or_default();
-                                            set_cloud_cursor(
-                                                &db_clone,
-                                                &cloud_cursors,
-                                                &key.thread_id,
-                                                key.thread_type,
-                                                existing_id,
-                                                false,
-                                            )
-                                            .await;
+                                        if resp.error == -69 {
+                                            tracing::warn!(
+                                                thread_id = %key.thread_id,
+                                                is_cloud,
+                                                error_code = -69,
+                                                "get_cloud_message (LoadOlderMessages) returned STOP_RETRY (-69); keeping cursor for later retry"
+                                            );
+                                        } else {
+                                            tracing::warn!(
+                                                thread_id = %key.thread_id,
+                                                is_cloud,
+                                                error = resp.error,
+                                                "get_cloud_message (LoadOlderMessages) returned non-zero error"
+                                            );
                                         }
                                         break;
                                     }
+                                    let msgs_were_empty = resp.messages.is_empty();
                                     let next_cursor = resp.effective_cursor_id();
-                                    let more = resp.has_more != 0;
                                     let valid_next = is_valid_cloud_cursor_id(&next_cursor);
                                     let moved_older = cursor_msg_id
                                         .as_deref()
@@ -23834,22 +25167,12 @@ async fn handle_authenticated_cmd(
                                         .is_none_or(|cur| {
                                             is_numeric_id_newer(cur, Some(&next_cursor))
                                         });
-                                    if (valid_next && moved_older) || !more {
-                                        let cursor_to_save = if valid_next && moved_older {
-                                            next_cursor.clone()
-                                        } else {
-                                            cursor_msg_id.clone().unwrap_or_default()
-                                        };
-                                        set_cloud_cursor(
-                                            &db_clone,
-                                            &cloud_cursors,
-                                            &key.thread_id,
-                                            key.thread_type,
-                                            cursor_to_save,
-                                            more,
-                                        )
-                                        .await;
-                                    }
+                                    let eff_cur_owned = if valid_next && moved_older {
+                                        Some(next_cursor.clone())
+                                    } else {
+                                        cursor_msg_id.clone()
+                                    };
+
                                     apply_cloud_undos(
                                         &db_clone,
                                         &key.thread_id,
@@ -23884,7 +25207,10 @@ async fn handle_authenticated_cmd(
                                     )
                                     .await;
                                     let oldest_after = db_clone
-                                        .get_oldest_message_id(&key.thread_id, key.db_type())
+                                        .get_oldest_numeric_message_id(
+                                            &key.thread_id,
+                                            key.db_type(),
+                                        )
                                         .ok()
                                         .flatten();
                                     let after_count = if let Some((tail_ts, tail_id)) = tail_cursor
@@ -23912,9 +25238,143 @@ async fn handle_authenticated_cmd(
                                     };
                                     let gained_older = oldest_after != oldest_before
                                         || after_count > probe_rows.len();
-                                    if gained_older
-                                        || !more
-                                        || !valid_next
+
+                                    if resp.is_old != 0 && resp.has_more == 0 {
+                                        walk_is_old = true;
+                                        save_cloud_is_old(
+                                            &db_clone,
+                                            &key.thread_id,
+                                            key.db_type(),
+                                            true,
+                                        );
+                                        if old_exhausted {
+                                            save_cloud_old_exhausted(
+                                                &db_clone,
+                                                &key.thread_id,
+                                                key.db_type(),
+                                                false,
+                                            );
+                                            old_exhausted = false;
+                                        }
+                                        set_cloud_cursor(
+                                            &db_clone,
+                                            &cloud_cursors,
+                                            &key.thread_id,
+                                            key.thread_type,
+                                            eff_cur_owned.unwrap_or_default(),
+                                            true,
+                                        )
+                                        .await;
+                                        if gained_older {
+                                            break;
+                                        }
+                                        if valid_next && moved_older {
+                                            seen_cursors.insert(next_cursor.clone());
+                                            cursor_msg_id = Some(next_cursor);
+                                        }
+                                        continue;
+                                    }
+
+                                    if resp.has_more == 0 {
+                                        if resp.is_filtered != 0 && msgs_were_empty {
+                                            tracing::info!(
+                                                thread_id = %key.thread_id,
+                                                is_filtered = resp.is_filtered,
+                                                "Cloud history window filtered on empty page; stopping pagination"
+                                            );
+                                            break;
+                                        }
+                                        let oldest_numeric_db = oldest_after
+                                            .as_deref()
+                                            .filter(|s| is_valid_cloud_cursor_id(s));
+                                        let eff_cur = eff_cur_owned.as_deref();
+                                        if let Some(oldest_db) = oldest_numeric_db
+                                            && eff_cur
+                                                .is_some_and(|c| is_numeric_id_newer(c, Some(oldest_db)))
+                                            && seen_cursors.insert(oldest_db.to_string())
+                                        {
+                                            if old_exhausted {
+                                                save_cloud_old_exhausted(
+                                                    &db_clone,
+                                                    &key.thread_id,
+                                                    key.db_type(),
+                                                    false,
+                                                );
+                                                old_exhausted = false;
+                                            }
+                                            set_cloud_cursor(
+                                                &db_clone,
+                                                &cloud_cursors,
+                                                &key.thread_id,
+                                                key.thread_type,
+                                                oldest_db.to_string(),
+                                                true,
+                                            )
+                                            .await;
+                                            cursor_msg_id = Some(oldest_db.to_string());
+                                            if gained_older {
+                                                break;
+                                            }
+                                            continue;
+                                        }
+                                        save_cloud_old_exhausted(
+                                            &db_clone,
+                                            &key.thread_id,
+                                            key.db_type(),
+                                            true,
+                                        );
+                                        set_cloud_cursor(
+                                            &db_clone,
+                                            &cloud_cursors,
+                                            &key.thread_id,
+                                            key.thread_type,
+                                            eff_cur.unwrap_or_default().to_string(),
+                                            false,
+                                        )
+                                        .await;
+                                        tracing::info!(
+                                            thread_id = %key.thread_id,
+                                            cursor = ?eff_cur,
+                                            is_filtered = resp.is_filtered,
+                                            is_filtered_by_phase = resp.is_filtered_by_phase,
+                                            is_filtered_by_time_join = resp.is_filtered_by_time_join,
+                                            ts_join_group = ?resp.ts_join_group,
+                                            "Cloud history confirmed exhausted"
+                                        );
+                                        break;
+                                    }
+
+                                    if old_exhausted {
+                                        save_cloud_old_exhausted(
+                                            &db_clone,
+                                            &key.thread_id,
+                                            key.db_type(),
+                                            false,
+                                        );
+                                        old_exhausted = false;
+                                    }
+                                    if valid_next && moved_older {
+                                        set_cloud_cursor(
+                                            &db_clone,
+                                            &cloud_cursors,
+                                            &key.thread_id,
+                                            key.thread_type,
+                                            next_cursor.clone(),
+                                            true,
+                                        )
+                                        .await;
+                                    }
+                                    if gained_older {
+                                        break;
+                                    }
+                                    if transitioned_to_old && msgs_were_empty {
+                                        if valid_next && moved_older {
+                                            seen_cursors.insert(next_cursor.clone());
+                                            cursor_msg_id = Some(next_cursor);
+                                        }
+                                        continue;
+                                    }
+                                    if !valid_next
                                         || !moved_older
                                         || !seen_cursors.insert(next_cursor.clone())
                                     {
@@ -23923,23 +25383,15 @@ async fn handle_authenticated_cmd(
                                     cursor_msg_id = Some(next_cursor);
                                 }
                                 Err(ZaloError::Api {
-                                    code: Some(-69 | 114),
+                                    code: Some(-69),
                                     ..
                                 }) => {
-                                    let existing_id = saved_cursor
-                                        .as_ref()
-                                        .map(|c| c.last_msg_id.clone())
-                                        .filter(|s| is_valid_cloud_cursor_id(s))
-                                        .unwrap_or_default();
-                                    set_cloud_cursor(
-                                        &db_clone,
-                                        &cloud_cursors,
-                                        &key.thread_id,
-                                        key.thread_type,
-                                        existing_id,
-                                        false,
-                                    )
-                                    .await;
+                                    tracing::warn!(
+                                        thread_id = %key.thread_id,
+                                        is_cloud,
+                                        error_code = -69,
+                                        "get_cloud_message (LoadOlderMessages) returned STOP_RETRY (-69); keeping cursor for later retry"
+                                    );
                                     break;
                                 }
                                 Err(err) => {
@@ -23979,7 +25431,7 @@ async fn handle_authenticated_cmd(
                         let guard = cloud_cursors.lock().await;
                         guard
                             .get(&cursor_key)
-                            .map_or(!rows.is_empty(), |c| c.has_more)
+                            .is_none_or(|c| c.has_more)
                     } else {
                         false
                     };
@@ -24006,12 +25458,10 @@ async fn handle_authenticated_cmd(
                         egui_ctx: ctx_clone.clone(),
                     },
                 );
-                let _ = tx_clone.send(AppEvent::ThreadMessagesLoaded {
+                let _ = tx_clone.send(AppEvent::OlderThreadMessagesLoaded {
                     thread: key,
                     messages: loaded,
                     has_more,
-                    scroll_to_bottom: false,
-                    unread_anchor: None,
                 });
                 ctx_clone.request_repaint();
             });
@@ -25637,7 +27087,7 @@ async fn handle_authenticated_cmd(
                 });
                 return;
             }
-            let is_cloud = is_cloud_thread(&sess.client, &thread);
+            let is_cloud = is_cloud_thread_with_db(&sess.client, db, &thread);
             let jump_is_oa = is_cloud || thread.thread_type == ThreadType::User;
             if !target_id.is_empty() {
                 let client = sess.client.clone();
@@ -26615,6 +28065,17 @@ async fn handle_authenticated_cmd(
             });
         }
         UiCommand::MarkUnread { thread, unread } => {
+            let conv_opt = db
+                .get_conversation(&thread.thread_id, thread.db_type())
+                .ok()
+                .flatten();
+            let prev_count = conv_opt.as_ref().map(|c| c.unread_count).unwrap_or(0);
+            let is_locked = sess.app_lock_locked.load(Ordering::Acquire);
+            let is_locked_hidden = conv_opt.as_ref().is_some_and(|c| c.is_hidden)
+                && !is_sess_hidden_unlocked(sess);
+            if !unread && (is_locked || is_locked_hidden) {
+                return;
+            }
             if let Ok(mut manual) = sess.manual_unread_threads.lock() {
                 if unread {
                     manual.insert(thread.clone());
@@ -26622,22 +28083,16 @@ async fn handle_authenticated_cmd(
                     manual.remove(&thread);
                 }
             }
-            let prev_count = db
-                .get_conversation(&thread.thread_id, thread.db_type())
-                .ok()
-                .flatten()
-                .map(|c| c.unread_count)
-                .unwrap_or(0);
-            let is_locked = sess.app_lock_locked.load(Ordering::Acquire);
-            if !unread && is_locked {
-                return;
-            }
             if unread {
                 log_db_err(
                     db.set_unread_count(&thread.thread_id, thread.db_type(), 1),
                     "optimistic mark_unread",
                 );
             } else {
+                platform::clear_toast_notifications_for_group(&platform::thread_toast_group(
+                    thread.db_type(),
+                    &thread.thread_id,
+                ));
                 log_db_err(
                     db.clear_unread(&thread.thread_id, thread.db_type()),
                     "optimistic mark_read",
@@ -26759,8 +28214,14 @@ async fn handle_authenticated_cmd(
                             db_clone.clear_thread_media_store(&key.thread_id, key.db_type()),
                             "delete_conversation media store",
                         );
+                        clear_cloud_thread_state(
+                            &db_clone,
+                            &cloud_cursors,
+                            &key.thread_id,
+                            key.thread_type,
+                        )
+                        .await;
                         let cursor_key = AppState::thread_map_key(&key.thread_id, key.thread_type);
-                        cloud_cursors.lock().await.remove(&cursor_key);
                         user_page_limits.lock().await.remove(&cursor_key);
                         let mut active_guard = active_thread.lock().await;
                         if active_guard.as_ref() == Some(&key) {
@@ -26855,8 +28316,14 @@ async fn handle_authenticated_cmd(
                             conv.updated_at = Utc::now().timestamp_millis();
                             log_db_err(db_clone.upsert_conversation(&conv), "restore empty conv after clear");
                         }
+                        clear_cloud_thread_state(
+                            &db_clone,
+                            &cloud_cursors,
+                            &key.thread_id,
+                            key.thread_type,
+                        )
+                        .await;
                         let cursor_key = AppState::thread_map_key(&key.thread_id, key.thread_type);
-                        cloud_cursors.lock().await.remove(&cursor_key);
                         user_page_limits.lock().await.remove(&cursor_key);
                         let _ = tx_clone.send(AppEvent::ThreadMessagesLoaded {
                             thread: key.clone(),
@@ -30487,8 +31954,14 @@ async fn handle_authenticated_cmd(
                             for mut c in convs {
                                 if c.is_hidden {
                                     let tkey = ThreadKey::from_db(&c.thread_id, c.thread_type);
+                                    clear_cloud_thread_state(
+                                        &db_clone,
+                                        &cloud_cursors,
+                                        &tkey.thread_id,
+                                        tkey.thread_type,
+                                    )
+                                    .await;
                                     let ckey = AppState::thread_map_key(&tkey.thread_id, tkey.thread_type);
-                                    cloud_cursors.lock().await.remove(&ckey);
                                     user_page_limits.lock().await.remove(&ckey);
                                     log_db_err(
                                         db_clone.delete_conversation(&c.thread_id, c.thread_type),
@@ -31149,21 +32622,78 @@ async fn handle_authenticated_cmd(
             });
         }
         UiCommand::LookupGroupByLink(link) => {
+            let lookup_link = platform::normalize_group_invite_link(&link)
+                .unwrap_or_else(|| link.trim().to_string());
             let client = sess.client.clone();
+            let db_clone = db.clone();
+            let self_uid = sess.client.uid().to_string();
             let tx_clone = event_tx.clone();
             let ctx_clone = egui_ctx.clone();
             tokio::spawn(async move {
-                match client.get_group_info_by_link(&link).await {
+                match client.get_group_info_by_link(&lookup_link).await {
                     Ok(preview) => {
-                        let _ = tx_clone.send(AppEvent::GroupLinkPreviewResult {
-                            link,
-                            preview: Some(preview),
-                            error: None,
-                        });
+                        let gid = preview.group_id.trim().to_string();
+                        let in_local_db =
+                            !gid.is_empty() && db_clone.get_group(&gid).ok().flatten().is_some();
+                        let in_preview_members = !gid.is_empty()
+                            && !self_uid.is_empty()
+                            && (preview.creator_id == self_uid
+                                || preview.admin_ids.iter().any(|id| id == &self_uid)
+                                || preview.admins.iter().any(|m| m.id == self_uid)
+                                || preview.current_mems.iter().any(|m| m.id == self_uid));
+                        if in_local_db {
+                            let _ = tx_clone
+                                .send(AppEvent::OpenConversationThread(ThreadKey::group(gid)));
+                        } else if in_preview_members {
+                            let mut opened = false;
+                            if let Ok(mut info_resp) = client.get_group_info(&[gid.as_str()]).await
+                                && let Some(grp) = info_resp
+                                    .grid_info_map
+                                    .remove(&gid)
+                                    .or_else(|| info_resp.grid_info_map.into_values().next())
+                            {
+                                let now = Utc::now().timestamp_millis();
+                                let dbg = proto_group_to_db(&grp, &db_clone, now);
+                                let resolved_gid = dbg.group_id.trim().to_string();
+                                if !resolved_gid.is_empty() {
+                                    ensure_group_conversation(&db_clone, &dbg, now);
+                                    log_db_err(
+                                        db_clone.upsert_groups(&[dbg]),
+                                        "lookup group link sync",
+                                    );
+                                    if db_clone.get_group(&resolved_gid).ok().flatten().is_some() {
+                                        if let Ok(groups) = db_clone.list_groups() {
+                                            let _ = tx_clone.send(AppEvent::GroupsUpdated(groups));
+                                        }
+                                        if let Ok(convs) = db_clone.list_conversations() {
+                                            let _ = tx_clone
+                                                .send(AppEvent::ConversationsUpdated(convs));
+                                        }
+                                        let _ = tx_clone.send(AppEvent::OpenConversationThread(
+                                            ThreadKey::group(resolved_gid),
+                                        ));
+                                        opened = true;
+                                    }
+                                }
+                            }
+                            if !opened {
+                                let _ = tx_clone.send(AppEvent::GroupLinkPreviewResult {
+                                    link: lookup_link,
+                                    preview: Some(preview),
+                                    error: None,
+                                });
+                            }
+                        } else {
+                            let _ = tx_clone.send(AppEvent::GroupLinkPreviewResult {
+                                link: lookup_link,
+                                preview: Some(preview),
+                                error: None,
+                            });
+                        }
                     }
                     Err(err) => {
                         let _ = tx_clone.send(AppEvent::GroupLinkPreviewResult {
-                            link,
+                            link: lookup_link,
                             preview: None,
                             error: Some(friendly_error_text("Không tra cứu được nhóm", &err)),
                         });
@@ -31173,18 +32703,20 @@ async fn handle_authenticated_cmd(
             });
         }
         UiCommand::JoinGroupByLink(link) => {
+            let join_link = platform::normalize_group_invite_link(&link)
+                .unwrap_or_else(|| link.trim().to_string());
             let client = sess.client.clone();
             let db_clone = db.clone();
             let tx_clone = event_tx.clone();
             let ctx_clone = egui_ctx.clone();
             tokio::spawn(async move {
                 let target_gid_opt = client
-                    .get_group_info_by_link(&link)
+                    .get_group_info_by_link(&join_link)
                     .await
                     .ok()
                     .map(|info| info.group_id)
                     .filter(|s| !s.is_empty());
-                match client.join_group_by_link(&link).await {
+                match client.join_group_by_link(&join_link).await {
                     Ok(_) => {
                         if let Ok(all) = client.get_all_groups().await {
                             let gids: Vec<String> = all.grid_ver_map.keys().cloned().collect();
@@ -31846,6 +33378,16 @@ async fn handle_authenticated_cmd(
             let cleared = db
                 .mark_all_conversations_read_filtered(exclude_hidden)
                 .unwrap_or_default();
+            if !exclude_hidden {
+                platform::clear_all_toast_notifications();
+            } else {
+                for (tid, ttype) in &cleared {
+                    platform::clear_toast_notifications_for_group(&platform::thread_toast_group(
+                        *ttype, tid,
+                    ));
+                }
+            }
+            platform::stop_taskbar_flash();
             if let Ok(mut manual) = sess.manual_unread_threads.lock() {
                 for (tid, ttype) in &cleared {
                     if ThreadType::from_i32(*ttype).is_some() {
@@ -36326,7 +37868,7 @@ async fn handle_authenticated_cmd(
                     .and_then(|v| v.into_iter().last())
                     .map(|m| m.msg_id)
                     .filter(|s| !s.trim().is_empty());
-                let is_cloud = is_cloud_thread(&sess.client, &thread);
+                let is_cloud = is_cloud_thread_with_db(&sess.client, db, &thread);
                 let has_server_gap =
                     conv_last_ts > after_ts || tail_msg_id.is_some();
                 if has_server_gap {
@@ -36409,6 +37951,11 @@ async fn handle_authenticated_cmd(
                                         is_old: false,
                                         local_msg_ids: Vec::new(),
                                         is_oa: is_cloud,
+                                        src: if is_cloud {
+                                            CLOUD_MSG_SRC_BACKGROUND
+                                        } else {
+                                            CLOUD_MSG_SRC_OVERFLOW
+                                        },
                                     },
                                 )
                                 .await
@@ -42687,7 +44234,7 @@ async fn persist_thread_messages_and_preview(
     db: &ZaloDb,
     client: &ZaloClient,
     key: &ThreadKey,
-    is_cloud: bool,
+    _is_cloud: bool,
     msgs: &mut [zalo_proto::models::ZaloMessage],
     pending_seen: Option<&PendingSeenMap>,
 ) {
@@ -42698,10 +44245,8 @@ async fn persist_thread_messages_and_preview(
     let mut newest: Option<(zalo_proto::models::ZaloMessage, String)> = None;
     let mut skipped_encrypted = false;
     for m in msgs.iter_mut() {
-        if is_cloud || key.thread_type == ThreadType::User {
-            m.thread_id = key.thread_id.clone();
-            m.thread_type = key.thread_type;
-        }
+        m.thread_id = key.thread_id.clone();
+        m.thread_type = key.thread_type;
         let mut dbm = proto_msg_to_db(m, db, client.uid());
         if is_e2ee_placeholder_msg_type(&dbm.msg_type) {
             if db
@@ -44305,7 +45850,7 @@ fn proto_msg_to_db(msg: &zalo_proto::models::ZaloMessage, db: &ZaloDb, self_uid:
         content_json: msg.raw_content.to_string(),
         quote,
         reactions: Vec::new(),
-        ts: msg.ts,
+        ts: normalize_epoch_ms(msg.ts),
         is_self: msg.is_self,
         is_recalled: matches!(msg.content, zalo_proto::models::MessageContent::Undo(_))
             || msg.msg_type == "chat.undo",
@@ -44329,6 +45874,7 @@ fn check_due_reminders_pass(
     db: &ZaloDb,
     media_cache: &MediaCache,
     fired_ids: &Arc<std::sync::Mutex<HashSet<String>>>,
+    sound_throttle: &Arc<std::sync::Mutex<NotificationSoundThrottle>>,
     settings: &AppSettings,
     hide_locked: bool,
     hidden_chats_locked: bool,
@@ -44345,6 +45891,7 @@ fn check_due_reminders_pass(
     let local_hour = chrono::Local::now().hour() as u8;
     let dnd_active = settings.is_in_dnd_window(local_hour);
     let redact_preview = hide_locked || settings.hide_notification_preview;
+    let lang = settings.ui_language.as_str();
 
     for (conv, item) in due {
         if conv.is_muted || (conv.is_hidden && hidden_chats_locked) || item.start_time <= 0 {
@@ -44358,20 +45905,42 @@ fn check_due_reminders_pass(
         if !first_fire {
             continue;
         }
-        if !hide_locked && settings.notifications_enabled && !dnd_active {
-            play_chime_with_settings(audio, settings);
-            let redact_item = redact_preview || conv.is_hidden;
+        if settings.notifications_enabled && !dnd_active {
+            if conv.is_hidden {
+                if !hide_locked {
+                    let reminder_label = crate::i18n::tr(lang, "Nhắc hẹn Zalo");
+                    let body = if item.title.trim().is_empty() {
+                        crate::i18n::tr(lang, "Đã đến giờ nhắc hẹn").to_string()
+                    } else {
+                        item.title.clone()
+                    };
+                    emit(AppEvent::Toast {
+                        text: format!("{reminder_label}: {body}"),
+                        is_error: false,
+                    });
+                }
+                continue;
+            }
+            play_throttled_chime(
+                sound_throttle,
+                audio,
+                settings,
+                Some((conv.thread_id.as_str(), conv.thread_type)),
+                now_ms,
+            );
+            let redact_item = redact_preview;
+            let reminder_label = crate::i18n::tr(lang, "Nhắc hẹn Zalo");
             let title = if redact_item {
                 "Zalo".to_string()
             } else if conv.title.trim().is_empty() {
-                "Nhắc hẹn Zalo".to_string()
+                reminder_label.to_string()
             } else {
-                format!("Nhắc hẹn · {}", conv.title)
+                format!("{reminder_label} · {}", conv.title)
             };
             let body = if redact_item {
-                "Bạn có nhắc hẹn mới".to_string()
+                crate::i18n::tr(lang, "Bạn có nhắc hẹn mới").to_string()
             } else if item.title.trim().is_empty() {
-                "Đã đến giờ nhắc hẹn".to_string()
+                crate::i18n::tr(lang, "Đã đến giờ nhắc hẹn").to_string()
             } else {
                 item.title.clone()
             };
@@ -44382,7 +45951,18 @@ fn check_due_reminders_pass(
                     .then(|| media_cache.cached_path(&conv.avatar))
                     .filter(|p| p.is_file())
             };
-            if !platform::show_winrt_toast(&title, &body, avt_path.as_deref(), None) {
+            let shown = platform::show_winrt_toast_for_thread(
+                &title,
+                &body,
+                avt_path.as_deref(),
+                None,
+                (!redact_item).then_some(conv.thread_id.as_str()),
+                conv.thread_type,
+                false,
+            );
+            if shown {
+                platform::flash_taskbar_window();
+            } else if !hide_locked {
                 emit(AppEvent::Toast {
                     text: format!("{title}: {body}"),
                     is_error: false,
@@ -46736,7 +48316,9 @@ fn parse_qr_zalo_target(raw: &str) -> Option<(Option<String>, Option<String>, Op
         trimmed.to_string()
     };
     let norm_lower = normalized.to_ascii_lowercase();
-    if norm_lower.contains("zalo.me/g/") || norm_lower.contains("chat.zalo.me/") {
+    if platform::normalize_group_invite_link(&normalized).is_some()
+        || norm_lower.contains("chat.zalo.me/")
+    {
         return None;
     }
     if let Some(after_scheme) = norm_lower
@@ -46802,7 +48384,9 @@ async fn emit_qr_scan_result(
         return;
     };
 
-    let is_group_link = text.contains("zalo.me/g/") || text.contains("chat.zalo.me/");
+    let normalized_group_link = platform::normalize_group_invite_link(&text);
+    let is_group_link =
+        normalized_group_link.is_some() || text.to_ascii_lowercase().contains("chat.zalo.me/");
     if !is_group_link
         && let Some((id, phone, username)) = parse_qr_zalo_target(&text)
         && let (Some(client), Some(db)) = (client_opt.as_ref(), db_opt.as_ref())
@@ -46821,7 +48405,8 @@ async fn emit_qr_scan_result(
     let group_preview = if is_group_link
         && let Some(client) = client_opt
     {
-        client.get_group_info_by_link(&text).await.ok()
+        let lookup_link = normalized_group_link.as_deref().unwrap_or(&text);
+        client.get_group_info_by_link(lookup_link).await.ok()
     } else {
         None
     };
@@ -48458,6 +50043,205 @@ mod tests {
     }
 
     #[test]
+    fn is_valid_cloud_cursor_id_accepts_only_nonzero_ascii_digits() {
+        assert!(!is_valid_cloud_cursor_id(""));
+        assert!(!is_valid_cloud_cursor_id("   "));
+        assert!(!is_valid_cloud_cursor_id("0"));
+        assert!(!is_valid_cloud_cursor_id("gev_join_1795600376797"));
+        assert!(!is_valid_cloud_cursor_id("gev_leave_123"));
+        assert!(!is_valid_cloud_cursor_id("8544266097744abc"));
+        assert!(is_valid_cloud_cursor_id("8544266097744"));
+        assert!(is_valid_cloud_cursor_id(" 8544266097744 "));
+    }
+
+    #[test]
+    fn merge_recent_cloud_cursor_heals_stale_has_more_false_without_regressing_cursor() {
+        let stale = CloudCursor {
+            last_msg_id: "8544266097744".to_string(),
+            has_more: false,
+        };
+        assert_eq!(
+            merge_recent_cloud_cursor(Some(&stale), "8570000000000", true),
+            Some(CloudCursor {
+                last_msg_id: "8544266097744".to_string(),
+                has_more: true,
+            })
+        );
+        assert_eq!(
+            merge_recent_cloud_cursor(Some(&stale), "8544266097744", true),
+            Some(CloudCursor {
+                last_msg_id: "8544266097744".to_string(),
+                has_more: true,
+            })
+        );
+        assert_eq!(
+            merge_recent_cloud_cursor(Some(&stale), "8570000000000", false),
+            None
+        );
+        assert_eq!(
+            merge_recent_cloud_cursor(Some(&stale), "8520765613925", false),
+            Some(CloudCursor {
+                last_msg_id: "8520765613925".to_string(),
+                has_more: false,
+            })
+        );
+    }
+
+    #[test]
+    fn resolve_loaded_cloud_cursor_and_loader_heal_bogus_exhaustion_and_synthetic_ids() {
+        assert_eq!(
+            resolve_loaded_cloud_cursor("8544266097744", false, false, Some("8544266097744")),
+            CloudCursor {
+                last_msg_id: "8544266097744".to_string(),
+                has_more: true,
+            }
+        );
+        assert_eq!(
+            resolve_loaded_cloud_cursor("8544266097744", false, true, Some("8520765613925")),
+            CloudCursor {
+                last_msg_id: "8544266097744".to_string(),
+                has_more: true,
+            }
+        );
+        assert_eq!(
+            resolve_loaded_cloud_cursor(
+                "gev_join_1795600376797",
+                false,
+                true,
+                Some("8520765613925")
+            ),
+            CloudCursor {
+                last_msg_id: String::new(),
+                has_more: false,
+            }
+        );
+        assert_eq!(
+            resolve_loaded_cloud_cursor("8520765613925", false, true, Some("8520765613925")),
+            CloudCursor {
+                last_msg_id: "8520765613925".to_string(),
+                has_more: false,
+            }
+        );
+        assert_eq!(
+            resolve_loaded_cloud_cursor("8520765613925", false, true, Some("8544266097744")),
+            CloudCursor {
+                last_msg_id: "8520765613925".to_string(),
+                has_more: false,
+            }
+        );
+        assert_eq!(
+            resolve_loaded_cloud_cursor("8520765613925", false, true, None),
+            CloudCursor {
+                last_msg_id: "8520765613925".to_string(),
+                has_more: false,
+            }
+        );
+
+        let db = ZaloDb::open_in_memory().expect("open in-memory db");
+        db.upsert_messages_batch(&[
+            DbMessage {
+                msg_id: "gev_join_1795600376797".into(),
+                cli_msg_id: "c_gev".into(),
+                thread_id: "g_heal".into(),
+                thread_type: thread_type::GROUP,
+                ts: 1_000,
+                ..Default::default()
+            },
+            DbMessage {
+                msg_id: "8520765613925".into(),
+                cli_msg_id: "c_old".into(),
+                thread_id: "g_heal".into(),
+                thread_type: thread_type::GROUP,
+                ts: 2_000,
+                ..Default::default()
+            },
+            DbMessage {
+                msg_id: "8544266097744".into(),
+                cli_msg_id: "c_new".into(),
+                thread_id: "g_heal".into(),
+                thread_type: thread_type::GROUP,
+                ts: 3_000,
+                ..Default::default()
+            },
+        ])
+        .expect("insert messages");
+        db.upsert_cloud_cursor("g_heal", thread_type::GROUP, "8544266097744", false)
+            .expect("insert gap cursor");
+        save_cloud_old_exhausted(&db, "g_heal", thread_type::GROUP, true);
+
+        db.upsert_cloud_cursor("g_done", thread_type::GROUP, "8520765613925", false)
+            .expect("insert exhausted cursor");
+        save_cloud_old_exhausted(&db, "g_done", thread_type::GROUP, true);
+
+        db.upsert_cloud_cursor(
+            "g_gev",
+            thread_type::GROUP,
+            "gev_join_1795600376797",
+            false,
+        )
+        .expect("insert synthetic cursor");
+
+        db.upsert_cloud_cursor("g_legacy", thread_type::GROUP, "8520765613925", false)
+            .expect("insert legacy exhausted cursor");
+        db.set_kv("cloud_old_exhausted:1:g_legacy", "1")
+            .expect("set legacy exhausted kv");
+        assert_eq!(
+            cloud_old_exhausted_kv_key("g_legacy", thread_type::GROUP),
+            "cloud_history_exhausted_v2:1:g_legacy"
+        );
+
+        let loaded = load_healed_cloud_cursors(&db);
+        assert_eq!(
+            loaded.get(&AppState::thread_map_key("g_heal", ThreadType::Group)),
+            Some(&CloudCursor {
+                last_msg_id: "8544266097744".to_string(),
+                has_more: true,
+            })
+        );
+        assert_eq!(
+            loaded.get(&AppState::thread_map_key("g_done", ThreadType::Group)),
+            Some(&CloudCursor {
+                last_msg_id: "8520765613925".to_string(),
+                has_more: false,
+            })
+        );
+        assert_eq!(
+            loaded.get(&AppState::thread_map_key("g_gev", ThreadType::Group)),
+            Some(&CloudCursor {
+                last_msg_id: String::new(),
+                has_more: true,
+            })
+        );
+        assert_eq!(
+            loaded.get(&AppState::thread_map_key("g_legacy", ThreadType::Group)),
+            Some(&CloudCursor {
+                last_msg_id: "8520765613925".to_string(),
+                has_more: true,
+            })
+        );
+
+        let persisted: HashMap<String, (String, bool)> = db
+            .load_all_cloud_cursors()
+            .expect("reload cursors")
+            .into_iter()
+            .map(|(tid, _, lid, hm)| (tid, (lid, hm)))
+            .collect();
+        assert_eq!(
+            persisted.get("g_heal"),
+            Some(&("8544266097744".to_string(), true))
+        );
+        assert_eq!(
+            persisted.get("g_done"),
+            Some(&("8520765613925".to_string(), false))
+        );
+        assert_eq!(persisted.get("g_gev"), Some(&(String::new(), true)));
+        assert_eq!(
+            persisted.get("g_legacy"),
+            Some(&("8520765613925".to_string(), true))
+        );
+    }
+
+    #[test]
     fn resolve_ws_queue_cursor_and_flush_live_cursor_handle_zero_and_ordering() {
         let db = ZaloDb::open_in_memory().expect("open in-memory db");
         db.set_kv("ws_q_510_1", "1479").expect("set 510 queue");
@@ -48478,9 +50262,14 @@ mod tests {
 
         db.set_kv("ws_q_510_1", "0").expect("invalidate queue key");
         assert_eq!(
-            resolve_ws_queue_cursor(&db, 510, 1).as_deref(),
+            resolve_ws_queue_cursor(&db, 510, 1),
+            None,
+            "sub_cmd=1 (msgId space) must NEVER fall back to 14-digit legacy ws_q_510_action"
+        );
+        assert_eq!(
+            resolve_ws_queue_cursor(&db, 510, 0).as_deref(),
             Some("1485"),
-            "absent/zero canonical cursor falls back to legacy action cursor"
+            "sub_cmd=0 may fall back to legacy ws_q_510_action"
         );
 
         let draining = AtomicBool::new(true);
@@ -48512,27 +50301,42 @@ mod tests {
     }
 
     #[test]
-    fn merge_ws_queue_pre_ids_deduplicates_filters_zero_sorts_desc_and_caps_at_ten() {
+    fn sanitize_poisoned_ws_queue_cursors_and_cloud_gap_anchor_selection() {
         let db = ZaloDb::open_in_memory().expect("open in-memory db");
-        let seed = vec![
-            "0".into(),
-            "".into(),
-            "9".into(),
-            "100".into(),
-            "20".into(),
-            "100".into(),
-        ];
-        let first = merge_ws_queue_pre_ids(&db, 510, 1, &seed, Some("55"));
-        assert_eq!(first, vec!["100", "55", "20", "9"]);
+        db.set_kv("ws_q_510_1", "14824414339925").expect("set poisoned 510");
+        db.set_kv("ws_q_510_1_pre_ids", "14824414339925").expect("set 510 pre_ids");
+        db.set_kv("ws_q_511_1", "8570621592603").expect("set valid 511");
+        db.set_kv("last_user_msg_id", "8579843252824").expect("set last user msg");
+        db.set_kv("last_group_msg_id", "8579838209621").expect("set last group msg");
 
-        let more: Vec<String> = (101..=112).map(|n| n.to_string()).collect();
-        let capped = merge_ws_queue_pre_ids(&db, 510, 1, &more, Some("0"));
-        assert_eq!(capped.len(), 10);
+        sanitize_poisoned_ws_queue_cursors(&db);
+
         assert_eq!(
-            capped,
-            vec!["112", "111", "110", "109", "108", "107", "106", "105", "104", "103"]
+            resolve_ws_queue_cursor(&db, 510, 1),
+            None,
+            "14-digit actionId cursor in ws_q_510_1 must be reset so queue re-pulls from start"
         );
-        assert_eq!(load_ws_queue_pre_ids(&db, 510, 1), capped);
+        assert_eq!(
+            db.get_kv("ws_q_510_1_pre_ids").expect("read pre_ids"),
+            None,
+            "stale pre_ids must be cleared alongside poisoned cursor"
+        );
+        assert_eq!(
+            resolve_ws_queue_cursor(&db, 511, 1).as_deref(),
+            Some("8570621592603"),
+            "healthy 13-digit msgId cursor in ws_q_511_1 must be preserved"
+        );
+
+        assert_eq!(
+            choose_cloud_gap_anchor(None, Some("900"), Some("500")).as_deref(),
+            Some("500"),
+            "live WS message after continuous cloud sync must walk gap back to older saved_tip"
+        );
+        assert_eq!(
+            choose_cloud_gap_anchor(Some("750"), Some("900"), Some("500")).as_deref(),
+            Some("750"),
+            "explicit anchor must override local/tip heuristics"
+        );
     }
 
     #[test]
@@ -48768,6 +50572,404 @@ mod tests {
         assert_eq!(
             parsed[1].get("uploaded_url").and_then(|v| v.as_str()),
             Some("https://ot145.dlfl.vn/cached/cs_cached.webp")
+        );
+    }
+
+    #[test]
+    fn desktop_notification_gating_matches_zalo_pc_rules() {
+        let mut settings = AppSettings {
+            notifications_enabled: true,
+            dnd_enabled: false,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            should_emit_desktop_notification(
+                &settings,
+                14,
+                false,
+                false,
+                false,
+                NotificationMentionKind::None,
+                true,
+                false,
+                false,
+            ),
+            None,
+            "active focused main window must suppress notifications for all threads"
+        );
+        assert_eq!(
+            should_emit_desktop_notification(
+                &settings,
+                14,
+                false,
+                false,
+                false,
+                NotificationMentionKind::None,
+                false,
+                false,
+                false,
+            ),
+            Some(true),
+            "unfocused or minimized main window must emit notification with sound"
+        );
+        assert_eq!(
+            should_emit_desktop_notification(
+                &settings,
+                14,
+                true,
+                false,
+                false,
+                NotificationMentionKind::None,
+                true,
+                false,
+                false,
+            ),
+            Some(true),
+            "app lock enabled must allow redacted notification even when main window is active"
+        );
+        assert_eq!(
+            should_emit_desktop_notification(
+                &settings,
+                14,
+                false,
+                true,
+                false,
+                NotificationMentionKind::Me,
+                false,
+                false,
+                false,
+            ),
+            None,
+            "hidden chats must never emit desktop notifications"
+        );
+        assert_eq!(
+            should_emit_desktop_notification(
+                &settings,
+                14,
+                false,
+                false,
+                true,
+                NotificationMentionKind::None,
+                false,
+                false,
+                false,
+            ),
+            None,
+            "muted chat without mention must be suppressed"
+        );
+        assert_eq!(
+            should_emit_desktop_notification(
+                &settings,
+                14,
+                false,
+                false,
+                true,
+                NotificationMentionKind::Me,
+                false,
+                false,
+                false,
+            ),
+            Some(false),
+            "muted group @me must break through visually without sound"
+        );
+        assert_eq!(
+            should_emit_desktop_notification(
+                &settings,
+                14,
+                false,
+                false,
+                true,
+                NotificationMentionKind::All,
+                false,
+                false,
+                false,
+            ),
+            Some(false),
+            "muted group @all must break through visually without sound"
+        );
+        assert_eq!(
+            should_emit_desktop_notification(
+                &settings,
+                14,
+                false,
+                false,
+                false,
+                NotificationMentionKind::None,
+                false,
+                true,
+                true,
+            ),
+            None,
+            "focused popout on Thread A must suppress notifications for Thread A"
+        );
+        assert_eq!(
+            should_emit_desktop_notification(
+                &settings,
+                14,
+                false,
+                false,
+                false,
+                NotificationMentionKind::None,
+                true,
+                true,
+                false,
+            ),
+            Some(true),
+            "popout focused on Thread A must allow notifications arriving on Thread B"
+        );
+
+        settings.dnd_enabled = true;
+        settings.dnd_start_hour = 22;
+        settings.dnd_end_hour = 7;
+        assert_eq!(
+            should_emit_desktop_notification(
+                &settings,
+                23,
+                true,
+                false,
+                false,
+                NotificationMentionKind::Me,
+                false,
+                false,
+                false,
+            ),
+            None,
+            "DND window must suppress notifications"
+        );
+
+        settings.dnd_enabled = false;
+        settings.notifications_enabled = false;
+        assert_eq!(
+            should_emit_desktop_notification(
+                &settings,
+                14,
+                false,
+                false,
+                false,
+                NotificationMentionKind::Me,
+                false,
+                false,
+                false,
+            ),
+            None,
+            "disabled notifications setting must suppress notifications"
+        );
+    }
+
+    #[test]
+    fn incoming_notification_text_formatting_handles_groups_mentions_urgency_and_privacy() {
+        assert_eq!(
+            format_incoming_notification_text(
+                "vi",
+                false,
+                true,
+                "Nhóm Dự Án",
+                "An",
+                "Chào cả nhà",
+                "webchat",
+                "u_an",
+                NotificationMentionKind::None,
+                0,
+            ),
+            ("Nhóm: Nhóm Dự Án".to_string(), "An: Chào cả nhà".to_string())
+        );
+        assert_eq!(
+            format_incoming_notification_text(
+                "en",
+                false,
+                true,
+                "Project Team",
+                "An",
+                "Hello team",
+                "webchat",
+                "u_an",
+                NotificationMentionKind::None,
+                0,
+            ),
+            ("Group: Project Team".to_string(), "An: Hello team".to_string())
+        );
+        assert_eq!(
+            format_incoming_notification_text(
+                "vi",
+                false,
+                true,
+                "Team",
+                "An",
+                "@Bình xem giúp",
+                "chat.mention",
+                "u_an",
+                NotificationMentionKind::Me,
+                0,
+            ),
+            (
+                "Nhóm: Team".to_string(),
+                "An nhắc đến bạn: @Bình xem giúp".to_string()
+            )
+        );
+        assert_eq!(
+            format_incoming_notification_text(
+                "en",
+                false,
+                true,
+                "Team",
+                "An",
+                "@all meeting",
+                "chat.mention",
+                "u_an",
+                NotificationMentionKind::All,
+                0,
+            ),
+            (
+                "Group: Team".to_string(),
+                "An mentioned everyone: @all meeting".to_string()
+            )
+        );
+        assert_eq!(
+            format_incoming_notification_text(
+                "vi",
+                false,
+                false,
+                "Minh",
+                "Minh",
+                "Kiểm tra gấp",
+                "webchat",
+                "u_minh",
+                NotificationMentionKind::None,
+                1,
+            ),
+            (
+                "Quan trọng - Minh".to_string(),
+                "Kiểm tra gấp".to_string()
+            )
+        );
+        assert_eq!(
+            format_incoming_notification_text(
+                "en",
+                false,
+                true,
+                "Ops",
+                "Lead",
+                "Server down",
+                "webchat",
+                "u_lead",
+                NotificationMentionKind::All,
+                2,
+            ),
+            (
+                "Urgent - Group: Ops".to_string(),
+                "Lead mentioned everyone: Server down".to_string()
+            )
+        );
+        assert_eq!(
+            format_incoming_notification_text(
+                "vi",
+                false,
+                true,
+                "Team",
+                "System",
+                "An đã thêm Bình vào nhóm",
+                "group.event",
+                "0",
+                NotificationMentionKind::None,
+                0,
+            ),
+            (
+                "Nhóm: Team".to_string(),
+                "An đã thêm Bình vào nhóm".to_string()
+            )
+        );
+        assert_eq!(
+            format_incoming_notification_text(
+                "vi",
+                true,
+                true,
+                "Team",
+                "An",
+                "Nội dung bí mật",
+                "webchat",
+                "u_an",
+                NotificationMentionKind::Me,
+                2,
+            ),
+            ("Zalo".to_string(), "Bạn có tin nhắn mới".to_string())
+        );
+        assert_eq!(
+            format_incoming_notification_text(
+                "en",
+                true,
+                false,
+                "Minh",
+                "Minh",
+                "Secret",
+                "webchat",
+                "u_minh",
+                NotificationMentionKind::None,
+                1,
+            ),
+            ("Zalo".to_string(), "You have a new message".to_string())
+        );
+
+        let db_msg = DbMessage {
+            thread_id: "g_1".into(),
+            thread_type: thread_type::GROUP,
+            content_text: "ping".into(),
+            extra_json: serde_json::json!({
+                "e2ee": true,
+                "mentions": [{"uid": "self_1", "type": 0}]
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            detect_db_msg_mention_kind(&db_msg, "self_1"),
+            NotificationMentionKind::Me
+        );
+        let db_all = DbMessage {
+            thread_id: "g_1".into(),
+            thread_type: thread_type::GROUP,
+            content_text: "@All check".into(),
+            extra_json: "{}".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            detect_db_msg_mention_kind(&db_all, "self_1"),
+            NotificationMentionKind::All
+        );
+    }
+
+    #[test]
+    fn notification_sound_throttle_enforces_global_500ms_and_per_thread_5000ms_windows() {
+        let mut throttle = NotificationSoundThrottle::default();
+        assert!(throttle.should_play_and_record(Some(("u1", 0)), 1_000));
+        assert!(!throttle.should_play_and_record(Some(("u2", 0)), 1_499));
+        assert!(throttle.should_play_and_record(Some(("u2", 0)), 1_500));
+        assert!(!throttle.should_play_and_record(Some(("u1", 0)), 5_999));
+        assert!(throttle.should_play_and_record(Some(("u1", 0)), 6_000));
+
+        for idx in 0..260 {
+            let tid = format!("bulk_{idx}");
+            assert!(throttle.should_play_and_record(Some((&tid, 0)), 10_000 + idx * 500));
+        }
+        assert!(throttle.last_by_thread.len() <= 257);
+    }
+
+    #[test]
+    fn parse_qr_zalo_target_excludes_group_links_and_parses_user_uris() {
+        assert_eq!(
+            parse_qr_zalo_target("zalo://zalo.me/g/zmwbtfgtpdvufwqipfco"),
+            None
+        );
+        assert_eq!(parse_qr_zalo_target("zalo://zaloapp.com/g/abc123"), None);
+        assert_eq!(parse_qr_zalo_target("https://zalo.me/g/abc123"), None);
+
+        assert_eq!(
+            parse_qr_zalo_target("zalo://zalo.me/phone/0901234567"),
+            Some((None, Some("0901234567".to_string()), None))
+        );
+        assert_eq!(
+            parse_qr_zalo_target("zalo://zaloapp.com/alias/myalias"),
+            Some((None, None, Some("myalias".to_string())))
         );
     }
 }

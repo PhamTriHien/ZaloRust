@@ -2013,6 +2013,24 @@ pub fn tr<'a>(lang: &str, vi: &'a str) -> &'a str {
         "Gọi điện" => "Call",
         "Nhập tên hiển thị" => "Enter display name",
         "Gửi lời mời" => "Send request",
+        "Tham gia cộng đồng" => "Join community",
+
+        // Desktop Notifications
+        "Bạn có tin nhắn mới" => "You have a new message",
+        "Nhóm:" => "Group:",
+        "nhắc cả nhóm" => "mentioned everyone",
+        "nhắc đến bạn" => "mentioned you",
+        "Bạn có lời mời kết bạn mới" => "You have a new friend request",
+        "đã gửi lời mời kết bạn" => "sent you a friend request",
+        "Nhắc hẹn Zalo" => "Zalo Reminder",
+        "Bạn có nhắc hẹn mới" => "You have a new reminder",
+        "Đã đến giờ nhắc hẹn" => "Reminder is due",
+        "Bạn có cuộc gọi đến" => "You have an incoming call",
+
+        // Mobile Sync (Chat History)
+        "Chưa có thêm tin nhắn cũ trên máy này" => "No older messages on this PC",
+        "Đồng bộ từ điện thoại" => "Sync from phone",
+        "Đang đồng bộ từ điện thoại..." => "Syncing from phone...",
 
         _ => vi,
     }
@@ -2179,6 +2197,54 @@ mod tests {
             ("Nhập tên hiển thị", "Enter display name"),
             ("Gửi lời mời", "Send request"),
             ("thành viên", "members"),
+        ];
+
+        for (vi, en) in cases {
+            assert_eq!(tr("en", vi), en);
+            assert_eq!(tr("vi", vi), vi);
+        }
+    }
+
+    #[test]
+    fn notification_phrases_translate_cleanly() {
+        let cases = [
+            ("Bạn có tin nhắn mới", "You have a new message"),
+            ("Nhóm:", "Group:"),
+            ("Quan trọng", "Important"),
+            ("Khẩn cấp", "Urgent"),
+            ("nhắc cả nhóm", "mentioned everyone"),
+            ("nhắc đến bạn", "mentioned you"),
+            ("Bạn có lời mời kết bạn mới", "You have a new friend request"),
+            ("đã gửi lời mời kết bạn", "sent you a friend request"),
+            ("Nhắc hẹn Zalo", "Zalo Reminder"),
+            ("Bạn có nhắc hẹn mới", "You have a new reminder"),
+            ("Đã đến giờ nhắc hẹn", "Reminder is due"),
+            ("Cuộc gọi đến", "Incoming call"),
+            ("Cuộc gọi video đến", "Incoming video call"),
+            ("Bạn có cuộc gọi đến", "You have an incoming call"),
+        ];
+
+        for (vi, en) in cases {
+            assert_eq!(tr("en", vi), en);
+            assert_eq!(tr("vi", vi), vi);
+        }
+    }
+
+    #[test]
+    fn join_community_phrase_translates_cleanly() {
+        assert_eq!(tr("en", "Tham gia cộng đồng"), "Join community");
+        assert_eq!(tr("vi", "Tham gia cộng đồng"), "Tham gia cộng đồng");
+    }
+
+    #[test]
+    fn mobile_sync_chat_prompt_phrases_translate_cleanly() {
+        let cases = [
+            (
+                "Chưa có thêm tin nhắn cũ trên máy này",
+                "No older messages on this PC",
+            ),
+            ("Đồng bộ từ điện thoại", "Sync from phone"),
+            ("Đang đồng bộ từ điện thoại...", "Syncing from phone..."),
         ];
 
         for (vi, en) in cases {

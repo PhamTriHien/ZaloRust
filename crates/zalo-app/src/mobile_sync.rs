@@ -11,7 +11,7 @@ use zalo_proto::signal::{EcKeyPair, generate_random_key_pair};
 use zalo_proto::sync2::{
     SYNC2_BATCH_MESSAGE, SYNC2_BATCH_METADATA_EMBEDDED, SYNC2_DELETE_REASON_ERROR,
     SYNC2_DELETE_REASON_SYNC_SUCCESS, SYNC2_DELETE_REASON_USER_CANCEL, SYNC2_DEVICE_MOBILE,
-    SYNC2_MAX_DECOMPRESSED_BYTES, SYNC2_SYNC_FULL, SYNC2_SYNC_ON_DEMAND, Sync2Attach,
+    SYNC2_MAX_DECOMPRESSED_BYTES, SYNC2_SYNC_FULL, Sync2Attach,
     Sync2Conversation, Sync2Message, Sync2Query, Sync2Quote, Sync2Session, Sync2TransferStatus,
     build_sync2_request_payload, decode_conversation_chunk, decode_message_chunk,
     decompress_zstd, decrypt_message_chunk, decrypt_metadata_chunk, generate_sync2_id,
@@ -29,9 +29,11 @@ pub const SYNC2_IDENTITY_KV_KEY: &str = "sync2_identity_key_v1";
 pub const SYNC2_LAST_SYNCED_KV_KEY: &str = "sync2_last_synced_at_ms";
 
 const SYNC2_CONVERSATION_BATCH_SIZE: u32 = 2000;
-const SYNC2_MESSAGE_BATCH_SIZE: u32 = 200;
-const SYNC2_TOP_CONVERSATIONS_LIMIT: usize = 50;
+const SYNC2_MESSAGE_BATCH_SIZE: u32 = 2000;
+const SYNC2_TOP_CONVERSATIONS_LIMIT: usize = 500;
 const SYNC2_PER_THREAD_MSG_LIMIT: u64 = 200;
+const SYNC2_SINGLE_THREAD_MSG_LIMIT: u64 = 500;
+const SYNC2_SINGLE_THREAD_BACKFILL_THRESHOLD: usize = 150;
 const SYNC2_CONVERSATIONS_TO_MAX_SAFE: u64 = 9_007_199_254_740_991;
 const SYNC2_MAX_PENDING_BATCHES: usize = 512;
 const SYNC2_USER_LOOKUP_CHUNK_SIZE: usize = 50;
@@ -212,7 +214,7 @@ impl MobileSyncCoordinator {
         load_last_synced_at_ms(&self.inner.db)
     }
 
-    /// Starts full two-stage mobile synchronization (conversations first, then recent messages for top 50 threads).
+    /// Starts full two-stage mobile synchronization (conversations first, then recent messages for top 500 threads).
     pub async fn start_full_sync(&self) -> Result<()> {
         let client = self.client();
         let ws = self.ws();
@@ -332,6 +334,19 @@ impl MobileSyncCoordinator {
         let sync_id = generate_sync2_id();
         let last_synced_at_ms = load_last_synced_at_ms(&self.inner.db);
         let now_ms = Utc::now().timestamp_millis();
+        let (oldest_local_ts, local_count) = self
+            .inner
+            .db
+            .get_oldest_message_ts_and_count(&clean_tid, target_thread.db_type())
+            .unwrap_or((None, 0));
+        let to_ts = if local_count >= SYNC2_SINGLE_THREAD_BACKFILL_THRESHOLD
+            && let Some(old_ts) = oldest_local_ts
+            && old_ts > 1
+        {
+            (old_ts - 1) as u64
+        } else {
+            now_ms.max(0) as u64
+        };
 
         let mut initial_noise_to_global = HashMap::new();
         let mut initial_global_to_noise = HashMap::new();
@@ -374,7 +389,7 @@ impl MobileSyncCoordinator {
                 sync_id: sync_id.clone(),
                 ek: ek.clone(),
                 ik: ik.clone(),
-                sync_type: SYNC2_SYNC_ON_DEMAND,
+                sync_type: SYNC2_SYNC_FULL,
                 stage: SyncStage::SingleThread,
                 target_thread: Some(target_thread.clone()),
                 session: None,
@@ -394,7 +409,7 @@ impl MobileSyncCoordinator {
             st.progress = MobileSyncProgress {
                 phase: MobileSyncPhase::SyncingThread,
                 sync_id: Some(sync_id.clone()),
-                sync_type: i32::from(SYNC2_SYNC_ON_DEMAND),
+                sync_type: i32::from(SYNC2_SYNC_FULL),
                 target_thread: Some(target_thread),
                 transfer_status: None,
                 conversations_done: 0,
@@ -415,12 +430,12 @@ impl MobileSyncCoordinator {
         let queries = vec![Sync2Query {
             partition,
             from: 0,
-            to: now_ms.max(0) as u64,
-            limit: SYNC2_PER_THREAD_MSG_LIMIT,
+            to: to_ts,
+            limit: SYNC2_SINGLE_THREAD_MSG_LIMIT,
         }];
         let payload = build_sync2_request_payload(
             &sync_id,
-            SYNC2_SYNC_ON_DEMAND,
+            SYNC2_SYNC_FULL,
             &ek.pub_key,
             &ik.pub_key,
             client.secret_key(),
@@ -1840,7 +1855,7 @@ impl MobileSyncCoordinator {
                 st.active = Some(active);
                 return Ok(());
             }
-            if active.sync_type == SYNC2_SYNC_FULL {
+            if active.sync_type == SYNC2_SYNC_FULL && active.stage != SyncStage::SingleThread {
                 let ts = if active.stage_started_ms > 0 {
                     active.stage_started_ms
                 } else {
@@ -4153,19 +4168,23 @@ mod tests {
         assert!(coord.inner.state.lock().unwrap().active.is_none());
     }
 
-    #[tokio::test]
-    async fn full_sync_http_fallback_translates_ids_and_completes_two_stages() {
+    async fn spawn_mock_sync2_http_server(
+        expected_requests: usize,
+        encrypt_response: serde_json::Value,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<StdMutex<Vec<(String, serde_json::Value)>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let key_b64 = encode_b64_bytes(b"0123456789abcdef");
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let captured_requests: Arc<StdMutex<Vec<(String, serde_json::Value)>>> =
             Arc::new(StdMutex::new(Vec::new()));
         let cap_srv = Arc::clone(&captured_requests);
-        let key_srv = key_b64.clone();
 
         let srv = tokio::spawn(async move {
-            // 1: Stage 1 request-sync, 2: decrypt_global_noise_ids, 3: get_user_info, 4: encrypt_global_noise_ids, 5: Stage 2 request-sync
-            for _ in 0..5 {
+            for _ in 0..expected_requests {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let mut raw_buf = Vec::with_capacity(4096);
                 let mut chunk = [0u8; 4096];
@@ -4217,7 +4236,7 @@ mod tests {
                 }
                 let decoded_params = params_map
                     .get("params")
-                    .and_then(|enc| zalo_proto::crypto::decode_aes(&key_srv, enc).ok())
+                    .and_then(|enc| zalo_proto::crypto::decode_aes(&key_b64, enc).ok())
                     .and_then(|pt| serde_json::from_str::<serde_json::Value>(&pt).ok())
                     .unwrap_or_else(|| serde_json::json!(params_map));
 
@@ -4239,7 +4258,7 @@ mod tests {
                             }
                         }
                     }),
-                    "/api/gid/encrypt" => serde_json::json!({ "40004": "gid_40004" }),
+                    "/api/gid/encrypt" => encrypt_response.clone(),
                     other => panic!("unexpected path: {other}"),
                 };
                 let inner = serde_json::json!({
@@ -4250,7 +4269,7 @@ mod tests {
                 let outer = serde_json::json!({
                     "error_code": 0,
                     "error_message": "",
-                    "data": zalo_proto::crypto::encode_aes(&key_srv, &inner.to_string()).unwrap(),
+                    "data": zalo_proto::crypto::encode_aes(&key_b64, &inner.to_string()).unwrap(),
                 })
                 .to_string();
                 let resp = format!(
@@ -4262,6 +4281,15 @@ mod tests {
                 sock.flush().await.unwrap();
             }
         });
+
+        (addr, captured_requests, srv)
+    }
+
+    #[tokio::test]
+    async fn full_sync_http_fallback_translates_ids_and_completes_two_stages() {
+        // 1: Stage 1 request-sync, 2: decrypt_global_noise_ids, 3: get_user_info, 4: encrypt_global_noise_ids, 5: Stage 2 request-sync
+        let (addr, captured_requests, srv) =
+            spawn_mock_sync2_http_server(5, serde_json::json!({ "40004": "gid_40004" })).await;
 
         let db = ZaloDb::open_in_memory().unwrap();
         db.upsert_users(&[DbUser {
@@ -4362,6 +4390,90 @@ mod tests {
         let stage2_data_str = reqs[4].1["data"].as_str().unwrap();
         assert!(stage2_data_str.contains("gid_20002"));
         assert!(stage2_data_str.contains("gid_40004"));
+        let stage2_payload: serde_json::Value = serde_json::from_str(stage2_data_str).unwrap();
+        assert_eq!(stage2_payload["syncType"], 0);
+        assert_eq!(stage2_payload["req"]["batchSize"], 2000);
+        assert_eq!(stage2_payload["req"]["queries"][0]["limit"], 200);
+    }
+
+    #[tokio::test]
+    async fn start_conversation_sync_uses_full_sync_type_and_backfills_before_oldest_when_at_threshold() {
+        let (addr, captured_requests, srv) =
+            spawn_mock_sync2_http_server(4, serde_json::json!({ "20002": "gid_20002" })).await;
+
+        let seed_messages = |db: &ZaloDb, prefix: &str, count: usize| {
+            let msgs: Vec<DbMessage> = (0..count)
+                .map(|i| DbMessage {
+                    thread_id: "20002".into(),
+                    thread_type: thread_type::USER,
+                    cli_msg_id: format!("{prefix}_{i}"),
+                    msg_id: format!("{}", 10_000 + i),
+                    ts: 1_700_000_100_000 + (i as i64) * 1_000,
+                    content_text: format!("msg {i}"),
+                    content_json: "{}".into(),
+                    ..Default::default()
+                })
+                .collect();
+            db.upsert_messages_batch(&msgs).unwrap();
+        };
+
+        // Case 1: < 150 local messages -> query `to` uses current timestamp.
+        let db1 = ZaloDb::open_in_memory().unwrap();
+        seed_messages(&db1, "c1", 149);
+        let (client1, ws1) = make_test_client_and_stopped_ws(Some(format!("http://{addr}")));
+        let (tx1, _rx1) = mpsc::unbounded_channel();
+        let coord1 = MobileSyncCoordinator::new(db1, client1, ws1, tx1);
+        let pre_call_now_ms = Utc::now().timestamp_millis().max(0) as u64;
+        coord1
+            .start_conversation_sync(ThreadKey::user("20002"))
+            .await
+            .unwrap();
+        let p1 = coord1.current_progress();
+        assert_eq!(p1.phase, MobileSyncPhase::SyncingThread);
+        assert_eq!(p1.sync_type, i32::from(SYNC2_SYNC_FULL));
+
+        // Case 2: >= 150 local messages -> query `to` backfills up to `oldest_ts - 1`.
+        let db2 = ZaloDb::open_in_memory().unwrap();
+        seed_messages(&db2, "c2", 150);
+        let (client2, ws2) = make_test_client_and_stopped_ws(Some(format!("http://{addr}")));
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let coord2 = MobileSyncCoordinator::new(db2, client2, ws2, tx2);
+        coord2
+            .start_conversation_sync(ThreadKey::user("20002"))
+            .await
+            .unwrap();
+        let p2 = coord2.current_progress();
+        assert_eq!(p2.phase, MobileSyncPhase::SyncingThread);
+        assert_eq!(p2.sync_type, i32::from(SYNC2_SYNC_FULL));
+
+        srv.await.unwrap();
+        let reqs = captured_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 4);
+        assert_eq!(reqs[0].0, "/api/gid/encrypt");
+        assert_eq!(reqs[1].0, "/api/transfer-sync-v2/request-sync");
+        assert_eq!(reqs[2].0, "/api/gid/encrypt");
+        assert_eq!(reqs[3].0, "/api/transfer-sync-v2/request-sync");
+
+        let payload1: serde_json::Value =
+            serde_json::from_str(reqs[1].1["data"].as_str().unwrap()).unwrap();
+        assert_eq!(payload1["syncType"], 0);
+        assert_eq!(payload1["req"]["type"], "message");
+        assert_eq!(payload1["req"]["batchSize"], 2000);
+        assert_eq!(payload1["req"]["queries"][0]["partition"], "gid_20002");
+        assert_eq!(payload1["req"]["queries"][0]["from"], 0);
+        assert_eq!(payload1["req"]["queries"][0]["limit"], 500);
+        let to1 = payload1["req"]["queries"][0]["to"].as_u64().unwrap();
+        assert!(to1 >= pre_call_now_ms);
+
+        let payload2: serde_json::Value =
+            serde_json::from_str(reqs[3].1["data"].as_str().unwrap()).unwrap();
+        assert_eq!(payload2["syncType"], 0);
+        assert_eq!(payload2["req"]["type"], "message");
+        assert_eq!(payload2["req"]["batchSize"], 2000);
+        assert_eq!(payload2["req"]["queries"][0]["partition"], "gid_20002");
+        assert_eq!(payload2["req"]["queries"][0]["from"], 0);
+        assert_eq!(payload2["req"]["queries"][0]["limit"], 500);
+        assert_eq!(payload2["req"]["queries"][0]["to"], 1_700_000_099_999u64);
     }
 
     fn percent_decode_str_test(s: &str) -> String {

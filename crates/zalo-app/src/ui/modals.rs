@@ -14221,12 +14221,15 @@ fn draw_join_group_by_link_modal(
 
             if let Some(info) = preview.clone() {
                 ui.add_space(10.0);
+                let is_community = info.group_type >= 2;
                 let gname = if info.name.trim().is_empty() {
-                    if crate::i18n::is_en(&lang) {
-                        format!("Group {}", info.group_id)
-                    } else {
-                        format!("Nhóm {}", info.group_id)
-                    }
+                    let prefix = match (is_community, crate::i18n::is_en(&lang)) {
+                        (true, true) => "Community",
+                        (true, false) => "Cộng đồng",
+                        (false, true) => "Group",
+                        (false, false) => "Nhóm",
+                    };
+                    format!("{prefix} {}", info.group_id)
                 } else {
                     info.name.clone()
                 };
@@ -14252,6 +14255,17 @@ fn draw_join_group_by_link_modal(
                             ui.add_space(8.0);
                             ui.vertical(|ui| {
                                 ui.label(theme::semibold(&gname, 14.5, pal.text_primary));
+                                if is_community {
+                                    ui.label(
+                                        RichText::new(if crate::i18n::is_en(&lang) {
+                                            "Community"
+                                        } else {
+                                            "Cộng đồng"
+                                        })
+                                        .size(theme::scaled_size(12.0))
+                                        .color(pal.accent_blue),
+                                    );
+                                }
                                 if info.total_member > 0 {
                                     ui.label(
                                         RichText::new(format!(
@@ -14283,12 +14297,23 @@ fn draw_join_group_by_link_modal(
                     if theme::action_button(
                         ui,
                         valid_preview,
-                        Button::new(theme::semibold(tr(&lang, "Tham gia nhóm"), 13.5, Color32::WHITE))
-                            .fill(if valid_preview {
-                                pal.primary_btn_bg
-                            } else {
-                                pal.input_bg
-                            }),
+                        Button::new(theme::semibold(
+                            tr(
+                                &lang,
+                                if is_community {
+                                    "Tham gia cộng đồng"
+                                } else {
+                                    "Tham gia nhóm"
+                                },
+                            ),
+                            13.5,
+                            Color32::WHITE,
+                        ))
+                        .fill(if valid_preview {
+                            pal.primary_btn_bg
+                        } else {
+                            pal.input_bg
+                        }),
                     )
                     .clicked()
                     {
@@ -18135,16 +18160,17 @@ fn draw_video_player_modal(
         let screen = ui.ctx().content_rect();
         let (norm_max_w, norm_max_body_h) = modal_bounds(ui.ctx(), 760.0);
         let fs_max_w = (screen.width() - 32.0).max(norm_max_w);
-        let fs_max_body_h = (screen.height() - 104.0).max(norm_max_body_h);
         let max_w = norm_max_w + (fs_max_w - norm_max_w) * fs_t;
-        let max_body_h = norm_max_body_h + (fs_max_body_h - norm_max_body_h) * fs_t;
         let view_max_w = (max_w - 8.0).max(320.0);
-        let norm_view_h = (norm_max_body_h - 86.0).clamp(180.0, 440.0);
-        let fs_view_h = (fs_max_body_h - 104.0).max(norm_view_h);
+        let norm_view_h = (screen.height() - 260.0)
+            .clamp(240.0, 460.0)
+            .max(norm_max_body_h - 86.0);
+        let fs_view_h = (screen.height() - 190.0).max(norm_view_h);
         let view_max_h = norm_view_h + (fs_view_h - norm_view_h) * fs_t;
-        let _ = max_body_h;
 
-        ui.set_min_width(view_max_w.min(540.0));
+        let norm_min_w = view_max_w.min(540.0);
+        let min_w = norm_min_w + (view_max_w - norm_min_w) * fs_t;
+        ui.set_min_width(min_w);
         ui.set_max_width(max_w);
 
         if draw_modal_header(ui, pal, &lang, header_title) {
@@ -18152,22 +18178,33 @@ fn draw_video_player_modal(
         }
         ui.add_space(8.0);
 
-        let aspect = if vp.width > 0 && vp.height > 0 {
-            vp.width as f32 / vp.height as f32
-        } else {
-            16.0 / 9.0
-        };
+        let aspect = vp
+            .texture
+            .as_ref()
+            .map(|t| t.size_vec2())
+            .filter(|s| s.x > 0.0 && s.y > 0.0)
+            .map(|s| s.x / s.y)
+            .or_else(|| {
+                (vp.width > 0 && vp.height > 0).then(|| vp.width as f32 / vp.height as f32)
+            })
+            .unwrap_or(16.0 / 9.0);
         let mut vw = view_max_w;
         let mut vh = vw / aspect;
         if vh > view_max_h {
             vh = view_max_h;
             vw = vh * aspect;
         }
-
-        let (vrect, vresp) = ui.allocate_exact_size(Vec2::new(vw, vh), Sense::click());
-        if ui.is_rect_visible(vrect) {
-            ui.painter()
-                .rect_filled(vrect, CornerRadius::same(8), Color32::from_rgb(0x11, 0x14, 0x18));
+        let stage_w = view_max_w;
+        let stage_h = (vh + (view_max_h - vh) * fs_t).max(vh);
+        let (stage_rect, vresp) =
+            ui.allocate_exact_size(Vec2::new(stage_w, stage_h), Sense::click());
+        let vrect = Rect::from_center_size(stage_rect.center(), Vec2::new(vw, vh));
+        if ui.is_rect_visible(stage_rect) {
+            ui.painter().rect_filled(
+                stage_rect,
+                CornerRadius::same(8),
+                Color32::from_rgb(0x11, 0x14, 0x18),
+            );
             if let Some(tex) = vp.texture.as_ref() {
                 ui.painter().image(
                     tex.id(),
@@ -18178,7 +18215,7 @@ fn draw_video_player_modal(
             } else {
                 icons::paint_icon(
                     ui.painter(),
-                    vrect.center(),
+                    stage_rect.center(),
                     34.0,
                     IconKind::VideoPlay,
                     Color32::from_white_alpha(150),

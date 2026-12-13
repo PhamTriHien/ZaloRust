@@ -17,7 +17,8 @@ use crate::client::ZaloClient;
 use crate::crypto;
 use crate::error::{Result, ZaloError};
 use crate::models::{
-    AddReactionResponse, AttachmentInput, CloudBatchMessagesResponse, DeleteMessageEvent,
+    AddReactionResponse, AttachmentInput, CLOUD_MSG_SRC_RETRY_API, CLOUD_MSG_SRC_UNKNOWN,
+    CloudBatchMessagesResponse, DeleteMessageEvent,
     DeleteMessageTarget, DestType, ForwardLocationInfo, ForwardMessageFail, ForwardMessageInput,
     ForwardMessagePayload, ForwardMessageResponse, ForwardMessageSuccess, GetCloudMessageOptions,
     GetCloudMessageResponse, ImportantMessagesPage, MessageDeliveryStatus, MessageEffectInfo,
@@ -3139,20 +3140,96 @@ impl ZaloClient {
         } else {
             format!("{base}/api/cm/getrecentv2")
         };
-        let params = build_cloud_message_params(clean_gid, last_msg_id, options, self.imei());
 
-        let val = match self
-            .get_encrypted_value_with_headers(&url_str, &params, &[], Some(nretry_headers()))
-            .await
-        {
-            Ok(v) => v,
-            Err(ZaloError::Api {
-                code: Some(10002), ..
-            }) => return Ok(GetCloudMessageResponse::default()),
-            Err(err) => return Err(err),
-        };
+        for attempt in 0..=2u32 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            let mut retry_opts;
+            let attempt_opts = if attempt == 0 {
+                options
+            } else {
+                retry_opts = options.clone();
+                retry_opts.src = CLOUD_MSG_SRC_RETRY_API;
+                &retry_opts
+            };
+            let eff_src = effective_cloud_msg_src(attempt_opts.src);
+            let params = build_cloud_message_params(clean_gid, last_msg_id, attempt_opts, self.imei());
+            let nretry_str = attempt.to_string();
 
-        parse_cloud_message_response(self.uid(), clean_gid, options.is_oa, val)
+            let val = match self
+                .get_encrypted_value_with_headers(
+                    &url_str,
+                    &params,
+                    &[("nretry", nretry_str.as_str())],
+                    None,
+                )
+                .await
+            {
+                Ok(v) => v,
+                Err(ZaloError::Api {
+                    code: Some(-1002), ..
+                }) if attempt < 2 => {
+                    tracing::debug!(
+                        group_id = clean_gid,
+                        attempt,
+                        "get_cloud_message returned -1002 (SERVER_YAWNING), retrying"
+                    );
+                    continue;
+                }
+                Err(ZaloError::Api {
+                    code: Some(10002), ..
+                }) => {
+                    tracing::debug!(
+                        group_id = clean_gid,
+                        is_old = options.is_old,
+                        last_msg_id = ?last_msg_id,
+                        is_oa = options.is_oa,
+                        "get_cloud_message returned 10002 (empty)"
+                    );
+                    return Ok(GetCloudMessageResponse::default());
+                }
+                Err(err) => return Err(err),
+            };
+
+            let parsed = parse_cloud_message_response(self.uid(), clean_gid, options.is_oa, val)?;
+            if parsed.error == -1002 && attempt < 2 {
+                tracing::debug!(
+                    group_id = clean_gid,
+                    attempt,
+                    "get_cloud_message parsed error -1002 (SERVER_YAWNING), retrying"
+                );
+                continue;
+            }
+
+            if options.is_old
+                || parsed.has_more == 0
+                || parsed.is_filtered != 0
+                || parsed.is_filtered_by_phase != 0
+                || parsed.is_filtered_by_time_join != 0
+            {
+                tracing::info!(
+                    group_id = clean_gid,
+                    is_old_req = options.is_old,
+                    req_cursor = ?last_msg_id,
+                    src = eff_src,
+                    error = parsed.error,
+                    msgs = parsed.messages.len(),
+                    has_more = parsed.has_more,
+                    resp_is_old = parsed.is_old,
+                    last_msg_id = %parsed.last_msg_id,
+                    min_msg_id = %parsed.min_msg_id,
+                    is_filtered = parsed.is_filtered,
+                    is_filtered_by_phase = parsed.is_filtered_by_phase,
+                    is_filtered_by_time_join = parsed.is_filtered_by_time_join,
+                    ts_join_group = ?parsed.ts_join_group,
+                    "get_cloud_message page metadata"
+                );
+            }
+            return Ok(parsed);
+        }
+
+        unreachable!("loop 0..=2 always returns on attempt == 2")
     }
 
     /// Fetches cloud messages surrounding `global_msg_id` (`msgJump = 1`, `/api/cm/rgetv2`).
@@ -3177,7 +3254,7 @@ impl ZaloClient {
         let url_str = format!("{base}/api/cm/rgetv2");
         let params = build_cloud_message_jump_params(clean_gid, clean_msg_id, count, is_oa);
         let val = match self
-            .get_encrypted_value_with_headers(&url_str, &params, &[], Some(nretry_headers()))
+            .get_encrypted_value_with_headers(&url_str, &params, &[("nretry", "0")], None)
             .await
         {
             Ok(v) => v,
@@ -4744,25 +4821,45 @@ fn nretry_headers() -> HeaderMap {
     headers
 }
 
+fn is_ascii_numeric_msg_id(raw: &str) -> bool {
+    let t = raw.trim();
+    !t.is_empty() && t != "0" && t.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn effective_cloud_msg_src(src: i32) -> i32 {
+    if src == 0 { CLOUD_MSG_SRC_UNKNOWN } else { src }
+}
+
 fn build_cloud_message_params(
     clean_gid: &str,
     last_msg_id: Option<&str>,
     options: &GetCloudMessageOptions,
     imei: &str,
 ) -> serde_json::Value {
+    let cursor_id = last_msg_id
+        .map(str::trim)
+        .filter(|s| is_ascii_numeric_msg_id(s))
+        .unwrap_or("0");
+    let clean_local_ids: Vec<&str> = options
+        .local_msg_ids
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| is_ascii_numeric_msg_id(s))
+        .collect();
+
     let mut params = serde_json::Map::new();
     params.insert("groupId".into(), serde_json::json!(clean_gid));
-    params.insert(
-        "globalMsgId".into(),
-        serde_json::json!(last_msg_id.unwrap_or("0")),
-    );
+    params.insert("globalMsgId".into(), serde_json::json!(cursor_id));
     params.insert("count".into(), serde_json::json!(50));
-    params.insert("msgIds".into(), serde_json::json!(options.local_msg_ids));
+    params.insert("msgIds".into(), serde_json::json!(clean_local_ids));
     params.insert("imei".into(), serde_json::json!(imei));
     if options.is_oa {
         params.insert("isOA".into(), serde_json::json!(1));
     }
-    params.insert("src".into(), serde_json::json!(-1));
+    params.insert(
+        "src".into(),
+        serde_json::json!(effective_cloud_msg_src(options.src)),
+    );
     serde_json::Value::Object(params)
 }
 
@@ -4850,12 +4947,14 @@ fn parse_cloud_message_response(
         })
         .unwrap_or(0) as i32;
 
-    let raw_items = val
-        .get("groupMsgs")
-        .or_else(|| val.get("msgs"))
-        .or_else(|| val.get("pageMsgs"))
-        .and_then(|v| v.as_array())
-        .map(Vec::as_slice)
+    let raw_items = ["groupMsgs", "msgs", "pageMsgs"]
+        .into_iter()
+        .find_map(|key| {
+            val.get(key)
+                .and_then(|v| v.as_array())
+                .filter(|arr| !arr.is_empty())
+                .map(Vec::as_slice)
+        })
         .unwrap_or(&[]);
 
     if raw_error == 10002 && raw_items.is_empty() {
@@ -6212,6 +6311,7 @@ mod tests {
                 is_old: true,
                 local_msg_ids: Vec::new(),
                 is_oa: false,
+                src: CLOUD_MSG_SRC_UNKNOWN,
             },
             "imei-1",
         );
@@ -6434,6 +6534,7 @@ mod tests {
                     is_old: true,
                     local_msg_ids: Vec::new(),
                     is_oa: false,
+                    src: CLOUD_MSG_SRC_UNKNOWN,
                 },
             )
             .await
@@ -6489,8 +6590,12 @@ mod tests {
         assert_eq!(*ticks.lock().unwrap(), vec![(20, 45), (40, 45), (45, 45)]);
 
         let reqs = captured.lock().unwrap();
-        assert!(reqs[0].1.to_ascii_lowercase().contains("nretry: 0"));
-        assert!(reqs[1].1.to_ascii_lowercase().contains("nretry: 0"));
+        assert!(
+            reqs[0].0.contains("nretry=0") && !reqs[0].1.to_ascii_lowercase().contains("nretry:")
+        );
+        assert!(
+            reqs[1].0.contains("nretry=0") && !reqs[1].1.to_ascii_lowercase().contains("nretry:")
+        );
         assert_eq!(
             reqs.iter()
                 .filter(|(line, hdr)| line.contains("/api/cm/mget")
@@ -9513,5 +9618,267 @@ mod tests {
             assert_eq!(parsed.messages[0].thread_type, ThreadType::User);
             assert_eq!(parsed.messages[0].thread_id, "oa_777");
         }
+    }
+
+    #[test]
+    fn cloud_response_empty_group_msgs_does_not_mask_nonempty_msgs() {
+        let parsed = parse_cloud_message_response(
+            "10001",
+            "send2me_1",
+            true,
+            serde_json::json!({
+                "error": 0,
+                "hasMore": 0,
+                "lastMsgId": "950",
+                "groupMsgs": [],
+                "msgs": [
+                    {
+                        "msgId": "951",
+                        "cliMsgId": "952",
+                        "msgType": "webchat",
+                        "uidFrom": "10001",
+                        "idTo": "0",
+                        "ts": 1700000950,
+                        "content": "Cloud note in msgs"
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(parsed.messages.len(), 1);
+        assert_eq!(parsed.messages[0].msg_id, "951");
+        assert_eq!(parsed.messages[0].content.as_text(), Some("Cloud note in msgs"));
+        assert_eq!(parsed.messages[0].thread_type, ThreadType::User);
+        assert_eq!(parsed.messages[0].thread_id, "send2me_1");
+    }
+
+    #[test]
+    fn cloud_params_strip_non_numeric_ids_and_sanitize_cursor() {
+        let options = GetCloudMessageOptions {
+            is_old: true,
+            local_msg_ids: vec![
+                "8520765613925".into(),
+                " 8544266097744 ".into(),
+                "gev_join_1795600376797".into(),
+                "gev_leave_123".into(),
+                "".into(),
+                "0".into(),
+                "abc".into(),
+            ],
+            is_oa: false,
+            src: CLOUD_MSG_SRC_UNKNOWN,
+        };
+
+        let p_synthetic = build_cloud_message_params(
+            "90001",
+            Some("gev_join_1795600376797"),
+            &options,
+            "imei-1",
+        );
+        assert_eq!(p_synthetic["globalMsgId"], "0");
+        assert_eq!(
+            p_synthetic["msgIds"],
+            serde_json::json!(["8520765613925", "8544266097744"])
+        );
+
+        let p_zero = build_cloud_message_params("90001", Some("0"), &options, "imei-1");
+        assert_eq!(p_zero["globalMsgId"], "0");
+
+        let p_valid =
+            build_cloud_message_params("90001", Some("8544266097744"), &options, "imei-1");
+        assert_eq!(p_valid["globalMsgId"], "8544266097744");
+    }
+
+    #[test]
+    fn cloud_params_src_explicit_and_zero_fallback() {
+        use crate::models::CLOUD_MSG_SRC_LOADMORE;
+
+        assert_eq!(GetCloudMessageOptions::default().src, CLOUD_MSG_SRC_UNKNOWN);
+
+        let loadmore = build_cloud_message_params(
+            "90001",
+            Some("12345"),
+            &GetCloudMessageOptions {
+                is_old: true,
+                local_msg_ids: Vec::new(),
+                is_oa: false,
+                src: CLOUD_MSG_SRC_LOADMORE,
+            },
+            "imei-1",
+        );
+        assert_eq!(loadmore["src"], CLOUD_MSG_SRC_LOADMORE);
+
+        let zero_fallback = build_cloud_message_params(
+            "90001",
+            Some("12345"),
+            &GetCloudMessageOptions {
+                is_old: false,
+                local_msg_ids: Vec::new(),
+                is_oa: false,
+                src: 0,
+            },
+            "imei-1",
+        );
+        assert_eq!(zero_fallback["src"], CLOUD_MSG_SRC_UNKNOWN);
+    }
+
+    #[tokio::test]
+    async fn get_cloud_message_retries_server_yawning_with_nretry_and_retry_api_src() {
+        use std::sync::Mutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        use crate::models::CLOUD_MSG_SRC_LOADMORE;
+
+        let key = "0123456789abcdef0123456789abcdef";
+        let key_b64 =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, key.as_bytes());
+        let captured = Arc::new(Mutex::new(Vec::<(String, i64, bool)>::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let key_srv = key_b64.clone();
+
+        let srv_handle = tokio::spawn(async move {
+            for attempt_idx in 0..2usize {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let raw_req = String::from_utf8_lossy(&buf).to_string();
+                let first_line = raw_req.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                let parsed_url = url::Url::parse(&format!("http://localhost{path}")).unwrap();
+                let nretry = parsed_url
+                    .query_pairs()
+                    .find(|(k, _)| k == "nretry")
+                    .map(|(_, v)| v.to_string())
+                    .unwrap_or_default();
+                let enc_params = parsed_url
+                    .query_pairs()
+                    .find(|(k, _)| k == "params")
+                    .map(|(_, v)| v.to_string())
+                    .unwrap();
+                let dec: serde_json::Value =
+                    serde_json::from_str(&crypto::decode_aes(&key_srv, &enc_params).unwrap())
+                        .unwrap();
+                let src_val = dec["src"].as_i64().unwrap();
+                let has_nretry_hdr = raw_req
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("nretry:"));
+                captured_srv
+                    .lock()
+                    .unwrap()
+                    .push((nretry, src_val, has_nretry_hdr));
+
+                let body = if attempt_idx == 0 {
+                    let inner = serde_json::json!({
+                        "error_code": -1002,
+                        "error_message": "SERVER_YAWNING",
+                        "data": ""
+                    })
+                    .to_string();
+                    let enc = crypto::encode_aes(&key_srv, &inner).unwrap();
+                    serde_json::json!({
+                        "error_code": 0,
+                        "error_message": "",
+                        "data": enc
+                    })
+                    .to_string()
+                } else {
+                    let inner = serde_json::json!({
+                        "error_code": 0,
+                        "error_message": "",
+                        "data": {
+                            "error": 0,
+                            "hasMore": 0,
+                            "groupMsgs": [{
+                                "msgId": "777",
+                                "cliMsgId": "778",
+                                "msgType": "webchat",
+                                "uidFrom": "20002",
+                                "idTo": "90001",
+                                "ts": 1700000777,
+                                "content": "Recovered after yawning"
+                            }]
+                        }
+                    })
+                    .to_string();
+                    let enc = crypto::encode_aes(&key_srv, &inner).unwrap();
+                    serde_json::json!({
+                        "error_code": 0,
+                        "error_message": "",
+                        "data": enc
+                    })
+                    .to_string()
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let mut session = crate::auth::ZaloSession {
+            uid: "10001".into(),
+            imei: "imei-test".into(),
+            secret_key: key_b64,
+            language: "vi".into(),
+            user_agent: "ua".into(),
+            api_version: crate::version::ApiVersionInfo::default(),
+            computer_name: String::new(),
+            cookies: Vec::new(),
+            login_info: crate::models::LoginInfo::default(),
+            server_info: crate::models::ServerInfo::default(),
+            zpw_chts_new: Vec::new(),
+            zpw_ctrs_new: Vec::new(),
+        };
+        session.login_info.zpw_service_map_v3.group_cloud_message = vec![base_url];
+        let client = ZaloClient::from_session(session).unwrap();
+
+        let resp = client
+            .get_cloud_message(
+                "90001",
+                Some("500"),
+                &GetCloudMessageOptions {
+                    is_old: true,
+                    local_msg_ids: Vec::new(),
+                    is_oa: false,
+                    src: CLOUD_MSG_SRC_LOADMORE,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.error, 0);
+        assert_eq!(resp.messages.len(), 1);
+        assert_eq!(resp.messages[0].msg_id, "777");
+        assert_eq!(
+            resp.messages[0].content.as_text(),
+            Some("Recovered after yawning")
+        );
+
+        srv_handle.await.unwrap();
+        let reqs = captured.lock().unwrap();
+        assert_eq!(
+            *reqs,
+            vec![
+                ("0".to_string(), i64::from(CLOUD_MSG_SRC_LOADMORE), false),
+                ("1".to_string(), i64::from(CLOUD_MSG_SRC_RETRY_API), false),
+            ]
+        );
     }
 }

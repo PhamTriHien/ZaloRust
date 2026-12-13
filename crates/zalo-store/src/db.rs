@@ -467,7 +467,7 @@ const UPSERT_MESSAGE_SQL: &str = "
         ?17, ?18, ?19, ?20, ?21, ?22, ?23
     )
     ON CONFLICT(thread_id, thread_type, cli_msg_id) DO UPDATE SET
-        msg_id = CASE WHEN excluded.msg_id != '' THEN excluded.msg_id ELSE messages.msg_id END,
+        msg_id = CASE WHEN excluded.msg_id != '' AND excluded.msg_id != '0' THEN excluded.msg_id ELSE messages.msg_id END,
         uid_from = CASE WHEN excluded.uid_from != '' THEN excluded.uid_from ELSE messages.uid_from END,
         sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
         msg_type = CASE
@@ -475,22 +475,22 @@ const UPSERT_MESSAGE_SQL: &str = "
             WHEN messages.msg_type = '' THEN excluded.msg_type
             ELSE messages.msg_type
         END,
-        ts = excluded.ts,
+        ts = CASE WHEN excluded.ts > 0 THEN excluded.ts ELSE messages.ts END,
         delivery_state = CASE
             WHEN excluded.delivery_state = -1 AND messages.delivery_state <= 0 THEN -1
             ELSE MAX(messages.delivery_state, excluded.delivery_state)
         END,
         content_text = CASE
             WHEN excluded.msg_type IN ('chat.e2ee', 'group.e2ee')
+                 AND messages.msg_type != ''
                  AND messages.msg_type NOT IN ('chat.e2ee', 'group.e2ee')
-                 AND messages.content_text != ''
             THEN messages.content_text
             ELSE excluded.content_text
         END,
         content_json = CASE
             WHEN excluded.msg_type IN ('chat.e2ee', 'group.e2ee')
+                 AND messages.msg_type != ''
                  AND messages.msg_type NOT IN ('chat.e2ee', 'group.e2ee')
-                 AND messages.content_text != ''
             THEN messages.content_json
             ELSE excluded.content_json
         END,
@@ -502,7 +502,11 @@ const UPSERT_MESSAGE_SQL: &str = "
         END,
         is_recalled = MAX(messages.is_recalled, excluded.is_recalled),
         is_deleted = MAX(messages.is_deleted, excluded.is_deleted),
-        raw_cmd = excluded.raw_cmd,
+        raw_cmd = CASE
+            WHEN excluded.raw_cmd = 122 AND COALESCE(messages.raw_cmd, 0) NOT IN (0, 122)
+            THEN messages.raw_cmd
+            ELSE excluded.raw_cmd
+        END,
         raw_st = excluded.raw_st,
         raw_at = excluded.raw_at,
         extra_json = CASE
@@ -2814,7 +2818,7 @@ impl ZaloDb {
         target_msg_id: &str,
         half_window: usize,
     ) -> Result<Vec<DbMessage>> {
-        let trimmed = target_msg_id.trim();
+        let trimmed = normalize_message_id(target_msg_id);
         if trimmed.is_empty() {
             return Ok(Vec::new());
         }
@@ -2879,6 +2883,8 @@ impl ZaloDb {
         msg_id: &str,
         cli_msg_id: &str,
     ) -> Result<Option<DbMessage>> {
+        let msg_id = normalize_message_id(msg_id);
+        let cli_msg_id = normalize_message_id(cli_msg_id);
         if msg_id.is_empty() && cli_msg_id.is_empty() {
             return Ok(None);
         }
@@ -2972,6 +2978,100 @@ impl ZaloDb {
                AND msg_id != '' AND msg_id != '0' \
              ORDER BY ts ASC, id ASC LIMIT ?3",
         )?;
+        let rows = stmt.query_map(params![thread_id, thread_type, limit_i64], |row| row.get(0))?;
+        collect_rows(rows)
+    }
+
+    /// Returns the oldest positive message timestamp (`ts > 0`) and non-deleted message count for a thread.
+    pub fn get_oldest_message_ts_and_count(
+        &self,
+        thread_id: &str,
+        thread_type: i32,
+    ) -> Result<(Option<i64>, usize)> {
+        let conn = self.lock()?;
+        let (oldest_ts, cnt): (Option<i64>, i64) = conn.query_row(
+            "SELECT MIN(CASE WHEN ts > 0 THEN ts END), COUNT(*) \
+             FROM messages \
+             WHERE thread_id = ?1 AND thread_type = ?2 AND is_deleted = 0",
+            params![thread_id, thread_type],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok((oldest_ts, usize::try_from(cnt.max(0)).unwrap_or(0)))
+    }
+
+    /// Returns the oldest non-deleted, non-empty/non-zero ASCII-numeric server `msg_id` for a thread (`ORDER BY ts ASC, id ASC LIMIT 1`).
+    pub fn get_oldest_numeric_message_id(
+        &self,
+        thread_id: &str,
+        thread_type: i32,
+    ) -> Result<Option<String>> {
+        Ok(self
+            .query_numeric_message_ids(thread_id, thread_type, false, true, 1)?
+            .into_iter()
+            .next())
+    }
+
+    /// Returns the newest non-deleted, non-empty/non-zero ASCII-numeric server `msg_id` for a thread (`ORDER BY ts DESC, id DESC LIMIT 1`).
+    pub fn get_newest_numeric_message_id(
+        &self,
+        thread_id: &str,
+        thread_type: i32,
+    ) -> Result<Option<String>> {
+        Ok(self
+            .query_numeric_message_ids(thread_id, thread_type, false, false, 1)?
+            .into_iter()
+            .next())
+    }
+
+    /// Returns the newest non-deleted, non-empty/non-zero ASCII-numeric server `msg_id` for a thread,
+    /// excluding singleton preload preview rows (`raw_cmd = 122`).
+    pub fn get_newest_continuous_numeric_message_id(
+        &self,
+        thread_id: &str,
+        thread_type: i32,
+    ) -> Result<Option<String>> {
+        Ok(self
+            .query_numeric_message_ids(thread_id, thread_type, true, false, 1)?
+            .into_iter()
+            .next())
+    }
+
+    /// Returns up to `limit` oldest non-deleted, non-empty/non-zero ASCII-numeric server `msg_id` values for a thread (`ORDER BY ts ASC, id ASC`).
+    pub fn get_oldest_numeric_message_ids(
+        &self,
+        thread_id: &str,
+        thread_type: i32,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        self.query_numeric_message_ids(thread_id, thread_type, false, true, limit)
+    }
+
+    fn query_numeric_message_ids(
+        &self,
+        thread_id: &str,
+        thread_type: i32,
+        exclude_preload: bool,
+        ascending: bool,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock()?;
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let preload_filter = if exclude_preload {
+            " AND COALESCE(raw_cmd, 0) != 122"
+        } else {
+            ""
+        };
+        let order = if ascending { "ASC" } else { "DESC" };
+        let sql = format!(
+            "SELECT msg_id FROM messages \
+             WHERE thread_id = ?1 AND thread_type = ?2 AND is_deleted = 0 \
+               AND msg_id != '' AND msg_id != '0' AND msg_id NOT GLOB '*[^0-9]*'{preload_filter} \
+             ORDER BY ts {order}, id {order} LIMIT ?3"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![thread_id, thread_type, limit_i64], |row| row.get(0))?;
         collect_rows(rows)
     }
@@ -3338,6 +3438,8 @@ impl ZaloDb {
         uid: &str,
         new_icon: Option<&str>,
     ) -> Result<()> {
+        let msg_id = normalize_message_id(msg_id);
+        let cli_msg_id = normalize_message_id(cli_msg_id);
         if (msg_id.is_empty() && cli_msg_id.is_empty()) || uid.trim().is_empty() {
             return Ok(());
         }
@@ -3431,6 +3533,8 @@ impl ZaloDb {
         reaction: DbReaction,
         preserve_max_count: bool,
     ) -> Result<bool> {
+        let target_msg_id = normalize_message_id(target_msg_id);
+        let target_cli_msg_id = normalize_message_id(target_cli_msg_id);
         if target_msg_id.is_empty() && target_cli_msg_id.is_empty() {
             return Ok(false);
         }
@@ -3486,7 +3590,8 @@ impl ZaloDb {
         r_type: i32,
         delta: i32,
     ) -> Result<String> {
-        if thread_id.trim().is_empty() || msg_id.trim().is_empty() || uid.trim().is_empty() {
+        let msg_id = normalize_message_id(msg_id);
+        if thread_id.trim().is_empty() || msg_id.is_empty() || uid.trim().is_empty() {
             return Ok("[]".to_string());
         }
 
@@ -3580,8 +3685,8 @@ impl ZaloDb {
         seen_uids: &[String],
         deliver_uids: &[String],
     ) -> Result<bool> {
-        let msg_id = msg_id.trim();
-        let cli_msg_id = cli_msg_id.trim();
+        let msg_id = normalize_message_id(msg_id);
+        let cli_msg_id = normalize_message_id(cli_msg_id);
         if msg_id.is_empty() && cli_msg_id.is_empty() {
             return Ok(false);
         }
@@ -3716,6 +3821,8 @@ impl ZaloDb {
         cli_msg_id: &str,
         starred: bool,
     ) -> Result<bool> {
+        let msg_id = normalize_message_id(msg_id);
+        let cli_msg_id = normalize_message_id(cli_msg_id);
         if msg_id.is_empty() && cli_msg_id.is_empty() {
             return Ok(false);
         }
@@ -3774,7 +3881,8 @@ impl ZaloDb {
         msg_id: &str,
         tag: &str,
     ) -> Result<()> {
-        if thread_id.trim().is_empty() || msg_id.trim().is_empty() {
+        let msg_id = normalize_message_id(msg_id);
+        if thread_id.trim().is_empty() || msg_id.is_empty() {
             return Ok(());
         }
         let mut conn = self.lock()?;
@@ -3830,7 +3938,7 @@ impl ZaloDb {
             let msg_id: String = row.get(0)?;
             let cli_msg_id: String = row.get(1)?;
             let tag: String = row.get(2)?;
-            let key = if !msg_id.is_empty() {
+            let key = if !msg_id.is_empty() && msg_id != "0" {
                 msg_id
             } else {
                 cli_msg_id
@@ -3926,6 +4034,8 @@ impl ZaloDb {
         msg_id: &str,
         cli_msg_id: &str,
     ) -> Result<bool> {
+        let msg_id = normalize_message_id(msg_id);
+        let cli_msg_id = normalize_message_id(cli_msg_id);
         if msg_id.is_empty() && cli_msg_id.is_empty() {
             return Ok(false);
         }
@@ -4127,6 +4237,7 @@ impl ZaloDb {
         msg_id: &str,
         state: i32,
     ) -> Result<usize> {
+        let msg_id = normalize_message_id(msg_id);
         if msg_id.is_empty() {
             return Ok(0);
         }
@@ -7728,7 +7839,7 @@ fn repair_legacy_previews_and_hidden_group_events_tx(tx: &Transaction<'_>) -> Re
         let mut stmt = tx.prepare(
             "SELECT thread_id, thread_type, msg_id \
              FROM messages \
-             WHERE TRIM(msg_id) != '' \
+             WHERE TRIM(msg_id) != '' AND TRIM(msg_id) != '0' \
              GROUP BY thread_id, thread_type, msg_id \
              HAVING COUNT(*) > 1",
         )?;
@@ -7869,7 +7980,7 @@ fn repair_legacy_previews_and_hidden_group_events_tx(tx: &Transaction<'_>) -> Re
             .optional()?;
         match latest {
             Some(msg) => {
-                let new_last_id = if !msg.msg_id.is_empty() {
+                let new_last_id = if !msg.msg_id.is_empty() && msg.msg_id != "0" {
                     msg.msg_id.as_str()
                 } else {
                     msg.cli_msg_id.as_str()
@@ -8202,6 +8313,8 @@ fn set_message_flag_tx(
     cli_msg_id: &str,
     refresh_preview: bool,
 ) -> Result<bool> {
+    let msg_id = normalize_message_id(msg_id);
+    let cli_msg_id = normalize_message_id(cli_msg_id);
     if msg_id.is_empty() && cli_msg_id.is_empty() {
         return Ok(false);
     }
@@ -8287,7 +8400,7 @@ fn refresh_conversation_last_preview_tx(
     let now = now_millis();
     match latest {
         Some(msg) => {
-            let last_msg_id = if !msg.msg_id.is_empty() {
+            let last_msg_id = if !msg.msg_id.is_empty() && msg.msg_id != "0" {
                 msg.msg_id.as_str()
             } else {
                 msg.cli_msg_id.as_str()
@@ -10106,6 +10219,11 @@ fn dedup_nonempty_strings(items: &[String]) -> Vec<String> {
     out
 }
 
+fn normalize_message_id(id: &str) -> &str {
+    let trimmed = id.trim();
+    if trimmed == "0" { "" } else { trimmed }
+}
+
 fn execute_message_upsert(
     tx: &Transaction<'_>,
     lookup_stmt: &mut rusqlite::Statement<'_>,
@@ -10124,15 +10242,14 @@ fn execute_message_upsert_with_tag(
     msg: &DbMessage,
     cloud_tag: &str,
 ) -> Result<()> {
-    let trimmed_cli = msg.cli_msg_id.trim();
-    let normalized_cli = if trimmed_cli == "0" { "" } else { trimmed_cli };
-    let trimmed_msg_id = msg.msg_id.trim();
+    let normalized_cli = normalize_message_id(&msg.cli_msg_id);
+    let normalized_msg_id = normalize_message_id(&msg.msg_id);
 
     let resolved_cli_msg_id: String;
-    let effective_cli_msg_id: &str = if !trimmed_msg_id.is_empty() {
+    let effective_cli_msg_id: &str = if !normalized_msg_id.is_empty() {
         if let Some(existing_cli) = lookup_stmt
             .query_row(
-                params![msg.thread_id, msg.thread_type, trimmed_msg_id],
+                params![msg.thread_id, msg.thread_type, normalized_msg_id],
                 |row| row.get::<_, String>(0),
             )
             .optional()?
@@ -10176,7 +10293,7 @@ fn execute_message_upsert_with_tag(
         } else if !normalized_cli.is_empty() {
             normalized_cli
         } else {
-            resolved_cli_msg_id = format!("msg_{trimmed_msg_id}");
+            resolved_cli_msg_id = format!("msg_{normalized_msg_id}");
             resolved_cli_msg_id.as_str()
         }
     } else if !normalized_cli.is_empty() {
@@ -10206,7 +10323,7 @@ fn execute_message_upsert_with_tag(
     let quote_json = msg.quote.as_ref().map(serde_json::to_string).transpose()?;
     let reactions_json = serde_json::to_string(&msg.reactions)?;
     upsert_stmt.execute(params![
-        trimmed_msg_id,
+        normalized_msg_id,
         effective_cli_msg_id,
         msg.thread_id,
         msg.thread_type,
@@ -20202,6 +20319,262 @@ mod tests {
     }
 
     #[test]
+    fn numeric_message_id_queries_skip_synthetic_zero_empty_deleted_and_preload() {
+        let db = ZaloDb::open_in_memory().unwrap();
+        let make_msg = |thread_id: &str,
+                        thread_type: i32,
+                        cli_id: &str,
+                        msg_id: &str,
+                        ts: i64,
+                        raw_cmd: i32,
+                        is_deleted: bool| DbMessage {
+            thread_id: thread_id.into(),
+            thread_type,
+            cli_msg_id: cli_id.into(),
+            msg_id: msg_id.into(),
+            ts,
+            raw_cmd,
+            is_deleted,
+            content_text: format!("msg {cli_id}"),
+            content_json: "{}".into(),
+            ..Default::default()
+        };
+
+        db.upsert_message(&make_msg("g_num", thread_type::GROUP, "c_del_old", "50", 100, 0, true))
+            .unwrap();
+        db.upsert_message(&make_msg("g_num", thread_type::GROUP, "c_empty", "", 200, 0, false))
+            .unwrap();
+        db.upsert_message(&make_msg("g_num", thread_type::GROUP, "c_zero", "0", 300, 0, false))
+            .unwrap();
+        db.upsert_message(&make_msg(
+            "g_num",
+            thread_type::GROUP,
+            "c_join",
+            "gev_join_1795600376797",
+            400,
+            0,
+            false,
+        ))
+        .unwrap();
+        db.upsert_message(&make_msg("g_num", thread_type::GROUP, "c_alpha", "150a", 500, 0, false))
+            .unwrap();
+        db.upsert_message(&make_msg("g_num", thread_type::GROUP, "c1", "100", 1_000, 0, false))
+            .unwrap();
+        db.upsert_message(&make_msg("g_num", thread_type::GROUP, "c2a", "150", 1_500, 0, false))
+            .unwrap();
+        db.upsert_message(&make_msg("g_num", thread_type::GROUP, "c2b", "151", 1_500, 0, false))
+            .unwrap();
+        db.upsert_message(&make_msg("g_num", thread_type::GROUP, "c3", "200", 2_000, 501, false))
+            .unwrap();
+        db.upsert_message(&make_msg("g_num", thread_type::GROUP, "c_122", "300", 3_000, 122, false))
+            .unwrap();
+        db.upsert_message(&make_msg(
+            "g_num",
+            thread_type::GROUP,
+            "c_leave",
+            "gev_leave_1795600376800",
+            4_000,
+            0,
+            false,
+        ))
+        .unwrap();
+        db.upsert_message(&make_msg("g_num", thread_type::GROUP, "c_del_new", "400", 5_000, 0, true))
+            .unwrap();
+
+        assert_eq!(
+            db.get_oldest_numeric_message_id("g_num", thread_type::GROUP)
+                .unwrap()
+                .as_deref(),
+            Some("100")
+        );
+        assert_eq!(
+            db.get_newest_numeric_message_id("g_num", thread_type::GROUP)
+                .unwrap()
+                .as_deref(),
+            Some("300")
+        );
+        assert_eq!(
+            db.get_newest_continuous_numeric_message_id("g_num", thread_type::GROUP)
+                .unwrap()
+                .as_deref(),
+            Some("200")
+        );
+        assert!(
+            db.get_oldest_numeric_message_ids("g_num", thread_type::GROUP, 0)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            db.get_oldest_numeric_message_ids("g_num", thread_type::GROUP, 3)
+                .unwrap(),
+            vec!["100", "150", "151"]
+        );
+        assert_eq!(
+            db.get_oldest_numeric_message_ids("g_num", thread_type::GROUP, 10)
+                .unwrap(),
+            vec!["100", "150", "151", "200", "300"]
+        );
+
+        db.upsert_message(&make_msg(
+            "u_syn_only",
+            thread_type::USER,
+            "s1",
+            "gev_join_1795600376797",
+            1_000,
+            0,
+            false,
+        ))
+        .unwrap();
+        db.upsert_message(&make_msg(
+            "u_syn_only",
+            thread_type::USER,
+            "s2",
+            "gev_leave_1795600376800",
+            2_000,
+            0,
+            false,
+        ))
+        .unwrap();
+        db.upsert_message(&make_msg(
+            "u_syn_only",
+            thread_type::USER,
+            "s3",
+            "150a",
+            3_000,
+            0,
+            false,
+        ))
+        .unwrap();
+        db.upsert_message(&make_msg("u_syn_only", thread_type::USER, "s4", "", 4_000, 0, false))
+            .unwrap();
+        db.upsert_message(&make_msg("u_syn_only", thread_type::USER, "s5", "0", 5_000, 0, false))
+            .unwrap();
+        db.upsert_message(&make_msg(
+            "u_syn_only",
+            thread_type::USER,
+            "s6",
+            "900",
+            6_000,
+            0,
+            true,
+        ))
+        .unwrap();
+
+        assert_eq!(
+            db.get_oldest_numeric_message_id("u_syn_only", thread_type::USER)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            db.get_newest_numeric_message_id("u_syn_only", thread_type::USER)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            db.get_newest_continuous_numeric_message_id("u_syn_only", thread_type::USER)
+                .unwrap(),
+            None
+        );
+        assert!(
+            db.get_oldest_numeric_message_ids("u_syn_only", thread_type::USER, 5)
+                .unwrap()
+                .is_empty()
+        );
+
+        db.upsert_message(&make_msg(
+            "u_num_122_only",
+            thread_type::USER,
+            "p1",
+            "gev_join_1795600376797",
+            1_000,
+            0,
+            false,
+        ))
+        .unwrap();
+        db.upsert_message(&make_msg(
+            "u_num_122_only",
+            thread_type::USER,
+            "p2",
+            "999",
+            2_000,
+            122,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(
+            db.get_newest_numeric_message_id("u_num_122_only", thread_type::USER)
+                .unwrap()
+                .as_deref(),
+            Some("999")
+        );
+        assert_eq!(
+            db.get_newest_continuous_numeric_message_id("u_num_122_only", thread_type::USER)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn get_oldest_message_ts_and_count_handles_empty_deleted_and_non_positive_ts() {
+        let db = ZaloDb::open_in_memory().unwrap();
+        let make_msg = |thread_id: &str,
+                        thread_type: i32,
+                        cli_id: &str,
+                        msg_id: &str,
+                        ts: i64,
+                        is_deleted: bool| DbMessage {
+            thread_id: thread_id.into(),
+            thread_type,
+            cli_msg_id: cli_id.into(),
+            msg_id: msg_id.into(),
+            ts,
+            is_deleted,
+            content_text: format!("msg {cli_id}"),
+            content_json: "{}".into(),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            db.get_oldest_message_ts_and_count("empty_thread", thread_type::USER)
+                .unwrap(),
+            (None, 0)
+        );
+
+        db.upsert_message(&make_msg("u_nonpos", thread_type::USER, "c_zero", "1", 0, false))
+            .unwrap();
+        db.upsert_message(&make_msg("u_nonpos", thread_type::USER, "c_neg", "2", -50, false))
+            .unwrap();
+        db.upsert_message(&make_msg("u_nonpos", thread_type::USER, "c_del", "3", 500, true))
+            .unwrap();
+        assert_eq!(
+            db.get_oldest_message_ts_and_count("u_nonpos", thread_type::USER)
+                .unwrap(),
+            (None, 2)
+        );
+
+        db.upsert_message(&make_msg("g_meta", thread_type::GROUP, "g_del_old", "10", 50, true))
+            .unwrap();
+        db.upsert_message(&make_msg("g_meta", thread_type::GROUP, "g_zero", "11", 0, false))
+            .unwrap();
+        db.upsert_message(&make_msg("g_meta", thread_type::GROUP, "g_neg", "12", -10, false))
+            .unwrap();
+        db.upsert_message(&make_msg("g_meta", thread_type::GROUP, "g_first", "13", 1_000, false))
+            .unwrap();
+        db.upsert_message(&make_msg("g_meta", thread_type::GROUP, "g_second", "14", 2_500, false))
+            .unwrap();
+        db.upsert_message(&make_msg("g_meta", thread_type::GROUP, "g_del_new", "15", 3_000, true))
+            .unwrap();
+        db.upsert_message(&make_msg("g_meta", thread_type::USER, "u_other_type", "16", 10, false))
+            .unwrap();
+
+        assert_eq!(
+            db.get_oldest_message_ts_and_count("g_meta", thread_type::GROUP)
+                .unwrap(),
+            (Some(1_000), 4)
+        );
+    }
+
+    #[test]
     fn find_local_common_groups_matches_exact_uid_without_substring_false_positives() {
         let db = ZaloDb::open_in_memory().unwrap();
 
@@ -20370,5 +20743,213 @@ mod tests {
         assert!(db.set_user_alias("\tu_trim\n", "Anh B Updated").unwrap());
         let updated = db.get_user("u_trim").unwrap().unwrap();
         assert_eq!(updated.alias, "Anh B Updated");
+    }
+
+    #[test]
+    fn msg_id_zero_does_not_collide_on_upsert_or_startup_repair() {
+        let db = ZaloDb::open_in_memory().expect("open memory db");
+
+        let m1 = sample_msg("cli_zero_1", "0", 1_000, "First zero msg_id");
+        let m2 = sample_msg("cli_zero_2", "0", 2_000, "Second zero msg_id");
+        db.upsert_messages_batch(&[m1, m2]).unwrap();
+
+        let stored = db.get_messages("u1", thread_type::USER, 20, None).unwrap();
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[0].cli_msg_id, "cli_zero_1");
+        assert_eq!(stored[0].msg_id, "");
+        assert_eq!(stored[1].cli_msg_id, "cli_zero_2");
+        assert_eq!(stored[1].msg_id, "");
+
+        assert!(db
+            .get_message("u1", thread_type::USER, "0", "")
+            .unwrap()
+            .is_none());
+        let got_2 = db
+            .get_message("u1", thread_type::USER, "0", "cli_zero_2")
+            .unwrap()
+            .expect("lookup by cli_msg_id ignores msg_id='0'");
+        assert_eq!(got_2.cli_msg_id, "cli_zero_2");
+
+        assert!(!db
+            .mark_recalled("u1", thread_type::USER, "0", "")
+            .unwrap());
+        assert!(db
+            .mark_deleted("u1", thread_type::USER, "0", "cli_zero_2")
+            .unwrap());
+        let remaining = db.get_messages("u1", thread_type::USER, 20, None).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].cli_msg_id, "cli_zero_1");
+
+        let dir = std::env::temp_dir().join(format!(
+            "zalorust_msg_id_zero_repair_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_file = dir.join("zalo.db");
+
+        {
+            let file_db = ZaloDb::open(&db_file).expect("init file db");
+            let conn = file_db.lock().unwrap();
+            conn.execute_batch(
+                "
+                INSERT INTO conversations (thread_id, thread_type, title, avatar, last_msg_id, last_msg_preview, last_msg_sender, last_msg_ts, unread_count, updated_at)
+                VALUES ('u_legacy_zero', 0, 'Legacy Zero', '', '', '', '', 0, 0, 100);
+
+                INSERT INTO messages (msg_id, cli_msg_id, thread_id, thread_type, uid_from, sender_name, msg_type, content_text, content_json, ts, is_self, delivery_state)
+                VALUES
+                  ('0', 'cli_legacy_1', 'u_legacy_zero', 0, 'u_legacy_zero', 'Alice', 'webchat', 'Legacy one', '{}', 100, 0, 1),
+                  ('0', 'cli_legacy_2', 'u_legacy_zero', 0, 'u_legacy_zero', 'Alice', 'webchat', 'Legacy two', '{}', 200, 0, 1);
+                ",
+            )
+            .unwrap();
+        }
+
+        let reopened = ZaloDb::open(&db_file).expect("reopen triggers repair");
+        let legacy_msgs = reopened
+            .get_messages("u_legacy_zero", thread_type::USER, 20, None)
+            .unwrap();
+        assert_eq!(legacy_msgs.len(), 2);
+        assert_eq!(legacy_msgs[0].cli_msg_id, "cli_legacy_1");
+        assert_eq!(legacy_msgs[1].cli_msg_id, "cli_legacy_2");
+
+        assert!(reopened
+            .get_message("u_legacy_zero", thread_type::USER, "0", "")
+            .unwrap()
+            .is_none());
+        let only_two = reopened
+            .get_message("u_legacy_zero", thread_type::USER, "0", "cli_legacy_2")
+            .unwrap()
+            .expect("legacy lookup by cli_msg_id");
+        assert_eq!(only_two.cli_msg_id, "cli_legacy_2");
+
+        assert!(reopened
+            .mark_recalled("u_legacy_zero", thread_type::USER, "0", "cli_legacy_2")
+            .unwrap());
+        let first = reopened
+            .get_message("u_legacy_zero", thread_type::USER, "", "cli_legacy_1")
+            .unwrap()
+            .unwrap();
+        let second = reopened
+            .get_message("u_legacy_zero", thread_type::USER, "", "cli_legacy_2")
+            .unwrap()
+            .unwrap();
+        assert!(!first.is_recalled);
+        assert!(second.is_recalled);
+
+        let conv = reopened
+            .get_conversation("u_legacy_zero", thread_type::USER)
+            .unwrap()
+            .unwrap();
+        assert_eq!(conv.last_msg_id, "cli_legacy_2");
+
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upsert_message_protects_continuous_raw_cmd_and_positive_ts_from_preload_122() {
+        let db = ZaloDb::open_in_memory().expect("open memory db");
+
+        let mut msg_501 = sample_msg("cli_501", "msg_501", 5_000, "Continuous 501");
+        msg_501.raw_cmd = 501;
+        let mut msg_12500 = sample_msg("cli_12500", "msg_12500", 6_000, "Continuous 12500");
+        msg_12500.raw_cmd = 12_500;
+        db.upsert_messages_batch(&[msg_501, msg_12500]).unwrap();
+
+        let mut preload_over_501 = sample_msg("cli_501", "0", 0, "Continuous 501");
+        preload_over_501.raw_cmd = 122;
+        db.upsert_message(&preload_over_501).unwrap();
+
+        let mut preload_over_12500 = sample_msg("cli_12500", "msg_12500", 0, "Continuous 12500");
+        preload_over_12500.raw_cmd = 122;
+        db.upsert_message(&preload_over_12500).unwrap();
+
+        let got_501 = db
+            .get_message("u1", thread_type::USER, "", "cli_501")
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_501.raw_cmd, 501);
+        assert_eq!(got_501.ts, 5_000);
+        assert_eq!(got_501.msg_id, "msg_501");
+
+        let got_12500 = db
+            .get_message("u1", thread_type::USER, "", "cli_12500")
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_12500.raw_cmd, 12_500);
+        assert_eq!(got_12500.ts, 6_000);
+
+        let mut preload_first = sample_msg("cli_preload", "msg_preload", 0, "Preload");
+        preload_first.raw_cmd = 122;
+        db.upsert_message(&preload_first).unwrap();
+
+        let mut continuous_upgrade = sample_msg("cli_preload", "msg_preload", 7_000, "Continuous");
+        continuous_upgrade.raw_cmd = 501;
+        db.upsert_message(&continuous_upgrade).unwrap();
+
+        let upgraded = db
+            .get_message("u1", thread_type::USER, "msg_preload", "")
+            .unwrap()
+            .unwrap();
+        assert_eq!(upgraded.raw_cmd, 501);
+        assert_eq!(upgraded.ts, 7_000);
+    }
+
+    #[test]
+    fn upsert_message_protects_decrypted_e2ee_media_with_empty_content_text() {
+        let db = ZaloDb::open_in_memory().expect("open memory db");
+
+        let mut decrypted_photo = sample_msg("cli_e2ee_media_1", "msg_e2ee_media_1", 1_000, "");
+        decrypted_photo.msg_type = "chat.photo".to_string();
+        decrypted_photo.content_json = r#"{"url":"https://cdn.example/e2ee.jpg"}"#.to_string();
+        db.upsert_message(&decrypted_photo).unwrap();
+
+        let mut placeholder_1v1 = sample_msg(
+            "cli_e2ee_media_1",
+            "msg_e2ee_media_1",
+            1_000,
+            "[Tin nhắn đã được mã hóa đầu cuối]",
+        );
+        placeholder_1v1.msg_type = "chat.e2ee".to_string();
+        placeholder_1v1.content_json = r#"{"cipher":"stale_envelope"}"#.to_string();
+        db.upsert_message(&placeholder_1v1).unwrap();
+
+        let stored_photo = db
+            .get_message("u1", thread_type::USER, "msg_e2ee_media_1", "")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored_photo.msg_type, "chat.photo");
+        assert_eq!(stored_photo.content_text, "");
+        assert_eq!(
+            stored_photo.content_json,
+            r#"{"url":"https://cdn.example/e2ee.jpg"}"#
+        );
+
+        let mut decrypted_sticker = sample_msg("cli_e2ee_sticker", "msg_e2ee_sticker", 2_000, "");
+        decrypted_sticker.thread_id = "g1".to_string();
+        decrypted_sticker.thread_type = thread_type::GROUP;
+        decrypted_sticker.msg_type = "chat.sticker".to_string();
+        decrypted_sticker.content_json = r#"{"id":42,"catId":7}"#.to_string();
+        db.upsert_message(&decrypted_sticker).unwrap();
+
+        let mut placeholder_group = sample_msg(
+            "cli_e2ee_sticker",
+            "msg_e2ee_sticker",
+            2_000,
+            "[Tin nhắn đã được mã hóa đầu cuối]",
+        );
+        placeholder_group.thread_id = "g1".to_string();
+        placeholder_group.thread_type = thread_type::GROUP;
+        placeholder_group.msg_type = "group.e2ee".to_string();
+        placeholder_group.content_json = r#"{"cipher":"stale_group_envelope"}"#.to_string();
+        db.upsert_message(&placeholder_group).unwrap();
+
+        let stored_sticker = db
+            .get_message("g1", thread_type::GROUP, "msg_e2ee_sticker", "")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored_sticker.msg_type, "chat.sticker");
+        assert_eq!(stored_sticker.content_text, "");
+        assert_eq!(stored_sticker.content_json, r#"{"id":42,"catId":7}"#);
     }
 }

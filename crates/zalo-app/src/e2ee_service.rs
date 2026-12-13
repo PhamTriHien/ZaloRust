@@ -281,7 +281,7 @@ struct E2eeMemoryCache {
     sent_group_messages: HashMap<(String, i64), CachedGroupSentMessage>,
     sent_group_order: VecDeque<(String, i64)>,
     next_opk_offset: u32,
-    offline_cursors: HashMap<u16, String>,
+    offline_cursors: HashMap<(u16, u8), String>,
 }
 
 impl E2eeMemoryCache {
@@ -722,8 +722,8 @@ impl E2eeService {
         }
         selected.sort_by_key(|&(cmd, _)| {
             let prio = match cmd {
-                513 | 713 | 515 | 715 => 0u8,
-                516 | 517 => 1,
+                516 | 517 => 0u8,
+                513 | 713 | 515 | 715 => 1,
                 514 => 2,
                 518 | 519 => 3,
                 _ => 4,
@@ -784,10 +784,69 @@ impl E2eeService {
         }
         let [msg_cmd, extra_msg_cmd, ctrl_cmd] = self.offline_queue_commands();
         let ws = self.ws();
-        for cmd in [msg_cmd, extra_msg_cmd, ctrl_cmd, 518] {
-            ws.request_offline_queue(cmd, 1, true, None)?;
+        for cmd in [ctrl_cmd, msg_cmd, extra_msg_cmd, 518] {
+            ws.request_offline_queue(cmd, 0, true, None)?;
         }
         Ok(())
+    }
+
+    /// Persists the monotonic offline queue cursor `ws_q_{cmd}_{sub_cmd}` when `last_action_id`
+    /// is valid and newer than the stored value.
+    pub fn commit_offline_queue_cursor(&self, cmd: u16, sub_cmd: u8, last_action_id: Option<&str>) {
+        let Some(cursor) = normalize_offline_cursor(last_action_id) else {
+            return;
+        };
+        if !matches!(cmd, 518 | 519) {
+            let kv_key = format!("ws_q_{cmd}_{sub_cmd}");
+            let existing = self.inner.db.get_kv(&kv_key).ok().flatten();
+            if is_newer_offline_cursor(cursor, existing.as_deref()) {
+                let _ = self.inner.db.set_kv(&kv_key, cursor);
+            }
+        }
+    }
+
+    /// Requests the next offline queue page using `last_action_id` when `more == true`,
+    /// persisting `ws_q_{cmd}_{sub_cmd}` immediately only when `persist_cursor_now == true`.
+    /// Returns `Ok(true)` if a follow-up page was requested, or `Ok(false)` when pagination is complete
+    /// (`more == false`, missing cursor, or repeated cursor).
+    pub fn request_next_offline_page_with_persist(
+        &self,
+        cmd: u16,
+        sub_cmd: u8,
+        more: bool,
+        last_action_id: Option<&str>,
+        persist_cursor_now: bool,
+    ) -> Result<bool> {
+        let trimmed_cursor = normalize_offline_cursor(last_action_id);
+        if persist_cursor_now {
+            self.commit_offline_queue_cursor(cmd, sub_cmd, trimmed_cursor);
+        }
+        let cursor_key = (cmd, sub_cmd);
+        if !more {
+            let mut cache = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.offline_cursors.remove(&cursor_key);
+            return Ok(false);
+        }
+        let Some(cursor) = trimmed_cursor else {
+            let mut cache = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.offline_cursors.remove(&cursor_key);
+            return Ok(false);
+        };
+        {
+            let mut cache = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache
+                .offline_cursors
+                .get(&cursor_key)
+                .is_some_and(|prev| prev == cursor)
+            {
+                cache.offline_cursors.remove(&cursor_key);
+                return Ok(false);
+            }
+            cache.offline_cursors.insert(cursor_key, cursor.to_string());
+        }
+        self.ws()
+            .request_offline_queue(cmd, sub_cmd, false, Some(cursor))?;
+        Ok(true)
     }
 
     /// Requests the next offline queue page using `last_action_id` when `more == true`.
@@ -800,43 +859,7 @@ impl E2eeService {
         more: bool,
         last_action_id: Option<&str>,
     ) -> Result<bool> {
-        let trimmed_cursor = last_action_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "0");
-        if !matches!(cmd, 518 | 519)
-            && let Some(cursor) = trimmed_cursor
-        {
-            let kv_key = format!("ws_q_{cmd}_{sub_cmd}");
-            let existing = self.inner.db.get_kv(&kv_key).ok().flatten();
-            if is_newer_offline_cursor(cursor, existing.as_deref()) {
-                let _ = self.inner.db.set_kv(&kv_key, cursor);
-            }
-        }
-        if !more {
-            let mut cache = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache.offline_cursors.remove(&cmd);
-            return Ok(false);
-        }
-        let Some(cursor) = trimmed_cursor else {
-            let mut cache = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache.offline_cursors.remove(&cmd);
-            return Ok(false);
-        };
-        {
-            let mut cache = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if cache
-                .offline_cursors
-                .get(&cmd)
-                .is_some_and(|prev| prev == cursor)
-            {
-                cache.offline_cursors.remove(&cmd);
-                return Ok(false);
-            }
-            cache.offline_cursors.insert(cmd, cursor.to_string());
-        }
-        self.ws()
-            .request_offline_queue(cmd, sub_cmd, false, Some(cursor))?;
-        Ok(true)
+        self.request_next_offline_page_with_persist(cmd, sub_cmd, more, last_action_id, true)
     }
 
     /// Clears in-memory resend caches, OPK offset, and offline pagination cursors after a backup restore.
@@ -7164,8 +7187,14 @@ fn resolve_device_id(client: &ZaloClient) -> i32 {
     }
 }
 
+fn normalize_offline_cursor(last_action_id: Option<&str>) -> Option<&str> {
+    last_action_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "0")
+}
+
 fn is_newer_offline_cursor(candidate: &str, existing: Option<&str>) -> bool {
-    let Some(prev) = existing.map(str::trim).filter(|s| !s.is_empty() && *s != "0") else {
+    let Some(prev) = normalize_offline_cursor(existing) else {
         return true;
     };
     match (candidate.parse::<u128>(), prev.parse::<u128>()) {
@@ -8833,7 +8862,7 @@ mod tests {
                 enabled_thread_count: 3,
             });
             cache.next_opk_offset = 40;
-            cache.offline_cursors.insert(515, "cur-515".to_string());
+            cache.offline_cursors.insert((515, 0), "cur-515".to_string());
         }
 
         // Same UID rebind (e.g. WS reconnect / proxy update) must preserve all in-memory caches.
@@ -8846,7 +8875,10 @@ mod tests {
             let cache = svc.inner.cache.lock().unwrap();
             assert!(cache.sent_messages.contains_key(&42));
             assert_eq!(cache.next_opk_offset, 40);
-            assert_eq!(cache.offline_cursors.get(&515).map(String::as_str), Some("cur-515"));
+            assert_eq!(
+                cache.offline_cursors.get(&(515, 0)).map(String::as_str),
+                Some("cur-515")
+            );
         }
 
         // Switching to a different UID must clear caches and update transport.
@@ -10745,7 +10777,7 @@ mod tests {
         ws.stop();
 
         let recorded = sent_cmds.lock().unwrap().clone();
-        assert_eq!(recorded, vec![(515, 1), (715, 0), (517, 1), (518, 0)]);
+        assert_eq!(recorded, vec![(517, 1), (515, 1), (715, 0), (518, 0)]);
     }
 
     fn test_group_client_for_uid(uid: &str, base_url: &str, api_type: u32) -> ZaloClient {
@@ -12000,7 +12032,7 @@ mod tests {
         {
             let mut cache = svc.inner.cache.lock().unwrap();
             cache.next_opk_offset = 20;
-            cache.offline_cursors.insert(514, "cur".to_string());
+            cache.offline_cursors.insert((514, 0), "cur".to_string());
         }
         svc.reset_memory_cache_after_restore().await;
         {
@@ -12315,14 +12347,14 @@ mod tests {
 
         let frames = captured_q.lock().unwrap().clone();
         assert_eq!(frames.len(), 4);
-        assert_eq!(frames[1].0, 515);
+        assert_eq!(frames[1].0, 517);
         assert_eq!(frames[1].1, 0);
         assert_eq!(frames[1].2["first"], true);
-        assert_eq!(frames[1].2["lastId"], "cur-515-a");
-        assert_eq!(frames[2].0, 517);
+        assert_eq!(frames[1].2["lastId"], "cur-517-b");
+        assert_eq!(frames[2].0, 515);
         assert_eq!(frames[2].1, 0);
         assert_eq!(frames[2].2["first"], true);
-        assert_eq!(frames[2].2["lastId"], "cur-517-b");
+        assert_eq!(frames[2].2["lastId"], "cur-515-a");
         assert_eq!(frames[3].0, 518);
         assert_eq!(frames[3].1, 0);
         assert_eq!(frames[3].2["first"], true);
@@ -12717,5 +12749,194 @@ mod tests {
         assert_eq!(frames[4].1, 0);
         assert_eq!(frames[4].2["first"], true);
         assert_eq!(frames[4].2["lastId"], "1");
+    }
+
+    #[tokio::test]
+    async fn sync_advertised_control_priority_and_deferred_cursor_commit_sub_cmd_isolation() {
+        async fn spawn_capture_server(
+            expected_frames: usize,
+        ) -> (
+            std::net::SocketAddr,
+            Arc<Mutex<Vec<(u16, u8, serde_json::Value)>>>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let captured = Arc::new(Mutex::new(Vec::<(u16, u8, serde_json::Value)>::new()));
+            let captured_srv = Arc::clone(&captured);
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 4096];
+                let n = sock.read(&mut req_buf).await.unwrap();
+                let req = String::from_utf8_lossy(&req_buf[..n]).to_string();
+                let ws_key = req
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("sec-websocket-key")
+                            .then(|| v.trim().to_string())
+                    })
+                    .unwrap();
+                let accept = sha1_ws_accept(&ws_key);
+                let resp = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                sock.flush().await.unwrap();
+
+                let key_frame =
+                    zalo_proto::ws::encode_ws_frame(1, 1, 1, &serde_json::json!({ "key": "k" }))
+                        .unwrap();
+                write_mock_ws_binary(&mut sock, &key_frame).await;
+
+                loop {
+                    let Some((opcode, payload)) = read_mock_ws_frame(&mut sock).await else {
+                        break;
+                    };
+                    if opcode == 0x8 {
+                        break;
+                    }
+                    if opcode == 0x2 && payload.len() >= 4 {
+                        let cmd = u16::from_le_bytes([payload[1], payload[2]]);
+                        let sub_cmd = payload[3];
+                        if cmd != 2 {
+                            let body: serde_json::Value =
+                                serde_json::from_slice(&payload[4..]).unwrap_or_default();
+                            captured_srv.lock().unwrap().push((cmd, sub_cmd, body));
+                        }
+                        if captured_srv.lock().unwrap().len() >= expected_frames {
+                            break;
+                        }
+                    }
+                }
+            });
+            (addr, captured, srv)
+        }
+
+        let (web_addr, web_captured, web_srv) = spawn_capture_server(7).await;
+        let db = ZaloDb::open_in_memory().unwrap();
+        db.set_kv("ws_q_515_0", "100").unwrap();
+        db.set_kv("ws_q_515_1", "500").unwrap();
+
+        let web_client = test_client_for_uid("999999", "http://127.0.0.1:1", DEFAULT_API_TYPE);
+        let web_ws = test_ws_handle_with_url(&web_client, &format!("ws://{web_addr}/ws"));
+        let web_svc = E2eeService::new(db.clone(), web_client, web_ws.clone());
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        let web_sent = web_svc
+            .sync_advertised_offline_queues(&[(515, 0), (715, 0), (517, 0), (518, 0)])
+            .unwrap();
+        assert_eq!(web_sent, 4);
+
+        assert!(
+            web_svc
+                .request_next_offline_page_with_persist(515, 0, true, Some("110"), false)
+                .unwrap()
+        );
+        assert_eq!(db.get_kv("ws_q_515_0").unwrap().as_deref(), Some("100"));
+
+        assert!(
+            web_svc
+                .request_next_offline_page_with_persist(515, 1, true, Some("110"), false)
+                .unwrap()
+        );
+        assert_eq!(db.get_kv("ws_q_515_1").unwrap().as_deref(), Some("500"));
+        {
+            let cache = web_svc.inner.cache.lock().unwrap();
+            assert_eq!(
+                cache.offline_cursors.get(&(515, 0)).map(String::as_str),
+                Some("110")
+            );
+            assert_eq!(
+                cache.offline_cursors.get(&(515, 1)).map(String::as_str),
+                Some("110")
+            );
+        }
+
+        assert!(
+            !web_svc
+                .request_next_offline_page_with_persist(515, 0, true, Some("110"), false)
+                .unwrap()
+        );
+        {
+            let cache = web_svc.inner.cache.lock().unwrap();
+            assert!(!cache.offline_cursors.contains_key(&(515, 0)));
+            assert_eq!(
+                cache.offline_cursors.get(&(515, 1)).map(String::as_str),
+                Some("110")
+            );
+        }
+
+        assert!(
+            web_svc
+                .request_next_offline_page_with_persist(515, 1, true, Some("510"), false)
+                .unwrap()
+        );
+        assert_eq!(db.get_kv("ws_q_515_1").unwrap().as_deref(), Some("500"));
+
+        assert!(
+            !web_svc
+                .request_next_offline_page_with_persist(515, 0, false, Some("120"), false)
+                .unwrap()
+        );
+        assert_eq!(db.get_kv("ws_q_515_0").unwrap().as_deref(), Some("100"));
+
+        web_svc.commit_offline_queue_cursor(515, 0, Some(" 0 "));
+        web_svc.commit_offline_queue_cursor(515, 0, Some("99"));
+        assert_eq!(db.get_kv("ws_q_515_0").unwrap().as_deref(), Some("100"));
+
+        web_svc.commit_offline_queue_cursor(515, 0, Some(" 120 "));
+        assert_eq!(db.get_kv("ws_q_515_0").unwrap().as_deref(), Some("120"));
+        assert_eq!(db.get_kv("ws_q_515_1").unwrap().as_deref(), Some("500"));
+
+        web_svc.commit_offline_queue_cursor(515, 1, Some("510"));
+        assert_eq!(db.get_kv("ws_q_515_1").unwrap().as_deref(), Some("510"));
+        assert_eq!(db.get_kv("ws_q_515_0").unwrap().as_deref(), Some("120"));
+
+        web_svc.commit_offline_queue_cursor(518, 0, Some("999"));
+        web_svc.commit_offline_queue_cursor(519, 0, Some("999"));
+        assert!(db.get_kv("ws_q_518_0").unwrap().is_none());
+        assert!(db.get_kv("ws_q_519_0").unwrap().is_none());
+
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), web_srv).await;
+        web_ws.stop();
+
+        let web_frames = web_captured.lock().unwrap().clone();
+        assert_eq!(web_frames.len(), 7);
+        let web_sync_order: Vec<(u16, u8)> =
+            web_frames[..4].iter().map(|(c, s, _)| (*c, *s)).collect();
+        assert_eq!(web_sync_order, vec![(517, 0), (515, 0), (715, 0), (518, 0)]);
+        assert_eq!((web_frames[4].0, web_frames[4].1), (515, 0));
+        assert_eq!(web_frames[4].2["first"], false);
+        assert_eq!(web_frames[4].2["lastId"], "110");
+        assert_eq!((web_frames[5].0, web_frames[5].1), (515, 1));
+        assert_eq!(web_frames[5].2["first"], false);
+        assert_eq!(web_frames[5].2["lastId"], "110");
+        assert_eq!((web_frames[6].0, web_frames[6].1), (515, 1));
+        assert_eq!(web_frames[6].2["first"], false);
+        assert_eq!(web_frames[6].2["lastId"], "510");
+
+        let (pc_addr, pc_captured, pc_srv) = spawn_capture_server(5).await;
+        let pc_db = ZaloDb::open_in_memory().unwrap();
+        let pc_client = test_client_for_uid("111111", "http://127.0.0.1:1", DESKTOP_WIN_API_TYPE);
+        let pc_ws = test_ws_handle_with_url(&pc_client, &format!("ws://{pc_addr}/ws"));
+        let pc_svc = E2eeService::new(pc_db, pc_client, pc_ws.clone());
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        let pc_sent = pc_svc
+            .sync_advertised_offline_queues(&[(513, 0), (713, 0), (516, 0), (514, 0), (519, 0)])
+            .unwrap();
+        assert_eq!(pc_sent, 5);
+
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), pc_srv).await;
+        pc_ws.stop();
+
+        let pc_frames = pc_captured.lock().unwrap().clone();
+        let pc_sync_order: Vec<(u16, u8)> = pc_frames.iter().map(|(c, s, _)| (*c, *s)).collect();
+        assert_eq!(
+            pc_sync_order,
+            vec![(516, 0), (513, 0), (713, 0), (514, 0), (519, 0)]
+        );
     }
 }

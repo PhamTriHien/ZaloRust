@@ -5392,6 +5392,22 @@ fn draw_messages(
     let mut top_visible_divider_showing = false;
 
     let lang = state.settings.ui_language.clone();
+    let scroll_up_input = ui.input(|i| {
+        i.smooth_scroll_delta.y > 0.0
+            || i.raw.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::MouseWheel {
+                        delta,
+                        modifiers,
+                        ..
+                    } if delta.y > 0.0
+                        && !modifiers.shift
+                        && !modifiers.command
+                        && !modifiers.ctrl
+                )
+            })
+    });
     let scroll_out = scroll_area.show(ui, |ui| {
         let clip_rect = ui.clip_rect();
         let mut content_top_y = 0.0f32;
@@ -5399,6 +5415,14 @@ fn draw_messages(
             .inner_margin(Margin::symmetric(16, 12))
             .show(ui, |ui| {
                 content_top_y = ui.min_rect().top();
+                let is_cloud = (thread.thread_type == ThreadType::User
+                    && !state.send2me_id.is_empty()
+                    && thread.thread_id == state.send2me_id)
+                    || state.conversations.iter().any(|c| {
+                        c.thread_id == thread.thread_id
+                            && c.thread_type == thread.db_type()
+                            && c.is_cloud
+                    });
                 if has_more {
                     let is_loading =
                         state.loading_history_thread.as_deref() == Some(thread_map_key);
@@ -5427,6 +5451,75 @@ fn draw_messages(
                             state.loading_history_thread = Some(thread_map_key.to_string());
                             mem.last_auto_load_ms = now_ms;
                             runtime.send(UiCommand::LoadOlderMessages(thread.clone()));
+                        }
+                    });
+                    ui.add_space(8.0);
+                } else if !is_cloud {
+                    let sync_active = state.mobile_sync.is_active();
+                    let sync_this_thread =
+                        state.mobile_sync.target_thread.as_ref() == Some(thread);
+                    ui.vertical_centered(|ui| {
+                        if sync_active {
+                            let lbl = if sync_this_thread {
+                                state
+                                    .mobile_sync
+                                    .display_text()
+                                    .map(|s| crate::i18n::tr(&lang, s).to_string())
+                                    .unwrap_or_else(|| {
+                                        crate::i18n::tr(&lang, "Đang đồng bộ từ điện thoại...")
+                                            .to_string()
+                                    })
+                            } else {
+                                crate::i18n::tr(&lang, "Đang đồng bộ từ điện thoại...").to_string()
+                            };
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(theme::regular(lbl, 12.0, pal.text_muted));
+                            });
+                        } else {
+                            if !messages.is_empty() {
+                                ui.label(theme::regular(
+                                    crate::i18n::tr(
+                                        &lang,
+                                        "Chưa có thêm tin nhắn cũ trên máy này",
+                                    ),
+                                    11.5,
+                                    pal.text_muted,
+                                ));
+                            }
+                            if sync_this_thread
+                                && matches!(
+                                    state.mobile_sync.phase,
+                                    crate::state::MobileSyncPhase::Failed
+                                )
+                                && let Some(err) = state
+                                    .mobile_sync
+                                    .error_message
+                                    .as_deref()
+                                    .filter(|s| !s.trim().is_empty())
+                            {
+                                ui.label(theme::regular(
+                                    crate::i18n::tr(&lang, err.trim()),
+                                    11.5,
+                                    pal.danger_red,
+                                ));
+                            }
+                            if ui
+                                .add(
+                                    Button::new(theme::regular(
+                                        crate::i18n::tr(&lang, "Đồng bộ từ điện thoại"),
+                                        12.0,
+                                        pal.accent_blue,
+                                    ))
+                                    .small(),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                runtime.send(UiCommand::RequestConversationMobileSync(
+                                    thread.clone(),
+                                ));
+                            }
                         }
                     });
                     ui.add_space(8.0);
@@ -5785,12 +5878,16 @@ fn draw_messages(
         }
     }
 
+    let scroll_up_intent = scroll_up_input
+        && (is_popout || matches!(state.modal, ModalKind::None))
+        && ui.rect_contains_pointer(scroll_out.inner_rect);
     if has_more
-        && state.loading_history_thread.is_none()
+        && state.loading_history_thread.as_deref() != Some(thread_map_key)
         && mem.frames_in_thread >= 3
         && !scrolled_to_bottom_now
         && mem.pending_offset_override.is_none()
         && offset_y <= 48.0
+        && (max_offset_y > 1.0 || scroll_up_intent)
         && !did_prepend
         && now_ms - mem.last_auto_load_ms > 900
     {
@@ -10106,19 +10203,15 @@ fn hash_attachment_media_dims_if_needed(
         return;
     }
 
-    if !missing_dims {
-        return;
-    }
-
     if let Some(bank_card) = parse_bank_transfer_card_info(msg) {
-        if !bank_card.qr_url.is_empty() {
+        if missing_dims && !bank_card.qr_url.is_empty() {
             let key = avatar::image_key_for_url("bank_qr", &bank_card.qr_url);
             state.textures.contains_key(&key).hash(hasher);
         }
         return;
     }
     if let Some(zcard) = parse_zinstant_card_info(msg) {
-        if zcard.carousel_items.len() <= 1 && !zcard.thumb_url.trim().is_empty() {
+        if missing_dims && zcard.carousel_items.len() <= 1 && !zcard.thumb_url.trim().is_empty() {
             let key = avatar::image_key_for_url("zinst_img", zcard.thumb_url.trim());
             hash_media_dim(state, &key, hasher);
         }
@@ -10132,6 +10225,7 @@ fn hash_attachment_media_dims_if_needed(
                 let key = avatar::image_key_for_url("msg_img", thumb_url);
                 hash_media_dim(state, &key, hasher);
             }
+            return;
         }
         AttachmentRenderKind::Gif => {
             let gif_url = if !att.url.is_empty() {
@@ -10145,6 +10239,7 @@ fn hash_attachment_media_dims_if_needed(
                 let key = avatar::image_key_for_url("msg_gif", gif_url);
                 hash_media_dim(state, &key, hasher);
             }
+            return;
         }
         AttachmentRenderKind::Video => {
             let thumb_url = att.thumb_url.trim();
@@ -10159,7 +10254,16 @@ fn hash_attachment_media_dims_if_needed(
                 })
                 .map(|d| (d.x.to_bits(), d.y.to_bits()));
             dim.hash(hasher);
+            return;
         }
+        _ => {}
+    }
+
+    if !missing_dims {
+        return;
+    }
+
+    match att.kind {
         AttachmentRenderKind::Ecard => {
             let href_url = att.url.trim();
             let thumb_url = att.thumb_url.trim();
@@ -11157,6 +11261,7 @@ fn draw_photo_content(
     if on_screen {
         if let Some(tex) = current_animated_or_static_tex(ui.ctx(), state, &key, now_ms, true) {
             egui::Image::new(&tex)
+                .uv(avatar::aspect_fill_uv(tex.size_vec2(), rect.size()))
                 .fit_to_exact_size(box_size)
                 .corner_radius(CornerRadius::same(10))
                 .paint_at(ui, rect);
@@ -11296,6 +11401,7 @@ fn draw_gif_content(
     if on_screen {
         if let Some(tex) = current_animated_or_static_tex(ui.ctx(), state, &key, now_ms, true) {
             egui::Image::new(&tex)
+                .uv(avatar::aspect_fill_uv(tex.size_vec2(), rect.size()))
                 .fit_to_exact_size(box_size)
                 .corner_radius(CornerRadius::same(10))
                 .paint_at(ui, rect);
@@ -11967,240 +12073,293 @@ fn draw_video_card(
         .as_deref()
         .and_then(|k| peek_media_tex_dim(state, k))
         .or_else(|| local_key.as_deref().and_then(|k| peek_media_tex_dim(state, k)));
-    let max_w = ui.available_width().clamp(160.0, 290.0);
-    let box_size = compute_media_box_size(att.width, att.height, tex_dim, max_w, 210.0);
+    let avail_w = ui.available_width().max(120.0);
+    let max_w = avail_w.min(320.0);
+    let box_size = compute_media_box_size(att.width, att.height, tex_dim, max_w, 300.0);
+    let card_w = box_size.x.clamp(avail_w.min(180.0), max_w);
     let sense = if state.multi_select_mode {
         Sense::hover()
     } else {
         Sense::click()
     };
-    let (rect, mut resp) = ui.allocate_exact_size(box_size, sense);
-    let near_vp = is_media_near_viewport(ui, rect);
-    let on_screen = !ui.is_sizing_pass() && ui.is_rect_visible(rect);
-
-    if let Some(ref rk) = remote_key {
-        request_media_texture_if_needed(state, runtime, rk, thumb_url, now_ms, !near_vp);
-    }
-    let has_remote_tex = remote_key
-        .as_deref()
-        .is_some_and(|k| peek_media_tex_dim(state, k).is_some());
-    let has_local_tex = local_key
-        .as_deref()
-        .is_some_and(|k| peek_media_tex_dim(state, k).is_some());
-    if near_vp
-        && !has_remote_tex
-        && !has_local_tex
-        && let Some(ref lk) = local_key
-    {
-        let remote_failed = remote_key
-            .as_deref()
-            .is_some_and(|k| state.is_image_failed(k, now_ms));
-        let should_request_local = (thumb_url.is_empty() || remote_failed)
-            && !att.url.trim().is_empty()
-            && !state.is_image_failed(lk, now_ms);
-        if should_request_local {
-            let req_id = Id::unique(("vid_local_req", vid_msg_id.as_str(), att.url.as_str()));
-            let requested = ui
-                .ctx()
-                .data(|d| d.get_temp::<bool>(req_id).unwrap_or(false));
-            if !requested {
-                ui.ctx().data_mut(|d| d.insert_temp(req_id, true));
-                runtime.send(UiCommand::RequestVideoLocalThumb {
-                    msg_id: vid_msg_id.clone(),
-                    url: att.url.clone(),
-                });
-            }
-        }
-    }
-
     let upload_entry = (msg.delivery_state == delivery_state::SENDING)
         .then(|| lookup_upload_progress(state, &thread.thread_id, msg))
         .flatten();
     let download_entry = (!att.url.is_empty())
         .then(|| lookup_download_progress(state, &att.url))
         .flatten();
+    let lang = state.settings.ui_language.clone();
 
-    if on_screen {
-        let tex_opt = remote_key
-            .as_deref()
-            .and_then(|k| current_animated_or_static_tex(ui.ctx(), state, k, now_ms, true))
-            .or_else(|| {
-                local_key
+    ui.allocate_ui_with_layout(
+        Vec2::new(card_w, 0.0),
+        Layout::top_down(Align::Min),
+        |ui| {
+            ui.set_width(card_w);
+            ui.set_max_width(card_w);
+
+            let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(card_w, box_size.y), sense);
+            let near_vp = is_media_near_viewport(ui, rect);
+            let on_screen = !ui.is_sizing_pass() && ui.is_rect_visible(rect);
+
+            if let Some(ref rk) = remote_key {
+                request_media_texture_if_needed(state, runtime, rk, thumb_url, now_ms, !near_vp);
+            }
+            let has_remote_tex = remote_key
+                .as_deref()
+                .is_some_and(|k| peek_media_tex_dim(state, k).is_some());
+            let has_local_tex = local_key
+                .as_deref()
+                .is_some_and(|k| peek_media_tex_dim(state, k).is_some());
+            if near_vp
+                && !has_remote_tex
+                && !has_local_tex
+                && let Some(ref lk) = local_key
+            {
+                let remote_failed = remote_key
+                    .as_deref()
+                    .is_some_and(|k| state.is_image_failed(k, now_ms));
+                let should_request_local = (thumb_url.is_empty() || remote_failed)
+                    && !att.url.trim().is_empty()
+                    && !state.is_image_failed(lk, now_ms);
+                if should_request_local {
+                    let req_id =
+                        Id::unique(("vid_local_req", vid_msg_id.as_str(), att.url.as_str()));
+                    let requested = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<bool>(req_id).unwrap_or(false));
+                    if !requested {
+                        ui.ctx().data_mut(|d| d.insert_temp(req_id, true));
+                        runtime.send(UiCommand::RequestVideoLocalThumb {
+                            msg_id: vid_msg_id.clone(),
+                            url: att.url.clone(),
+                        });
+                    }
+                }
+            }
+
+            if on_screen {
+                let vid_bg = if theme::is_glass_theme(state.theme) {
+                    Color32::from_rgba_unmultiplied(0x11, 0x14, 0x18, 225)
+                } else {
+                    Color32::from_rgb(0x14, 0x18, 0x20)
+                };
+                ui.painter()
+                    .rect_filled(rect, CornerRadius::same(10), vid_bg);
+
+                let tex_opt = remote_key
                     .as_deref()
                     .and_then(|k| current_animated_or_static_tex(ui.ctx(), state, k, now_ms, true))
-            });
-        if let Some(tex) = tex_opt {
-            egui::Image::new(&tex)
-                .fit_to_exact_size(box_size)
-                .corner_radius(CornerRadius::same(10))
-                .paint_at(ui, rect);
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(10), Color32::from_black_alpha(78));
-        } else {
-            let vid_bg = if theme::is_glass_theme(state.theme) {
-                Color32::from_rgba_unmultiplied(0x1E, 0x29, 0x3B, 210)
-            } else {
-                Color32::from_rgb(0x1E, 0x29, 0x3B)
-            };
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(10), vid_bg);
-        }
+                    .or_else(|| {
+                        local_key.as_deref().and_then(|k| {
+                            current_animated_or_static_tex(ui.ctx(), state, k, now_ms, true)
+                        })
+                    });
+                if let Some(tex) = tex_opt {
+                    if (card_w - box_size.x) <= 16.0 {
+                        egui::Image::new(&tex)
+                            .uv(avatar::aspect_fill_uv(tex.size_vec2(), rect.size()))
+                            .fit_to_exact_size(rect.size())
+                            .corner_radius(CornerRadius::same(10))
+                            .paint_at(ui, rect);
+                    } else {
+                        let media_rect = Rect::from_center_size(rect.center(), box_size);
+                        egui::Image::new(&tex)
+                            .uv(avatar::aspect_fill_uv(tex.size_vec2(), media_rect.size()))
+                            .fit_to_exact_size(media_rect.size())
+                            .corner_radius(CornerRadius::same(8))
+                            .paint_at(ui, media_rect);
+                    }
+                    ui.painter().rect_filled(
+                        rect,
+                        CornerRadius::same(10),
+                        Color32::from_black_alpha(68),
+                    );
+                }
 
-        let play_circle_r = 22.0;
-        ui.painter()
-            .circle_filled(rect.center(), play_circle_r, Color32::from_black_alpha(130));
-        ui.painter().circle_stroke(
-            rect.center(),
-            play_circle_r,
-            Stroke::new(1.5, Color32::from_white_alpha(200)),
-        );
-        icons::paint_icon(
-            ui.painter(),
-            pos2(rect.center().x + 1.5, rect.center().y),
-            18.0,
-            IconKind::Play,
-            Color32::WHITE,
-        );
+                let play_circle_r = 22.0;
+                ui.painter().circle_filled(
+                    rect.center(),
+                    play_circle_r,
+                    Color32::from_black_alpha(130),
+                );
+                ui.painter().circle_stroke(
+                    rect.center(),
+                    play_circle_r,
+                    Stroke::new(1.5, Color32::from_white_alpha(200)),
+                );
+                icons::paint_icon(
+                    ui.painter(),
+                    pos2(rect.center().x + 1.5, rect.center().y),
+                    18.0,
+                    IconKind::Play,
+                    Color32::WHITE,
+                );
 
-        if msg.delivery_state == delivery_state::SENDING {
-            let badge_text = if let Some((_, (prog, done_b, total_b))) = upload_entry {
-                format!(
-                    "Đang tải lên... {}%",
-                    progress_percent(prog, done_b, total_b)
-                )
-            } else {
-                "Đang tải lên...".to_string()
-            };
-            let upload_galley = ui.painter().layout_no_wrap(
-                badge_text,
-                FontId::proportional(theme::scaled_size(11.0)),
-                Color32::WHITE,
-            );
-            let badge_rect = Rect::from_min_size(
-                pos2(rect.left() + 8.0, rect.top() + 8.0),
-                Vec2::new(upload_galley.size().x + 12.0, 18.0),
-            );
-            ui.painter().rect_filled(
-                badge_rect,
-                CornerRadius::same(9),
-                Color32::from_black_alpha(165),
-            );
-            ui.painter().galley(
-                pos2(
-                    badge_rect.left() + 6.0,
-                    badge_rect.center().y - upload_galley.size().y * 0.5,
-                ),
-                upload_galley,
-                Color32::WHITE,
-            );
-        }
+                if msg.delivery_state == delivery_state::SENDING {
+                    let badge_text = if let Some((_, (prog, done_b, total_b))) = upload_entry {
+                        format!(
+                            "Đang tải lên... {}%",
+                            progress_percent(prog, done_b, total_b)
+                        )
+                    } else {
+                        "Đang tải lên...".to_string()
+                    };
+                    let upload_galley = ui.painter().layout_no_wrap(
+                        badge_text,
+                        FontId::proportional(theme::scaled_size(11.0)),
+                        Color32::WHITE,
+                    );
+                    let badge_rect = Rect::from_min_size(
+                        pos2(rect.left() + 8.0, rect.top() + 8.0),
+                        Vec2::new(upload_galley.size().x + 12.0, 18.0),
+                    );
+                    ui.painter().rect_filled(
+                        badge_rect,
+                        CornerRadius::same(9),
+                        Color32::from_black_alpha(165),
+                    );
+                    ui.painter().galley(
+                        pos2(
+                            badge_rect.left() + 6.0,
+                            badge_rect.center().y - upload_galley.size().y * 0.5,
+                        ),
+                        upload_galley,
+                        Color32::WHITE,
+                    );
+                }
 
-        let dur_ms = att.duration_ms;
-        if dur_ms > 0 {
-            let dur_label = format_duration_secs((dur_ms as f32) / 1000.0);
-            let galley = ui.painter().layout_no_wrap(
-                dur_label,
-                FontId::proportional(theme::scaled_size(11.0)),
-                Color32::WHITE,
-            );
-            let pill_rect = Rect::from_min_size(
-                pos2(rect.left() + 8.0, rect.bottom() - 26.0),
-                Vec2::new(galley.size().x + 12.0, 18.0),
-            );
-            ui.painter().rect_filled(
-                pill_rect,
-                CornerRadius::same(9),
-                Color32::from_black_alpha(150),
-            );
-            ui.painter().galley(
-                pos2(
-                    pill_rect.left() + 6.0,
-                    pill_rect.center().y - galley.size().y * 0.5,
-                ),
-                galley,
-                Color32::WHITE,
-            );
-        }
+                let dur_ms = att.duration_ms;
+                if dur_ms > 0 {
+                    let dur_label = format_duration_secs((dur_ms as f32) / 1000.0);
+                    let galley = ui.painter().layout_no_wrap(
+                        dur_label,
+                        FontId::proportional(theme::scaled_size(11.0)),
+                        Color32::WHITE,
+                    );
+                    let pill_rect = Rect::from_min_size(
+                        pos2(rect.left() + 8.0, rect.bottom() - 26.0),
+                        Vec2::new(galley.size().x + 12.0, 18.0),
+                    );
+                    ui.painter().rect_filled(
+                        pill_rect,
+                        CornerRadius::same(9),
+                        Color32::from_black_alpha(150),
+                    );
+                    ui.painter().galley(
+                        pos2(
+                            pill_rect.left() + 6.0,
+                            pill_rect.center().y - galley.size().y * 0.5,
+                        ),
+                        galley,
+                        Color32::WHITE,
+                    );
+                }
 
-        if !state.multi_select_mode && !att.url.is_empty() {
-            resp = resp
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text(crate::i18n::tr(&state.settings.ui_language, "Phát video"));
-            if resp.clicked() {
-                emit_sync_media_download_if_incoming(runtime, thread, msg);
-                open_in_app_video_player(
-                    state,
+                if !state.multi_select_mode && !att.url.is_empty() {
+                    resp = resp
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(crate::i18n::tr(&lang, "Phát video"));
+                    if resp.clicked() {
+                        emit_sync_media_download_if_incoming(runtime, thread, msg);
+                        open_in_app_video_player(
+                            state,
+                            runtime,
+                            vid_msg_id,
+                            att.url.clone(),
+                            filename.clone(),
+                        );
+                    }
+                }
+            } else if near_vp {
+                if let Some(ref rk) = remote_key {
+                    touch_media_cache(state, rk);
+                }
+                if let Some(ref lk) = local_key {
+                    touch_media_cache(state, lk);
+                }
+            }
+
+            if let Some((up_id, stats)) = upload_entry {
+                draw_transfer_progress_bar(
+                    ui,
                     runtime,
-                    vid_msg_id,
-                    att.url.clone(),
-                    filename.clone(),
+                    pal,
+                    crate::i18n::tr(&lang, "Đang tải lên..."),
+                    Some(&up_id),
+                    stats,
+                );
+            } else if let Some((dl_id, stats)) = download_entry {
+                draw_transfer_progress_bar(
+                    ui,
+                    runtime,
+                    pal,
+                    crate::i18n::tr(&lang, "Đang tải..."),
+                    Some(&dl_id),
+                    stats,
                 );
             }
-        }
-    } else if near_vp {
-        if let Some(ref rk) = remote_key {
-            touch_media_cache(state, rk);
-        }
-        if let Some(ref lk) = local_key {
-            touch_media_cache(state, lk);
-        }
-    }
 
-    let lang = state.settings.ui_language.clone();
-    if let Some((up_id, stats)) = upload_entry {
-        draw_transfer_progress_bar(
-            ui,
-            runtime,
-            pal,
-            crate::i18n::tr(&lang, "Đang tải lên..."),
-            Some(&up_id),
-            stats,
-        );
-    } else if let Some((dl_id, stats)) = download_entry {
-        draw_transfer_progress_bar(
-            ui,
-            runtime,
-            pal,
-            crate::i18n::tr(&lang, "Đang tải..."),
-            Some(&dl_id),
-            stats,
-        );
-    }
+            let desc = att.description.trim();
+            let caption = if !desc.is_empty()
+                && desc != "[Video]"
+                && !is_bubble_placeholder_text(desc)
+            {
+                Some(desc)
+            } else {
+                let t = att.title.trim();
+                (!t.is_empty()
+                    && t != "[Video]"
+                    && !is_bubble_placeholder_text(t)
+                    && !has_video_extension(t))
+                .then_some(t)
+            };
+            if let Some(cap) = caption {
+                ui.add_space(4.0);
+                ui.add(Label::new(theme::regular(cap, 13.5, pal.text_primary)).wrap());
+            }
 
-    let desc = att.description.trim();
-    let caption = if !desc.is_empty() && desc != "[Video]" && !is_bubble_placeholder_text(desc) {
-        Some(desc)
-    } else {
-        let t = att.title.trim();
-        (!t.is_empty()
-            && t != "[Video]"
-            && !is_bubble_placeholder_text(t)
-            && !has_video_extension(t))
-        .then_some(t)
-    };
-    if let Some(cap) = caption {
-        ui.add_space(4.0);
-        ui.add(Label::new(theme::regular(cap, 13.5, pal.text_primary)).wrap());
-    }
-
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.add(
-            Label::new(theme::semibold(&filename, 12.5, pal.text_primary))
-                .selectable(false)
-                .truncate(),
-        );
-        if att.file_size > 0 {
-            ui.add(
-                Label::new(theme::regular(
-                    format!("• {}", format_file_size(att.file_size)),
-                    11.5,
-                    pal.text_muted,
-                ))
-                .selectable(false),
-            );
-        }
-    });
+            ui.add_space(4.0);
+            let row_h = theme::scaled_size(18.0).ceil();
+            if att.file_size > 0 {
+                let size_label = format!("• {}", format_file_size(att.file_size));
+                ui.allocate_ui_with_layout(
+                    Vec2::new(card_w, row_h),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.add(
+                            Label::new(theme::regular(size_label, 11.5, pal.text_muted))
+                                .selectable(false),
+                        );
+                        let name_w = ui.available_width().max(24.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(name_w, row_h),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.add(
+                                    Label::new(theme::semibold(&filename, 12.5, pal.text_primary))
+                                        .selectable(false)
+                                        .truncate(),
+                                );
+                            },
+                        );
+                    },
+                );
+            } else {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(card_w, row_h),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add(
+                            Label::new(theme::semibold(&filename, 12.5, pal.text_primary))
+                                .selectable(false)
+                                .truncate(),
+                        );
+                    },
+                );
+            }
+        },
+    );
 }
 
 fn draw_file_card(
@@ -25717,13 +25876,13 @@ fn compute_media_box_size(
     max_w: f32,
     max_h: f32,
 ) -> Vec2 {
-    let (raw_w, raw_h) = if att_w > 0 && att_h > 0 {
-        (att_w as f32, att_h as f32)
-    } else if let Some(t) = tex_dim
+    let (raw_w, raw_h) = if let Some(t) = tex_dim
         && t.x > 0.0
         && t.y > 0.0
     {
         (t.x, t.y)
+    } else if att_w > 0 && att_h > 0 {
+        (att_w as f32, att_h as f32)
     } else {
         return Vec2::new(max_w.min(240.0), max_h.min(180.0));
     };
@@ -25738,7 +25897,18 @@ fn compute_media_box_size(
         w = (raw_w * up).round();
         h = (raw_h * up).round();
     }
-    Vec2::new(w.clamp(48.0, max_w), h.clamp(48.0, max_h))
+    if max_w >= 48.0 && max_h >= 48.0 && (w < 48.0 || h < 48.0) {
+        let min_scale = (48.0 / raw_w).max(48.0 / raw_h);
+        let max_scale = (max_w / raw_w).min(max_h / raw_h);
+        if min_scale <= max_scale {
+            w = (raw_w * min_scale).round();
+            h = (raw_h * min_scale).round();
+        }
+    }
+    Vec2::new(
+        w.clamp(48.0_f32.min(max_w), max_w),
+        h.clamp(48.0_f32.min(max_h), max_h),
+    )
 }
 
 fn extract_quote_thumb_url(quote: &zalo_store::DbQuote) -> Option<String> {
@@ -27759,6 +27929,22 @@ mod tests {
 
         let fallback = compute_media_box_size(0, 0, None, PHOTO_MAX_W, PHOTO_MAX_H);
         assert_eq!(fallback, Vec2::new(240.0, 180.0));
+    }
+
+    #[test]
+    fn compute_media_box_size_prefers_loaded_tex_dim_over_swapped_metadata() {
+        let portrait = compute_media_box_size(
+            1280,
+            720,
+            Some(Vec2::new(720.0, 1280.0)),
+            320.0,
+            300.0,
+        );
+        assert_eq!(portrait, Vec2::new(169.0, 300.0));
+        assert!(portrait.y > portrait.x);
+
+        let fallback = compute_media_box_size(720, 1280, None, 320.0, 300.0);
+        assert_eq!(fallback, Vec2::new(169.0, 300.0));
     }
 
     #[test]

@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 use chrono::{Local, TimeZone};
 use egui::{Color32, ColorImage, TextureHandle};
-use image::{AnimationDecoder, DynamicImage, ImageFormat};
+use image::{
+    AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, metadata::Orientation,
+};
 use zalo_proto::api::zcloud::{
     ZCloudInfo, ZCloudSettings, ZCloudUsage, ZFamilyProfile, ZFamilyUsageItem,
 };
@@ -1948,6 +1950,7 @@ pub struct AppState {
     pub conversations: Vec<DbConversation>,
     pub selected_thread: Option<ThreadKey>,
     pub messages_by_thread: HashMap<String, Vec<DbMessage>>,
+    pub background_messages_evicted: bool,
     pub thread_has_more: HashMap<String, bool>,
     pub thread_pending_unreads: HashMap<String, i32>,
     pub loading_history_thread: Option<String>,
@@ -2241,6 +2244,7 @@ impl AppState {
             conversations: Vec::new(),
             selected_thread: None,
             messages_by_thread: HashMap::new(),
+            background_messages_evicted: false,
             thread_has_more: HashMap::new(),
             thread_pending_unreads: HashMap::new(),
             loading_history_thread: None,
@@ -3542,6 +3546,7 @@ impl AppState {
         self.conversations.clear();
         self.selected_thread = None;
         self.messages_by_thread.clear();
+        self.background_messages_evicted = false;
         self.thread_has_more.clear();
         self.thread_pending_unreads.clear();
         self.loading_history_thread = None;
@@ -3879,6 +3884,7 @@ impl AppState {
         {
             self.messages_by_thread.clear();
             self.messages_by_thread.shrink_to_fit();
+            self.background_messages_evicted = true;
             self.media_store_by_thread.clear();
             self.media_store_by_thread.shrink_to_fit();
             self.voice_items_by_thread.clear();
@@ -4355,8 +4361,13 @@ pub enum UiCommand {
     WindowVisibilityChanged {
         visible: bool,
         focused: bool,
+        pinned_to_bottom: bool,
     },
     EnterBackgroundLowRam,
+    ReloadThreadFromDb {
+        thread: ThreadKey,
+        preserve_scroll: bool,
+    },
     UpdateSelfStatus {
         status: String,
     },
@@ -5025,6 +5036,12 @@ pub enum AppEvent {
         scroll_to_bottom: bool,
         unread_anchor: Option<(String, i64)>,
     },
+    OlderThreadMessagesLoaded {
+        thread: ThreadKey,
+        messages: Vec<DbMessage>,
+        has_more: bool,
+    },
+    InvalidateCachedThreads(Vec<ThreadKey>),
     ConversationsUpdated(Vec<DbConversation>),
     GroupsUpdated(Vec<DbGroup>),
     UsersUpdated(Vec<DbUser>),
@@ -6130,13 +6147,22 @@ fn draw_bitmap_text_rgba(
 }
 
 pub fn decode_rgba_image(bytes: &[u8], max_dim: u32) -> Option<(usize, usize, Vec<u8>)> {
-    let img = image::load_from_memory(bytes).ok()?;
-    let resized = if img.width() > max_dim || img.height() > max_dim {
-        img.thumbnail(max_dim, max_dim)
+    let mut img = if let Some(mut decoder) = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|r| r.into_decoder().ok())
+    {
+        let orient = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+        let mut decoded = DynamicImage::from_decoder(decoder).ok()?;
+        decoded.apply_orientation(orient);
+        decoded
     } else {
-        img
+        image::load_from_memory(bytes).ok()?
     };
-    let rgba = resized.to_rgba8();
+    if img.width() > max_dim || img.height() > max_dim {
+        img = img.thumbnail(max_dim, max_dim);
+    }
+    let rgba = img.to_rgba8();
     let w = rgba.width() as usize;
     let h = rgba.height() as usize;
     Some((w, h, rgba.into_raw()))
@@ -6418,6 +6444,15 @@ fn json_val_u64(val: Option<&serde_json::Value>) -> Option<u64> {
     v.as_u64()
         .or_else(|| v.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
         .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+}
+
+fn first_pos_u32_in(val: Option<&serde_json::Value>, keys: &[&str]) -> Option<u32> {
+    keys.iter().find_map(|&k| {
+        val.and_then(|v| v.get(k))
+            .and_then(|x| json_val_u64(Some(x)))
+            .filter(|&n| n > 0)
+            .and_then(|n| u32::try_from(n).ok())
+    })
 }
 
 fn json_val_f64(val: Option<&serde_json::Value>) -> Option<f64> {
@@ -7374,34 +7409,64 @@ pub fn parse_message_attachment(msg: &DbMessage) -> ParsedMessageAttachment {
         }),
     )
     .unwrap_or(0);
-    let width = json_val_u64(
+    let mut width = first_pos_u32_in(
+        Some(&params_val),
+        &[
+            "width",
+            "oriWidth",
+            "video_width",
+            "videoWidth",
+            "video_original_width",
+            "thumb_width",
+            "thumbWidth",
+        ],
+    )
+    .or_else(|| {
+        first_pos_u32_in(
+            Some(&val),
+            &["width", "oriWidth", "video_width", "videoWidth"],
+        )
+    })
+    .unwrap_or(0);
+    let mut height = first_pos_u32_in(
+        Some(&params_val),
+        &[
+            "height",
+            "oriHeight",
+            "video_height",
+            "videoHeight",
+            "video_original_height",
+            "thumb_height",
+            "thumbHeight",
+        ],
+    )
+    .or_else(|| {
+        first_pos_u32_in(
+            Some(&val),
+            &["height", "oriHeight", "video_height", "videoHeight"],
+        )
+    })
+    .unwrap_or(0);
+
+    let raw_rot = json_val_i64(
         params_val
-            .get("width")
-            .or_else(|| params_val.get("oriWidth"))
-            .or_else(|| params_val.get("video_width"))
+            .get("video_rotation")
+            .or_else(|| params_val.get("videoRotation"))
             .or_else(|| {
-                obj.and_then(|m| {
-                    m.get("width")
-                        .or_else(|| m.get("oriWidth"))
-                        .or_else(|| m.get("video_width"))
-                })
+                obj.and_then(|m| m.get("video_rotation").or_else(|| m.get("videoRotation")))
             }),
     )
-    .unwrap_or(0) as u32;
-    let height = json_val_u64(
-        params_val
-            .get("height")
-            .or_else(|| params_val.get("oriHeight"))
-            .or_else(|| params_val.get("video_height"))
-            .or_else(|| {
-                obj.and_then(|m| {
-                    m.get("height")
-                        .or_else(|| m.get("oriHeight"))
-                        .or_else(|| m.get("video_height"))
-                })
-            }),
-    )
-    .unwrap_or(0) as u32;
+    .unwrap_or(0);
+    let rot = ((raw_rot % 360) + 360) % 360;
+    if matches!(
+        msg.msg_type.as_str(),
+        "chat.video.msg" | "chat.video.live.msg"
+    ) && matches!(rot, 90 | 270)
+        && width > 0
+        && height > 0
+    {
+        std::mem::swap(&mut width, &mut height);
+    }
 
     let duration_ms = json_val_u64(params_val.get("duration"))
         .or_else(|| json_val_u64(params_val.get("durationMs")))
@@ -7549,7 +7614,7 @@ pub fn parse_message_attachment(msg: &DbMessage) -> ParsedMessageAttachment {
             AttachmentRenderKind::Image
         }
         "chat.gif" => AttachmentRenderKind::Gif,
-        "chat.video.msg" => AttachmentRenderKind::Video,
+        "chat.video.msg" | "chat.video.live.msg" => AttachmentRenderKind::Video,
         "share.file" => AttachmentRenderKind::File,
         "chat.sticker" => AttachmentRenderKind::Sticker,
         "chat.recommended" => {
@@ -11606,6 +11671,7 @@ mod tests {
         });
 
         assert!(st.messages_by_thread.is_empty());
+        assert!(st.background_messages_evicted);
         assert!(st.media_store_by_thread.is_empty());
         assert!(st.voice_items_by_thread.is_empty());
         assert!(st.sticker_picker.pack_stickers_cache.is_empty());
@@ -11647,6 +11713,7 @@ mod tests {
 
         // Popout open preserves reloadable thread caches while clearing GPU caches.
         st.nav_tab = NavTab::Messages;
+        st.background_messages_evicted = false;
         st.popout_threads.push(th.clone());
         st.insert_texture("k2".into(), tex.clone());
         st.messages_by_thread
@@ -11654,8 +11721,10 @@ mod tests {
         st.enter_background_low_ram_mode(&ctx);
         assert!(st.textures.is_empty());
         assert_eq!(st.messages_by_thread.len(), 1);
+        assert!(!st.background_messages_evicted);
 
         // reset_for_logout also clears color emoji and media path caches.
+        st.background_messages_evicted = true;
         st.color_emoji_textures.insert(("🎉".into(), 32), tex);
         st.color_emoji_lru.push_back(("🎉".into(), 32));
         st.failed_color_emoji_keys.insert(("\u{200D}".into(), 32));
@@ -11666,6 +11735,7 @@ mod tests {
         st.texture_last_used.insert("k3".into(), (st.ui_frame_seq, 1));
         st.animated_image_last_frame.insert("ak3".into(), st.ui_frame_seq);
         st.reset_for_logout();
+        assert!(!st.background_messages_evicted);
         assert!(st.color_emoji_textures.is_empty());
         assert!(st.color_emoji_lru.is_empty());
         assert!(st.failed_color_emoji_keys.is_empty());
@@ -12059,5 +12129,108 @@ mod tests {
             .contains_key("custom_sticker:removed"));
         assert!(st.failed_image_timestamps.contains_key("stk:unrelated"));
         assert_eq!(st.custom_stickers.len(), 1);
+    }
+
+    #[test]
+    fn parse_message_attachment_handles_zero_width_video_rotation_and_live_video() {
+        let fallback_video = DbMessage {
+            msg_type: "chat.video.msg".into(),
+            content_json: serde_json::json!({
+                "href": "https://cdn/video_zero.mp4",
+                "params": serde_json::json!({
+                    "width": 0,
+                    "height": 0,
+                    "video_width": 1080,
+                    "video_height": 1920
+                })
+                .to_string()
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let parsed_fallback = parse_message_attachment(&fallback_video);
+        assert_eq!(parsed_fallback.kind, AttachmentRenderKind::Video);
+        assert_eq!((parsed_fallback.width, parsed_fallback.height), (1080, 1920));
+
+        let rotated_video = DbMessage {
+            msg_type: "chat.video.msg".into(),
+            content_json: serde_json::json!({
+                "href": "https://cdn/video_rot.mp4",
+                "params": serde_json::json!({
+                    "width": 1280,
+                    "height": 720,
+                    "video_rotation": 90
+                })
+                .to_string()
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let parsed_rotated = parse_message_attachment(&rotated_video);
+        assert_eq!(parsed_rotated.kind, AttachmentRenderKind::Video);
+        assert_eq!((parsed_rotated.width, parsed_rotated.height), (720, 1280));
+
+        let live_video = DbMessage {
+            msg_type: "chat.video.live.msg".into(),
+            content_json: serde_json::json!({
+                "href": "https://cdn/live_video.mp4",
+                "params": serde_json::json!({
+                    "videoWidth": 1920,
+                    "videoHeight": 1080,
+                    "videoRotation": -90
+                })
+                .to_string()
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let parsed_live = parse_message_attachment(&live_video);
+        assert_eq!(parsed_live.kind, AttachmentRenderKind::Video);
+        assert_eq!((parsed_live.width, parsed_live.height), (1080, 1920));
+    }
+
+    #[test]
+    fn decode_rgba_image_applies_exif_orientation_6() {
+        use image::ImageEncoder;
+
+        let raw_rgb = image::RgbImage::from_fn(4, 2, |x, _y| {
+            if x < 2 {
+                image::Rgb([255, 0, 0])
+            } else {
+                image::Rgb([0, 0, 255])
+            }
+        });
+        let mut base_jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut base_jpeg, 95)
+            .write_image(raw_rgb.as_raw(), 4, 2, image::ExtendedColorType::Rgb8)
+            .expect("encode 4x2 JPEG");
+        assert!(base_jpeg.starts_with(&[0xFF, 0xD8]));
+
+        let mut app1 = Vec::new();
+        app1.extend_from_slice(&[0xFF, 0xE1]);
+        app1.extend_from_slice(&34u16.to_be_bytes());
+        app1.extend_from_slice(b"Exif\0\0");
+        app1.extend_from_slice(&[0x4D, 0x4D, 0x00, 0x2A]);
+        app1.extend_from_slice(&8u32.to_be_bytes());
+        app1.extend_from_slice(&1u16.to_be_bytes());
+        app1.extend_from_slice(&0x0112u16.to_be_bytes());
+        app1.extend_from_slice(&3u16.to_be_bytes());
+        app1.extend_from_slice(&1u32.to_be_bytes());
+        app1.extend_from_slice(&6u16.to_be_bytes());
+        app1.extend_from_slice(&0u16.to_be_bytes());
+        app1.extend_from_slice(&0u32.to_be_bytes());
+
+        let mut jpeg_with_exif = Vec::with_capacity(base_jpeg.len() + app1.len());
+        jpeg_with_exif.extend_from_slice(&base_jpeg[..2]);
+        jpeg_with_exif.extend_from_slice(&app1);
+        jpeg_with_exif.extend_from_slice(&base_jpeg[2..]);
+
+        let (w, h, rgba) =
+            decode_rgba_image(&jpeg_with_exif, 256).expect("decode EXIF orientation 6 JPEG");
+        assert_eq!((w, h), (2, 4));
+        assert_eq!(rgba.len(), 2 * 4 * 4);
+        assert!(rgba[0] > 200 && rgba[2] < 60);
+        let last_row_off = 3 * 2 * 4;
+        assert!(rgba[last_row_off + 2] > 200 && rgba[last_row_off] < 60);
     }
 }

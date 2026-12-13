@@ -27,6 +27,7 @@ use crate::ui;
 
 const APP_SETTINGS_KV_KEY: &str = "app_settings";
 const RESPONSIVE_DRAWER_THRESHOLD_WIDTH: f32 = 1160.0;
+const USER_IDLE_NOTIFICATION_MS: i64 = 180_000;
 
 type DraftSnapshot = (String, Vec<OutgoingStyle>, Vec<OutgoingMention>, i32);
 
@@ -45,14 +46,11 @@ fn should_poll_gpu_and_trim_in_logic(
     stage: BackgroundTrimStage,
 ) -> bool {
     !has_popout_threads
-        && ((hidden_to_tray
-            && matches!(
-                stage,
-                BackgroundTrimStage::FlushTextures | BackgroundTrimStage::WaitGpuAndTrim
-            ))
-            || (!hidden_to_tray
-                && minimized_now
-                && stage == BackgroundTrimStage::WaitGpuAndTrim))
+        && (hidden_to_tray || minimized_now)
+        && matches!(
+            stage,
+            BackgroundTrimStage::FlushTextures | BackgroundTrimStage::WaitGpuAndTrim
+        )
 }
 
 fn poll_window_visibility_change(
@@ -60,6 +58,7 @@ fn poll_window_visibility_change(
     last_active: &mut bool,
     win_visible: bool,
     focused: bool,
+    pinned_to_bottom: bool,
 ) -> Option<UiCommand> {
     let win_active = win_visible && focused;
     if win_visible == *last_visible && win_active == *last_active {
@@ -70,7 +69,264 @@ fn poll_window_visibility_change(
     Some(UiCommand::WindowVisibilityChanged {
         visible: win_visible,
         focused: win_active,
+        pinned_to_bottom,
     })
+}
+
+fn is_valid_msg_match_id(id: &str) -> bool {
+    !id.is_empty() && id != "0"
+}
+
+fn messages_match_id(a: &DbMessage, b: &DbMessage) -> bool {
+    (is_valid_msg_match_id(&a.msg_id) && a.msg_id == b.msg_id)
+        || (is_valid_msg_match_id(&a.cli_msg_id) && a.cli_msg_id == b.cli_msg_id)
+}
+
+fn is_ui_hidden_only(hidden_to_tray: bool, state: &AppState) -> bool {
+    (hidden_to_tray || state.background_messages_evicted) && state.popout_threads.is_empty()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_thread_messages_loaded(
+    state: &mut AppState,
+    dirty_threads_while_hidden: &mut bool,
+    hidden_to_tray: bool,
+    thread: ThreadKey,
+    messages: Vec<DbMessage>,
+    has_more: bool,
+    scroll_to_bottom: bool,
+    unread_anchor: Option<(String, i64)>,
+) {
+    let key = AppState::thread_map_key(&thread.thread_id, thread.thread_type);
+    let is_background_live_refresh =
+        !scroll_to_bottom && unread_anchor.is_none() && !messages.is_empty();
+    let ui_hidden_only = is_ui_hidden_only(hidden_to_tray, state);
+    if ui_hidden_only {
+        *dirty_threads_while_hidden = true;
+        state.sync_failed_send_ids_for_thread(&messages);
+        state.invalidate_thread_attachment_cache(&thread.thread_id);
+    } else if state.thread_viewing_history.contains(&thread) && is_background_live_refresh {
+        state.sync_failed_send_ids_for_thread(&messages);
+        state.invalidate_thread_attachment_cache(&thread.thread_id);
+        let mut mark_newer_window = false;
+        if let Some(existing_list) = state.messages_by_thread.get_mut(&key) {
+            for existing in existing_list.iter_mut() {
+                if let Some(fresh) = messages.iter().find(|m| messages_match_id(m, existing)) {
+                    *existing = fresh.clone();
+                }
+            }
+            if let Some(last) = existing_list.last() {
+                mark_newer_window = messages.iter().any(|m| {
+                    !existing_list
+                        .iter()
+                        .any(|existing| messages_match_id(m, existing))
+                        && (m.ts, m.id) > (last.ts, last.id)
+                });
+            }
+        } else {
+            state.messages_by_thread.insert(key.clone(), messages);
+            state.thread_has_more.insert(key, has_more);
+        }
+        if mark_newer_window {
+            state.thread_has_newer_window.insert(thread.clone());
+        }
+    } else {
+        let messages_empty = messages.is_empty();
+        state.sync_failed_send_ids_for_thread(&messages);
+        state.invalidate_thread_attachment_cache(&thread.thread_id);
+        state.messages_by_thread.insert(key.clone(), messages);
+        state.thread_has_more.insert(key.clone(), has_more);
+        state.thread_has_newer_window.remove(&thread);
+        state.thread_viewing_history.remove(&thread);
+        if scroll_to_bottom
+            || unread_anchor.is_some()
+            || (messages_empty && state.loading_history_thread.as_deref() == Some(key.as_str()))
+        {
+            state.loading_history_thread = None;
+        }
+        let has_unread_anchor = unread_anchor.is_some();
+        if let Some(anchor) = unread_anchor {
+            state.thread_unread_anchor.insert(thread.clone(), anchor);
+        } else {
+            state.thread_unread_anchor.remove(&thread);
+        }
+        if scroll_to_bottom && !has_unread_anchor {
+            state.request_scroll_to_bottom(&thread);
+        }
+    }
+    if matches!(state.modal, ModalKind::MessageInfo)
+        && state.message_info.as_ref().is_some_and(|i| i.thread == thread)
+    {
+        crate::ui::chat_view::refresh_open_message_info(state, &thread);
+    }
+}
+
+fn apply_older_thread_messages_loaded(
+    state: &mut AppState,
+    dirty_threads_while_hidden: &mut bool,
+    hidden_to_tray: bool,
+    thread: ThreadKey,
+    messages: Vec<DbMessage>,
+    has_more: bool,
+) {
+    let key = AppState::thread_map_key(&thread.thread_id, thread.thread_type);
+    state.sync_failed_send_ids_for_thread(&messages);
+    state.invalidate_thread_attachment_cache(&thread.thread_id);
+    if is_ui_hidden_only(hidden_to_tray, state) {
+        *dirty_threads_while_hidden = true;
+        if state.loading_history_thread.as_deref() == Some(key.as_str()) {
+            state.loading_history_thread = None;
+        }
+        return;
+    }
+    state.messages_by_thread.insert(key.clone(), messages);
+    state.thread_has_more.insert(key.clone(), has_more);
+    if state.loading_history_thread.as_deref() == Some(key.as_str()) {
+        state.loading_history_thread = None;
+    }
+    if matches!(state.modal, ModalKind::MessageInfo)
+        && state.message_info.as_ref().is_some_and(|i| i.thread == thread)
+    {
+        crate::ui::chat_view::refresh_open_message_info(state, &thread);
+    }
+}
+
+fn apply_invalidate_cached_threads(state: &mut AppState, threads: Vec<ThreadKey>) {
+    for tk in threads {
+        if state.selected_thread.as_ref() != Some(&tk) && !state.popout_threads.contains(&tk) {
+            let key = AppState::thread_map_key(&tk.thread_id, tk.thread_type);
+            state.messages_by_thread.remove(&key);
+            state.thread_has_more.remove(&key);
+            state.invalidate_thread_attachment_cache(&tk.thread_id);
+        }
+    }
+}
+
+fn apply_incoming_message_arrived(
+    state: &mut AppState,
+    dirty_threads_while_hidden: &mut bool,
+    hidden_to_tray: bool,
+    thread: ThreadKey,
+    messages: Vec<DbMessage>,
+    is_self: bool,
+    from_uid: &str,
+) {
+    let key = AppState::thread_map_key(&thread.thread_id, thread.thread_type);
+    if !from_uid.is_empty()
+        && let Some(tmap) = state.typing_by_thread.get_mut(&key)
+    {
+        tmap.remove(from_uid);
+        if tmap.is_empty() {
+            state.typing_by_thread.remove(&key);
+        }
+    }
+    state.sync_failed_send_ids_for_thread(&messages);
+    state.invalidate_thread_attachment_cache(&thread.thread_id);
+    let ui_hidden_only = is_ui_hidden_only(hidden_to_tray, state);
+    if ui_hidden_only {
+        *dirty_threads_while_hidden = true;
+    }
+    let viewing_history = state.thread_viewing_history.contains(&thread);
+    let is_open = state.selected_thread.as_ref() == Some(&thread);
+    if viewing_history {
+        let mut new_non_self = 0i32;
+        let mut has_new_unmatched = false;
+        if !ui_hidden_only
+            && let Some(list) = state.messages_by_thread.get_mut(&key)
+        {
+            for msg in messages {
+                if let Some(pos) = list
+                    .iter()
+                    .position(|existing| messages_match_id(existing, &msg))
+                {
+                    list[pos] = msg;
+                } else {
+                    has_new_unmatched = true;
+                    if !msg.is_self && msg.uid_from != "0" {
+                        new_non_self += 1;
+                    }
+                }
+            }
+        } else {
+            for msg in &messages {
+                has_new_unmatched = true;
+                if !msg.is_self && msg.uid_from != "0" {
+                    new_non_self += 1;
+                }
+            }
+        }
+        if has_new_unmatched {
+            state.thread_has_newer_window.insert(thread);
+        }
+        if !is_self && new_non_self > 0 {
+            *state.thread_pending_unreads.entry(key).or_insert(0) += new_non_self;
+        }
+    } else if !ui_hidden_only && (is_open || state.messages_by_thread.contains_key(&key)) {
+        let list = state.messages_by_thread.entry(key.clone()).or_default();
+        let mut new_non_self = 0i32;
+        for msg in messages {
+            if let Some(pos) = list
+                .iter()
+                .position(|existing| messages_match_id(existing, &msg))
+            {
+                list[pos] = msg;
+            } else {
+                if !msg.is_self && msg.uid_from != "0" {
+                    new_non_self += 1;
+                }
+                list.push(msg);
+            }
+        }
+        list.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.id.cmp(&b.id)));
+        let is_popout_open = state.popout_threads.contains(&thread);
+        let main_pinned = is_open && state.thread_pinned_to_bottom.contains(&thread);
+        let popout_pinned = is_popout_open && state.popout_pinned_to_bottom.contains(&thread);
+        if is_open || is_popout_open {
+            if main_pinned || popout_pinned {
+                state.request_scroll_to_bottom(&thread);
+            } else if !is_self && new_non_self > 0 {
+                *state.thread_pending_unreads.entry(key).or_insert(0) += new_non_self;
+            }
+        } else if !is_self && new_non_self > 0 {
+            *state.thread_pending_unreads.entry(key).or_insert(0) += new_non_self;
+        }
+    } else if !is_self {
+        let new_non_self = messages
+            .iter()
+            .filter(|m| !m.is_self && m.uid_from != "0")
+            .count();
+        if let Ok(cnt) = i32::try_from(new_non_self)
+            && cnt > 0
+        {
+            *state.thread_pending_unreads.entry(key).or_insert(0) += cnt;
+        }
+    }
+}
+
+fn is_thread_locked_hidden_in_state(state: &AppState, thread: &ThreadKey, now_ms: i64) -> bool {
+    !state.is_hidden_unlocked(now_ms)
+        && state.conversations.iter().any(|c| {
+            c.is_hidden
+                && c.thread_id == thread.thread_id
+                && c.thread_type == thread.db_type()
+        })
+}
+
+fn active_thread_to_reload_after_restore(
+    state: &AppState,
+    dirty_threads_while_hidden: &mut bool,
+    now_ms: i64,
+) -> Option<ThreadKey> {
+    if state.auth_phase != AuthPhase::Authenticated || state.app_lock.locked {
+        return None;
+    }
+    let tk = state.selected_thread.as_ref()?;
+    if is_thread_locked_hidden_in_state(state, tk, now_ms) {
+        return None;
+    }
+    let was_dirty = std::mem::take(dirty_threads_while_hidden);
+    let key = AppState::thread_map_key(&tk.thread_id, tk.thread_type);
+    (was_dirty || !state.messages_by_thread.contains_key(&key)).then(|| tk.clone())
 }
 
 pub struct ZaloApp {
@@ -78,6 +334,7 @@ pub struct ZaloApp {
     runtime: RuntimeHandle,
     event_rx: tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
     hidden_to_tray: bool,
+    dirty_threads_while_hidden: bool,
     background_trim_stage: BackgroundTrimStage,
     minimized_since_ms: Option<i64>,
     allow_exit: bool,
@@ -110,6 +367,8 @@ pub struct ZaloApp {
     last_viewport_width: f32,
     last_window_visible: bool,
     last_window_active: bool,
+    last_raw_focused: bool,
+    last_user_activity_ms: i64,
     main_window_active: bool,
     last_ping_active_foreground: Option<bool>,
     ping_active_first_sent: bool,
@@ -230,6 +489,7 @@ impl ZaloApp {
             runtime,
             event_rx,
             hidden_to_tray: initial_hidden_to_tray,
+            dirty_threads_while_hidden: false,
             background_trim_stage: if initial_hidden_to_tray {
                 BackgroundTrimStage::FlushTextures
             } else {
@@ -266,6 +526,8 @@ impl ZaloApp {
             last_viewport_width: 1240.0,
             last_window_visible: !start_minimized,
             last_window_active: !start_minimized,
+            last_raw_focused: false,
+            last_user_activity_ms: Utc::now().timestamp_millis(),
             main_window_active: false,
             last_ping_active_foreground: None,
             ping_active_first_sent: false,
@@ -550,12 +812,7 @@ impl ZaloApp {
     }
 
     fn is_thread_locked_hidden(&self, thread: &ThreadKey, now_ms: i64) -> bool {
-        !self.state.is_hidden_unlocked(now_ms)
-            && self.state.conversations.iter().any(|c| {
-                c.is_hidden
-                    && c.thread_id == thread.thread_id
-                    && c.thread_type == thread.db_type()
-            })
+        is_thread_locked_hidden_in_state(&self.state, thread, now_ms)
     }
 
     fn close_content_modals_on_hidden_lock(&mut self, ctx: &egui::Context) {
@@ -797,6 +1054,9 @@ impl ZaloApp {
         self.main_draft_pending = None;
         self.last_persisted_drafts.clear();
         self.main_window_active = false;
+        self.last_raw_focused = false;
+        self.last_user_activity_ms = Utc::now().timestamp_millis();
+        self.dirty_threads_while_hidden = false;
         self.last_ping_active_foreground = None;
         self.ping_active_first_sent = false;
         self.state.reset_for_logout();
@@ -1069,61 +1329,33 @@ impl ZaloApp {
                     scroll_to_bottom,
                     unread_anchor,
                 } => {
-                    let key = AppState::thread_map_key(&thread.thread_id, thread.thread_type);
-                    let is_loading_older =
-                        self.state.loading_history_thread.as_deref() == Some(key.as_str())
-                            && !scroll_to_bottom;
-                    let is_background_live_refresh = !scroll_to_bottom
-                        && unread_anchor.is_none()
-                        && !messages.is_empty()
-                        && !is_loading_older;
-                    let ui_hidden_only =
-                        self.hidden_to_tray && self.state.popout_threads.is_empty();
-                    if ui_hidden_only {
-                        self.state.sync_failed_send_ids_for_thread(&messages);
-                        self.state.invalidate_thread_attachment_cache(&thread.thread_id);
-                        self.state.loading_history_thread = None;
-                    } else if self.state.thread_viewing_history.contains(&thread)
-                        && is_background_live_refresh
-                    {
-                        self.state.sync_failed_send_ids_for_thread(&messages);
-                        self.state.invalidate_thread_attachment_cache(&thread.thread_id);
-                        if let Some(existing_list) = self.state.messages_by_thread.get_mut(&key) {
-                            for existing in existing_list.iter_mut() {
-                                if let Some(fresh) = messages.iter().find(|m| {
-                                    (!m.msg_id.is_empty() && m.msg_id == existing.msg_id)
-                                        || (!m.cli_msg_id.is_empty()
-                                            && m.cli_msg_id == existing.cli_msg_id)
-                                }) {
-                                    *existing = fresh.clone();
-                                }
-                            }
-                        }
-                    } else {
-                        self.state.sync_failed_send_ids_for_thread(&messages);
-                        self.state.invalidate_thread_attachment_cache(&thread.thread_id);
-                        self.state.messages_by_thread.insert(key.clone(), messages);
-                        self.state.thread_has_more.insert(key, has_more);
-                        if !is_loading_older {
-                            self.state.thread_has_newer_window.remove(&thread);
-                            self.state.thread_viewing_history.remove(&thread);
-                        }
-                        self.state.loading_history_thread = None;
-                        let has_unread_anchor = unread_anchor.is_some();
-                        if let Some(anchor) = unread_anchor {
-                            self.state.thread_unread_anchor.insert(thread.clone(), anchor);
-                        } else {
-                            self.state.thread_unread_anchor.remove(&thread);
-                        }
-                        if scroll_to_bottom && !has_unread_anchor {
-                            self.state.request_scroll_to_bottom(&thread);
-                        }
-                    }
-                    if matches!(self.state.modal, ModalKind::MessageInfo)
-                        && self.state.message_info.as_ref().is_some_and(|i| i.thread == thread)
-                    {
-                        crate::ui::chat_view::refresh_open_message_info(&mut self.state, &thread);
-                    }
+                    apply_thread_messages_loaded(
+                        &mut self.state,
+                        &mut self.dirty_threads_while_hidden,
+                        self.hidden_to_tray,
+                        thread,
+                        messages,
+                        has_more,
+                        scroll_to_bottom,
+                        unread_anchor,
+                    );
+                }
+                AppEvent::OlderThreadMessagesLoaded {
+                    thread,
+                    messages,
+                    has_more,
+                } => {
+                    apply_older_thread_messages_loaded(
+                        &mut self.state,
+                        &mut self.dirty_threads_while_hidden,
+                        self.hidden_to_tray,
+                        thread,
+                        messages,
+                        has_more,
+                    );
+                }
+                AppEvent::InvalidateCachedThreads(threads) => {
+                    apply_invalidate_cached_threads(&mut self.state, threads);
                 }
                 AppEvent::ConversationsUpdated(convs) => {
                     self.state.conversations = convs;
@@ -1815,8 +2047,18 @@ impl ZaloApp {
                         preview: modal_preview,
                         error: modal_err,
                     } = &mut self.state.modal
-                        && (link_input.trim() == link.trim() || *loading)
+                        && (link_input.trim() == link.trim()
+                            || platform::normalize_group_invite_link(link_input).is_some_and(
+                                |norm_input| {
+                                    platform::normalize_group_invite_link(&link).as_deref()
+                                        == Some(norm_input.as_str())
+                                },
+                            )
+                            || *loading)
                     {
+                        if !link.trim().is_empty() {
+                            *link_input = link;
+                        }
                         *loading = false;
                         *modal_preview = preview;
                         *modal_err = error;
@@ -1914,103 +2156,15 @@ impl ZaloApp {
                     is_self,
                     from_uid,
                 } => {
-                    let key = AppState::thread_map_key(&thread.thread_id, thread.thread_type);
-                    if !from_uid.is_empty()
-                        && let Some(tmap) = self.state.typing_by_thread.get_mut(&key)
-                    {
-                        tmap.remove(&from_uid);
-                        if tmap.is_empty() {
-                            self.state.typing_by_thread.remove(&key);
-                        }
-                    }
-                    self.state.sync_failed_send_ids_for_thread(&messages);
-                    self.state.invalidate_thread_attachment_cache(&thread.thread_id);
-                    let ui_hidden_only =
-                        self.hidden_to_tray && self.state.popout_threads.is_empty();
-                    let viewing_history = self.state.thread_viewing_history.contains(&thread);
-                    let is_open = self.state.selected_thread.as_ref() == Some(&thread);
-                    if viewing_history {
-                        let mut new_non_self = 0i32;
-                        let mut has_new_unmatched = false;
-                        if !ui_hidden_only
-                            && let Some(list) = self.state.messages_by_thread.get_mut(&key)
-                        {
-                            for msg in messages {
-                                if let Some(pos) = list.iter().position(|existing| {
-                                    (!msg.msg_id.is_empty() && existing.msg_id == msg.msg_id)
-                                        || (!msg.cli_msg_id.is_empty()
-                                            && existing.cli_msg_id == msg.cli_msg_id)
-                                }) {
-                                    list[pos] = msg;
-                                } else {
-                                    has_new_unmatched = true;
-                                    if !msg.is_self && msg.uid_from != "0" {
-                                        new_non_self += 1;
-                                    }
-                                }
-                            }
-                        } else {
-                            for msg in &messages {
-                                has_new_unmatched = true;
-                                if !msg.is_self && msg.uid_from != "0" {
-                                    new_non_self += 1;
-                                }
-                            }
-                        }
-                        if has_new_unmatched {
-                            self.state.thread_has_newer_window.insert(thread);
-                        }
-                        if !is_self && new_non_self > 0 {
-                            *self.state.thread_pending_unreads.entry(key).or_insert(0) +=
-                                new_non_self;
-                        }
-                    } else if !ui_hidden_only
-                        && (is_open || self.state.messages_by_thread.contains_key(&key))
-                    {
-                        let list = self.state.messages_by_thread.entry(key.clone()).or_default();
-                        let mut new_non_self = 0i32;
-                        for msg in messages {
-                            if let Some(pos) = list.iter().position(|existing| {
-                                (!msg.msg_id.is_empty() && existing.msg_id == msg.msg_id)
-                                    || (!msg.cli_msg_id.is_empty()
-                                        && existing.cli_msg_id == msg.cli_msg_id)
-                            }) {
-                                list[pos] = msg;
-                            } else {
-                                if !msg.is_self && msg.uid_from != "0" {
-                                    new_non_self += 1;
-                                }
-                                list.push(msg);
-                            }
-                        }
-                        list.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.id.cmp(&b.id)));
-                        let is_popout_open = self.state.popout_threads.contains(&thread);
-                        let main_pinned =
-                            is_open && self.state.thread_pinned_to_bottom.contains(&thread);
-                        let popout_pinned = is_popout_open
-                            && self.state.popout_pinned_to_bottom.contains(&thread);
-                        if is_open || is_popout_open {
-                            if main_pinned || popout_pinned {
-                                self.state.request_scroll_to_bottom(&thread);
-                            } else if !is_self && new_non_self > 0 {
-                                *self.state.thread_pending_unreads.entry(key).or_insert(0) +=
-                                    new_non_self;
-                            }
-                        } else if !is_self && new_non_self > 0 {
-                            *self.state.thread_pending_unreads.entry(key).or_insert(0) +=
-                                new_non_self;
-                        }
-                    } else if !is_self {
-                        let new_non_self = messages
-                            .iter()
-                            .filter(|m| !m.is_self && m.uid_from != "0")
-                            .count();
-                        if let Ok(cnt) = i32::try_from(new_non_self)
-                            && cnt > 0
-                        {
-                            *self.state.thread_pending_unreads.entry(key).or_insert(0) += cnt;
-                        }
-                    }
+                    apply_incoming_message_arrived(
+                        &mut self.state,
+                        &mut self.dirty_threads_while_hidden,
+                        self.hidden_to_tray,
+                        thread,
+                        messages,
+                        is_self,
+                        &from_uid,
+                    );
                 }
                 AppEvent::EvictTextureKeys(keys) => {
                     for key in keys {
@@ -2035,6 +2189,7 @@ impl ZaloApp {
                         self.state.nav_tab = NavTab::Messages;
                         self.state.clear_transient_chat_state();
                         self.state.selected_thread = Some(thread.clone());
+                        self.state.scroll_to_selected_conv = true;
                         if matches!(self.state.modal, ModalKind::JoinGroupByLink { .. }) {
                             self.state.modal = ModalKind::None;
                         }
@@ -2223,6 +2378,11 @@ impl ZaloApp {
                         .as_ref()
                         .map(|v| v.gallery_items.clone())
                         .unwrap_or_default();
+                    let prev_fullscreen = self
+                        .state
+                        .video_player
+                        .as_ref()
+                        .is_some_and(|v| v.fullscreen);
                     let vol = self.state.settings.notification_volume.clamp(0.1, 1.0);
                     self.state.video_player = Some(VideoPlayerState {
                         msg_id,
@@ -2238,7 +2398,7 @@ impl ZaloApp {
                         volume: vol,
                         pre_mute_volume: vol,
                         playback_speed: 1.0,
-                        fullscreen: false,
+                        fullscreen: prev_fullscreen,
                         error: None,
                         loading: false,
                         gallery_items: prev_gallery,
@@ -2258,9 +2418,16 @@ impl ZaloApp {
                     {
                         vp.position_ms = pts_ms;
                         vp.is_playing = is_playing;
-                        vp.width = width;
-                        vp.height = height;
-                        if !rgba.is_empty() && width > 0 && height > 0 {
+                        let expected_len = (width as usize)
+                            .saturating_mul(height as usize)
+                            .saturating_mul(4);
+                        if width > 0
+                            && height > 0
+                            && expected_len > 0
+                            && rgba.len() == expected_len
+                        {
+                            vp.width = width;
+                            vp.height = height;
                             let img = color_image_from_rgba(
                                 width as usize,
                                 height as usize,
@@ -2654,12 +2821,13 @@ impl ZaloApp {
                         self.incoming_call_received_ms = Some(Utc::now().timestamp_millis());
                         self.incoming_call_muted = false;
                         self.state.incoming_call = Some(call.clone());
-                        if !self.state.app_lock.locked
-                            && matches!(
+                        if !self.state.app_lock.locked {
+                            if !matches!(
                                 self.state.modal,
                                 ModalKind::None | ModalKind::IncomingCall(_)
-                            )
-                        {
+                            ) {
+                                self.close_active_modal(ctx);
+                            }
                             self.state.modal = ModalKind::IncomingCall(call);
                         }
                     }
@@ -3043,6 +3211,9 @@ impl ZaloApp {
                     self.main_draft_pending = None;
                     self.last_persisted_drafts.clear();
                     self.main_window_active = false;
+                    self.last_raw_focused = false;
+                    self.last_user_activity_ms = Utc::now().timestamp_millis();
+                    self.dirty_threads_while_hidden = false;
                     self.last_ping_active_foreground = None;
                     self.ping_active_first_sent = false;
                     self.state.account_switch.switching = true;
@@ -3628,11 +3799,10 @@ impl ZaloApp {
                     let key = AppState::thread_map_key(&thread.thread_id, thread.thread_type);
                     let list = self.state.messages_by_thread.entry(key).or_default();
                     for msg in messages {
-                        if let Some(pos) = list.iter().position(|existing| {
-                            (!msg.msg_id.is_empty() && existing.msg_id == msg.msg_id)
-                                || (!msg.cli_msg_id.is_empty()
-                                    && existing.cli_msg_id == msg.cli_msg_id)
-                        }) {
+                        if let Some(pos) = list
+                            .iter()
+                            .position(|existing| messages_match_id(existing, &msg))
+                        {
                             list[pos] = msg;
                         } else {
                             list.push(msg);
@@ -4853,29 +5023,47 @@ impl ZaloApp {
     }
 
     fn reload_active_thread_if_evicted(&mut self) {
-        if self.state.auth_phase == AuthPhase::Authenticated
-            && !self.state.app_lock.locked
-            && let Some(ref tk) = self.state.selected_thread
-            && !self.is_thread_locked_hidden(tk, Utc::now().timestamp_millis())
-            && !self
-                .state
-                .messages_by_thread
-                .contains_key(&AppState::thread_map_key(&tk.thread_id, tk.thread_type))
-        {
-            self.runtime
-                .send(UiCommand::SelectConversation(tk.clone()));
+        if let Some(tk) = active_thread_to_reload_after_restore(
+            &self.state,
+            &mut self.dirty_threads_while_hidden,
+            Utc::now().timestamp_millis(),
+        ) {
+            let preserve_scroll = !self.state.thread_pinned_to_bottom.contains(&tk)
+                || self.state.thread_viewing_history.contains(&tk);
+            self.runtime.send(UiCommand::ReloadThreadFromDb {
+                thread: tk,
+                preserve_scroll,
+            });
         }
     }
 
     fn restore_and_focus_main_window(&mut self, ctx: &egui::Context) {
+        self.restore_and_focus_main_window_with_reload(ctx, true);
+    }
+
+    fn restore_and_focus_main_window_with_reload(
+        &mut self,
+        ctx: &egui::Context,
+        reload_current: bool,
+    ) {
+        let was_bg = self.hidden_to_tray
+            || self.minimized_since_ms.is_some()
+            || self.state.background_messages_evicted;
         self.startup_minimize_pending = false;
         self.hidden_to_tray = false;
         self.minimized_since_ms = None;
         self.background_trim_stage = BackgroundTrimStage::Active;
+        self.state.background_messages_evicted = false;
+        if was_bg {
+            self.last_taskbar_unread = -1;
+            self.applied_taskbar_progress = None;
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         platform::set_main_window_visible(true);
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        self.reload_active_thread_if_evicted();
+        if reload_current {
+            self.reload_active_thread_if_evicted();
+        }
         ctx.request_repaint();
     }
 
@@ -4936,13 +5124,13 @@ impl ZaloApp {
                     }
                     if self.state.app_lock.locked {
                         if is_newly_polled {
-                            self.restore_and_focus_main_window(ctx);
+                            self.restore_and_focus_main_window_with_reload(ctx, false);
                         }
                         self.pending_toast_actions.push(action);
                         continue;
                     }
                     let thread_id = thread_id.clone();
-                    self.restore_and_focus_main_window(ctx);
+                    self.restore_and_focus_main_window_with_reload(ctx, false);
                     if let Some(tt) = ThreadType::from_i32(thread_type) {
                         let is_locked_hidden = self.state.conversations.iter().any(|c| {
                             c.thread_id == thread_id
@@ -4968,6 +5156,35 @@ impl ZaloApp {
                             };
                             self.state.scroll_to_selected_conv = true;
                             self.runtime.send(UiCommand::SelectConversation(key));
+                        } else {
+                            self.reload_active_thread_if_evicted();
+                        }
+                    } else {
+                        self.reload_active_thread_if_evicted();
+                    }
+                }
+                ToastAction::MarkRead {
+                    ref thread_id,
+                    thread_type,
+                } => {
+                    if matches!(
+                        self.state.auth_phase,
+                        AuthPhase::Initializing | AuthPhase::ConnectingSession
+                    ) {
+                        self.pending_toast_actions.push(action);
+                    } else if self.state.auth_phase == AuthPhase::Authenticated
+                        && !self.state.app_lock.locked
+                        && let Some(tt) = ThreadType::from_i32(thread_type)
+                    {
+                        let thread = ThreadKey {
+                            thread_id: thread_id.clone(),
+                            thread_type: tt,
+                        };
+                        if !self.is_thread_locked_hidden(&thread, now_ms) {
+                            self.runtime.send(UiCommand::MarkUnread {
+                                thread,
+                                unread: false,
+                            });
                         }
                     }
                 }
@@ -5034,12 +5251,12 @@ impl ZaloApp {
                     }
                     if self.state.app_lock.locked {
                         if is_newly_polled {
-                            self.restore_and_focus_main_window(ctx);
+                            self.restore_and_focus_main_window_with_reload(ctx, false);
                         }
                         self.pending_toast_actions.push(action);
                         continue;
                     }
-                    self.restore_and_focus_main_window(ctx);
+                    self.restore_and_focus_main_window_with_reload(ctx, false);
                     self.state.modal = ModalKind::None;
                     self.state.clear_transient_chat_state();
                     self.state.nav_tab = NavTab::Cloud;
@@ -5067,12 +5284,12 @@ impl ZaloApp {
                     }
                     if self.state.app_lock.locked {
                         if is_newly_polled {
-                            self.restore_and_focus_main_window(ctx);
+                            self.restore_and_focus_main_window_with_reload(ctx, false);
                         }
                         self.pending_toast_actions.push(action);
                         continue;
                     }
-                    self.restore_and_focus_main_window(ctx);
+                    self.restore_and_focus_main_window_with_reload(ctx, false);
                     self.state.modal = ModalKind::None;
                     self.state.clear_transient_chat_state();
                     self.state.nav_tab = NavTab::Contacts;
@@ -5099,17 +5316,46 @@ impl ZaloApp {
                     }
                     if self.state.app_lock.locked {
                         if is_newly_polled {
-                            self.restore_and_focus_main_window(ctx);
+                            self.restore_and_focus_main_window_with_reload(ctx, false);
                         }
                         self.pending_toast_actions.push(action);
                         continue;
                     }
-                    self.restore_and_focus_main_window(ctx);
+                    self.restore_and_focus_main_window_with_reload(ctx, false);
                     self.runtime.send(UiCommand::ResolveZaloUriTarget {
                         id: id.clone(),
                         phone: phone.clone(),
                         username: username.clone(),
                     });
+                }
+                ToastAction::OpenGroupInviteLink { ref link } => {
+                    if matches!(
+                        self.state.auth_phase,
+                        AuthPhase::Initializing | AuthPhase::ConnectingSession
+                    ) {
+                        self.pending_toast_actions.push(action);
+                        continue;
+                    }
+                    if self.state.auth_phase != AuthPhase::Authenticated {
+                        continue;
+                    }
+                    if self.state.app_lock.locked {
+                        if is_newly_polled {
+                            self.restore_and_focus_main_window_with_reload(ctx, false);
+                        }
+                        self.pending_toast_actions.push(action);
+                        continue;
+                    }
+                    self.restore_and_focus_main_window_with_reload(ctx, false);
+                    self.close_active_modal(ctx);
+                    self.state.modal = ModalKind::JoinGroupByLink {
+                        link_input: link.clone(),
+                        loading: true,
+                        preview: None,
+                        error: None,
+                    };
+                    self.runtime
+                        .send(UiCommand::LookupGroupByLink(link.clone()));
                 }
             }
         }
@@ -6595,9 +6841,10 @@ impl eframe::App for ZaloApp {
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let modal_was_none = matches!(self.state.modal, ModalKind::None);
+        let had_incoming_call = self.state.incoming_call.is_some();
         self.drain_events(ctx);
-        if modal_was_none
-            && !matches!(self.state.modal, ModalKind::None)
+        if (modal_was_none && !matches!(self.state.modal, ModalKind::None)
+            || (!had_incoming_call && self.state.incoming_call.is_some()))
             && !self.state.app_lock.locked
             && (self.focused_popout_thread.is_some()
                 || self.prev_focused_popout.is_some()
@@ -6656,6 +6903,27 @@ impl eframe::App for ZaloApp {
 
         self.process_toast_actions(ctx, now_ms);
 
+        let has_activity = ctx.input(|i| {
+            i.pointer.any_pressed()
+                || i.pointer.any_released()
+                || i.pointer.delta().length_sq() > 0.0
+                || i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::PointerMoved(_)
+                            | egui::Event::PointerButton { .. }
+                            | egui::Event::MouseWheel { .. }
+                            | egui::Event::Key { .. }
+                            | egui::Event::Text(_)
+                            | egui::Event::Paste(_)
+                            | egui::Event::Touch { .. }
+                    )
+                })
+        });
+        if has_activity {
+            self.last_user_activity_ms = now_ms;
+        }
+
         let os_session_locked = platform::take_os_session_locked_event();
         if self.state.auth_phase == AuthPhase::Authenticated
             && self.state.app_lock.enabled
@@ -6670,27 +6938,8 @@ impl eframe::App for ZaloApp {
                 || ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::L))
             {
                 self.lock_app(ctx);
-            } else {
-                let has_activity = ctx.input(|i| {
-                    i.pointer.any_pressed()
-                        || i.pointer.any_released()
-                        || i.pointer.delta().length_sq() > 0.0
-                        || i.events.iter().any(|e| {
-                            matches!(
-                                e,
-                                egui::Event::PointerMoved(_)
-                                    | egui::Event::PointerButton { .. }
-                                    | egui::Event::MouseWheel { .. }
-                                    | egui::Event::Key { .. }
-                                    | egui::Event::Text(_)
-                                    | egui::Event::Paste(_)
-                                    | egui::Event::Touch { .. }
-                            )
-                        })
-                });
-                if has_activity || self.state.app_lock.last_activity_ms <= 0 {
-                    self.state.app_lock.last_activity_ms = now_ms;
-                }
+            } else if has_activity || self.state.app_lock.last_activity_ms <= 0 {
+                self.state.app_lock.last_activity_ms = now_ms;
             }
         } else if !self.state.app_lock.enabled
             && self.state.auth_phase == AuthPhase::Authenticated
@@ -6767,8 +7016,13 @@ impl eframe::App for ZaloApp {
                     }
                 }
                 TrayEvent::FocusThread(tid, ttype_u8) => {
-                    self.restore_and_focus_main_window(ctx);
-                    if self.state.app_lock.locked {
+                    self.restore_and_focus_main_window_with_reload(ctx, false);
+                    if matches!(
+                        self.state.auth_phase,
+                        AuthPhase::Initializing | AuthPhase::ConnectingSession
+                    ) || (self.state.auth_phase == AuthPhase::Authenticated
+                        && self.state.app_lock.locked)
+                    {
                         if self.pending_toast_actions.len() >= 32 {
                             self.pending_toast_actions.remove(0);
                         }
@@ -6784,7 +7038,9 @@ impl eframe::App for ZaloApp {
                                 && c.is_hidden
                                 && !self.state.is_hidden_unlocked(now_ms)
                         });
-                        if !is_locked_hidden {
+                        if is_locked_hidden {
+                            self.reload_active_thread_if_evicted();
+                        } else {
                             let key = ThreadKey::from_db(&tid, ttype);
                             let is_cloud = !self.state.send2me_id.is_empty()
                                 && tid == self.state.send2me_id
@@ -6797,6 +7053,7 @@ impl eframe::App for ZaloApp {
                             } else {
                                 NavTab::Messages
                             };
+                            self.state.scroll_to_selected_conv = true;
                             self.runtime.send(UiCommand::SelectConversation(key));
                         }
                     }
@@ -6832,9 +7089,9 @@ impl eframe::App for ZaloApp {
             self.save_current_geometry(ctx);
         }
 
-        let (focused, minimized) = ctx.input(|i| {
+        let (raw_focused, minimized) = ctx.input(|i| {
             (
-                i.focused && i.viewport().focused.unwrap_or(i.focused),
+                i.viewport().focused.unwrap_or(i.focused),
                 i.viewport().minimized.unwrap_or(false),
             )
         });
@@ -6849,9 +7106,15 @@ impl eframe::App for ZaloApp {
                 ctx.request_repaint();
             }
         } else if !self.hidden_to_tray && !minimized {
-            self.minimized_since_ms = None;
-            if self.background_trim_stage != BackgroundTrimStage::Active {
+            if self.minimized_since_ms.is_some()
+                || self.background_trim_stage != BackgroundTrimStage::Active
+                || self.state.background_messages_evicted
+            {
+                self.minimized_since_ms = None;
                 self.background_trim_stage = BackgroundTrimStage::Active;
+                self.state.background_messages_evicted = false;
+                self.last_taskbar_unread = -1;
+                self.applied_taskbar_progress = None;
                 self.reload_active_thread_if_evicted();
                 ctx.request_repaint();
             }
@@ -6860,18 +7123,35 @@ impl eframe::App for ZaloApp {
         }
 
         let win_visible = !self.hidden_to_tray && !minimized;
-        let win_active = win_visible && focused;
+        let raw_visible_focused = win_visible && raw_focused;
+        if raw_visible_focused && !self.last_raw_focused {
+            self.last_user_activity_ms = now_ms;
+        }
+        self.last_raw_focused = raw_visible_focused;
+
+        let user_is_idle =
+            now_ms.saturating_sub(self.last_user_activity_ms) >= USER_IDLE_NOTIFICATION_MS;
+        let effective_focused = raw_focused && !user_is_idle;
+        let pinned_to_bottom = self.state.selected_thread.as_ref().is_none_or(|t| {
+            self.state.thread_pinned_to_bottom.contains(t)
+                && !self.state.thread_viewing_history.contains(t)
+        });
+        let win_active = win_visible && effective_focused;
+        if win_active && !self.main_window_active {
+            platform::stop_taskbar_flash();
+        }
         if let Some(cmd) = poll_window_visibility_change(
             &mut self.last_window_visible,
             &mut self.last_window_active,
             win_visible,
-            focused,
+            effective_focused,
+            pinned_to_bottom,
         ) {
             self.runtime.send(cmd);
         }
 
+        self.main_window_active = win_active;
         if self.state.auth_phase == AuthPhase::Authenticated {
-            self.main_window_active = win_active;
             if win_active && self.focused_popout_thread.is_some() {
                 self.focused_popout_thread = None;
                 self.sync_popout_focus();
@@ -6958,6 +7238,9 @@ impl eframe::App for ZaloApp {
         if unread != self.last_taskbar_unread {
             self.last_taskbar_unread = unread;
             platform::set_taskbar_unread_badge(unread);
+            if unread <= 0 {
+                platform::stop_taskbar_flash();
+            }
         }
 
         let tray_status = (
@@ -6993,6 +7276,37 @@ impl eframe::App for ZaloApp {
                 BackgroundTrimStage::FlushTextures | BackgroundTrimStage::WaitGpuAndTrim
             ) {
                 ctx.request_repaint();
+            } else {
+                let mut bg_wake: Option<Duration> = None;
+                if self.state.auth_phase == AuthPhase::Authenticated {
+                    if self.state.app_lock.enabled
+                        && !self.state.app_lock.locked
+                        && self.state.app_lock.timeout_mins > 0
+                        && self.state.app_lock.last_activity_ms > 0
+                    {
+                        let deadline = self.state.app_lock.last_activity_ms.saturating_add(
+                            i64::from(self.state.app_lock.timeout_mins).saturating_mul(60_000),
+                        );
+                        let lock_wake =
+                            Duration::from_millis(deadline.saturating_sub(now_ms).max(50) as u64);
+                        bg_wake = Some(bg_wake.map_or(lock_wake, |cur| cur.min(lock_wake)));
+                    }
+                    if self.state.hidden_pin_md5.is_some()
+                        && self.state.hidden_unlocked_until_ms > now_ms
+                    {
+                        let hidden_wake = Duration::from_millis(
+                            (self.state.hidden_unlocked_until_ms - now_ms).max(50) as u64,
+                        );
+                        bg_wake = Some(bg_wake.map_or(hidden_wake, |cur| cur.min(hidden_wake)));
+                    }
+                }
+                if self.state.incoming_call.is_some() {
+                    let call_wake = Duration::from_millis(500);
+                    bg_wake = Some(bg_wake.map_or(call_wake, |cur| cur.min(call_wake)));
+                }
+                if let Some(dur) = bg_wake {
+                    ctx.request_repaint_after(dur);
+                }
             }
         } else {
             let auth_needs_tick = self.state.auth_phase != AuthPhase::Authenticated
@@ -7037,6 +7351,13 @@ impl eframe::App for ZaloApp {
                             None => hidden_wake,
                         });
                     }
+                }
+                if win_visible && effective_focused {
+                    let idle_rem_ms = USER_IDLE_NOTIFICATION_MS
+                        .saturating_sub(now_ms.saturating_sub(self.last_user_activity_ms))
+                        .max(50) as u64;
+                    let idle_wake = Duration::from_millis(idle_rem_ms);
+                    wake_after = Some(wake_after.map_or(idle_wake, |cur| cur.min(idle_wake)));
                 }
                 if !self.hidden_to_tray && minimized && self.state.popout_threads.is_empty() {
                     if matches!(
@@ -7787,21 +8108,23 @@ mod tests {
         let mut last_active = true;
 
         assert!(matches!(
-            poll_window_visibility_change(&mut last_visible, &mut last_active, true, false),
+            poll_window_visibility_change(&mut last_visible, &mut last_active, true, false, true),
             Some(UiCommand::WindowVisibilityChanged {
                 visible: true,
-                focused: false
+                focused: false,
+                pinned_to_bottom: true,
             })
         ));
         assert!(
-            poll_window_visibility_change(&mut last_visible, &mut last_active, true, false)
+            poll_window_visibility_change(&mut last_visible, &mut last_active, true, false, true)
                 .is_none()
         );
         assert!(matches!(
-            poll_window_visibility_change(&mut last_visible, &mut last_active, false, false),
+            poll_window_visibility_change(&mut last_visible, &mut last_active, false, false, false),
             Some(UiCommand::WindowVisibilityChanged {
                 visible: false,
-                focused: false
+                focused: false,
+                pinned_to_bottom: false,
             })
         ));
         assert!(!last_visible);
@@ -7825,7 +8148,7 @@ mod tests {
             false,
             BackgroundTrimStage::Sleeping
         ));
-        assert!(!should_poll_gpu_and_trim_in_logic(
+        assert!(should_poll_gpu_and_trim_in_logic(
             false,
             false,
             true,
@@ -7836,6 +8159,12 @@ mod tests {
             false,
             true,
             BackgroundTrimStage::WaitGpuAndTrim
+        ));
+        assert!(!should_poll_gpu_and_trim_in_logic(
+            false,
+            false,
+            true,
+            BackgroundTrimStage::Sleeping
         ));
         assert!(!should_poll_gpu_and_trim_in_logic(
             true,
@@ -7911,5 +8240,374 @@ mod tests {
             pixels: vec![Color32::WHITE; 3],
         };
         assert!(encode_color_image_to_png(&mismatched).is_none());
+    }
+
+    fn test_db_msg(
+        id: i64,
+        msg_id: &str,
+        cli_msg_id: &str,
+        ts: i64,
+        text: &str,
+    ) -> DbMessage {
+        DbMessage {
+            id,
+            msg_id: msg_id.to_string(),
+            cli_msg_id: cli_msg_id.to_string(),
+            thread_id: "u1".to_string(),
+            thread_type: 0,
+            uid_from: "u1".to_string(),
+            content_text: text.to_string(),
+            ts,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn thread_messages_loaded_background_refresh_resists_history_races_and_guards_zero_ids() {
+        let mut state = AppState::new(ThemeMode::Light);
+        let mut dirty = false;
+        let th = ThreadKey::user("u1");
+        let other = ThreadKey::user("u2");
+        let tkey = AppState::thread_map_key(&th.thread_id, th.thread_type);
+
+        let initial = vec![
+            test_db_msg(1, "0", "0", 100, "zero-local-1"),
+            test_db_msg(2, "102", "c102", 200, "orig-2"),
+        ];
+        state.messages_by_thread.insert(tkey.clone(), initial);
+        state.thread_viewing_history.insert(th.clone());
+        state.loading_history_thread = Some(tkey.clone());
+
+        // Background live refresh while viewing history:
+        // - "0" must NOT match "0"
+        // - non-"0" matches and updates in place
+        // - older absent message must NOT set thread_has_newer_window
+        // - loading_history_thread must NOT be wiped
+        apply_thread_messages_loaded(
+            &mut state,
+            &mut dirty,
+            false,
+            th.clone(),
+            vec![
+                test_db_msg(0, "0", "0", 50, "unrelated-zero"),
+                test_db_msg(2, "102", "0", 200, "updated-2"),
+            ],
+            true,
+            false,
+            None,
+        );
+        assert!(!dirty);
+        assert_eq!(state.loading_history_thread.as_deref(), Some(tkey.as_str()));
+        assert!(state.thread_viewing_history.contains(&th));
+        assert!(!state.thread_has_newer_window.contains(&th));
+        let msgs = state.messages_by_thread.get(&tkey).unwrap();
+        assert_eq!(msgs[0].content_text, "zero-local-1");
+        assert_eq!(msgs[1].content_text, "updated-2");
+
+        // Background refresh containing an absent message newer by (ts, id) sets thread_has_newer_window.
+        apply_thread_messages_loaded(
+            &mut state,
+            &mut dirty,
+            false,
+            th.clone(),
+            vec![test_db_msg(3, "103", "c103", 200, "newer-same-ts")],
+            true,
+            false,
+            None,
+        );
+        assert!(state.thread_has_newer_window.contains(&th));
+        assert_eq!(state.loading_history_thread.as_deref(), Some(tkey.as_str()));
+
+        // Background refresh on a non-history thread must NOT wipe active loading_history_thread.
+        apply_thread_messages_loaded(
+            &mut state,
+            &mut dirty,
+            false,
+            other.clone(),
+            vec![test_db_msg(10, "201", "c201", 300, "other-bg")],
+            false,
+            false,
+            None,
+        );
+        assert_eq!(state.loading_history_thread.as_deref(), Some(tkey.as_str()));
+
+        // Intentional reload / thread switch (scroll_to_bottom or unread_anchor) supersedes older load.
+        apply_thread_messages_loaded(
+            &mut state,
+            &mut dirty,
+            false,
+            other,
+            vec![test_db_msg(11, "202", "c202", 400, "switched")],
+            false,
+            true,
+            None,
+        );
+        assert!(state.loading_history_thread.is_none());
+    }
+
+    #[test]
+    fn older_thread_messages_loaded_preserves_history_flags_and_handles_hidden_and_modal() {
+        let mut state = AppState::new(ThemeMode::Light);
+        let mut dirty = false;
+        let th = ThreadKey::user("u1");
+        let other = ThreadKey::user("u2");
+        let tkey = AppState::thread_map_key(&th.thread_id, th.thread_type);
+        let other_key = AppState::thread_map_key(&other.thread_id, other.thread_type);
+
+        state.thread_viewing_history.insert(th.clone());
+        state.thread_has_newer_window.insert(th.clone());
+        state.loading_history_thread = Some(other_key.clone());
+        state.modal = ModalKind::MessageInfo;
+        state.message_info = Some(crate::state::MessageInfoState {
+            thread: th.clone(),
+            msg_key: "c100".to_string(),
+            msg_id: "100".to_string(),
+            ts: 100,
+            sender_name: "u1".to_string(),
+            delivered_to: Vec::new(),
+            seen_by: Vec::new(),
+            not_seen: Vec::new(),
+            delivery_state: 0,
+        });
+
+        let mut old_msg = test_db_msg(1, "100", "c100", 100, "older-msg");
+        old_msg.delivery_state = 2;
+
+        // Stale older load for `th` must not clear `other`'s loading spinner, and preserves flags + refreshes modal.
+        apply_older_thread_messages_loaded(
+            &mut state,
+            &mut dirty,
+            false,
+            th.clone(),
+            vec![old_msg],
+            true,
+        );
+        assert!(!dirty);
+        assert_eq!(state.loading_history_thread.as_deref(), Some(other_key.as_str()));
+        assert!(state.thread_viewing_history.contains(&th));
+        assert!(state.thread_has_newer_window.contains(&th));
+        assert_eq!(state.thread_has_more.get(&tkey), Some(&true));
+        assert_eq!(state.messages_by_thread.get(&tkey).map(Vec::len), Some(1));
+        assert_eq!(state.message_info.as_ref().unwrap().delivery_state, 2);
+
+        // When hidden to tray without popouts, OlderThreadMessagesLoaded sets dirty and clears matching spinner.
+        state.loading_history_thread = Some(tkey.clone());
+        apply_older_thread_messages_loaded(
+            &mut state,
+            &mut dirty,
+            true,
+            th.clone(),
+            vec![test_db_msg(2, "99", "c99", 90, "even-older")],
+            false,
+        );
+        assert!(dirty);
+        assert!(state.loading_history_thread.is_none());
+        assert_eq!(state.messages_by_thread.get(&tkey).unwrap()[0].msg_id, "100");
+    }
+
+    #[test]
+    fn invalidate_cached_threads_skips_selected_and_popout_threads() {
+        let mut state = AppState::new(ThemeMode::Light);
+        let selected = ThreadKey::user("u_sel");
+        let popout = ThreadKey::group("g_pop");
+        let evicted = ThreadKey::user("u_old");
+
+        for tk in [&selected, &popout, &evicted] {
+            let k = AppState::thread_map_key(&tk.thread_id, tk.thread_type);
+            state
+                .messages_by_thread
+                .insert(k.clone(), vec![test_db_msg(1, "1", "c1", 10, "hi")]);
+            state.thread_has_more.insert(k, true);
+        }
+        state.selected_thread = Some(selected.clone());
+        state.popout_threads.push(popout.clone());
+
+        apply_invalidate_cached_threads(
+            &mut state,
+            vec![selected.clone(), popout.clone(), evicted.clone()],
+        );
+
+        let sel_k = AppState::thread_map_key(&selected.thread_id, selected.thread_type);
+        let pop_k = AppState::thread_map_key(&popout.thread_id, popout.thread_type);
+        let ev_k = AppState::thread_map_key(&evicted.thread_id, evicted.thread_type);
+        assert!(state.messages_by_thread.contains_key(&sel_k));
+        assert!(state.thread_has_more.contains_key(&sel_k));
+        assert!(state.messages_by_thread.contains_key(&pop_k));
+        assert!(state.thread_has_more.contains_key(&pop_k));
+        assert!(!state.messages_by_thread.contains_key(&ev_k));
+        assert!(!state.thread_has_more.contains_key(&ev_k));
+    }
+
+    #[test]
+    fn dirty_threads_while_hidden_and_incoming_zero_id_guards_work_across_restore() {
+        let mut state = AppState::new(ThemeMode::Light);
+        let mut dirty = false;
+        let th = ThreadKey::user("u1");
+        let tkey = AppState::thread_map_key(&th.thread_id, th.thread_type);
+
+        state.auth_phase = AuthPhase::Authenticated;
+        state.selected_thread = Some(th.clone());
+        state.messages_by_thread.insert(
+            tkey.clone(),
+            vec![
+                test_db_msg(1, "0", "0", 100, "zero-a"),
+                test_db_msg(2, "0", "c2", 110, "pending-c2"),
+            ],
+        );
+
+        // Visible: incoming "0"/"0" does not overwrite existing "0"/"0", whereas non-"0" cli_msg_id updates.
+        apply_incoming_message_arrived(
+            &mut state,
+            &mut dirty,
+            false,
+            th.clone(),
+            vec![
+                test_db_msg(3, "0", "0", 120, "zero-b"),
+                test_db_msg(2, "500", "c2", 110, "acked-c2"),
+            ],
+            false,
+            "u1",
+        );
+        assert!(!dirty);
+        let list = state.messages_by_thread.get(&tkey).unwrap();
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].content_text, "zero-a");
+        assert_eq!(list[1].content_text, "acked-c2");
+        assert_eq!(list[1].msg_id, "500");
+        assert_eq!(list[2].content_text, "zero-b");
+
+        // Hidden to tray (no popouts): IncomingMessageArrived and ThreadMessagesLoaded mark dirty.
+        apply_incoming_message_arrived(
+            &mut state,
+            &mut dirty,
+            true,
+            th.clone(),
+            vec![test_db_msg(4, "501", "c501", 130, "missed-while-hidden")],
+            false,
+            "u1",
+        );
+        assert!(dirty);
+
+        dirty = false;
+        state.loading_history_thread = Some(tkey.clone());
+        apply_thread_messages_loaded(
+            &mut state,
+            &mut dirty,
+            true,
+            th.clone(),
+            vec![test_db_msg(5, "502", "c502", 140, "bg-while-hidden")],
+            false,
+            false,
+            None,
+        );
+        assert!(dirty);
+        assert_eq!(state.loading_history_thread.as_deref(), Some(tkey.as_str()));
+
+        // Locked on restore preserves dirty until unlock.
+        state.app_lock.locked = true;
+        assert_eq!(active_thread_to_reload_after_restore(&state, &mut dirty, 1_000), None);
+        assert!(dirty);
+
+        // Unlocked restore reloads even though messages_by_thread was not evicted, and clears dirty.
+        state.app_lock.locked = false;
+        assert_eq!(
+            active_thread_to_reload_after_restore(&state, &mut dirty, 1_000),
+            Some(th)
+        );
+        assert!(!dirty);
+        assert_eq!(active_thread_to_reload_after_restore(&state, &mut dirty, 1_000), None);
+    }
+
+    #[test]
+    fn incoming_message_while_minimized_evicted_sets_dirty_without_one_msg_slice() {
+        let mut state = AppState::new(ThemeMode::Light);
+        let mut dirty = false;
+        let th = ThreadKey::user("u1");
+        let tkey = AppState::thread_map_key(&th.thread_id, th.thread_type);
+
+        state.selected_thread = Some(th.clone());
+        state.background_messages_evicted = true;
+
+        apply_incoming_message_arrived(
+            &mut state,
+            &mut dirty,
+            false,
+            th,
+            vec![test_db_msg(10, "600", "c600", 500, "while-minimized-evicted")],
+            false,
+            "u1",
+        );
+
+        assert!(dirty);
+        assert!(!state.messages_by_thread.contains_key(&tkey));
+        assert_eq!(state.thread_pending_unreads.get(&tkey), Some(&1));
+    }
+
+    #[test]
+    fn thread_messages_loaded_populates_evicted_history_thread_instead_of_dropping() {
+        let mut state = AppState::new(ThemeMode::Light);
+        let mut dirty = false;
+        let th = ThreadKey::user("u1");
+        let tkey = AppState::thread_map_key(&th.thread_id, th.thread_type);
+
+        state.thread_viewing_history.insert(th.clone());
+
+        apply_thread_messages_loaded(
+            &mut state,
+            &mut dirty,
+            false,
+            th.clone(),
+            vec![
+                test_db_msg(1, "101", "c101", 100, "msg-1"),
+                test_db_msg(2, "102", "c102", 200, "msg-2"),
+            ],
+            true,
+            false,
+            None,
+        );
+
+        assert!(!dirty);
+        let loaded = state.messages_by_thread.get(&tkey).expect("restored snapshot");
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].msg_id, "101");
+        assert_eq!(loaded[1].msg_id, "102");
+        assert_eq!(state.thread_has_more.get(&tkey), Some(&true));
+        assert!(state.thread_viewing_history.contains(&th));
+    }
+
+    #[test]
+    fn active_thread_to_reload_preserves_dirty_when_none_or_locked_hidden() {
+        let mut state = AppState::new(ThemeMode::Light);
+        let mut dirty = true;
+        let hidden_th = ThreadKey::user("u_hidden");
+        state.auth_phase = AuthPhase::Authenticated;
+        state.hidden_pin_md5 = Some("hash".to_string());
+        state.conversations.push(zalo_store::DbConversation {
+            thread_id: hidden_th.thread_id.clone(),
+            thread_type: hidden_th.db_type(),
+            is_hidden: true,
+            ..Default::default()
+        });
+
+        state.selected_thread = None;
+        assert_eq!(
+            active_thread_to_reload_after_restore(&state, &mut dirty, 1_000),
+            None
+        );
+        assert!(dirty);
+
+        state.selected_thread = Some(hidden_th.clone());
+        assert_eq!(
+            active_thread_to_reload_after_restore(&state, &mut dirty, 1_000),
+            None
+        );
+        assert!(dirty);
+
+        state.hidden_unlocked_until_ms = 2_000;
+        assert_eq!(
+            active_thread_to_reload_after_restore(&state, &mut dirty, 1_000),
+            Some(hidden_th)
+        );
+        assert!(!dirty);
     }
 }

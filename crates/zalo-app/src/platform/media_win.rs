@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -53,15 +54,16 @@ use windows::Win32::Media::Audio::{
     waveInUnprepareHeader,
 };
 use windows::Win32::Media::MediaFoundation::{
-    IMFActivate, IMFAttributes, IMFMediaBuffer, IMFMediaSource, IMFMediaType, IMFSample,
-    IMFSinkWriter, IMFSourceReader, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
-    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+    IMF2DBuffer, IMFActivate, IMFAttributes, IMFMediaBuffer, IMFMediaSource, IMFMediaType,
+    IMFSample, IMFSinkWriter, IMFSourceReader, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
+    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
     MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE,
     MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
     MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE,
-    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-    MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_PD_DURATION,
+    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_GEOMETRIC_APERTURE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MPEG2_PROFILE,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_VIDEO_ROTATION, MF_PD_DURATION,
     MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_DISABLE_THROTTLING,
     MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
     MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
@@ -71,8 +73,8 @@ use windows::Win32::Media::MediaFoundation::{
     MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
     MFCreateSourceReaderFromMediaSource, MFCreateSourceReaderFromURL, MFEnumDeviceSources,
     MFMediaType_Audio, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup,
-    MFTranscodeContainerType_MPEG4, MFVideoFormat_ARGB32, MFVideoFormat_H264, MFVideoFormat_NV12,
-    MFVideoFormat_RGB32, MFVideoFormat_YUY2, MFVideoInterlace_Progressive,
+    MFTranscodeContainerType_MPEG4, MFVideoArea, MFVideoFormat_ARGB32, MFVideoFormat_H264,
+    MFVideoFormat_NV12, MFVideoFormat_RGB32, MFVideoFormat_YUY2, MFVideoInterlace_Progressive,
     eAVEncH264VProfile_Main,
 };
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
@@ -96,6 +98,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWNORMAL,
 };
 use windows::core::{GUID, PCWSTR, PWSTR, w};
+use windows_core::Interface;
 
 const AUTOSTART_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const AUTOSTART_VALUE_NAME: PCWSTR = w!("ZaloRust");
@@ -1769,6 +1772,63 @@ impl Drop for MediaBufferLockGuard<'_> {
     }
 }
 
+struct MediaBuffer2DLockGuard<'a> {
+    buf: &'a IMF2DBuffer,
+}
+
+impl Drop for MediaBuffer2DLockGuard<'_> {
+    fn drop(&mut self) {
+        let _ = unsafe { self.buf.Unlock2D() };
+    }
+}
+
+const MAX_VIDEO_FRAME_DIM: u32 = 1920;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VideoFrameMetrics {
+    coded_w: u32,
+    coded_h: u32,
+    crop_x: u32,
+    crop_y: u32,
+    crop_w: u32,
+    crop_h: u32,
+    par_num: u32,
+    par_den: u32,
+    rotation_cw: u16,
+    abs_stride: usize,
+    is_bottom_up: bool,
+}
+
+impl VideoFrameMetrics {
+    fn display_dimensions(&self) -> (u32, u32) {
+        let mut w = self.crop_w.max(1);
+        let mut h = self.crop_h.max(1);
+
+        if self.par_num > 0 && self.par_den > 0 && self.par_num != self.par_den {
+            let ratio = f64::from(self.par_num) / f64::from(self.par_den);
+            if (0.25..=4.0).contains(&ratio) {
+                if self.par_num > self.par_den {
+                    w = ((f64::from(w) * ratio).round() as u32).max(1);
+                } else {
+                    h = ((f64::from(h) / ratio).round() as u32).max(1);
+                }
+            }
+        }
+
+        if matches!(self.rotation_cw, 90 | 270) {
+            std::mem::swap(&mut w, &mut h);
+        }
+
+        if w > MAX_VIDEO_FRAME_DIM || h > MAX_VIDEO_FRAME_DIM {
+            let scale = f64::from(MAX_VIDEO_FRAME_DIM) / f64::from(w.max(h));
+            w = ((f64::from(w) * scale).round() as u32).max(1);
+            h = ((f64::from(h) * scale).round() as u32).max(1);
+        }
+
+        (w, h)
+    }
+}
+
 fn encode_rgb_to_jpeg(rgb: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     JpegEncoder::new_with_quality(&mut out, 85)
@@ -1797,6 +1857,13 @@ fn generate_fallback_video_thumb_jpeg(width: u32, height: u32) -> Result<Vec<u8>
         rgb.extend_from_slice(&[24u8, 28, 36]);
     }
     encode_rgb_to_jpeg(&rgb, tw, th)
+}
+
+fn read_be_i32(slice: &[u8]) -> Option<i32> {
+    slice
+        .get(..4)
+        .and_then(|s| s.try_into().ok())
+        .map(i32::from_be_bytes)
 }
 
 fn read_be_u32(slice: &[u8]) -> Option<u32> {
@@ -1836,7 +1903,31 @@ fn parse_mp4_mvhd_payload(payload: &[u8]) -> Option<i64> {
     }
 }
 
-fn parse_mp4_tkhd_dimensions(payload: &[u8]) -> Option<(u32, u32)> {
+fn mp4_tkhd_rotation_cw(a: i32, b: i32, c: i32, d: i32) -> u16 {
+    if b > 0
+        && c < 0
+        && a.unsigned_abs() <= b.unsigned_abs() / 4
+        && d.unsigned_abs() <= c.unsigned_abs() / 4
+    {
+        90
+    } else if a < 0
+        && d < 0
+        && b.unsigned_abs() <= a.unsigned_abs() / 4
+        && c.unsigned_abs() <= d.unsigned_abs() / 4
+    {
+        180
+    } else if b < 0
+        && c > 0
+        && a.unsigned_abs() <= b.unsigned_abs() / 4
+        && d.unsigned_abs() <= c.unsigned_abs() / 4
+    {
+        270
+    } else {
+        0
+    }
+}
+
+fn parse_mp4_tkhd_rotation(payload: &[u8]) -> Option<u16> {
     let version = *payload.first()?;
     let min_len = match version {
         0 => 84,
@@ -1846,79 +1937,464 @@ fn parse_mp4_tkhd_dimensions(payload: &[u8]) -> Option<(u32, u32)> {
     if payload.len() < min_len {
         return None;
     }
+    let matrix_off = min_len - 44;
+    let a = read_be_i32(&payload[matrix_off..matrix_off + 4])?;
+    let b = read_be_i32(&payload[matrix_off + 4..matrix_off + 8])?;
+    let c = read_be_i32(&payload[matrix_off + 12..matrix_off + 16])?;
+    let d = read_be_i32(&payload[matrix_off + 16..matrix_off + 20])?;
+    Some(mp4_tkhd_rotation_cw(a, b, c, d))
+}
+
+fn parse_mp4_tkhd_info(payload: &[u8]) -> Option<(u32, u32, u16)> {
+    let rot = parse_mp4_tkhd_rotation(payload)?;
+    let version = *payload.first()?;
+    let min_len = match version {
+        0 => 84,
+        1 => 96,
+        _ => return None,
+    };
     let w_fixed = read_be_u32(&payload[min_len - 8..min_len - 4])?;
     let h_fixed = read_be_u32(&payload[min_len - 4..min_len])?;
     let w = w_fixed >> 16;
     let h = h_fixed >> 16;
-    if w > 0 && h > 0 {
-        Some((w, h))
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let (dw, dh) = if matches!(rot, 90 | 270) {
+        (h, w)
     } else {
-        None
+        (w, h)
+    };
+    Some((dw, dh, rot))
+}
+
+#[derive(Default)]
+struct Mp4TrakScan {
+    tkhd_info: Option<(u32, u32, u16)>,
+    tkhd_rot: Option<u16>,
+    has_hdlr: bool,
+    is_vide: bool,
+}
+
+#[derive(Default)]
+struct Mp4ScanResult {
+    duration_ms: Option<i64>,
+    vide_info: Option<(u32, u32, u16)>,
+    vide_rot: Option<u16>,
+    fallback_info: Option<(u32, u32, u16)>,
+    fallback_rot: Option<u16>,
+}
+
+fn next_mp4_box(data: &[u8], offset: usize) -> Option<(&[u8], &[u8], usize)> {
+    if offset.saturating_add(8) > data.len() {
+        return None;
+    }
+    let size32 = read_be_u32(&data[offset..offset + 4])?;
+    let box_type = &data[offset + 4..offset + 8];
+    let (header_len, box_size) = if size32 == 1 {
+        if offset.saturating_add(16) > data.len() {
+            return None;
+        }
+        let size64 = read_be_u64(&data[offset + 8..offset + 16])?;
+        (16usize, usize::try_from(size64).ok()?)
+    } else if size32 == 0 {
+        (8usize, data.len() - offset)
+    } else {
+        (8usize, size32 as usize)
+    };
+    if box_size < header_len || offset.saturating_add(box_size) > data.len() {
+        return None;
+    }
+    Some((
+        box_type,
+        &data[offset + header_len..offset + box_size],
+        offset + box_size,
+    ))
+}
+
+fn scan_mp4_trak(data: &[u8], depth: usize, trak: &mut Mp4TrakScan) {
+    if depth > 8 {
+        return;
+    }
+    let mut offset = 0usize;
+    while let Some((box_type, payload, next_offset)) = next_mp4_box(data, offset) {
+        if box_type == b"tkhd" {
+            if trak.tkhd_rot.is_none() {
+                trak.tkhd_rot = parse_mp4_tkhd_rotation(payload);
+            }
+            if trak.tkhd_info.is_none() {
+                trak.tkhd_info = parse_mp4_tkhd_info(payload);
+            }
+        } else if box_type == b"hdlr" && payload.len() >= 12 {
+            trak.has_hdlr = true;
+            if &payload[8..12] == b"vide" {
+                trak.is_vide = true;
+            }
+        } else if box_type == b"mdia" {
+            scan_mp4_trak(payload, depth + 1, trak);
+        }
+        offset = next_offset;
+    }
+}
+
+fn scan_mp4_container(data: &[u8], depth: usize, out: &mut Mp4ScanResult) {
+    if depth > 8 {
+        return;
+    }
+    let mut offset = 0usize;
+    while let Some((box_type, payload, next_offset)) = next_mp4_box(data, offset) {
+        if box_type == b"mvhd" && out.duration_ms.is_none() {
+            out.duration_ms = parse_mp4_mvhd_payload(payload);
+        } else if box_type == b"trak" {
+            let mut trak = Mp4TrakScan::default();
+            scan_mp4_trak(payload, depth + 1, &mut trak);
+            if trak.is_vide {
+                if out.vide_info.is_none() {
+                    out.vide_info = trak.tkhd_info;
+                }
+                if out.vide_rot.is_none() {
+                    out.vide_rot = trak.tkhd_rot;
+                }
+            } else {
+                if out.fallback_info.is_none() {
+                    out.fallback_info = trak.tkhd_info;
+                }
+                if !trak.has_hdlr && out.fallback_rot.is_none() {
+                    out.fallback_rot = trak.tkhd_rot;
+                }
+            }
+        } else if box_type == b"moov" {
+            scan_mp4_container(payload, depth + 1, out);
+        }
+
+        if out.duration_ms.is_some() && out.vide_info.is_some() && out.vide_rot.is_some() {
+            break;
+        }
+        offset = next_offset;
     }
 }
 
 /// Parses ISO BMFF/MP4 `moov/mvhd` duration (ms) and optional `tkhd` dimensions without external tools.
 pub fn parse_mp4_box_metadata(bytes: &[u8]) -> Option<(i64, Option<(u32, u32)>)> {
-    fn scan_boxes(
-        data: &[u8],
-        depth: usize,
-        out_duration: &mut Option<i64>,
-        out_dims: &mut Option<(u32, u32)>,
-    ) {
-        if depth > 8 {
-            return;
+    let mut scan = Mp4ScanResult::default();
+    scan_mp4_container(bytes, 0, &mut scan);
+    let dims = scan.vide_info.or(scan.fallback_info).map(|(w, h, _)| (w, h));
+    scan.duration_ms.map(|d| (d, dims))
+}
+
+/// Parses ISO BMFF/MP4 clockwise rotation (0/90/180/270) from the primary `vide` track's `tkhd` matrix.
+pub fn parse_mp4_video_rotation_cw(bytes: &[u8]) -> Option<u16> {
+    let mut scan = Mp4ScanResult::default();
+    scan_mp4_container(bytes, 0, &mut scan);
+    scan.vide_rot.or(scan.fallback_rot)
+}
+
+fn read_mp4_video_rotation_cw_from_file(path: &Path) -> u16 {
+    const MAX_MOOV_BYTES: u64 = 64 * 1024 * 1024;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return 0;
+    };
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut offset = 0u64;
+
+    for _ in 0..1024 {
+        if offset.saturating_add(8) > file_len {
+            break;
         }
-        let mut offset = 0usize;
-        while offset + 8 <= data.len() {
-            let size32 = match read_be_u32(&data[offset..offset + 4]) {
-                Some(s) => s,
-                None => break,
-            };
-            let box_type = &data[offset + 4..offset + 8];
-            let (header_len, box_size) = if size32 == 1 {
-                if offset + 16 > data.len() {
-                    break;
-                }
-                let size64 = read_be_u64(&data[offset + 8..offset + 16]).unwrap_or(0);
-                (16usize, usize::try_from(size64).unwrap_or(0))
-            } else if size32 == 0 {
-                (8usize, data.len() - offset)
-            } else {
-                (8usize, size32 as usize)
-            };
+        let mut header = [0u8; 8];
+        if file.read_exact(&mut header).is_err() {
+            break;
+        }
+        let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+        let box_type = &header[4..8];
 
-            if box_size < header_len || offset.saturating_add(box_size) > data.len() {
+        let (header_len, box_size) = if size32 == 1 {
+            if offset.saturating_add(16) > file_len {
                 break;
             }
-            let payload = &data[offset + header_len..offset + box_size];
-
-            if box_type == b"mvhd" && out_duration.is_none() {
-                *out_duration = parse_mp4_mvhd_payload(payload);
-            } else if box_type == b"tkhd" && out_dims.is_none() {
-                *out_dims = parse_mp4_tkhd_dimensions(payload);
-            } else if matches!(box_type, b"moov" | b"trak") {
-                scan_boxes(payload, depth + 1, out_duration, out_dims);
-            }
-
-            if out_duration.is_some() && out_dims.is_some() {
+            let mut ext = [0u8; 8];
+            if file.read_exact(&mut ext).is_err() {
                 break;
             }
-            offset += box_size;
+            (16u64, u64::from_be_bytes(ext))
+        } else if size32 == 0 {
+            (8u64, file_len.saturating_sub(offset))
+        } else {
+            (8u64, u64::from(size32))
+        };
+
+        if box_size < header_len || offset.saturating_add(box_size) > file_len {
+            break;
+        }
+
+        if box_type == b"moov" {
+            let payload_len = box_size - header_len;
+            if payload_len > MAX_MOOV_BYTES {
+                return 0;
+            }
+            let mut buf = vec![0u8; payload_len as usize];
+            if file.read_exact(&mut buf).is_err() {
+                return 0;
+            }
+            let mut scan = Mp4ScanResult::default();
+            scan_mp4_container(&buf, 1, &mut scan);
+            return scan.vide_rot.or(scan.fallback_rot).unwrap_or(0);
+        }
+
+        offset = offset.saturating_add(box_size);
+        if offset >= file_len || file.seek(SeekFrom::Start(offset)).is_err() {
+            break;
         }
     }
 
-    let mut duration_ms = None;
-    let mut dims = None;
-    scan_boxes(bytes, 0, &mut duration_ms, &mut dims);
-    duration_ms.map(|d| (d, dims))
+    0
+}
+
+fn mf_rotation_to_cw(rot: u32) -> u16 {
+    match rot {
+        90 => 90,
+        180 => 180,
+        270 => 270,
+        _ => 0,
+    }
+}
+
+fn read_mf_video_area(attrs: &IMFAttributes) -> Option<(u32, u32, u32, u32)> {
+    for guid in [&MF_MT_MINIMUM_DISPLAY_APERTURE, &MF_MT_GEOMETRIC_APERTURE] {
+        let mut buf = [0u8; std::mem::size_of::<MFVideoArea>()];
+        let mut blob_sz = 0u32;
+        if unsafe { attrs.GetBlob(guid, &mut buf, Some(&mut blob_sz)) }.is_ok()
+            && blob_sz as usize == std::mem::size_of::<MFVideoArea>()
+        {
+            let area = unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const MFVideoArea) };
+            let x = area.OffsetX.value.max(0) as u32;
+            let y = area.OffsetY.value.max(0) as u32;
+            let Some(cx) = u32::try_from(area.Area.cx).ok().filter(|&v| v > 0) else {
+                continue;
+            };
+            let Some(cy) = u32::try_from(area.Area.cy).ok().filter(|&v| v > 0) else {
+                continue;
+            };
+            return Some((x, y, cx, cy));
+        }
+    }
+    None
+}
+
+fn read_mf_par(attrs: &IMFAttributes) -> Option<(u32, u32)> {
+    let packed = unsafe { attrs.GetUINT64(&MF_MT_PIXEL_ASPECT_RATIO) }.ok()?;
+    let num = (packed >> 32) as u32;
+    let den = (packed & 0xFFFF_FFFF) as u32;
+    (num > 0 && den > 0).then_some((num, den))
+}
+
+fn read_video_format_metrics(
+    reader: &IMFSourceReader,
+    fallback_rotation_cw: u16,
+) -> Result<VideoFrameMetrics, String> {
+    let cur_type =
+        unsafe { reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32) }
+            .map_err(|e| format!("Không đọc được thông số khung hình video: {e}"))?;
+    let cur_attrs: &IMFAttributes = (&cur_type).into();
+    let native_type =
+        unsafe { reader.GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, 0) }.ok();
+    let native_attrs: Option<&IMFAttributes> = native_type.as_ref().map(Into::into);
+
+    let packed_size = unsafe { cur_attrs.GetUINT64(&MF_MT_FRAME_SIZE) }
+        .map_err(|e| format!("Không lấy được kích thước khung hình video: {e}"))?;
+    let coded_w = (packed_size >> 32) as u32;
+    let coded_h = (packed_size & 0xFFFF_FFFF) as u32;
+    if coded_w == 0 || coded_h == 0 {
+        return Err("Video có kích thước khung hình bằng 0".to_string());
+    }
+
+    let (crop_x, crop_y, crop_w, crop_h) = read_mf_video_area(cur_attrs)
+        .or_else(|| native_attrs.and_then(read_mf_video_area))
+        .map(|(ax, ay, aw, ah)| {
+            let cx = ax.min(coded_w - 1);
+            let cy = ay.min(coded_h - 1);
+            let cw = aw.min(coded_w - cx).max(1);
+            let ch = ah.min(coded_h - cy).max(1);
+            (cx, cy, cw, ch)
+        })
+        .unwrap_or((0, 0, coded_w, coded_h));
+
+    let (par_num, par_den) = read_mf_par(cur_attrs)
+        .or_else(|| native_attrs.and_then(read_mf_par))
+        .unwrap_or((1, 1));
+
+    let rotation_cw = native_attrs
+        .and_then(|a| unsafe { a.GetUINT32(&MF_MT_VIDEO_ROTATION) }.ok())
+        .or_else(|| unsafe { cur_attrs.GetUINT32(&MF_MT_VIDEO_ROTATION) }.ok())
+        .map(mf_rotation_to_cw)
+        .filter(|&deg| deg != 0)
+        .unwrap_or(fallback_rotation_cw);
+
+    let default_stride = unsafe { cur_attrs.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
+        .map(|v| v as i32)
+        .unwrap_or_else(|_| -(coded_w.min(i32::MAX as u32 / 4) as i32 * 4));
+    let abs_stride = (default_stride.unsigned_abs() as usize).max(coded_w as usize * 4);
+    let is_bottom_up = default_stride < 0;
+
+    Ok(VideoFrameMetrics {
+        coded_w,
+        coded_h,
+        crop_x,
+        crop_y,
+        crop_w,
+        crop_h,
+        par_num,
+        par_den,
+        rotation_cw,
+        abs_stride,
+        is_bottom_up,
+    })
+}
+
+fn bgrx_row_to_rgba(src_row: &[u8], dst_row: &mut [u8]) {
+    for (src_px, dst_px) in src_row
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst_row.as_chunks_mut::<4>().0)
+    {
+        dst_px[0] = src_px[2];
+        dst_px[1] = src_px[1];
+        dst_px[2] = src_px[0];
+        dst_px[3] = 255;
+    }
+}
+
+fn rotate_rgba_cw(rgba: &[u8], width: u32, height: u32, rotation_cw: u16) -> (u32, u32, Vec<u8>) {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || rgba.len() < w.saturating_mul(h).saturating_mul(4) {
+        return (width, height, rgba.to_vec());
+    }
+    match rotation_cw {
+        90 | 180 | 270 => {
+            let (out_w, out_h) = if rotation_cw == 180 { (w, h) } else { (h, w) };
+            let mut out = vec![0u8; out_w * out_h * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let (out_x, out_y) = match rotation_cw {
+                        90 => (h - 1 - y, x),
+                        180 => (w - 1 - x, h - 1 - y),
+                        _ => (y, w - 1 - x),
+                    };
+                    let src_idx = (y * w + x) * 4;
+                    let dst_idx = (out_y * out_w + out_x) * 4;
+                    out[dst_idx..dst_idx + 4].copy_from_slice(&rgba[src_idx..src_idx + 4]);
+                }
+            }
+            (out_w as u32, out_h as u32, out)
+        }
+        _ => (width, height, rgba.to_vec()),
+    }
+}
+
+fn copy_mf_sample_to_rgba(
+    sample: &IMFSample,
+    metrics: &VideoFrameMetrics,
+) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+    let crop_x = metrics.crop_x as usize;
+    let crop_y = metrics.crop_y as usize;
+    let crop_w = metrics.crop_w as usize;
+    let crop_h = metrics.crop_h as usize;
+    if crop_w == 0 || crop_h == 0 {
+        return Ok(None);
+    }
+
+    let mut cropped_rgba = None;
+    let min_crop_right_bytes = crop_x.saturating_add(crop_w).saturating_mul(4);
+
+    if unsafe { sample.GetBufferCount() }.unwrap_or(0) == 1
+        && let Ok(buf) = unsafe { sample.GetBufferByIndex(0) }
+        && let Ok(buf2d) = buf.cast::<IMF2DBuffer>()
+    {
+        let mut scanline0: *mut u8 = std::ptr::null_mut();
+        let mut pitch: i32 = 0;
+        if unsafe { buf2d.Lock2D(&mut scanline0, &mut pitch) }.is_ok() {
+            let _guard = MediaBuffer2DLockGuard { buf: &buf2d };
+            if !scanline0.is_null() && (pitch.unsigned_abs() as usize) >= min_crop_right_bytes {
+                let mut out = vec![0u8; crop_w * crop_h * 4];
+                for y in 0..crop_h {
+                    let row_offset = ((crop_y + y) as isize).saturating_mul(pitch as isize);
+                    let src_row = unsafe {
+                        let row_ptr = scanline0.offset(row_offset).add(crop_x * 4);
+                        std::slice::from_raw_parts(row_ptr, crop_w * 4)
+                    };
+                    let dst_row = &mut out[y * crop_w * 4..(y + 1) * crop_w * 4];
+                    bgrx_row_to_rgba(src_row, dst_row);
+                }
+                cropped_rgba = Some(out);
+            }
+        }
+    }
+
+    let cropped_rgba = match cropped_rgba {
+        Some(buf) => buf,
+        None => {
+            let buffer = unsafe { sample.ConvertToContiguousBuffer() }
+                .map_err(|e| format!("Không chuyển đổi được bộ đệm khung hình: {e}"))?;
+            let mut ptr: *mut u8 = std::ptr::null_mut();
+            let mut cur_len = 0u32;
+            unsafe { buffer.Lock(&mut ptr, None, Some(&mut cur_len)) }
+                .map_err(|e| format!("Không khóa được bộ đệm khung hình: {e}"))?;
+            let _lock_guard = MediaBufferLockGuard { buf: &buffer };
+
+            if ptr.is_null() {
+                return Ok(None);
+            }
+
+            let coded_h = metrics.coded_h as usize;
+            let min_coded_row_bytes = (metrics.coded_w as usize).saturating_mul(4);
+            let row_stride = if (cur_len as usize) >= metrics.abs_stride.saturating_mul(coded_h) {
+                metrics.abs_stride
+            } else if (cur_len as usize) >= min_coded_row_bytes.saturating_mul(coded_h) {
+                min_coded_row_bytes
+            } else {
+                return Ok(None);
+            };
+
+            if min_crop_right_bytes > row_stride || crop_y.saturating_add(crop_h) > coded_h {
+                return Ok(None);
+            }
+
+            let raw = unsafe { std::slice::from_raw_parts(ptr, cur_len as usize) };
+            let mut out = vec![0u8; crop_w * crop_h * 4];
+            for y in 0..crop_h {
+                let src_y = if metrics.is_bottom_up {
+                    coded_h - 1 - (crop_y + y)
+                } else {
+                    crop_y + y
+                };
+                let src_row_start = src_y * row_stride + crop_x * 4;
+                let src_row = &raw[src_row_start..src_row_start + crop_w * 4];
+                let dst_row = &mut out[y * crop_w * 4..(y + 1) * crop_w * 4];
+                bgrx_row_to_rgba(src_row, dst_row);
+            }
+            out
+        }
+    };
+
+    let (out_w, out_h, out_rgba) =
+        rotate_rgba_cw(&cropped_rgba, metrics.crop_w, metrics.crop_h, metrics.rotation_cw);
+    let (target_w, target_h) = metrics.display_dimensions();
+    if (out_w, out_h) != (target_w, target_h) {
+        let img = RgbaImage::from_raw(out_w, out_h, out_rgba)
+            .ok_or_else(|| "Không dựng được ảnh khung hình RGBA".to_string())?;
+        let resized = image::imageops::resize(&img, target_w, target_h, FilterType::Triangle);
+        return Ok(Some((target_w, target_h, resized.into_raw())));
+    }
+
+    Ok(Some((out_w, out_h, out_rgba)))
 }
 
 fn read_first_video_frame_rgba(
     reader: &IMFSourceReader,
-    width: u32,
-    height: u32,
-    abs_stride: usize,
-    is_bottom_up: bool,
+    metrics: &mut VideoFrameMetrics,
+    fallback_rotation_cw: u16,
 ) -> Result<RgbaImage, String> {
     for _ in 0..24 {
         let mut flags = 0u32;
@@ -1935,43 +2411,18 @@ fn read_first_video_frame_rgba(
         }
         .map_err(|e| format!("Không đọc được khung hình video: {e}"))?;
 
-        if let Some(sample) = sample_opt {
-            let buffer = unsafe { sample.ConvertToContiguousBuffer() }
-                .map_err(|e| format!("Không chuyển đổi được bộ đệm khung hình: {e}"))?;
-            let mut ptr: *mut u8 = std::ptr::null_mut();
-            let mut cur_len = 0u32;
-            unsafe { buffer.Lock(&mut ptr, None, Some(&mut cur_len)) }
-                .map_err(|e| format!("Không khóa được bộ đệm khung hình: {e}"))?;
-            let _lock_guard = MediaBufferLockGuard { buf: &buffer };
+        if (flags & MF_SOURCE_READERF_ERROR.0 as u32) != 0 {
+            return Err("Bộ giải mã video gặp lỗi luồng dữ liệu".to_string());
+        }
 
-            if ptr.is_null() || (cur_len as usize) < abs_stride.saturating_mul(height as usize) {
-                continue;
-            }
+        if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 {
+            *metrics = read_video_format_metrics(reader, fallback_rotation_cw)?;
+        }
 
-            let raw = unsafe { std::slice::from_raw_parts(ptr, cur_len as usize) };
-            let w_usize = width as usize;
-            let h_usize = height as usize;
-            let mut rgba = vec![0u8; w_usize * h_usize * 4];
-
-            for y in 0..h_usize {
-                let src_y = if is_bottom_up { h_usize - 1 - y } else { y };
-                let src_row_start = src_y * abs_stride;
-                let src_row = &raw[src_row_start..src_row_start + w_usize * 4];
-                let dst_row = &mut rgba[y * w_usize * 4..(y + 1) * w_usize * 4];
-                for (src_px, dst_px) in src_row
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(dst_row.as_chunks_mut::<4>().0)
-                {
-                    dst_px[0] = src_px[2];
-                    dst_px[1] = src_px[1];
-                    dst_px[2] = src_px[0];
-                    dst_px[3] = 255;
-                }
-            }
-
-            return RgbaImage::from_raw(width, height, rgba)
+        if let Some(sample) = sample_opt
+            && let Some((w, h, rgba)) = copy_mf_sample_to_rgba(&sample, metrics)?
+        {
+            return RgbaImage::from_raw(w, h, rgba)
                 .ok_or_else(|| "Không dựng được ảnh khung hình RGBA".to_string());
         }
 
@@ -2043,22 +2494,8 @@ fn extract_video_via_media_foundation(path: &Path) -> Result<VideoProbe, String>
     }
     .map_err(|e| format!("Không giải mã được luồng hình ảnh của video: {e}"))?;
 
-    let cur_type = unsafe { reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32) }
-        .map_err(|e| format!("Không đọc được thông số khung hình video: {e}"))?;
-    let cur_attrs: &IMFAttributes = (&cur_type).into();
-    let packed_size = unsafe { cur_attrs.GetUINT64(&MF_MT_FRAME_SIZE) }
-        .map_err(|e| format!("Không lấy được kích thước khung hình video: {e}"))?;
-    let width = (packed_size >> 32) as u32;
-    let height = (packed_size & 0xFFFF_FFFF) as u32;
-    if width == 0 || height == 0 {
-        return Err("Video có kích thước khung hình bằng 0".to_string());
-    }
-
-    let default_stride = unsafe { cur_attrs.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
-        .map(|v| v as i32)
-        .unwrap_or_else(|_| (width * 4) as i32);
-    let abs_stride = (default_stride.unsigned_abs() as usize).max(width as usize * 4);
-    let is_bottom_up = default_stride < 0;
+    let fallback_rot = read_mp4_video_rotation_cw_from_file(path);
+    let mut metrics = read_video_format_metrics(&reader, fallback_rot)?;
 
     let seek_ms = if duration_ms > 1000 { 500 } else { 0 };
     if seek_ms > 0 {
@@ -2066,19 +2503,21 @@ fn extract_video_via_media_foundation(path: &Path) -> Result<VideoProbe, String>
         let _ = unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &seek_guard.0) };
     }
 
-    let frame = match read_first_video_frame_rgba(&reader, width, height, abs_stride, is_bottom_up) {
+    let frame = match read_first_video_frame_rgba(&reader, &mut metrics, fallback_rot) {
         Ok(img) => img,
         Err(first_err) if seek_ms > 0 => {
             let seek_guard = make_propvariant_i8(0);
             let _ = unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &seek_guard.0) };
-            read_first_video_frame_rgba(&reader, width, height, abs_stride, is_bottom_up)
+            read_first_video_frame_rgba(&reader, &mut metrics, fallback_rot)
                 .map_err(|_| first_err)?
         }
         Err(err) => return Err(err),
     };
 
+    let frame_w = frame.width();
+    let frame_h = frame.height();
     let dyn_img = DynamicImage::ImageRgba8(frame);
-    let resized = if width > 640 || height > 640 {
+    let resized = if frame_w > 640 || frame_h > 640 {
         dyn_img.resize(640, 640, FilterType::Triangle)
     } else {
         dyn_img
@@ -2088,8 +2527,8 @@ fn extract_video_via_media_foundation(path: &Path) -> Result<VideoProbe, String>
 
     Ok(VideoProbe {
         duration_ms,
-        width,
-        height,
+        width: frame_w,
+        height: frame_h,
         thumb_jpeg,
     })
 }
@@ -3108,33 +3547,11 @@ pub struct VideoPlayerDecoder {
     _mf: MfSessionGuard,
     _mta: MtaGuard,
     duration_ms: i64,
-    width: u32,
-    height: u32,
-    abs_stride: usize,
-    is_bottom_up: bool,
+    metrics: VideoFrameMetrics,
+    fallback_rotation_cw: u16,
 }
 
 unsafe impl Send for VideoPlayerDecoder {}
-
-fn read_video_format_metrics(reader: &IMFSourceReader) -> Result<(u32, u32, usize, bool), String> {
-    let cur_type =
-        unsafe { reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32) }
-            .map_err(|e| format!("Không đọc được thông số khung hình video: {e}"))?;
-    let cur_attrs: &IMFAttributes = (&cur_type).into();
-    let packed_size = unsafe { cur_attrs.GetUINT64(&MF_MT_FRAME_SIZE) }
-        .map_err(|e| format!("Không lấy được kích thước khung hình video: {e}"))?;
-    let width = (packed_size >> 32) as u32;
-    let height = (packed_size & 0xFFFF_FFFF) as u32;
-    if width == 0 || height == 0 {
-        return Err("Video có kích thước khung hình bằng 0".to_string());
-    }
-    let default_stride = unsafe { cur_attrs.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
-        .map(|v| v as i32)
-        .unwrap_or_else(|_| (width * 4) as i32);
-    let abs_stride = (default_stride.unsigned_abs() as usize).max(width as usize * 4);
-    let is_bottom_up = default_stride < 0;
-    Ok((width, height, abs_stride, is_bottom_up))
-}
 
 impl VideoPlayerDecoder {
     pub fn open(path: &Path) -> Result<Self, String> {
@@ -3205,17 +3622,16 @@ impl VideoPlayerDecoder {
         }
         .map_err(|e| format!("Không giải mã được luồng hình ảnh của video: {e}"))?;
 
-        let (width, height, abs_stride, is_bottom_up) = read_video_format_metrics(&reader)?;
+        let fallback_rotation_cw = read_mp4_video_rotation_cw_from_file(path);
+        let metrics = read_video_format_metrics(&reader, fallback_rotation_cw)?;
 
         Ok(Self {
             reader,
             _mf: mf,
             _mta: mta,
             duration_ms,
-            width,
-            height,
-            abs_stride,
-            is_bottom_up,
+            metrics,
+            fallback_rotation_cw,
         })
     }
 
@@ -3224,11 +3640,11 @@ impl VideoPlayerDecoder {
     }
 
     pub fn width(&self) -> u32 {
-        self.width
+        self.metrics.display_dimensions().0
     }
 
     pub fn height(&self) -> u32 {
-        self.height
+        self.metrics.display_dimensions().1
     }
 
     pub fn seek_ms(&mut self, pos_ms: i64) -> Result<(), String> {
@@ -3264,62 +3680,20 @@ impl VideoPlayerDecoder {
             }
 
             if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0
-                && let Ok((w, h, stride, bottom_up)) = read_video_format_metrics(&self.reader)
+                && let Ok(updated) =
+                    read_video_format_metrics(&self.reader, self.fallback_rotation_cw)
             {
-                self.width = w;
-                self.height = h;
-                self.abs_stride = stride;
-                self.is_bottom_up = bottom_up;
+                self.metrics = updated;
             }
 
-            if let Some(sample) = sample_opt {
-                let buffer = unsafe { sample.ConvertToContiguousBuffer() }
-                    .map_err(|e| format!("Không chuyển đổi được bộ đệm khung hình: {e}"))?;
-                let mut ptr: *mut u8 = std::ptr::null_mut();
-                let mut cur_len = 0u32;
-                unsafe { buffer.Lock(&mut ptr, None, Some(&mut cur_len)) }
-                    .map_err(|e| format!("Không khóa được bộ đệm khung hình: {e}"))?;
-                let _lock_guard = MediaBufferLockGuard { buf: &buffer };
-
-                let w_usize = self.width as usize;
-                let h_usize = self.height as usize;
-                if ptr.is_null()
-                    || (cur_len as usize) < self.abs_stride.saturating_mul(h_usize)
-                    || w_usize == 0
-                    || h_usize == 0
-                {
-                    continue;
-                }
-
-                let raw = unsafe { std::slice::from_raw_parts(ptr, cur_len as usize) };
-                let mut rgba = vec![0u8; w_usize * h_usize * 4];
-                for y in 0..h_usize {
-                    let src_y = if self.is_bottom_up {
-                        h_usize - 1 - y
-                    } else {
-                        y
-                    };
-                    let src_row_start = src_y * self.abs_stride;
-                    let src_row = &raw[src_row_start..src_row_start + w_usize * 4];
-                    let dst_row = &mut rgba[y * w_usize * 4..(y + 1) * w_usize * 4];
-                    for (src_px, dst_px) in src_row
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .zip(dst_row.as_chunks_mut::<4>().0)
-                    {
-                        dst_px[0] = src_px[2];
-                        dst_px[1] = src_px[1];
-                        dst_px[2] = src_px[0];
-                        dst_px[3] = 255;
-                    }
-                }
-
+            if let Some(sample) = sample_opt
+                && let Some((w, h, rgba)) = copy_mf_sample_to_rgba(&sample, &self.metrics)?
+            {
                 let pts_ms = (timestamp_hns / 10_000).max(0);
                 return Ok(Some(DecodedVideoFrame {
                     pts_ms,
-                    width: self.width,
-                    height: self.height,
+                    width: w,
+                    height: h,
                     rgba,
                 }));
             }
@@ -5760,5 +6134,138 @@ mod tests {
         state.total_bytes = MAX_WEBCAM_RECORD_BYTES - 4;
         assert!(state.append_frame_or_check_cap(200, 2, 2, vec![16; 6]).is_err());
         assert_eq!(state.frames.len(), 1);
+    }
+
+    #[test]
+    fn rotate_rgba_cw_preserves_pixels_for_all_quarter_turns() {
+        let a = [10u8, 0, 0, 255];
+        let b = [20u8, 0, 0, 255];
+        let c = [30u8, 0, 0, 255];
+        let d = [40u8, 0, 0, 255];
+        let e = [50u8, 0, 0, 255];
+        let f = [60u8, 0, 0, 255];
+        let src: Vec<u8> = [a, b, c, d, e, f].into_iter().flatten().collect();
+
+        assert_eq!(rotate_rgba_cw(&src, 2, 3, 0), (2, 3, src.clone()));
+        assert_eq!(
+            rotate_rgba_cw(&src, 2, 3, 90),
+            (3, 2, [e, c, a, f, d, b].into_iter().flatten().collect())
+        );
+        assert_eq!(
+            rotate_rgba_cw(&src, 2, 3, 180),
+            (2, 3, [f, e, d, c, b, a].into_iter().flatten().collect())
+        );
+        assert_eq!(
+            rotate_rgba_cw(&src, 2, 3, 270),
+            (3, 2, [b, d, f, a, c, e].into_iter().flatten().collect())
+        );
+    }
+
+    #[test]
+    fn mp4_tkhd_rotation_and_vide_track_metadata() {
+        let mut mvhd_payload = vec![0u8; 96];
+        mvhd_payload[0] = 0;
+        mvhd_payload[12..16].copy_from_slice(&1000u32.to_be_bytes());
+        mvhd_payload[16..20].copy_from_slice(&5000u32.to_be_bytes());
+        let mvhd = make_box(b"mvhd", &mvhd_payload);
+
+        let soun_tkhd = make_box(b"tkhd", &[0u8; 84]);
+        let mut soun_hdlr_payload = vec![0u8; 24];
+        soun_hdlr_payload[8..12].copy_from_slice(b"soun");
+        let soun_mdia = make_box(b"mdia", &make_box(b"hdlr", &soun_hdlr_payload));
+        let mut soun_trak_payload = Vec::new();
+        soun_trak_payload.extend_from_slice(&soun_tkhd);
+        soun_trak_payload.extend_from_slice(&soun_mdia);
+        let soun_trak = make_box(b"trak", &soun_trak_payload);
+
+        let mut vide_tkhd_payload = vec![0u8; 84];
+        vide_tkhd_payload[0] = 0;
+        // 90 deg CW rotation matrix: a=0, b=+1<<16, c=-1<<16, d=0
+        vide_tkhd_payload[40..44].copy_from_slice(&0i32.to_be_bytes());
+        vide_tkhd_payload[44..48].copy_from_slice(&(1i32 << 16).to_be_bytes());
+        vide_tkhd_payload[52..56].copy_from_slice(&(-(1i32 << 16)).to_be_bytes());
+        vide_tkhd_payload[56..60].copy_from_slice(&0i32.to_be_bytes());
+        vide_tkhd_payload[76..80].copy_from_slice(&(1920u32 << 16).to_be_bytes());
+        vide_tkhd_payload[80..84].copy_from_slice(&(1080u32 << 16).to_be_bytes());
+        let vide_tkhd = make_box(b"tkhd", &vide_tkhd_payload);
+
+        let mut vide_hdlr_payload = vec![0u8; 24];
+        vide_hdlr_payload[8..12].copy_from_slice(b"vide");
+        let vide_mdia = make_box(b"mdia", &make_box(b"hdlr", &vide_hdlr_payload));
+        let mut vide_trak_payload = Vec::new();
+        vide_trak_payload.extend_from_slice(&vide_tkhd);
+        vide_trak_payload.extend_from_slice(&vide_mdia);
+        let vide_trak = make_box(b"trak", &vide_trak_payload);
+
+        let mut moov_payload = Vec::new();
+        moov_payload.extend_from_slice(&mvhd);
+        moov_payload.extend_from_slice(&soun_trak);
+        moov_payload.extend_from_slice(&vide_trak);
+        let moov = make_box(b"moov", &moov_payload);
+
+        let ftyp = make_box(b"ftyp", b"isom\0\0\x02\0isommp42");
+        let free_box = make_box(b"free", &[0u8; 64]);
+        let mut mp4 = Vec::new();
+        mp4.extend_from_slice(&ftyp);
+        mp4.extend_from_slice(&free_box);
+        mp4.extend_from_slice(&moov);
+
+        assert_eq!(parse_mp4_box_metadata(&mp4), Some((5000, Some((1080, 1920)))));
+        assert_eq!(parse_mp4_video_rotation_cw(&mp4), Some(90));
+
+        let tmp_mp4 = std::env::temp_dir().join(format!(
+            "zalorust_test_rot_{}.mp4",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_mp4, &mp4).expect("write rotated test mp4");
+        let file_rot = read_mp4_video_rotation_cw_from_file(&tmp_mp4);
+        let _ = std::fs::remove_file(&tmp_mp4);
+        assert_eq!(file_rot, 90);
+    }
+
+    #[test]
+    fn video_frame_metrics_display_dimensions_handles_aperture_par_rotation_and_cap() {
+        let base = VideoFrameMetrics {
+            coded_w: 1920,
+            coded_h: 1088,
+            crop_x: 0,
+            crop_y: 0,
+            crop_w: 1920,
+            crop_h: 1080,
+            par_num: 1,
+            par_den: 1,
+            rotation_cw: 0,
+            abs_stride: 1920 * 4,
+            is_bottom_up: false,
+        };
+        assert_eq!(base.display_dimensions(), (1920, 1080));
+
+        let non_square_par = VideoFrameMetrics {
+            coded_w: 1440,
+            coded_h: 1080,
+            crop_w: 1440,
+            crop_h: 1080,
+            par_num: 4,
+            par_den: 3,
+            ..base
+        };
+        assert_eq!(non_square_par.display_dimensions(), (1920, 1080));
+
+        let rotated = VideoFrameMetrics {
+            rotation_cw: 90,
+            ..base
+        };
+        assert_eq!(rotated.display_dimensions(), (1080, 1920));
+
+        let uhd_4k_rotated = VideoFrameMetrics {
+            coded_w: 3840,
+            coded_h: 2160,
+            crop_w: 3840,
+            crop_h: 2160,
+            rotation_cw: 270,
+            abs_stride: 3840 * 4,
+            ..base
+        };
+        assert_eq!(uhd_4k_rotated.display_dimensions(), (1080, 1920));
     }
 }

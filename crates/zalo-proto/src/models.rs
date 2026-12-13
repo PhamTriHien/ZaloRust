@@ -4684,12 +4684,32 @@ impl From<&ZaloMessage> for ReceiptMessageParam {
     }
 }
 
+pub const CLOUD_MSG_SRC_OVERFLOW: i32 = 1;
+pub const CLOUD_MSG_SRC_RETRY: i32 = 2;
+pub const CLOUD_MSG_SRC_LOADMORE: i32 = 3;
+pub const CLOUD_MSG_SRC_RETRY_API: i32 = 4;
+pub const CLOUD_MSG_SRC_BACKGROUND: i32 = 5;
+pub const CLOUD_MSG_SRC_AUTO_FETCH_MINI_CLOUD: i32 = 6;
+pub const CLOUD_MSG_SRC_UNKNOWN: i32 = -1;
+
 /// Options for `get_cloud_message`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct GetCloudMessageOptions {
     pub is_old: bool,
     pub local_msg_ids: Vec<String>,
     pub is_oa: bool,
+    pub src: i32,
+}
+
+impl Default for GetCloudMessageOptions {
+    fn default() -> Self {
+        Self {
+            is_old: false,
+            local_msg_ids: Vec::new(),
+            is_oa: false,
+            src: CLOUD_MSG_SRC_UNKNOWN,
+        }
+    }
 }
 
 /// Paginated response from `get_cloud_message`.
