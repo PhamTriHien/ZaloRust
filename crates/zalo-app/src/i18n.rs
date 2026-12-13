@@ -2031,6 +2031,12 @@ pub fn tr<'a>(lang: &str, vi: &'a str) -> &'a str {
         "Chưa có thêm tin nhắn cũ trên máy này" => "No older messages on this PC",
         "Đồng bộ từ điện thoại" => "Sync from phone",
         "Đang đồng bộ từ điện thoại..." => "Syncing from phone...",
+        "Đánh thức điện thoại" => "Wake phone",
+        "Không tìm thấy dữ liệu cuộc trò chuyện này trên điện thoại." => "This conversation could not be found on your phone.",
+        "Phiên bản Zalo trên điện thoại chưa hỗ trợ đồng bộ. Vui lòng cập nhật ứng dụng Zalo." => "Zalo on your phone does not support sync yet. Please update the Zalo app.",
+        "Không thể giải mã dữ liệu đồng bộ từ điện thoại. Vui lòng thử lại." => "Could not decrypt sync data from your phone. Please try again.",
+        "Tải dữ liệu đồng bộ bị gián đoạn. Vui lòng thử lại." => "Sync download was interrupted. Please try again.",
+        "Không lấy được thông tin nhóm để đồng bộ từ điện thoại. Vui lòng thử lại." => "Could not load group info to sync from phone. Please try again.",
 
         _ => vi,
     }
@@ -2245,6 +2251,27 @@ mod tests {
             ),
             ("Đồng bộ từ điện thoại", "Sync from phone"),
             ("Đang đồng bộ từ điện thoại...", "Syncing from phone..."),
+            ("Đánh thức điện thoại", "Wake phone"),
+            (
+                "Không tìm thấy dữ liệu cuộc trò chuyện này trên điện thoại.",
+                "This conversation could not be found on your phone.",
+            ),
+            (
+                "Phiên bản Zalo trên điện thoại chưa hỗ trợ đồng bộ. Vui lòng cập nhật ứng dụng Zalo.",
+                "Zalo on your phone does not support sync yet. Please update the Zalo app.",
+            ),
+            (
+                "Không thể giải mã dữ liệu đồng bộ từ điện thoại. Vui lòng thử lại.",
+                "Could not decrypt sync data from your phone. Please try again.",
+            ),
+            (
+                "Tải dữ liệu đồng bộ bị gián đoạn. Vui lòng thử lại.",
+                "Sync download was interrupted. Please try again.",
+            ),
+            (
+                "Không lấy được thông tin nhóm để đồng bộ từ điện thoại. Vui lòng thử lại.",
+                "Could not load group info to sync from phone. Please try again.",
+            ),
         ];
 
         for (vi, en) in cases {

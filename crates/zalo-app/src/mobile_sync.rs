@@ -77,6 +77,9 @@ struct ActiveSyncSession {
     global_to_noise: HashMap<String, String>,
     noise_to_global: HashMap<String, String>,
     group_conv_ids: HashSet<String>,
+    group_global_to_local: HashMap<String, String>,
+    group_local_to_global: HashMap<String, String>,
+    seen_batch_indices: HashSet<(u8, usize)>,
 }
 
 struct CoordinatorState {
@@ -253,6 +256,9 @@ impl MobileSyncCoordinator {
                 global_to_noise: HashMap::new(),
                 noise_to_global: HashMap::new(),
                 group_conv_ids: HashSet::new(),
+                group_global_to_local: HashMap::new(),
+                group_local_to_global: HashMap::new(),
+                seen_batch_indices: HashSet::new(),
             });
             st.progress = MobileSyncProgress {
                 phase: MobileSyncPhase::WaitingMobileWakeup,
@@ -287,21 +293,23 @@ impl MobileSyncCoordinator {
             SYNC2_SYNC_FULL,
             &ek.pub_key,
             &ik.pub_key,
-            client.secret_key(),
+            "",
             &desktop_computer_name(),
             "conversation",
-            1,
+            0,
             &queries,
             SYNC2_CONVERSATION_BATCH_SIZE,
             0,
         );
 
+        tracing::info!(sync_id = %sync_id, "Starting full mobile sync stage 1 (conversations)");
         match send_sync_request_with_fallback(&ws, &client, &sync_id, &payload).await {
             Ok(resp) => {
                 self.apply_request_ack_response(sync_gen, &sync_id, &resp);
                 Ok(())
             }
             Err(err) => {
+                tracing::warn!(sync_id = %sync_id, error = %err, "Full mobile sync stage 1 request failed");
                 let user_err = sanitize_sync_error(&err);
                 self.fail_session_if_current(sync_gen, &sync_id, None, user_err.clone());
                 Err(anyhow!(user_err))
@@ -348,32 +356,39 @@ impl MobileSyncCoordinator {
             now_ms.max(0) as u64
         };
 
+        let is_group = target_thread.thread_type == ThreadType::Group;
         let mut initial_noise_to_global = HashMap::new();
         let mut initial_global_to_noise = HashMap::new();
         let mut initial_group_ids = HashSet::new();
-        let partition = if target_thread.thread_type == ThreadType::Group {
+        let mut initial_group_local_to_global = HashMap::new();
+        let mut initial_group_global_to_local = HashMap::new();
+        let partition = if is_group {
             let bare_gid = clean_tid.trim_start_matches('g').to_string();
-            initial_group_ids.insert(bare_gid.clone());
-            format!("g{bare_gid}")
-        } else {
-            match client
-                .encrypt_global_noise_ids(std::slice::from_ref(&clean_tid))
-                .await
-            {
-                Ok(map) => {
-                    if let Some(gid) = map.get(&clean_tid).filter(|s| !s.trim().is_empty()) {
-                        initial_noise_to_global.insert(clean_tid.clone(), gid.clone());
-                        initial_global_to_noise.insert(gid.clone(), clean_tid.clone());
-                        gid.clone()
-                    } else {
-                        clean_tid.clone()
-                    }
-                }
-                Err(err) => {
-                    tracing::debug!(uid = %clean_tid, error = %err, "Failed to translate user id for single-thread mobile sync");
-                    clean_tid.clone()
-                }
+            let map = resolve_group_global_ids(&client, std::slice::from_ref(&bare_gid)).await;
+            let group_global_id = map.get(&bare_gid).cloned().unwrap_or_default();
+            if group_global_id.trim().is_empty() {
+                tracing::warn!(group_id = %bare_gid, "Cannot resolve group globalId for single-thread mobile sync");
+                return Err(anyhow!(
+                    "Không lấy được thông tin nhóm để đồng bộ từ điện thoại. Vui lòng thử lại."
+                ));
             }
+            let clean_global = group_global_id.trim().to_string();
+            initial_group_ids.insert(bare_gid.clone());
+            initial_group_local_to_global.insert(bare_gid.clone(), clean_global.clone());
+            initial_group_global_to_local.insert(clean_global.clone(), bare_gid);
+            format_sync2_partition(true, &clean_global)
+        } else {
+            let map = resolve_user_global_ids(&client, std::slice::from_ref(&clean_tid)).await;
+            let user_global_id = map
+                .get(&clean_tid)
+                .cloned()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| clean_tid.clone());
+            if let Some(gid) = map.get(&clean_tid) {
+                initial_noise_to_global.insert(clean_tid.clone(), gid.clone());
+                initial_global_to_noise.insert(gid.clone(), clean_tid.clone());
+            }
+            format_sync2_partition(false, &user_global_id)
         };
 
         let (sync_gen, progress) = {
@@ -405,6 +420,9 @@ impl MobileSyncCoordinator {
                 global_to_noise: initial_global_to_noise,
                 noise_to_global: initial_noise_to_global,
                 group_conv_ids: initial_group_ids,
+                group_global_to_local: initial_group_global_to_local,
+                group_local_to_global: initial_group_local_to_global,
+                seen_batch_indices: HashSet::new(),
             });
             st.progress = MobileSyncProgress {
                 phase: MobileSyncPhase::SyncingThread,
@@ -438,21 +456,31 @@ impl MobileSyncCoordinator {
             SYNC2_SYNC_FULL,
             &ek.pub_key,
             &ik.pub_key,
-            client.secret_key(),
+            "",
             &desktop_computer_name(),
             "message",
-            1,
+            0,
             &queries,
             SYNC2_MESSAGE_BATCH_SIZE,
             0,
         );
 
+        tracing::info!(
+            sync_id = %sync_id,
+            thread_id = %clean_tid,
+            is_group = is_group,
+            from = 0u64,
+            to = to_ts,
+            limit = SYNC2_SINGLE_THREAD_MSG_LIMIT,
+            "Starting single-thread mobile sync"
+        );
         match send_sync_request_with_fallback(&ws, &client, &sync_id, &payload).await {
             Ok(resp) => {
                 self.apply_request_ack_response(sync_gen, &sync_id, &resp);
                 Ok(())
             }
             Err(err) => {
+                tracing::warn!(sync_id = %sync_id, thread_id = %clean_tid, error = %err, "Single-thread mobile sync request failed");
                 let user_err = sanitize_sync_error(&err);
                 self.fail_session_if_current(sync_gen, &sync_id, None, user_err.clone());
                 Err(anyhow!(user_err))
@@ -496,11 +524,34 @@ impl MobileSyncCoordinator {
         };
 
         if act_low == "upload_batch" || act_low == "batch" || act_low == "uploadbatch" {
+            let batch_err = pick_json_i64(payload, &["err", "errorCode", "error_code"]).unwrap_or(0);
+            if batch_err != 0 {
+                tracing::warn!(
+                    sync_id = %resolved_sync_id,
+                    err = batch_err,
+                    "Mobile sync upload_batch reported error"
+                );
+                return self
+                    .handle_transfer_error(&resolved_sync_id, batch_err as i32, payload)
+                    .await;
+            }
             let batches = extract_upload_batches(payload);
             if batches.is_empty() {
-                tracing::debug!(sync_id = %resolved_sync_id, "Ignoring upload_batch without URL or inline data");
+                tracing::warn!(
+                    sync_id = %resolved_sync_id,
+                    keys = ?payload.as_object().map(|m| m.keys().collect::<Vec<_>>()),
+                    "Ignoring upload_batch without URL or inline data"
+                );
                 return Ok(());
             }
+            tracing::info!(
+                sync_id = %resolved_sync_id,
+                count = batches.len(),
+                batch_type = batches[0].batch_type,
+                idx = ?batches[0].batch_index,
+                is_last = batches[0].is_last,
+                "Received mobile sync upload_batch"
+            );
             return self.process_upload_batches(&resolved_sync_id, batches).await;
         }
 
@@ -778,6 +829,7 @@ impl MobileSyncCoordinator {
             }
             st.progress.clone()
         };
+        tracing::info!(sync_id = %sync_id, status = ?status_code, "Mobile sync request acknowledged");
         self.emit_progress(progress);
     }
 
@@ -882,15 +934,30 @@ impl MobileSyncCoordinator {
         );
         let code = pick_json_i64(payload, &["errorCode", "error_code", "err", "status"])
             .unwrap_or(i64::from(status));
-        let user_msg = match Sync2TransferStatus::from_code(code) {
-            Some(
-                s @ (Sync2TransferStatus::UserReject
-                | Sync2TransferStatus::UserCancel
-                | Sync2TransferStatus::MasterDeviceBusy
-                | Sync2TransferStatus::MasterDeviceLowStorage
-                | Sync2TransferStatus::MasterDeviceLogout),
-            ) => transfer_status_copy(s).to_string(),
-            _ => sanitize_transfer_error_text(raw_msg.as_deref()),
+        tracing::warn!(
+            sync_id = %sync_id,
+            status = status,
+            code = code,
+            raw_msg = ?raw_msg,
+            "Mobile sync transfer_error received"
+        );
+        let user_msg = match code {
+            211 => "Phiên bản Zalo trên điện thoại chưa hỗ trợ đồng bộ. Vui lòng cập nhật ứng dụng Zalo.".to_string(),
+            502 => "Không tìm thấy dữ liệu cuộc trò chuyện này trên điện thoại.".to_string(),
+            101 | 102 | 201 | 202 => {
+                "Không thể giải mã dữ liệu đồng bộ từ điện thoại. Vui lòng thử lại.".to_string()
+            }
+            701 | 702 => "Tải dữ liệu đồng bộ bị gián đoạn. Vui lòng thử lại.".to_string(),
+            _ => match Sync2TransferStatus::from_code(code) {
+                Some(
+                    s @ (Sync2TransferStatus::UserReject
+                    | Sync2TransferStatus::UserCancel
+                    | Sync2TransferStatus::MasterDeviceBusy
+                    | Sync2TransferStatus::MasterDeviceLowStorage
+                    | Sync2TransferStatus::MasterDeviceLogout),
+                ) => transfer_status_copy(s).to_string(),
+                _ => sanitize_transfer_error_text(raw_msg.as_deref()),
+            },
         };
 
         let matched = {
@@ -1164,10 +1231,21 @@ impl MobileSyncCoordinator {
                 if let Some(active) = st.active.as_mut() {
                     if !sync_id_matches(&active.sync_id, sync_id) {
                         BatchRoute::Ignore
+                    } else if let Some(idx) = batch.batch_index
+                        && !active.seen_batch_indices.insert((batch.batch_type, idx))
+                    {
+                        BatchRoute::Ignore
                     } else {
                         active.last_activity_at = Instant::now();
                         if let Some(total) = batch.batch_total.filter(|&t| t > 0) {
                             active.stage_batches_total = active.stage_batches_total.max(total);
+                            st.progress.batches_total = active.stage_batches_total;
+                        }
+                        if batch.batch_type == SYNC2_BATCH_MESSAGE
+                            && batch.is_last
+                            && let Some(idx) = batch.batch_index
+                        {
+                            active.stage_batches_total = active.stage_batches_total.max(idx + 1);
                             st.progress.batches_total = active.stage_batches_total;
                         }
                         if batch.batch_type == SYNC2_BATCH_METADATA_EMBEDDED {
@@ -1253,6 +1331,7 @@ impl MobileSyncCoordinator {
                     let bytes = match self.fetch_batch_bytes(&batch).await {
                         Ok(b) => b,
                         Err(err) => {
+                            tracing::warn!(sync_id = %sid, error = %err, "Failed to fetch sync2 metadata batch");
                             let msg = sanitize_sync_error(&err);
                             self.fail_session_if_current(sync_gen, &sid, None, msg.clone());
                             return Err(anyhow!(msg));
@@ -1261,6 +1340,7 @@ impl MobileSyncCoordinator {
                     let meta = match decrypt_metadata_chunk(&bytes, &ik, &ek) {
                         Ok(m) => m,
                         Err(err) => {
+                            tracing::warn!(sync_id = %sid, error = %err, "Failed to decrypt sync2 metadata chunk");
                             let msg = sanitize_sync_error(&err.into());
                             self.fail_session_if_current(sync_gen, &sid, None, msg.clone());
                             return Err(anyhow!(msg));
@@ -1316,6 +1396,42 @@ impl MobileSyncCoordinator {
                     };
                     self.emit_progress(progress);
 
+                    if looks_like_zstd_frame(&meta.plaintext)
+                        && let Ok(decompressed) =
+                            decompress_zstd(&meta.plaintext, SYNC2_MAX_DECOMPRESSED_BYTES)
+                        && !decompressed.is_empty()
+                        && serde_json::from_slice::<serde_json::Value>(&decompressed).is_err()
+                    {
+                        match next_stage {
+                            SyncStage::Conversation => {
+                                if let Ok(chunk) = decode_conversation_chunk(&decompressed)
+                                    && !chunk.conversations.is_empty()
+                                {
+                                    self.import_conversation_chunk(
+                                        sync_gen,
+                                        &sid,
+                                        chunk.conversations,
+                                        batch_is_last,
+                                    )
+                                    .await?;
+                                }
+                            }
+                            SyncStage::Message | SyncStage::SingleThread => {
+                                if let Ok(chunk) = decode_message_chunk(&decompressed)
+                                    && !chunk.partitions.is_empty()
+                                {
+                                    self.import_message_chunk(
+                                        sync_gen,
+                                        &sid,
+                                        chunk.partitions,
+                                        batch_is_last,
+                                    )
+                                    .await?;
+                                }
+                            }
+                        }
+                    }
+
                     for queued_batch in drained {
                         self.process_single_data_batch(sync_gen, &sid, next_stage, &session_ref, &queued_batch)
                             .await?;
@@ -1341,9 +1457,12 @@ impl MobileSyncCoordinator {
                     {
                         return None;
                     }
-                    let done_by_count = active.stage_batches_total > 0
-                        && active.stage_batches_done >= active.stage_batches_total;
-                    if active.stage_end_signaled || done_by_count {
+                    let ready = if active.stage_batches_total > 0 {
+                        active.stage_batches_done >= active.stage_batches_total
+                    } else {
+                        active.stage_end_signaled
+                    };
+                    if ready {
                         Some((st.generation, active.sync_id.clone(), active.stage))
                     } else {
                         None
@@ -1390,6 +1509,7 @@ impl MobileSyncCoordinator {
         let raw_bytes = match self.fetch_batch_bytes(batch).await {
             Ok(b) => b,
             Err(err) => {
+                tracing::warn!(sync_id = %sync_id, error = %err, "Failed to fetch sync2 data batch");
                 let msg = sanitize_sync_error(&err);
                 self.fail_session_if_current(sync_gen, sync_id, None, msg.clone());
                 return Err(anyhow!(msg));
@@ -1399,6 +1519,7 @@ impl MobileSyncCoordinator {
         let compressed = match decrypt_message_chunk(&raw_bytes, session) {
             Ok(c) => c,
             Err(err) => {
+                tracing::warn!(sync_id = %sync_id, error = %err, "Failed to decrypt sync2 data batch");
                 let msg = sanitize_sync_error(&err.into());
                 self.fail_session_if_current(sync_gen, sync_id, None, msg.clone());
                 return Err(anyhow!(msg));
@@ -1407,6 +1528,7 @@ impl MobileSyncCoordinator {
         let decompressed = match decompress_zstd(&compressed, SYNC2_MAX_DECOMPRESSED_BYTES) {
             Ok(d) => d,
             Err(err) => {
+                tracing::warn!(sync_id = %sync_id, error = %err, "Failed to decompress sync2 data batch");
                 let msg = sanitize_sync_error(&err.into());
                 self.fail_session_if_current(sync_gen, sync_id, None, msg.clone());
                 return Err(anyhow!(msg));
@@ -1418,6 +1540,7 @@ impl MobileSyncCoordinator {
                 let chunk = match decode_conversation_chunk(&decompressed) {
                     Ok(c) => c,
                     Err(err) => {
+                        tracing::warn!(sync_id = %sync_id, error = %err, "Failed to decode sync2 conversation chunk");
                         let msg = sanitize_sync_error(&err.into());
                         self.fail_session_if_current(sync_gen, sync_id, None, msg.clone());
                         return Err(anyhow!(msg));
@@ -1430,6 +1553,7 @@ impl MobileSyncCoordinator {
                 let chunk = match decode_message_chunk(&decompressed) {
                     Ok(c) => c,
                     Err(err) => {
+                        tracing::warn!(sync_id = %sync_id, error = %err, "Failed to decode sync2 message chunk");
                         let msg = sanitize_sync_error(&err.into());
                         self.fail_session_if_current(sync_gen, sync_id, None, msg.clone());
                         return Err(anyhow!(msg));
@@ -1449,7 +1573,7 @@ impl MobileSyncCoordinator {
         conversations: Vec<Sync2Conversation>,
         is_last: bool,
     ) -> Result<()> {
-        let (my_uid, send2me_id, existing_g2n) = {
+        let (my_uid, send2me_id, existing_g2n, existing_group_g2l, existing_group_l2g) = {
             let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.generation != sync_gen {
                 return Ok(());
@@ -1464,27 +1588,40 @@ impl MobileSyncCoordinator {
                 st.my_uid.clone(),
                 st.send2me_id.clone(),
                 active.global_to_noise.clone(),
+                active.group_global_to_local.clone(),
+                active.group_local_to_global.clone(),
             )
         };
 
         let mut gids_to_decrypt = Vec::new();
         let mut seen_gids = HashSet::new();
         let mut new_group_ids = Vec::new();
+        let mut need_group_hydration = false;
         for conv in &conversations {
             let trimmed = conv.conv_id.trim();
             if trimmed.is_empty() {
                 continue;
             }
             if is_sync2_group_conv(conv) {
-                new_group_ids.push(trimmed.trim_start_matches('g').to_string());
+                let stripped = strip_sync2_group_prefix(trimmed);
+                if !stripped.is_empty() {
+                    new_group_ids.push(stripped.to_string());
+                    if !existing_group_g2l.contains_key(stripped)
+                        && self.inner.db.get_group(stripped).ok().flatten().is_none()
+                    {
+                        need_group_hydration = true;
+                    }
+                }
                 continue;
             }
-            if trimmed != "0"
-                && trimmed != my_uid.as_str()
-                && !existing_g2n.contains_key(trimmed)
-                && seen_gids.insert(trimmed.to_string())
+            let bare_user = trimmed.strip_prefix("oneone/").unwrap_or(trimmed).trim();
+            if !bare_user.is_empty()
+                && bare_user != "0"
+                && bare_user != my_uid.as_str()
+                && !existing_g2n.contains_key(bare_user)
+                && seen_gids.insert(bare_user.to_string())
             {
-                gids_to_decrypt.push(trimmed.to_string());
+                gids_to_decrypt.push(bare_user.to_string());
             }
         }
 
@@ -1495,6 +1632,32 @@ impl MobileSyncCoordinator {
                 Ok(map) => decoded_map = map,
                 Err(err) => {
                     tracing::debug!(error = %err, "decrypt_global_noise_ids failed during conversation sync");
+                }
+            }
+        }
+
+        let mut merged_group_g2l = existing_group_g2l;
+        let mut new_group_l2g = HashMap::new();
+        if need_group_hydration {
+            let local_gids: Vec<String> = self
+                .inner
+                .db
+                .list_conversations()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|c| c.thread_type == thread_type::GROUP)
+                .map(|c| c.thread_id.trim().trim_start_matches('g').to_string())
+                .filter(|tid| !tid.is_empty() && !existing_group_l2g.contains_key(tid))
+                .collect();
+            if !local_gids.is_empty() {
+                let resolved_groups = resolve_group_global_ids(&client, &local_gids).await;
+                for (local_gid, global_gid) in resolved_groups {
+                    let clean_local = local_gid.trim().trim_start_matches('g').to_string();
+                    let clean_global = global_gid.trim().to_string();
+                    if !clean_local.is_empty() && !clean_global.is_empty() {
+                        merged_group_g2l.insert(clean_global.clone(), clean_local.clone());
+                        new_group_l2g.insert(clean_local, clean_global);
+                    }
                 }
             }
         }
@@ -1515,7 +1678,12 @@ impl MobileSyncCoordinator {
             if is_sync2_group_conv(conv) {
                 continue;
             }
-            let (resolved_uid, _) = resolve_user_id(&conv.conv_id, &my_uid, &merged_g2n);
+            let trimmed = conv.conv_id.trim();
+            let bare_user = trimmed.strip_prefix("oneone/").unwrap_or(trimmed).trim();
+            if bare_user.is_empty() {
+                continue;
+            }
+            let (resolved_uid, _) = resolve_user_id(bare_user, &my_uid, &merged_g2n);
             if !resolved_uid.is_empty()
                 && resolved_uid != my_uid
                 && resolved_uid != send2me_id
@@ -1539,11 +1707,12 @@ impl MobileSyncCoordinator {
         let mut inserted_count = 0usize;
         let batch_conv_count = conversations.len();
         for conv in &conversations {
-            if let Some(db_conv) = sync2_conversation_to_db(
+            if let Some(db_conv) = sync2_conversation_to_db_with_groups(
                 conv,
                 &my_uid,
                 &send2me_id,
                 &merged_g2n,
+                &merged_group_g2l,
                 &self.inner.db,
                 now_ms,
             ) && self
@@ -1581,9 +1750,18 @@ impl MobileSyncCoordinator {
             for (nuid, gid) in new_n2g {
                 active.noise_to_global.insert(nuid, gid);
             }
+            for (local_gid, global_gid) in new_group_l2g {
+                active.group_local_to_global.insert(local_gid.clone(), global_gid.clone());
+                active.group_global_to_local.insert(global_gid, local_gid);
+            }
             for gid in new_group_ids {
                 if !gid.is_empty() {
-                    active.group_conv_ids.insert(gid);
+                    let local = active
+                        .group_global_to_local
+                        .get(&gid)
+                        .cloned()
+                        .unwrap_or(gid);
+                    active.group_conv_ids.insert(local);
                 }
             }
             st.progress.phase = MobileSyncPhase::ImportingConversations;
@@ -1620,7 +1798,7 @@ impl MobileSyncCoordinator {
         partitions: Vec<zalo_proto::sync2::Sync2Partition>,
         is_last: bool,
     ) -> Result<()> {
-        let (my_uid, send2me_id, target_thread, existing_g2n, known_groups) = {
+        let (my_uid, send2me_id, target_thread, existing_g2n, known_groups, group_g2l) = {
             let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.generation != sync_gen {
                 return Ok(());
@@ -1637,18 +1815,22 @@ impl MobileSyncCoordinator {
                 active.target_thread.clone(),
                 active.global_to_noise.clone(),
                 active.group_conv_ids.clone(),
+                active.group_global_to_local.clone(),
             )
         };
 
         let mut gids_to_decrypt = Vec::new();
         let mut seen_gids = HashSet::new();
         let mut collect_gid = |raw: &str| {
-            let t = raw.trim();
+            let trimmed = raw.trim();
+            let t = trimmed.strip_prefix("oneone/").unwrap_or(trimmed).trim();
             if !t.is_empty()
                 && t != "0"
                 && t != my_uid.as_str()
+                && !t.starts_with("group/")
                 && !is_prefixed_group_conv_id(t)
                 && !known_groups.contains(t)
+                && !group_g2l.contains_key(t)
                 && !existing_g2n.contains_key(t)
                 && seen_gids.insert(t.to_string())
             {
@@ -1658,9 +1840,13 @@ impl MobileSyncCoordinator {
 
         for part in &partitions {
             let p_id = part.id.trim();
-            if !p_id.is_empty()
+            if let Some(rest) = p_id.strip_prefix("oneone/") {
+                collect_gid(rest);
+            } else if !p_id.is_empty()
+                && !p_id.starts_with("group/")
                 && !is_prefixed_group_conv_id(p_id)
                 && !known_groups.contains(p_id)
+                && !group_g2l.contains_key(p_id)
                 && target_thread
                     .as_ref()
                     .is_none_or(|tt| tt.thread_type != ThreadType::Group)
@@ -1713,6 +1899,7 @@ impl MobileSyncCoordinator {
                 &my_uid,
                 &merged_g2n,
                 &known_groups,
+                &group_g2l,
                 &self.inner.db,
             );
             if tid.is_empty() {
@@ -1936,7 +2123,7 @@ impl MobileSyncCoordinator {
             return Ok(());
         }
 
-        let existing_n2g = {
+        let (existing_n2g, existing_g_l2g) = {
             let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.generation != prev_gen {
                 return Ok(());
@@ -1947,7 +2134,10 @@ impl MobileSyncCoordinator {
             if active.sync_id != prev_sync_id {
                 return Ok(());
             }
-            active.noise_to_global.clone()
+            (
+                active.noise_to_global.clone(),
+                active.group_local_to_global.clone(),
+            )
         };
 
         let missing_noise_uids: Vec<String> = top_convs
@@ -1956,24 +2146,33 @@ impl MobileSyncCoordinator {
             .map(|c| c.thread_id.trim().to_string())
             .filter(|tid| !tid.is_empty() && !existing_n2g.contains_key(tid))
             .collect();
+        let missing_group_ids: Vec<String> = top_convs
+            .iter()
+            .filter(|c| c.thread_type == thread_type::GROUP)
+            .map(|c| c.thread_id.trim().trim_start_matches('g').to_string())
+            .filter(|bare| !bare.is_empty() && !existing_g_l2g.contains_key(bare))
+            .collect();
 
         let client = self.client();
         let ws = self.ws();
-        let mut encrypted_map = HashMap::new();
-        if !missing_noise_uids.is_empty() {
-            match client.encrypt_global_noise_ids(&missing_noise_uids).await {
-                Ok(map) => encrypted_map = map,
-                Err(err) => {
-                    tracing::debug!(error = %err, "encrypt_global_noise_ids failed before stage 2");
-                }
-            }
-        }
+        let resolved_users = resolve_user_global_ids(&client, &missing_noise_uids).await;
+        let resolved_groups = resolve_group_global_ids(&client, &missing_group_ids).await;
 
         let stage2_sync_id = generate_sync2_id();
         let stage2_ek = generate_random_key_pair();
         let now_ms = Utc::now().timestamp_millis();
 
-        let (sync_gen, ik, queries, progress) = {
+        enum Stage2Prep {
+            Done(MobileSyncProgress),
+            Send {
+                sync_gen: u64,
+                ik: EcKeyPair,
+                queries: Vec<Sync2Query>,
+                progress: MobileSyncProgress,
+            },
+        }
+
+        let prep = {
             let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             let st = &mut *guard;
             if st.generation != prev_gen {
@@ -1985,11 +2184,21 @@ impl MobileSyncCoordinator {
             if active.sync_id != prev_sync_id {
                 return Ok(());
             }
-            for (nuid, gid) in encrypted_map {
+            for (nuid, gid) in resolved_users {
                 let clean_gid = gid.trim().to_string();
                 if !clean_gid.is_empty() {
                     active.noise_to_global.insert(nuid.clone(), clean_gid.clone());
                     active.global_to_noise.insert(clean_gid, nuid);
+                }
+            }
+            for (local_gid, global_gid) in resolved_groups {
+                let clean_local = local_gid.trim().trim_start_matches('g').to_string();
+                let clean_global = global_gid.trim().to_string();
+                if !clean_local.is_empty() && !clean_global.is_empty() {
+                    active
+                        .group_local_to_global
+                        .insert(clean_local.clone(), clean_global.clone());
+                    active.group_global_to_local.insert(clean_global, clean_local);
                 }
             }
 
@@ -2001,20 +2210,32 @@ impl MobileSyncCoordinator {
                 if conv.thread_type == thread_type::GROUP {
                     let bare = tid.trim_start_matches('g');
                     active.group_conv_ids.insert(bare.to_string());
-                    queries.push(Sync2Query {
-                        partition: format!("g{bare}"),
-                        from: from_ts,
-                        to: to_ts,
-                        limit: SYNC2_PER_THREAD_MSG_LIMIT,
-                    });
+                    if let Some(g_global) = active
+                        .group_local_to_global
+                        .get(bare)
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                    {
+                        queries.push(Sync2Query {
+                            partition: format_sync2_partition(true, g_global),
+                            from: from_ts,
+                            to: to_ts,
+                            limit: SYNC2_PER_THREAD_MSG_LIMIT,
+                        });
+                    } else {
+                        tracing::warn!(
+                            group_id = %bare,
+                            "Skipping group without globalId in mobile sync stage 2"
+                        );
+                    }
                 } else {
-                    let partition = active
+                    let uid_or_global = active
                         .noise_to_global
                         .get(tid)
                         .cloned()
                         .unwrap_or_else(|| tid.to_string());
                     queries.push(Sync2Query {
-                        partition,
+                        partition: format_sync2_partition(false, &uid_or_global),
                         from: from_ts,
                         to: to_ts,
                         limit: SYNC2_PER_THREAD_MSG_LIMIT,
@@ -2022,31 +2243,67 @@ impl MobileSyncCoordinator {
                 }
             }
 
-            st.generation = st.generation.wrapping_add(1);
-            let next_gen = st.generation;
-            active.sync_id = stage2_sync_id.clone();
-            active.ek = stage2_ek.clone();
-            active.stage = SyncStage::Message;
-            active.session = None;
-            active.pending_message_batches.clear();
-            active.last_activity_at = Instant::now();
-            active.stage_started_ms = now_ms;
-            active.stage_batches_done = 0;
-            active.stage_batches_total = 0;
-            active.has_received_metadata = false;
-            active.stage_end_signaled = false;
+            if queries.is_empty() {
+                let ts = if active.stage_started_ms > 0 {
+                    active.stage_started_ms
+                } else {
+                    Utc::now().timestamp_millis()
+                };
+                let _ = save_last_synced_at_ms(&self.inner.db, ts);
+                st.active = None;
+                st.generation = st.generation.wrapping_add(1);
+                st.progress.last_synced_at_ms = ts;
+                st.progress.phase = MobileSyncPhase::Completed;
+                st.progress.can_wake_mobile = false;
+                st.progress.status_message =
+                    "Đã hoàn tất đồng bộ danh sách cuộc trò chuyện.".to_string();
+                Stage2Prep::Done(st.progress.clone())
+            } else {
+                st.generation = st.generation.wrapping_add(1);
+                let next_gen = st.generation;
+                active.sync_id = stage2_sync_id.clone();
+                active.ek = stage2_ek.clone();
+                active.stage = SyncStage::Message;
+                active.session = None;
+                active.pending_message_batches.clear();
+                active.seen_batch_indices.clear();
+                active.last_activity_at = Instant::now();
+                active.stage_started_ms = now_ms;
+                active.stage_batches_done = 0;
+                active.stage_batches_total = 0;
+                active.has_received_metadata = false;
+                active.stage_end_signaled = false;
 
-            st.progress.phase = MobileSyncPhase::DownloadingMessages;
-            st.progress.sync_id = Some(stage2_sync_id.clone());
-            st.progress.batches_done = 0;
-            st.progress.batches_total = 0;
-            st.progress.can_wake_mobile = true;
-            st.progress.status_message = format!(
-                "Đang tải lịch sử tin nhắn cho {} cuộc trò chuyện...",
-                queries.len()
-            );
+                st.progress.phase = MobileSyncPhase::DownloadingMessages;
+                st.progress.sync_id = Some(stage2_sync_id.clone());
+                st.progress.batches_done = 0;
+                st.progress.batches_total = 0;
+                st.progress.can_wake_mobile = true;
+                st.progress.status_message = format!(
+                    "Đang tải lịch sử tin nhắn cho {} cuộc trò chuyện...",
+                    queries.len()
+                );
 
-            (next_gen, active.ik.clone(), queries, st.progress.clone())
+                Stage2Prep::Send {
+                    sync_gen: next_gen,
+                    ik: active.ik.clone(),
+                    queries,
+                    progress: st.progress.clone(),
+                }
+            }
+        };
+
+        let (sync_gen, ik, queries, progress) = match prep {
+            Stage2Prep::Done(completed_progress) => {
+                self.emit_progress(completed_progress);
+                return Ok(());
+            }
+            Stage2Prep::Send {
+                sync_gen,
+                ik,
+                queries,
+                progress,
+            } => (sync_gen, ik, queries, progress),
         };
         self.emit_progress(progress);
 
@@ -2055,21 +2312,31 @@ impl MobileSyncCoordinator {
             SYNC2_SYNC_FULL,
             &stage2_ek.pub_key,
             &ik.pub_key,
-            client.secret_key(),
+            "",
             &desktop_computer_name(),
             "message",
-            1,
+            0,
             &queries,
             SYNC2_MESSAGE_BATCH_SIZE,
-            0,
+            1,
         );
 
+        tracing::info!(
+            sync_id = %stage2_sync_id,
+            query_count = queries.len(),
+            "Starting full mobile sync stage 2 (messages)"
+        );
         match send_sync_request_with_fallback(&ws, &client, &stage2_sync_id, &payload).await {
             Ok(resp) => {
                 self.apply_request_ack_response(sync_gen, &stage2_sync_id, &resp);
                 Ok(())
             }
             Err(err) => {
+                tracing::warn!(
+                    sync_id = %stage2_sync_id,
+                    error = %err,
+                    "Full mobile sync stage 2 request failed"
+                );
                 let msg = sanitize_sync_error(&err);
                 self.fail_session_if_current(sync_gen, &stage2_sync_id, None, msg.clone());
                 Err(anyhow!(msg))
@@ -2122,6 +2389,27 @@ pub fn sync2_conversation_to_db(
     db: &ZaloDb,
     now_ms: i64,
 ) -> Option<DbConversation> {
+    let empty_groups = HashMap::new();
+    sync2_conversation_to_db_with_groups(
+        conv,
+        self_uid,
+        send2me_id,
+        global_to_noise,
+        &empty_groups,
+        db,
+        now_ms,
+    )
+}
+
+fn sync2_conversation_to_db_with_groups(
+    conv: &Sync2Conversation,
+    self_uid: &str,
+    send2me_id: &str,
+    global_to_noise: &HashMap<String, String>,
+    group_global_to_local: &HashMap<String, String>,
+    db: &ZaloDb,
+    now_ms: i64,
+) -> Option<DbConversation> {
     let raw_id = conv.conv_id.trim();
     if raw_id.is_empty() {
         return None;
@@ -2129,13 +2417,22 @@ pub fn sync2_conversation_to_db(
 
     let is_group = is_sync2_group_conv(conv);
     let (thread_id, ttype) = if is_group {
-        let gid = raw_id.trim_start_matches('g').trim().to_string();
+        let stripped = strip_sync2_group_prefix(raw_id);
+        let gid = group_global_to_local
+            .get(stripped)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| stripped.to_string());
         if gid.is_empty() {
             return None;
         }
         (gid, thread_type::GROUP)
     } else {
-        let (uid, _) = resolve_user_id(raw_id, self_uid, global_to_noise);
+        let bare = raw_id.strip_prefix("oneone/").unwrap_or(raw_id).trim();
+        if bare.is_empty() {
+            return None;
+        }
+        let (uid, _) = resolve_user_id(bare, self_uid, global_to_noise);
         if uid.is_empty() {
             return None;
         }
@@ -2478,14 +2775,14 @@ async fn send_sync_request_with_fallback(
     match ws.send_mobile_sync_request(payload.clone()).await {
         Ok(resp) if !has_nonzero_api_error(&resp) => Ok(resp),
         Ok(resp) => {
-            tracing::debug!(resp = %resp, "WS mobile sync request returned error; trying HTTP fallback");
+            tracing::warn!(req_id = %req_id, resp = %resp, "WS mobile sync request returned error; trying HTTP fallback");
             client
                 .request_sync_v2_http(req_id, payload)
                 .await
                 .map_err(Into::into)
         }
         Err(ws_err) => {
-            tracing::debug!(error = %ws_err, "WS mobile sync request failed; falling back to HTTP");
+            tracing::warn!(req_id = %req_id, error = %ws_err, "WS mobile sync request failed; falling back to HTTP");
             client
                 .request_sync_v2_http(req_id, payload)
                 .await
@@ -2604,12 +2901,150 @@ fn build_fallback_db_conversation(
     }
 }
 
+fn strip_sync2_group_prefix(raw: &str) -> &str {
+    let t = raw.trim();
+    let without_ns = t.strip_prefix("group/").map(str::trim).unwrap_or(t);
+    if is_prefixed_group_conv_id(without_ns) {
+        &without_ns[1..]
+    } else {
+        without_ns
+    }
+}
+
+fn format_sync2_partition(is_group: bool, global_id: &str) -> String {
+    let trimmed = global_id.trim();
+    let bare = trimmed
+        .strip_prefix("group/")
+        .or_else(|| trimmed.strip_prefix("oneone/"))
+        .unwrap_or(trimmed)
+        .trim();
+    if is_group {
+        format!("group/{bare}")
+    } else {
+        format!("oneone/{bare}")
+    }
+}
+
+async fn resolve_group_global_ids(
+    client: &ZaloClient,
+    group_ids: &[String],
+) -> HashMap<String, String> {
+    let mut seen = HashSet::new();
+    let mut unique_ids = Vec::new();
+    for raw in group_ids {
+        let bare = raw.trim().trim_start_matches('g').trim();
+        if !bare.is_empty() && seen.insert(bare.to_string()) {
+            unique_ids.push(bare.to_string());
+        }
+    }
+    if unique_ids.is_empty() {
+        return HashMap::new();
+    }
+
+    let mut out = HashMap::new();
+    for chunk in unique_ids.chunks(SYNC2_USER_LOOKUP_CHUNK_SIZE) {
+        let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
+        match client.get_group_info(&refs).await {
+            Ok(resp) => {
+                for (key, info) in resp.grid_info_map {
+                    let info_gid = info.group_id.trim();
+                    let local_id = if !info_gid.is_empty() {
+                        info_gid
+                    } else {
+                        key.trim().trim_start_matches('g')
+                    };
+                    let global_id = info.global_id.trim();
+                    if !local_id.is_empty() && !global_id.is_empty() {
+                        out.insert(local_id.to_string(), global_id.to_string());
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    count = refs.len(),
+                    "get_group_info failed during mobile sync"
+                );
+            }
+        }
+    }
+    out
+}
+
+async fn resolve_user_global_ids(
+    client: &ZaloClient,
+    uids: &[String],
+) -> HashMap<String, String> {
+    let mut seen = HashSet::new();
+    let mut unique_uids = Vec::new();
+    for raw in uids {
+        let clean = raw.trim();
+        if !clean.is_empty() && seen.insert(clean.to_string()) {
+            unique_uids.push(clean.to_string());
+        }
+    }
+    if unique_uids.is_empty() {
+        return HashMap::new();
+    }
+
+    let mut out = HashMap::new();
+    match client.encrypt_global_noise_ids(&unique_uids).await {
+        Ok(map) => {
+            for (uid, gid) in map {
+                let clean_uid = uid.trim();
+                let clean_gid = gid.trim();
+                if !clean_uid.is_empty() && !clean_gid.is_empty() {
+                    out.insert(clean_uid.to_string(), clean_gid.to_string());
+                }
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                count = unique_uids.len(),
+                "encrypt_global_noise_ids failed during mobile sync"
+            );
+        }
+    }
+
+    let missing: Vec<String> = unique_uids
+        .into_iter()
+        .filter(|uid| !out.contains_key(uid))
+        .collect();
+    if !missing.is_empty() {
+        for chunk in missing.chunks(SYNC2_USER_LOOKUP_CHUNK_SIZE) {
+            let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
+            match client.get_user_info(&refs, AvatarSize::Small).await {
+                Ok(resp) => {
+                    for uid in refs {
+                        if let Some(u) = resp.find_profile(uid) {
+                            let gid = u.global_id.trim();
+                            if !gid.is_empty() {
+                                out.insert(uid.to_string(), gid.to_string());
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        count = refs.len(),
+                        "get_user_info fallback failed during mobile sync"
+                    );
+                }
+            }
+        }
+    }
+    out
+}
+
 fn resolve_partition_thread(
     raw_partition_id: &str,
     target_thread: Option<&ThreadKey>,
     self_uid: &str,
     global_to_noise: &HashMap<String, String>,
     known_groups: &HashSet<String>,
+    group_global_to_local: &HashMap<String, String>,
     db: &ZaloDb,
 ) -> (String, i32) {
     let trimmed = raw_partition_id.trim();
@@ -2618,6 +3053,42 @@ fn resolve_partition_thread(
             Some(tt) => (tt.thread_id.clone(), tt.db_type()),
             None => (String::new(), thread_type::USER),
         };
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("group/") {
+        let rest_trimmed = rest.trim();
+        let bare_rest = strip_sync2_group_prefix(rest_trimmed);
+        if let Some(local) = group_global_to_local
+            .get(rest_trimmed)
+            .or_else(|| group_global_to_local.get(bare_rest))
+        {
+            return (local.clone(), thread_type::GROUP);
+        }
+        if let Some(tt) = target_thread.filter(|t| t.thread_type == ThreadType::Group) {
+            return (
+                tt.thread_id.trim_start_matches('g').to_string(),
+                thread_type::GROUP,
+            );
+        }
+        return (bare_rest.to_string(), thread_type::GROUP);
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("oneone/") {
+        let rest = rest.trim();
+        if let Some(tt) = target_thread.filter(|t| t.thread_type == ThreadType::User)
+            && (rest == tt.thread_id
+                || global_to_noise
+                    .get(rest)
+                    .is_some_and(|m| m == &tt.thread_id))
+        {
+            return (tt.thread_id.clone(), thread_type::USER);
+        }
+        let (uid, _) = resolve_user_id(rest, self_uid, global_to_noise);
+        return (uid, thread_type::USER);
+    }
+
+    if let Some(local) = group_global_to_local.get(trimmed) {
+        return (local.clone(), thread_type::GROUP);
     }
 
     if is_prefixed_group_conv_id(trimmed) {
@@ -2659,7 +3130,8 @@ fn is_prefixed_group_conv_id(id: &str) -> bool {
 }
 
 fn is_sync2_group_conv(conv: &Sync2Conversation) -> bool {
-    conv.conv_type == 2 || is_prefixed_group_conv_id(&conv.conv_id)
+    let id = conv.conv_id.trim();
+    conv.conv_type == 2 || id.starts_with("group/") || is_prefixed_group_conv_id(id)
 }
 
 fn resolve_user_id(
@@ -2668,7 +3140,8 @@ fn resolve_user_id(
     global_to_noise: &HashMap<String, String>,
 ) -> (String, bool) {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "0" {
+    let bare = trimmed.strip_prefix("oneone/").unwrap_or(trimmed).trim();
+    if bare.is_empty() || bare == "0" {
         let resolved = if !self_uid.trim().is_empty() {
             self_uid.trim().to_string()
         } else {
@@ -2677,10 +3150,11 @@ fn resolve_user_id(
         return (resolved, true);
     }
     let resolved = global_to_noise
-        .get(trimmed)
+        .get(bare)
+        .or_else(|| global_to_noise.get(trimmed))
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| trimmed.to_string());
+        .unwrap_or_else(|| bare.to_string());
     let is_self = !self_uid.trim().is_empty() && resolved == self_uid.trim();
     (resolved, is_self)
 }
@@ -2982,6 +3456,8 @@ fn parse_single_upload_batch(val: &serde_json::Value) -> Option<PendingSync2Batc
     let url = pick_json_str(
         val,
         &[
+            "msgUrl",
+            "msg_url",
             "url",
             "batchUrl",
             "batch_url",
@@ -3046,7 +3522,7 @@ fn parse_single_upload_batch(val: &serde_json::Value) -> Option<PendingSync2Batc
     );
     let batch_index = pick_json_usize(
         val,
-        &["batchIndex", "batch_index", "index", "seq", "batchNo"],
+        &["idx", "batchIndex", "batch_index", "index", "seq", "batchNo"],
     );
 
     Some(PendingSync2Batch {
@@ -3589,7 +4065,8 @@ mod tests {
         };
         if let Some(u) = base_url {
             login_info.zpw_service_map_v3.file = vec![u.clone()];
-            login_info.zpw_service_map_v3.profile = vec![u];
+            login_info.zpw_service_map_v3.profile = vec![u.clone()];
+            login_info.zpw_service_map_v3.group = vec![u];
         }
         let session = ZaloSession {
             uid: "10001".to_string(),
@@ -3885,6 +4362,9 @@ mod tests {
                 global_to_noise: HashMap::new(),
                 noise_to_global: HashMap::new(),
                 group_conv_ids: HashSet::new(),
+                group_global_to_local: HashMap::new(),
+                group_local_to_global: HashMap::new(),
+                seen_batch_indices: HashSet::new(),
             });
             st.progress.phase = MobileSyncPhase::DownloadingMessages;
             st.progress.sync_id = Some(sync_id.clone());
@@ -4003,6 +4483,9 @@ mod tests {
                 global_to_noise: HashMap::new(),
                 noise_to_global: HashMap::new(),
                 group_conv_ids: HashSet::new(),
+                group_global_to_local: HashMap::new(),
+                group_local_to_global: HashMap::new(),
+                seen_batch_indices: HashSet::new(),
             });
             st.progress = MobileSyncProgress {
                 phase: MobileSyncPhase::WaitingMobileWakeup,
@@ -4259,6 +4742,17 @@ mod tests {
                         }
                     }),
                     "/api/gid/encrypt" => encrypt_response.clone(),
+                    "/api/group/getmg-v2" => serde_json::json!({
+                        "removedsGroup": [],
+                        "unchangedsGroup": [],
+                        "gridInfoMap": {
+                            "3012111592576354425": {
+                                "groupId": "3012111592576354425",
+                                "name": "Nhóm test",
+                                "globalId": "group_gid_3012"
+                            }
+                        }
+                    }),
                     other => panic!("unexpected path: {other}"),
                 };
                 let inner = serde_json::json!({
@@ -4387,11 +4881,20 @@ mod tests {
         assert_eq!(reqs[2].0, "/api/social/friend/getprofiles/v2");
         assert_eq!(reqs[3].0, "/api/gid/encrypt");
         assert_eq!(reqs[4].0, "/api/transfer-sync-v2/request-sync");
+        let stage1_payload: serde_json::Value =
+            serde_json::from_str(reqs[0].1["data"].as_str().unwrap()).unwrap();
+        assert_eq!(stage1_payload["tempKey"], "");
+        assert_eq!(stage1_payload["req"]["priority"], 0);
+        assert_eq!(stage1_payload["ussidx"], 0);
+
         let stage2_data_str = reqs[4].1["data"].as_str().unwrap();
-        assert!(stage2_data_str.contains("gid_20002"));
-        assert!(stage2_data_str.contains("gid_40004"));
+        assert!(stage2_data_str.contains("oneone/gid_20002"));
+        assert!(stage2_data_str.contains("oneone/gid_40004"));
         let stage2_payload: serde_json::Value = serde_json::from_str(stage2_data_str).unwrap();
         assert_eq!(stage2_payload["syncType"], 0);
+        assert_eq!(stage2_payload["tempKey"], "");
+        assert_eq!(stage2_payload["ussidx"], 1);
+        assert_eq!(stage2_payload["req"]["priority"], 0);
         assert_eq!(stage2_payload["req"]["batchSize"], 2000);
         assert_eq!(stage2_payload["req"]["queries"][0]["limit"], 200);
     }
@@ -4457,9 +4960,12 @@ mod tests {
         let payload1: serde_json::Value =
             serde_json::from_str(reqs[1].1["data"].as_str().unwrap()).unwrap();
         assert_eq!(payload1["syncType"], 0);
+        assert_eq!(payload1["tempKey"], "");
+        assert_eq!(payload1["ussidx"], 0);
         assert_eq!(payload1["req"]["type"], "message");
+        assert_eq!(payload1["req"]["priority"], 0);
         assert_eq!(payload1["req"]["batchSize"], 2000);
-        assert_eq!(payload1["req"]["queries"][0]["partition"], "gid_20002");
+        assert_eq!(payload1["req"]["queries"][0]["partition"], "oneone/gid_20002");
         assert_eq!(payload1["req"]["queries"][0]["from"], 0);
         assert_eq!(payload1["req"]["queries"][0]["limit"], 500);
         let to1 = payload1["req"]["queries"][0]["to"].as_u64().unwrap();
@@ -4468,12 +4974,481 @@ mod tests {
         let payload2: serde_json::Value =
             serde_json::from_str(reqs[3].1["data"].as_str().unwrap()).unwrap();
         assert_eq!(payload2["syncType"], 0);
+        assert_eq!(payload2["tempKey"], "");
+        assert_eq!(payload2["ussidx"], 0);
         assert_eq!(payload2["req"]["type"], "message");
+        assert_eq!(payload2["req"]["priority"], 0);
         assert_eq!(payload2["req"]["batchSize"], 2000);
-        assert_eq!(payload2["req"]["queries"][0]["partition"], "gid_20002");
+        assert_eq!(payload2["req"]["queries"][0]["partition"], "oneone/gid_20002");
         assert_eq!(payload2["req"]["queries"][0]["from"], 0);
         assert_eq!(payload2["req"]["queries"][0]["limit"], 500);
         assert_eq!(payload2["req"]["queries"][0]["to"], 1_700_000_099_999u64);
+    }
+
+    #[tokio::test]
+    async fn start_conversation_sync_group_resolves_global_id_and_uses_group_partition() {
+        let (addr, captured_requests, srv) =
+            spawn_mock_sync2_http_server(2, serde_json::json!({})).await;
+
+        let db = ZaloDb::open_in_memory().unwrap();
+        let (client, ws) = make_test_client_and_stopped_ws(Some(format!("http://{addr}")));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let coord = MobileSyncCoordinator::new(db.clone(), client, ws, tx);
+
+        coord
+            .start_conversation_sync(ThreadKey::group("3012111592576354425"))
+            .await
+            .unwrap();
+
+        let progress = coord.current_progress();
+        assert_eq!(progress.phase, MobileSyncPhase::SyncingThread);
+        assert_eq!(
+            progress.target_thread,
+            Some(ThreadKey::group("3012111592576354425"))
+        );
+        {
+            let st = coord.inner.state.lock().unwrap();
+            let active = st.active.as_ref().unwrap();
+            assert_eq!(
+                active
+                    .group_local_to_global
+                    .get("3012111592576354425")
+                    .map(String::as_str),
+                Some("group_gid_3012")
+            );
+            assert_eq!(
+                active
+                    .group_global_to_local
+                    .get("group_gid_3012")
+                    .map(String::as_str),
+                Some("3012111592576354425")
+            );
+        }
+
+        srv.await.unwrap();
+        {
+            let reqs = captured_requests.lock().unwrap();
+            assert_eq!(reqs.len(), 2);
+            assert_eq!(reqs[0].0, "/api/group/getmg-v2");
+            assert_eq!(reqs[1].0, "/api/transfer-sync-v2/request-sync");
+
+            let payload: serde_json::Value =
+                serde_json::from_str(reqs[1].1["data"].as_str().unwrap()).unwrap();
+            assert_eq!(payload["syncType"], 0);
+            assert_eq!(payload["tempKey"], "");
+            assert_eq!(payload["ussidx"], 0);
+            assert_eq!(payload["req"]["type"], "message");
+            assert_eq!(payload["req"]["priority"], 0);
+            assert_eq!(
+                payload["req"]["queries"][0]["partition"],
+                "group/group_gid_3012"
+            );
+            assert_eq!(payload["req"]["queries"][0]["limit"], 500);
+        }
+
+        let (no_srv_client, no_srv_ws) = make_test_client_and_stopped_ws(None);
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let coord2 = MobileSyncCoordinator::new(db, no_srv_client, no_srv_ws, tx2);
+        let err = coord2
+            .start_conversation_sync(ThreadKey::group("999999999"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Không lấy được thông tin nhóm"));
+    }
+
+    #[tokio::test]
+    async fn upload_batch_parses_official_msg_url_idx_and_handles_nonzero_err() {
+        let parsed = parse_single_upload_batch(&serde_json::json!({
+            "msgUrl": "https://cdn.zalo.me/sync2/batch0.bin",
+            "url": "https://ignored.example/fallback",
+            "idx": 2,
+            "batchIndex": 99,
+            "batchType": 1,
+            "isLast": true
+        }))
+        .unwrap();
+        assert_eq!(
+            parsed.url.as_deref(),
+            Some("https://cdn.zalo.me/sync2/batch0.bin")
+        );
+        assert_eq!(parsed.batch_index, Some(2));
+        assert_eq!(parsed.batch_type, SYNC2_BATCH_MESSAGE);
+        assert!(parsed.is_last);
+
+        let parsed_snake = parse_single_upload_batch(&serde_json::json!({
+            "msg_url": "https://cdn.zalo.me/sync2/batch1.bin",
+            "idx": 0
+        }))
+        .unwrap();
+        assert_eq!(
+            parsed_snake.url.as_deref(),
+            Some("https://cdn.zalo.me/sync2/batch1.bin")
+        );
+        assert_eq!(parsed_snake.batch_index, Some(0));
+
+        let db = ZaloDb::open_in_memory().unwrap();
+        let (client, ws) = make_test_client_and_stopped_ws(None);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let coord = MobileSyncCoordinator::new(db.clone(), client, ws, tx);
+
+        let bob_ik = EcKeyPair {
+            pub_key: hex_arr33(BOB_IK_PUB_HEX),
+            priv_key: hex_arr32(BOB_IK_PRIV_HEX),
+        };
+        let bob_ek = EcKeyPair {
+            pub_key: hex_arr33(BOB_EK_PUB_HEX),
+            priv_key: hex_arr32(BOB_EK_PRIV_HEX),
+        };
+        let session = decrypt_metadata_chunk(&decode_hex(META_CT_HEX), &bob_ik, &bob_ek)
+            .unwrap()
+            .session;
+
+        let make_msg_b64 = |gid: &[u8], cid: u64, body: &[u8]| -> String {
+            let mut msg_pb = Vec::new();
+            write_proto_bytes(&mut msg_pb, 1, b"20002");
+            write_proto_varint(&mut msg_pb, 2, cid);
+            write_proto_varint(&mut msg_pb, 3, 5);
+            write_proto_varint(&mut msg_pb, 4, 0);
+            write_proto_varint(&mut msg_pb, 5, 1_700_000_333_000 + cid);
+            write_proto_bytes(&mut msg_pb, 6, gid);
+            write_proto_bytes(&mut msg_pb, 7, body);
+
+            let mut part_pb = Vec::new();
+            write_proto_bytes(&mut part_pb, 1, b"20002");
+            write_proto_bytes(&mut part_pb, 2, &msg_pb);
+
+            let mut chunk_pb = Vec::new();
+            write_proto_varint(&mut chunk_pb, 1, 1);
+            write_proto_bytes(&mut chunk_pb, 2, &part_pb);
+
+            encode_b64_bytes(&encrypt_sync2_data_chunk(
+                &session,
+                &wrap_zstd_raw_frame(&chunk_pb),
+            ))
+        };
+
+        {
+            let mut st = coord.inner.state.lock().unwrap();
+            st.generation = 1;
+            let now = Instant::now();
+            st.active = Some(ActiveSyncSession {
+                sync_id: "s_ooo_idx".to_string(),
+                ek: bob_ek.clone(),
+                ik: bob_ik.clone(),
+                sync_type: SYNC2_SYNC_FULL,
+                stage: SyncStage::Message,
+                target_thread: None,
+                session: Some(session.clone()),
+                pending_message_batches: Vec::new(),
+                started_at: now,
+                last_activity_at: now,
+                last_synced_at_ms: 0,
+                stage_started_ms: 1_700_000_600_000,
+                stage_batches_done: 0,
+                stage_batches_total: 0,
+                has_received_metadata: true,
+                stage_end_signaled: false,
+                global_to_noise: HashMap::new(),
+                noise_to_global: HashMap::new(),
+                group_conv_ids: HashSet::new(),
+                group_global_to_local: HashMap::new(),
+                group_local_to_global: HashMap::new(),
+                seen_batch_indices: HashSet::new(),
+            });
+            st.progress.phase = MobileSyncPhase::DownloadingMessages;
+            st.progress.sync_id = Some("s_ooo_idx".to_string());
+        }
+
+        let b1 = make_msg_b64(b"70001", 61, b"batch 1");
+        let b0 = make_msg_b64(b"70000", 60, b"batch 0");
+
+        coord
+            .handle_control_event(
+                "transfer_sync2",
+                "upload_batch",
+                "s_ooo_idx",
+                0,
+                &serde_json::json!({
+                    "syncId": "s_ooo_idx",
+                    "batchType": 1,
+                    "idx": 1,
+                    "isLast": true,
+                    "data": b1,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(coord.current_progress().phase, MobileSyncPhase::ImportingMessages);
+        assert_eq!(coord.current_progress().batches_total, 2);
+        assert_eq!(coord.current_progress().batches_done, 1);
+
+        coord
+            .handle_control_event(
+                "transfer_sync2",
+                "upload_batch",
+                "s_ooo_idx",
+                0,
+                &serde_json::json!({
+                    "syncId": "s_ooo_idx",
+                    "batchType": 1,
+                    "idx": 1,
+                    "isLast": true,
+                    "data": b1,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(coord.current_progress().batches_done, 1);
+        assert_eq!(coord.current_progress().messages_imported, 1);
+
+        coord
+            .handle_control_event(
+                "transfer_sync2",
+                "upload_batch",
+                "s_ooo_idx",
+                0,
+                &serde_json::json!({
+                    "syncId": "s_ooo_idx",
+                    "batchType": 1,
+                    "idx": 0,
+                    "isLast": false,
+                    "data": b0,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(coord.current_progress().phase, MobileSyncPhase::Completed);
+        assert_eq!(coord.current_progress().messages_imported, 2);
+
+        let err_cases = [
+            (502, "Không tìm thấy dữ liệu cuộc trò chuyện này trên điện thoại."),
+            (
+                211,
+                "Phiên bản Zalo trên điện thoại chưa hỗ trợ đồng bộ. Vui lòng cập nhật ứng dụng Zalo.",
+            ),
+            (
+                101,
+                "Không thể giải mã dữ liệu đồng bộ từ điện thoại. Vui lòng thử lại.",
+            ),
+            (
+                701,
+                "Tải dữ liệu đồng bộ bị gián đoạn. Vui lòng thử lại.",
+            ),
+        ];
+        for (err_code, expected_msg) in err_cases {
+            let sid = format!("s_err_{err_code}");
+            {
+                let mut st = coord.inner.state.lock().unwrap();
+                st.generation += 1;
+                let now = Instant::now();
+                st.active = Some(ActiveSyncSession {
+                    sync_id: sid.clone(),
+                    ek: bob_ek.clone(),
+                    ik: bob_ik.clone(),
+                    sync_type: SYNC2_SYNC_FULL,
+                    stage: SyncStage::Message,
+                    target_thread: None,
+                    session: None,
+                    pending_message_batches: Vec::new(),
+                    started_at: now,
+                    last_activity_at: now,
+                    last_synced_at_ms: 0,
+                    stage_started_ms: 1_700_000_600_000,
+                    stage_batches_done: 0,
+                    stage_batches_total: 0,
+                    has_received_metadata: false,
+                    stage_end_signaled: false,
+                    global_to_noise: HashMap::new(),
+                    noise_to_global: HashMap::new(),
+                    group_conv_ids: HashSet::new(),
+                    group_global_to_local: HashMap::new(),
+                    group_local_to_global: HashMap::new(),
+                    seen_batch_indices: HashSet::new(),
+                });
+                st.progress.phase = MobileSyncPhase::DownloadingMessages;
+                st.progress.sync_id = Some(sid.clone());
+            }
+            coord
+                .handle_control_event(
+                    "transfer_sync2",
+                    "upload_batch",
+                    &sid,
+                    0,
+                    &serde_json::json!({
+                        "syncId": sid,
+                        "err": err_code,
+                    }),
+                )
+                .await
+                .unwrap();
+            let p = coord.current_progress();
+            assert_eq!(p.phase, MobileSyncPhase::Failed);
+            assert_eq!(p.error_message.as_deref(), Some(expected_msg));
+            assert!(coord.inner.state.lock().unwrap().active.is_none());
+        }
+    }
+
+    #[test]
+    fn resolve_partition_thread_decodes_group_and_oneone_prefixes() {
+        let db = ZaloDb::open_in_memory().unwrap();
+        let mut g2n = HashMap::new();
+        g2n.insert("gid_20002".to_string(), "20002".to_string());
+        g2n.insert("gid_target".to_string(), "60006".to_string());
+
+        let mut group_g2l = HashMap::new();
+        group_g2l.insert("group_gid_3012".to_string(), "3012111592576354425".to_string());
+
+        let mut known_groups = HashSet::new();
+        known_groups.insert("555555".to_string());
+
+        assert_eq!(
+            resolve_partition_thread(
+                "group/group_gid_3012",
+                None,
+                "10001",
+                &g2n,
+                &known_groups,
+                &group_g2l,
+                &db,
+            ),
+            ("3012111592576354425".to_string(), thread_type::GROUP)
+        );
+        assert_eq!(
+            resolve_partition_thread(
+                "group/g99887766",
+                None,
+                "10001",
+                &g2n,
+                &known_groups,
+                &group_g2l,
+                &db,
+            ),
+            ("99887766".to_string(), thread_type::GROUP)
+        );
+        let group_target = ThreadKey::group("777888");
+        assert_eq!(
+            resolve_partition_thread(
+                "group/group_unknown",
+                Some(&group_target),
+                "10001",
+                &g2n,
+                &known_groups,
+                &group_g2l,
+                &db,
+            ),
+            ("777888".to_string(), thread_type::GROUP)
+        );
+        assert_eq!(
+            resolve_partition_thread(
+                "group_gid_3012",
+                None,
+                "10001",
+                &g2n,
+                &known_groups,
+                &group_g2l,
+                &db,
+            ),
+            ("3012111592576354425".to_string(), thread_type::GROUP)
+        );
+        assert_eq!(
+            resolve_partition_thread(
+                "oneone/gid_20002",
+                None,
+                "10001",
+                &g2n,
+                &known_groups,
+                &group_g2l,
+                &db,
+            ),
+            ("20002".to_string(), thread_type::USER)
+        );
+        assert_eq!(
+            resolve_partition_thread(
+                "oneone/0",
+                None,
+                "10001",
+                &g2n,
+                &known_groups,
+                &group_g2l,
+                &db,
+            ),
+            ("10001".to_string(), thread_type::USER)
+        );
+        let user_target = ThreadKey::user("60006");
+        assert_eq!(
+            resolve_partition_thread(
+                "oneone/gid_target",
+                Some(&user_target),
+                "10001",
+                &g2n,
+                &known_groups,
+                &group_g2l,
+                &db,
+            ),
+            ("60006".to_string(), thread_type::USER)
+        );
+        assert_eq!(
+            resolve_partition_thread(
+                "g123456",
+                None,
+                "10001",
+                &g2n,
+                &known_groups,
+                &group_g2l,
+                &db,
+            ),
+            ("123456".to_string(), thread_type::GROUP)
+        );
+        assert_eq!(
+            resolve_partition_thread(
+                "555555",
+                None,
+                "10001",
+                &g2n,
+                &known_groups,
+                &group_g2l,
+                &db,
+            ),
+            ("555555".to_string(), thread_type::GROUP)
+        );
+
+        let group_conv = Sync2Conversation {
+            conv_id: "group/group_gid_3012".into(),
+            conv_type: 1,
+            ..Default::default()
+        };
+        assert!(is_sync2_group_conv(&group_conv));
+        let db_group = sync2_conversation_to_db_with_groups(
+            &group_conv,
+            "10001",
+            "cloud_self",
+            &g2n,
+            &group_g2l,
+            &db,
+            1_700_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(db_group.thread_id, "3012111592576354425");
+        assert_eq!(db_group.thread_type, thread_type::GROUP);
+
+        let user_conv = Sync2Conversation {
+            conv_id: "oneone/gid_20002".into(),
+            conv_type: 1,
+            ..Default::default()
+        };
+        assert!(!is_sync2_group_conv(&user_conv));
+        let db_user = sync2_conversation_to_db_with_groups(
+            &user_conv,
+            "10001",
+            "cloud_self",
+            &g2n,
+            &group_g2l,
+            &db,
+            1_700_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(db_user.thread_id, "20002");
+        assert_eq!(db_user.thread_type, thread_type::USER);
     }
 
     fn percent_decode_str_test(s: &str) -> String {

@@ -5476,6 +5476,40 @@ fn draw_messages(
                                 ui.spinner();
                                 ui.label(theme::regular(lbl, 12.0, pal.text_muted));
                             });
+                            if sync_this_thread {
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    if state.mobile_sync.can_wake_mobile
+                                        && ui
+                                            .add(
+                                                Button::new(theme::regular(
+                                                    crate::i18n::tr(&lang, "Đánh thức điện thoại"),
+                                                    11.5,
+                                                    pal.accent_blue,
+                                                ))
+                                                .small(),
+                                            )
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .clicked()
+                                    {
+                                        runtime.send(UiCommand::WakeMobileForSync);
+                                    }
+                                    if ui
+                                        .add(
+                                            Button::new(theme::regular(
+                                                crate::i18n::tr(&lang, "Hủy"),
+                                                11.5,
+                                                pal.text_muted,
+                                            ))
+                                            .small(),
+                                        )
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        runtime.send(UiCommand::CancelMobileMessageSync);
+                                    }
+                                });
+                            }
                         } else {
                             if !messages.is_empty() {
                                 ui.label(theme::regular(
