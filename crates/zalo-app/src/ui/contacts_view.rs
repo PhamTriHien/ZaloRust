@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use chrono::{Datelike, Duration, Local, NaiveDate, NaiveTime, TimeZone, Utc};
 use egui::{
     Align, Align2, Button, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Key,
-    Label, Layout, Margin, OpenUrl, Popup, PopupCloseBehavior, Pos2, Rect, RichText, ScrollArea,
+    Label, Layout, Margin, Popup, PopupCloseBehavior, Pos2, Rect, RichText, ScrollArea,
     Sense, Shape, Stroke, StrokeKind, TextEdit, TextFormat, UiBuilder, Vec2, text::LayoutJob,
 };
 use zalo_proto::models::{
@@ -6167,7 +6167,7 @@ fn draw_cloud_link_row(
                     if primary_button(ui, pal, tr(&lang, "Mở")).clicked()
                         && let Some(target_url) = right_drawer::normalize_open_url(&link.url)
                     {
-                        ui.ctx().open_url(OpenUrl::new_tab(target_url));
+                        crate::ui::open_url_in_app_or_browser(ui.ctx(), state, runtime, &target_url);
                     }
                 });
             });

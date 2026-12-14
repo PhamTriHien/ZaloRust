@@ -6,7 +6,7 @@ use std::sync::Arc;
 use chrono::{Local, NaiveDate, TimeZone, Utc};
 use egui::{
     Align, Align2, Button, Color32, CornerRadius, CursorIcon, FontId, Frame, Label, Layout,
-    Margin, OpenUrl, Popup, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind,
+    Margin, Popup, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind,
     TextEdit, UiBuilder, Vec2,
 };
 use zalo_proto::models::{GroupInfoPendingApprove, MuteDuration, ThreadType};
@@ -6217,18 +6217,7 @@ fn resolve_media_sender_label(state: &AppState, uid_from: &str) -> String {
 }
 
 pub(crate) fn normalize_open_url(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("https://") || lower.starts_with("http://") {
-        Some(trimmed.to_string())
-    } else if !lower.contains("://") && !lower.starts_with("javascript:") {
-        Some(format!("https://{trimmed}"))
-    } else {
-        None
-    }
+    crate::ui::normalize_open_url(raw)
 }
 
 fn is_thread_share_blocked(state: &AppState, thread: &ThreadKey) -> bool {
@@ -6873,13 +6862,13 @@ fn draw_links_list(
             if resp.clicked()
                 && let Some(url) = open_url.clone()
             {
-                ui.ctx().open_url(OpenUrl::new_tab(url));
+                crate::ui::open_url_in_app_or_browser(ui.ctx(), state, runtime, &url);
             }
             resp.context_menu(|ui| {
                 if let Some(url) = open_url.clone()
                     && ui.button(tr(&lang, "Mở liên kết")).clicked()
                 {
-                    ui.ctx().open_url(OpenUrl::new_tab(url));
+                    crate::ui::open_url_in_app_or_browser(ui.ctx(), state, runtime, &url);
                     ui.close();
                 }
                 if ui.button(tr(&lang, "Sao chép liên kết")).clicked() {

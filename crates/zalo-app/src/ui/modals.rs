@@ -16100,8 +16100,15 @@ fn draw_media_gallery_modal(
                                                             tr(&lang, "Không sao chép được liên kết"),
                                                         );
                                                     }
-                                                    if ui.button(tr(&lang, "Mở")).clicked() {
-                                                        ui.ctx().open_url(OpenUrl::new_tab(&l.url));
+                                                    if ui.button(tr(&lang, "Mở")).clicked()
+                                                        && crate::ui::open_url_in_app_or_browser(
+                                                            ui.ctx(),
+                                                            state,
+                                                            runtime,
+                                                            &l.url,
+                                                        )
+                                                    {
+                                                        keep_open = false;
                                                     }
                                                 },
                                             );
@@ -29813,9 +29820,14 @@ fn draw_my_documents_modal(
                                                 {
                                                     match type_lbl {
                                                         "Liên kết" => {
-                                                            ui.ctx().open_url(OpenUrl::new_tab(
+                                                            if crate::ui::open_url_in_app_or_browser(
+                                                                ui.ctx(),
+                                                                state,
+                                                                runtime,
                                                                 item.url.trim(),
-                                                            ));
+                                                            ) {
+                                                                keep_open = false;
+                                                            }
                                                         }
                                                         "Ảnh" => {
                                                             state.modal = ModalKind::ImageLightbox {

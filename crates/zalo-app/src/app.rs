@@ -3013,6 +3013,9 @@ impl ZaloApp {
                             preview: Some(preview),
                             error: None,
                         };
+                    } else if let Some(group_link) = platform::normalize_group_invite_link(&text) {
+                        ui::open_group_invite_link_in_app(&mut self.state, &self.runtime, group_link);
+                        ctx.request_repaint();
                     } else if let Some((id, phone, username)) = parse_zalo_qr_uri_target(&text) {
                         self.runtime.send(UiCommand::ResolveZaloUriTarget {
                             id,

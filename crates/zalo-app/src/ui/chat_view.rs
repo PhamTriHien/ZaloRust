@@ -8329,7 +8329,7 @@ fn draw_album_row(
                                 .zip(item_atts.iter())
                                 .find_map(|(m, a)| resolve_photo_caption(a).map(|cap| (m, cap)));
                             if let Some((cap_msg, desc)) = caption {
-                                draw_styled_text_block(ui, state, pal, thread, cap_msg, desc);
+                                draw_styled_text_block(ui, state, runtime, pal, thread, cap_msg, desc);
                                 ui.add_space(2.0);
                             }
                             if let Some((up_id, stats)) = items
@@ -10813,14 +10813,14 @@ fn draw_bubble_content(
             draw_photo_content(ui, state, runtime, pal, item, false);
             if let Some(cap) = resolve_photo_caption(att) {
                 ui.add_space(4.0);
-                draw_styled_text_block(ui, state, pal, thread, msg, cap);
+                draw_styled_text_block(ui, state, runtime, pal, thread, msg, cap);
             }
         }
         AttachmentRenderKind::Gif => {
             draw_gif_content(ui, state, runtime, pal, item, false);
             if let Some(cap) = resolve_photo_caption(att) {
                 ui.add_space(4.0);
-                draw_styled_text_block(ui, state, pal, thread, msg, cap);
+                draw_styled_text_block(ui, state, runtime, pal, thread, msg, cap);
             }
         }
         AttachmentRenderKind::Sticker => {
@@ -12349,7 +12349,7 @@ fn draw_video_card(
             };
             if let Some(cap) = caption {
                 ui.add_space(4.0);
-                ui.add(Label::new(theme::regular(cap, 13.5, pal.text_primary)).wrap());
+                draw_styled_text_block(ui, state, runtime, pal, thread, msg, cap);
             }
 
             ui.add_space(4.0);
@@ -13141,7 +13141,7 @@ fn draw_link_card(
     let body = msg.content_text.trim();
     let url_trimmed = att.url.trim();
     if !body.is_empty() && body != url_trimmed {
-        draw_styled_text_block(ui, state, pal, thread, msg, body);
+        draw_styled_text_block(ui, state, runtime, pal, thread, msg, body);
         ui.add_space(6.0);
     }
 
@@ -13238,8 +13238,7 @@ fn draw_link_card(
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(crate::i18n::tr(&lang, "Mở liên kết"));
         if hit.clicked() {
-            ui.ctx()
-                .open_url(OpenUrl::new_tab(normalize_url_scheme(url_trimmed)));
+            crate::ui::open_url_in_app_or_browser(ui.ctx(), state, runtime, url_trimmed);
         }
         if !state.scanned_url_safety.contains_key(url_trimmed) {
             ui.add_space(4.0);
@@ -14086,8 +14085,12 @@ fn draw_ecard_card(
                                 runtime.send(UiCommand::SearchStickers(keyword));
                             }
                         } else if !act.href.is_empty() {
-                            ui.ctx()
-                                .open_url(OpenUrl::new_tab(normalize_url_scheme(&act.href)));
+                            crate::ui::open_url_in_app_or_browser(
+                                ui.ctx(),
+                                state,
+                                runtime,
+                                &act.href,
+                            );
                         }
                     }
                     ui.add_space(4.0);
@@ -14116,8 +14119,7 @@ fn draw_ecard_card(
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(crate::i18n::tr(&lang, "Mở thiệp"));
         if hit.clicked() {
-            ui.ctx()
-                .open_url(OpenUrl::new_tab(normalize_url_scheme(target_url)));
+            crate::ui::open_url_in_app_or_browser(ui.ctx(), state, runtime, target_url);
         }
     }
 }
@@ -14257,13 +14259,12 @@ fn draw_group_invite_card(
                         && !multi_select
                         && !ui.is_sizing_pass()
                     {
-                        state.modal = ModalKind::JoinGroupByLink {
-                            link_input: invite_url.to_string(),
-                            loading: true,
-                            preview: None,
-                            error: None,
-                        };
-                        runtime.send(UiCommand::LookupGroupByLink(invite_url.to_string()));
+                        crate::ui::open_group_invite_link_in_app(
+                            state,
+                            runtime,
+                            crate::platform::normalize_group_invite_link(invite_url)
+                                .unwrap_or_else(|| invite_url.to_string()),
+                        );
                     }
                 });
             }
@@ -15710,7 +15711,7 @@ fn draw_text_with_mentions_and_links(
     thread: &ThreadKey,
     msg: &DbMessage,
 ) {
-    draw_styled_text_block(ui, state, pal, thread, msg, &msg.content_text);
+    draw_styled_text_block(ui, state, runtime, pal, thread, msg, &msg.content_text);
 
     if !state.settings.link_preview_enabled || msg.is_recalled || msg.is_deleted {
         return;
@@ -15852,8 +15853,15 @@ fn draw_inline_link_preview_card(
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(crate::i18n::tr(&state.settings.ui_language, "Mở liên kết"));
         if hit.clicked() {
-            ui.ctx()
-                .open_url(OpenUrl::new_tab(normalize_url_scheme(target_url)));
+            let open_target = if crate::platform::normalize_group_invite_link(target_url).is_some()
+            {
+                target_url
+            } else if crate::platform::normalize_group_invite_link(raw_url).is_some() {
+                raw_url
+            } else {
+                target_url
+            };
+            crate::ui::open_url_in_app_or_browser(ui.ctx(), state, runtime, open_target);
         }
     }
 }
@@ -16212,6 +16220,7 @@ fn find_inline_code_spans(text: &str) -> Vec<(usize, usize)> {
 fn draw_styled_text_block(
     ui: &mut egui::Ui,
     state: &mut AppState,
+    runtime: &RuntimeHandle,
     pal: &ZaloPalette,
     thread: &ThreadKey,
     msg: &DbMessage,
@@ -16297,6 +16306,7 @@ fn draw_styled_text_block(
                 draw_styled_prose_segment(
                     ui,
                     state,
+                    runtime,
                     pal,
                     thread,
                     msg,
@@ -16313,6 +16323,7 @@ fn draw_styled_text_block(
 fn draw_styled_prose_segment(
     ui: &mut egui::Ui,
     state: &mut AppState,
+    runtime: &RuntimeHandle,
     pal: &ZaloPalette,
     thread: &ThreadKey,
     msg: &DbMessage,
@@ -16723,7 +16734,12 @@ fn draw_styled_prose_segment(
                                 state.modal = ModalKind::UserProfile(uid.clone());
                             }
                             InlineSpanKind::Url(url) => {
-                                ui.ctx().open_url(OpenUrl::new_tab(url.clone()));
+                                crate::ui::open_url_in_app_or_browser(
+                                    ui.ctx(),
+                                    state,
+                                    runtime,
+                                    url,
+                                );
                             }
                         }
                     }
@@ -16734,6 +16750,9 @@ fn draw_styled_prose_segment(
 }
 
 fn normalize_url_scheme(raw: &str) -> String {
+    if let Some(group_link) = crate::platform::normalize_group_invite_link(raw) {
+        return group_link;
+    }
     if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case("https://") {
         format!("https://{}", &raw[8..])
     } else if raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("http://") {
@@ -16744,30 +16763,71 @@ fn normalize_url_scheme(raw: &str) -> String {
 }
 
 fn find_inline_urls(text: &str) -> Vec<(usize, usize, String)> {
+    const BARE_ZALO_GROUP_PREFIXES: [&str; 8] = [
+        "zalo.me/g/",
+        "zalo.me/g=",
+        "chat.zalo.me/g/",
+        "chat.zalo.me/g=",
+        "zaloapp.com/g/",
+        "zaloapp.com/g=",
+        "chat.zaloapp.com/g/",
+        "chat.zaloapp.com/g=",
+    ];
+
+    #[derive(Clone, Copy)]
+    enum UrlCandidateKind {
+        HttpScheme(usize),
+        Www,
+        ZaloScheme,
+        BareZaloGroup,
+    }
+
     let lower = text.to_ascii_lowercase();
-    if !lower.contains("http://") && !lower.contains("https://") && !lower.contains("www.") {
+    if !lower.contains("http://")
+        && !lower.contains("https://")
+        && !lower.contains("www.")
+        && !lower.contains("zalo://")
+        && !BARE_ZALO_GROUP_PREFIXES
+            .iter()
+            .any(|prefix| lower.contains(prefix))
+    {
         return Vec::new();
     }
     let mut out = Vec::new();
     let mut cursor = 0usize;
     while cursor < text.len() {
         let rest = &lower[cursor..];
-        let next_https = rest.find("https://").map(|o| (o, false));
-        let next_http = rest.find("http://").map(|o| (o, false));
-        let next_www = rest.find("www.").map(|o| (o, true));
-        let best = [next_https, next_http, next_www]
+        let next_https = rest
+            .find("https://")
+            .map(|o| (o, UrlCandidateKind::HttpScheme(8)));
+        let next_http = rest
+            .find("http://")
+            .map(|o| (o, UrlCandidateKind::HttpScheme(7)));
+        let next_www = rest.find("www.").map(|o| (o, UrlCandidateKind::Www));
+        let next_zalo = rest
+            .find("zalo://")
+            .map(|o| (o, UrlCandidateKind::ZaloScheme));
+        let next_bare_zalo = BARE_ZALO_GROUP_PREFIXES
+            .iter()
+            .filter_map(|prefix| rest.find(prefix))
+            .min()
+            .map(|o| (o, UrlCandidateKind::BareZaloGroup));
+        let best = [next_https, next_http, next_www, next_zalo, next_bare_zalo]
             .into_iter()
             .flatten()
             .min_by_key(|(off, _)| *off);
-        let Some((rel_start, is_www)) = best else {
+        let Some((rel_start, kind)) = best else {
             break;
         };
         let abs_start = cursor + rel_start;
         let prev_char = text[..abs_start].chars().next_back();
-        let preceded_ok = if is_www {
-            prev_char.is_none_or(|c| !c.is_alphanumeric() && c != '.' && c != '@' && c != '/')
-        } else {
-            prev_char.is_none_or(|c| !c.is_alphanumeric())
+        let preceded_ok = match kind {
+            UrlCandidateKind::Www | UrlCandidateKind::BareZaloGroup => {
+                prev_char.is_none_or(|c| !c.is_alphanumeric() && c != '.' && c != '@' && c != '/')
+            }
+            UrlCandidateKind::HttpScheme(_) | UrlCandidateKind::ZaloScheme => {
+                prev_char.is_none_or(|c| !c.is_alphanumeric())
+            }
         };
         if !preceded_ok {
             let step = text[abs_start..].chars().next().map_or(1, char::len_utf8);
@@ -16794,24 +16854,23 @@ fn find_inline_urls(text: &str) -> Vec<(usize, usize, String)> {
             abs_end -= last_ch.len_utf8();
         }
 
-        let valid = if is_www {
-            if abs_end > abs_start + 4 {
-                let after_www = &lower[abs_start + 4..abs_end];
-                let host = after_www.split(['/', '?', '#']).next().unwrap_or("");
-                host.chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphanumeric())
-                    && host.split('.').filter(|seg| !seg.is_empty()).count() >= 2
-            } else {
-                false
+        let valid = match kind {
+            UrlCandidateKind::Www => {
+                if abs_end > abs_start + 4 {
+                    let after_www = &lower[abs_start + 4..abs_end];
+                    let host = after_www.split(['/', '?', '#']).next().unwrap_or("");
+                    host.chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphanumeric())
+                        && host.split('.').filter(|seg| !seg.is_empty()).count() >= 2
+                } else {
+                    false
+                }
             }
-        } else {
-            let prefix_len = if lower[abs_start..].starts_with("https://") {
-                8
-            } else {
-                7
-            };
-            abs_end > abs_start + prefix_len
+            UrlCandidateKind::HttpScheme(prefix_len) => abs_end > abs_start + prefix_len,
+            UrlCandidateKind::ZaloScheme | UrlCandidateKind::BareZaloGroup => {
+                crate::platform::normalize_group_invite_link(&text[abs_start..abs_end]).is_some()
+            }
         };
 
         if valid && abs_end > abs_start {
@@ -26555,8 +26614,12 @@ fn draw_catalog_product_card(
                         });
                         state.modal = ModalKind::CatalogManager;
                     } else if !att.url.trim().is_empty() {
-                        ui.ctx()
-                            .open_url(OpenUrl::new_tab(normalize_url_scheme(att.url.trim())));
+                        crate::ui::open_url_in_app_or_browser(
+                            ui.ctx(),
+                            state,
+                            runtime,
+                            att.url.trim(),
+                        );
                     }
                 }
             }
@@ -26576,8 +26639,7 @@ fn draw_catalog_product_card(
             )
             .on_hover_cursor(CursorIcon::PointingHand);
         if hit.clicked() {
-            ui.ctx()
-                .open_url(OpenUrl::new_tab(normalize_url_scheme(att.url.trim())));
+            crate::ui::open_url_in_app_or_browser(ui.ctx(), state, runtime, att.url.trim());
         }
     }
 }
@@ -26660,8 +26722,7 @@ fn draw_miniapp_card(
                     && !state.multi_select_mode
                     && !ui.is_sizing_pass()
                 {
-                    ui.ctx()
-                        .open_url(OpenUrl::new_tab(normalize_url_scheme(target_url)));
+                    crate::ui::open_url_in_app_or_browser(ui.ctx(), state, runtime, target_url);
                 }
             }
         });
@@ -26727,8 +26788,12 @@ fn draw_oa_zinstant_fallback_card(
                     && !state.multi_select_mode
                     && !ui.is_sizing_pass()
                 {
-                    ui.ctx()
-                        .open_url(OpenUrl::new_tab(normalize_url_scheme(att.url.trim())));
+                    crate::ui::open_url_in_app_or_browser(
+                        ui.ctx(),
+                        state,
+                        runtime,
+                        att.url.trim(),
+                    );
                 }
             }
         });
@@ -27448,8 +27513,12 @@ fn draw_zinstant_subcard(
                                 tracking_data: act.tracking_data.clone(),
                             });
                         } else if !act.href.is_empty() {
-                            ui.ctx()
-                                .open_url(OpenUrl::new_tab(normalize_url_scheme(&act.href)));
+                            crate::ui::open_url_in_app_or_browser(
+                                ui.ctx(),
+                                state,
+                                runtime,
+                                &act.href,
+                            );
                         }
                     }
                     ui.add_space(4.0);
@@ -27467,8 +27536,7 @@ fn draw_zinstant_subcard(
                     && !multi_select
                     && !ui.is_sizing_pass()
                 {
-                    ui.ctx()
-                        .open_url(OpenUrl::new_tab(normalize_url_scheme(href)));
+                    crate::ui::open_url_in_app_or_browser(ui.ctx(), state, runtime, href);
                 }
             }
         });
@@ -28194,6 +28262,50 @@ mod tests {
             extract_first_inline_url("Xem HTTP://EXAMPLE.ORG/doc."),
             Some("http://EXAMPLE.ORG/doc".to_string())
         );
+    }
+
+    #[test]
+    fn inline_url_detector_handles_zalo_group_invite_variants_without_duplicates() {
+        let caption = "Vào nhóm học tập qua https://zalo.me/g/4asacxeyat6fp498x9uw nhé!";
+        let caption_urls = find_inline_urls(caption);
+        assert_eq!(caption_urls.len(), 1);
+        assert_eq!(
+            &caption[caption_urls[0].0..caption_urls[0].1],
+            "https://zalo.me/g/4asacxeyat6fp498x9uw"
+        );
+        assert_eq!(
+            caption_urls[0].2,
+            "https://zalo.me/g/4asacxeyat6fp498x9uw"
+        );
+
+        let bare = find_inline_urls("Tham gia zalo.me/g/4asacxeyat6fp498x9uw ngay");
+        assert_eq!(bare.len(), 1);
+        assert_eq!(bare[0].2, "https://zalo.me/g/4asacxeyat6fp498x9uw");
+
+        let chat_bare = find_inline_urls("Link chat.zalo.me/g/abc và zaloapp.com/g/abc.");
+        assert_eq!(chat_bare.len(), 2);
+        assert_eq!(chat_bare[0].2, "https://zalo.me/g/abc");
+        assert_eq!(chat_bare[1].2, "https://zaloapp.com/g/abc");
+
+        let zalo_scheme = find_inline_urls("Mở zalo://g/4asacxeyat6fp498x9uw");
+        assert_eq!(zalo_scheme.len(), 1);
+        assert_eq!(
+            zalo_scheme[0].2,
+            "https://zalo.me/g/4asacxeyat6fp498x9uw"
+        );
+
+        let rejected = find_inline_urls(
+            "Bỏ qua fakezalo.me/g/abc, foo.zalo.me/g/abc và zalo://phone/0901234567",
+        );
+        assert!(rejected.is_empty());
+
+        let single_https = find_inline_urls("https://zalo.me/g/abc");
+        assert_eq!(single_https.len(), 1);
+        assert_eq!(single_https[0].2, "https://zalo.me/g/abc");
+
+        let single_www = find_inline_urls("http://www.zalo.me/g/abc");
+        assert_eq!(single_www.len(), 1);
+        assert_eq!(single_www[0].2, "https://zalo.me/g/abc");
     }
 
     #[test]

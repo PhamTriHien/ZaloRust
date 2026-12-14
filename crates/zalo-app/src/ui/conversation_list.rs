@@ -4,7 +4,7 @@ use std::f32::consts::{FRAC_PI_2, PI};
 use chrono::{Duration, Local, NaiveDate, TimeZone, Utc};
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Label, Layout,
-    Margin, Mesh, OpenUrl, Popup, PopupCloseBehavior, Pos2, Rect, RichText, Sense, Shape, Stroke,
+    Margin, Mesh, Popup, PopupCloseBehavior, Pos2, Rect, RichText, Sense, Shape, Stroke,
     StrokeKind, TextFormat, UiBuilder, Vec2,
     containers::menu::{MenuConfig, SubMenuButton},
     epaint::Vertex,
@@ -462,7 +462,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, runtime: &RuntimeHandle) {
             let panel_rect = ui.max_rect();
 
             draw_ws_status_banner(ui, state, runtime, &pal);
-            draw_conv_list_banner(ui, state, &pal);
+            draw_conv_list_banner(ui, state, runtime, &pal);
             draw_offline_queue_banner(ui, state, runtime, &pal);
             let search_header = draw_search_header(ui, state, runtime, &pal);
             draw_filter_tabs(ui, state, runtime, &pal);
@@ -758,7 +758,12 @@ fn draw_empty_conversations(ui: &mut egui::Ui, state: &mut AppState, pal: &ZaloP
     });
 }
 
-fn draw_conv_list_banner(ui: &mut egui::Ui, state: &mut AppState, pal: &ZaloPalette) {
+fn draw_conv_list_banner(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    runtime: &RuntimeHandle,
+    pal: &ZaloPalette,
+) {
     let lang = state.settings.ui_language.clone();
     let Some(banner) = state.conv_list_banner.as_mut() else {
         return;
@@ -819,11 +824,11 @@ fn draw_conv_list_banner(ui: &mut egui::Ui, state: &mut AppState, pal: &ZaloPale
             });
         });
 
-    if let Some(url) = open_url {
-        ui.ctx().open_url(OpenUrl::new_tab(url));
-    }
     if dismissed_now {
         banner.dismissed = true;
+    }
+    if let Some(url) = open_url {
+        crate::ui::open_url_in_app_or_browser(ui.ctx(), state, runtime, &url);
     }
     ui.painter().hline(
         frame_resp.response.rect.x_range(),
@@ -2872,18 +2877,7 @@ fn classify_remote_user_query(raw_query: &str) -> Option<RemoteLookupKind> {
 }
 
 fn normalize_open_url(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("https://") || lower.starts_with("http://") {
-        Some(trimmed.to_string())
-    } else if !lower.contains("://") && !lower.starts_with("javascript:") {
-        Some(format!("https://{trimmed}"))
-    } else {
-        None
-    }
+    crate::ui::normalize_open_url(raw)
 }
 
 fn find_user_display_name(user: &FindUserResult) -> String {
@@ -4402,7 +4396,7 @@ fn draw_global_search_results(
                     save_recent_search(runtime, raw_query);
                 }
                 if let Some(url) = open_target.as_ref() {
-                    ui.ctx().open_url(OpenUrl::new_tab(url.clone()));
+                    crate::ui::open_url_in_app_or_browser(ui.ctx(), state, runtime, url);
                 } else {
                     select_thread(state, runtime, key.clone());
                     clear_global_search(state);
@@ -4414,7 +4408,7 @@ fn draw_global_search_results(
                     && ui.button(tr(&lang, "Mở liên kết")).clicked()
                 {
                     save_recent_search(runtime, raw_query);
-                    ui.ctx().open_url(OpenUrl::new_tab(url.clone()));
+                    crate::ui::open_url_in_app_or_browser(ui.ctx(), state, runtime, url);
                     ui.close();
                 }
                 if !item.url.trim().is_empty()
