@@ -1,4 +1,5 @@
 pub mod avatar;
+pub mod call_view;
 pub mod chat_view;
 pub mod contacts_view;
 pub mod conversation_list;

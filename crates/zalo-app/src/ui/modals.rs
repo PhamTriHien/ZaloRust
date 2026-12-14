@@ -10352,18 +10352,9 @@ fn draw_user_profile_modal(
                                 let clicked_msg = ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
                                     if is_friend || is_biz {
-                                        let voip_available = state.voip.sidecar_available;
-                                        let in_call =
-                                            state.voip.in_call || state.voip.sidecar_active;
-                                        let can_call = voip_available && !in_call;
-                                        let disabled_tip = if !voip_available {
-                                            tr(
-                                                &lang,
-                                                "Tính năng gọi chưa sẵn sàng trên thiết bị này",
-                                            )
-                                        } else {
-                                            tr(&lang, "Đang trong cuộc gọi")
-                                        };
+                                        let in_call = state.voip.in_call;
+                                        let can_call = !in_call;
+                                        let disabled_tip = tr(&lang, "Đang trong cuộc gọi");
                                         let call_btn = secondary_btn(
                                             ui,
                                             tr(&lang, "Gọi điện"),
@@ -24598,7 +24589,7 @@ fn draw_incoming_call_modal(
     pal: &ZaloPalette,
     modal: &ModalKind,
 ) -> bool {
-    if state.voip.sidecar_active {
+    if state.voip.in_call {
         state.incoming_call = None;
         return false;
     }
@@ -24698,7 +24689,7 @@ fn draw_incoming_call_modal(
                 state.incoming_call = None;
                 keep_open = false;
             }
-            let can_answer = state.voip.sidecar_available;
+            let can_answer = !state.voip.in_call;
             let answer_btn = ui.add_enabled(
                 can_answer,
                 Button::new(theme::semibold(
@@ -24719,10 +24710,7 @@ fn draw_incoming_call_modal(
             let answer_btn = if can_answer {
                 answer_btn.on_hover_cursor(CursorIcon::PointingHand)
             } else {
-                answer_btn.on_disabled_hover_text(tr(
-                    &lang,
-                    "Tính năng gọi chưa sẵn sàng trên thiết bị này",
-                ))
+                answer_btn.on_disabled_hover_text(tr(&lang, "Đang trong cuộc gọi"))
             };
             if answer_btn.clicked() {
                 runtime.send(UiCommand::AcceptIncomingCall {

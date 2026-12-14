@@ -28,9 +28,10 @@ rfd = "0.17"
 rodio = { version = "0.23", default-features = false, features = ["playback", "symphonia-all"] }
 rqrr = "0.9"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rusty-opus = "1.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 zalo-proto = { path = "../zalo-proto" }

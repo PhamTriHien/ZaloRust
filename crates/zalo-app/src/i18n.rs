@@ -284,7 +284,18 @@ pub fn tr<'a>(lang: &str, vi: &'a str) -> &'a str {
 
         // VoIP, E2EE & zCloud
         "Kết thúc" => "End",
+        "Kết thúc cuộc gọi" => "End call",
         "Đang trong cuộc gọi" => "In call",
+        "Đang đổ chuông..." => "Ringing...",
+        "Tắt mic" => "Mute mic",
+        "Bật mic" => "Unmute mic",
+        "Tắt camera" => "Turn off camera",
+        "Bật camera" => "Turn on camera",
+        "Tắt loa" => "Mute speaker",
+        "Bật loa" => "Unmute speaker",
+        "Thu nhỏ cuộc gọi" => "Minimize call",
+        "Mở rộng" => "Expand",
+        "Mở rộng cuộc gọi" => "Expand call",
         "Mã hóa đầu cuối đang bật" => "End-to-end encryption enabled",
         "Lưu lên zCloud" => "Save to zCloud",
         "zCloud" => "zCloud",

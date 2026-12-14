@@ -9,5 +9,5 @@ pub mod state;
 pub mod sticker_maker;
 pub mod theme;
 pub mod ui;
-pub mod voip_bridge;
+pub mod native_voip;
 pub mod zcloud_service;

@@ -17,7 +17,7 @@ Pure-Rust implementation of the Zalo Web / Desktop wire protocol, cryptography, 
   - 1-1 Signal E2EE using X3DH and Double Ratchet (`PreKeyWhisperMessage`, `WhisperMessage`) plus linear/block-CTR media encryption.
   - Group E2EE using Signal Sender Keys (scoped per device), XEdDSA signatures, and AES-256-CBC payload encryption (`SenderKeyDistributionMessage`, `SenderKeyMessage`).
 - **ZCloud & Transfers (`api/zcloud.rs`, `api/transfer.rs`)**: ZCloud/ZFamily `98yS` envelope crypto, RSA-2048 OAEP key wrapping, chunked cloud/backup upload & download APIs, and PC2MB transfer helpers.
-- **Domain APIs (`api/`)**: `messaging`, `conversations`, `friends`, `groups`, `catalog`, `stickers`, `voip` (`/api/voicecall/*` signaling & AES-128-CBC `ZaloCall.exe` IPC framing).
+- **Domain APIs & Pure-Rust VoIP Transport (`api/`, `zrtc.rs`, `rtp.rs`, `srtp.rs`)**: `messaging`, `conversations`, `friends`, `groups`, `catalog`, `stickers`, `voip` (`/api/voicecall/*` signaling & call control), pure-Rust `zrtc` relay/P2P media transport, RTP/RTCP framing, and RFC 3711 SRTP (`AES-CM-HMAC-SHA1`) media encryption.
 
 ### `crates/zalo-store`
 
@@ -35,7 +35,7 @@ Native desktop client (`ZaloRust`) built with `eframe` / `egui 0.37` and `wgpu`:
 - **Cross-Platform Graphics & OS Integration**: DX12 / Vulkan / DWM Glass, WinRT desktop features, and ownership-safe `zalo://` URI backup/restore on Windows, Metal on macOS, Vulkan / GL on Linux, and cross-platform clipboard support.
 - **Messaging & E2EE (`e2ee_service.rs`, `runtime.rs`)**: Live WebSocket reconnect/recovery, 1-1 and Group E2EE session management, replies, reactions, recall/delete, forwarding, rich text/mentions, stickers, polls, and attachments.
 - **ZCloud (`zcloud_service.rs`)**: Personal Cloud sync, RSA key setup/unlock, ZFamily usage views, conversation/item pinning, and backup workflows.
-- **VoIP Bridge (`voip_bridge.rs`)**: Communicates with `ZaloCall.exe` over encrypted Named Pipes on Windows using a private isolated runtime directory (`%LOCALAPPDATA%\ZaloRust\voip\` or portable `<exe_dir>\voip\`, staged automatically on first run from an existing Zalo installation when available) so calling continues working independently if Official Zalo PC is removed.
+- **Pure-Rust Native VoIP (`native_voip.rs`, `ui/call_view.rs`, `audio.rs`)**: Built-in 1-1 and group voice/video calling with zero external binaries (`ZaloCall.exe` / Official Zalo PC not required) — featuring `rusty-opus` audio encode/decode, `rodio` live playback, Windows Media Foundation H.264 MFT video encode/decode, and a native in-app call overlay (expanded stage and minimized pill).
 
 ## Releases & Verification
 
@@ -63,6 +63,6 @@ cargo build --release --workspace
 
 ## Excluded / External Scopes
 
-- **VoIP Binaries**: Zero proprietary binaries are bundled in the repository; on Windows, voice and video calls delegate to `ZaloCall.exe` staged from an existing Zalo installation into ZaloRust's private isolated runtime directory (`%LOCALAPPDATA%\ZaloRust\voip\` or `<exe_dir>\voip\`) rather than reimplementing proprietary WebRTC media engines (`ZaviMeet.exe` is excluded).
+- **External VoIP Binaries**: Zero proprietary binaries are bundled or required; voice and video calls run 100% natively in pure Rust (`zrtc`, RFC 3711 SRTP, `rusty-opus`, Windows Media Foundation H.264 MFT, and native call UI) with zero dependency on Official Zalo PC or `ZaloCall.exe` (`ZaviMeet.exe` remains excluded).
 - **LAN Peer Discovery**: `/api/lan/*` endpoints are omitted because LAN peer discovery is disabled upstream by Zalo (`isOffLanFriends: true`).
 - **Close Friends ("Bạn thân")**: Interactive close-friend toggles are omitted because the feature is disabled upstream by Zalo (`isOffCloseFriendFeature: true`); use conversation labels ("Phân loại") instead.

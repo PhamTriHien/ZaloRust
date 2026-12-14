@@ -2142,7 +2142,9 @@ fn sanitize_voip_status_text<'a>(lang: &'a str, raw: &str) -> &'a str {
     match trimmed {
         "" => crate::i18n::tr(lang, "Đang trong cuộc gọi"),
         "Đang gọi..." => crate::i18n::tr(lang, "Đang gọi..."),
+        "Đang đổ chuông..." => crate::i18n::tr(lang, "Đang đổ chuông..."),
         "Đang gọi nhóm..." => crate::i18n::tr(lang, "Đang gọi nhóm..."),
+        "Đang kết nối..." => crate::i18n::tr(lang, "Đang kết nối..."),
         "Đang kết nối cuộc gọi..." => crate::i18n::tr(lang, "Đang kết nối cuộc gọi..."),
         "Đang trong cuộc gọi" => crate::i18n::tr(lang, "Đang trong cuộc gọi"),
         other if contains_internal_tech_jargon(other) => {
@@ -2430,7 +2432,6 @@ fn open_quick_group_modal(state: &mut AppState, thread: &ThreadKey) {
 
 fn header_call_button_meta(
     lang: &str,
-    voip_available: bool,
     in_call: bool,
     is_call_here: bool,
     is_video_in_call: bool,
@@ -2441,9 +2442,7 @@ fn header_call_button_meta(
     } else {
         crate::i18n::tr(lang, "Gọi thoại")
     };
-    let tooltip = if !voip_available {
-        crate::i18n::tr(lang, "Tính năng gọi chưa sẵn sàng trên thiết bị này")
-    } else if in_call {
+    let tooltip = if in_call {
         crate::i18n::tr(lang, "Đang trong cuộc gọi")
     } else {
         base_label
@@ -3056,9 +3055,8 @@ fn draw_header(
     };
     let search_tip = crate::i18n::tr(&lang, "Tìm kiếm");
     let popout_label = crate::i18n::tr(&lang, "Mở cửa sổ riêng");
-    let voip_available = state.voip.sidecar_available;
-    let in_call = state.voip.in_call || state.voip.sidecar_active;
-    let can_call = voip_available && !in_call;
+    let in_call = state.voip.in_call;
+    let can_call = !in_call;
     let is_call_here = in_call
         && match thread.thread_type {
             ThreadType::User => {
@@ -3156,7 +3154,6 @@ fn draw_header(
                 let for_video = kind == HeaderActionKind::VideoCall;
                 let (_lbl, call_tip, call_active) = header_call_button_meta(
                     &lang,
-                    voip_available,
                     in_call,
                     is_call_here,
                     state.voip.is_video,
@@ -3353,7 +3350,6 @@ fn draw_header(
                         let for_video = kind == HeaderActionKind::VideoCall;
                         let (call_label, call_tip, _) = header_call_button_meta(
                             &lang,
-                            voip_available,
                             in_call,
                             is_call_here,
                             state.voip.is_video,
@@ -3530,7 +3526,7 @@ fn draw_active_call_strip(
     runtime: &RuntimeHandle,
     pal: &ZaloPalette,
 ) {
-    if !state.voip.in_call && !state.voip.sidecar_active {
+    if !state.voip.in_call {
         return;
     }
     let lang = state.settings.ui_language.as_str();
@@ -14612,9 +14608,8 @@ fn draw_call_log_card(
         });
 
         let lang = state.settings.ui_language.clone();
-        let voip_available = state.voip.sidecar_available;
-        let in_call = state.voip.in_call || state.voip.sidecar_active;
-        let can_call_back = !multi_select && voip_available && !in_call;
+        let in_call = state.voip.in_call;
+        let can_call_back = !multi_select && !in_call;
         let call_btn = theme::action_button(
             ui,
             can_call_back,
@@ -14627,12 +14622,7 @@ fn draw_call_log_card(
             .corner_radius(CornerRadius::same(6))
             .small(),
         );
-        let call_btn = if !multi_select && !voip_available {
-            call_btn.on_disabled_hover_text(crate::i18n::tr(
-                &lang,
-                "Tính năng gọi chưa sẵn sàng trên thiết bị này",
-            ))
-        } else if !multi_select && in_call {
+        let call_btn = if !multi_select && in_call {
             call_btn.on_disabled_hover_text(crate::i18n::tr(&lang, "Đang trong cuộc gọi"))
         } else {
             call_btn

@@ -136,20 +136,6 @@ pub fn peek_models_dir() -> Option<PathBuf> {
         .map(|r| r.join(APP_FOLDER_NAME).join("models"))
 }
 
-/// Returns the private VoIP runtime directory (`%LOCALAPPDATA%\ZaloRust\voip\`), creating it if needed.
-pub fn voip_dir() -> Result<PathBuf> {
-    let dir = app_data_dir()?.join("voip");
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
-}
-
-/// Returns the private VoIP runtime directory (`%LOCALAPPDATA%\ZaloRust\voip\`) without creating directories.
-pub fn peek_voip_dir() -> Option<PathBuf> {
-    resolve_local_app_data_root()
-        .ok()
-        .map(|r| r.join(APP_FOLDER_NAME).join("voip"))
-}
-
 /// Returns the application logs directory (`%LOCALAPPDATA%\ZaloRust\logs\`), creating it if needed.
 pub fn logs_dir() -> Result<PathBuf> {
     let dir = app_data_dir()?.join("logs");
@@ -439,19 +425,5 @@ mod tests {
 
         assert!(peek_account_media_cache_dir("").is_none());
         assert!(peek_account_media_cache_dir("../..").is_none());
-    }
-
-    #[test]
-    fn peek_voip_dir_targets_zalorust_voip_components() {
-        let peeked = peek_voip_dir().expect("peek_voip_dir");
-        assert_eq!(peeked.file_name().and_then(|s| s.to_str()), Some("voip"));
-        assert_eq!(
-            peeked
-                .parent()
-                .and_then(|p| p.file_name())
-                .and_then(|s| s.to_str()),
-            Some("ZaloRust")
-        );
-        assert!(peeked.ends_with(Path::new("ZaloRust").join("voip")));
     }
 }

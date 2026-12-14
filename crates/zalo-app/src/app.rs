@@ -21,8 +21,9 @@ use crate::state::{
     DocumentPreviewState, ExcelPasteMode, ExcelPastePromptState, LoginMethod, ModalKind, NavTab,
     QuickMessageEditorState, RightDrawerMediaTab, ScreenshotAnnotation, ScreenshotCropState,
     ScreenshotTool, SettingsTab, SpellCheckState, TextFileEditorState, ThreadKey, UiCommand,
-    VideoPlayerState, WsConnectionStatus, ZCloudMediaFilter, apply_account_setting_value,
-    color_image_from_rgba, decode_rgba_image, parse_message_attachment,
+    VideoPlayerState, VoipCallPhase, VoipUiState, WsConnectionStatus, ZCloudMediaFilter,
+    apply_account_setting_value, color_image_from_rgba, decode_rgba_image,
+    parse_message_attachment,
 };
 use crate::theme::{self, AccentPreset, ThemeMode};
 use crate::ui;
@@ -2991,7 +2992,7 @@ impl ZaloApp {
                     self.state.invalidate_cached_media_path(None);
                 }
                 AppEvent::IncomingVoipCall(call) => {
-                    if !self.state.voip.sidecar_active {
+                    if !self.state.voip.in_call {
                         self.incoming_call_received_ms = Some(Utc::now().timestamp_millis());
                         self.incoming_call_muted = false;
                         self.state.incoming_call = Some(call.clone());
@@ -3073,7 +3074,7 @@ impl ZaloApp {
                         if matches_modal {
                             self.close_active_modal(ctx);
                         }
-                    } else if !self.state.voip.sidecar_active && !is_ringback && !is_self_outgoing {
+                    } else if !self.state.voip.in_call && !is_ringback && !is_self_outgoing {
                         let is_new_call = self.state.incoming_call.as_ref().is_none_or(|cur| {
                             call.call_id.is_some() && cur.call_id != call.call_id
                         });
@@ -4024,15 +4025,8 @@ impl ZaloApp {
                         || self.state.voip.call_id.is_none()
                         || self.state.voip.call_id.as_deref() == Some(call_id.as_str());
                     if matches_voip {
-                        self.state.voip.in_call = false;
-                        self.state.voip.sidecar_active = false;
-                        self.state.voip.call_id = None;
-                        self.state.voip.peer_uid = None;
-                        self.state.voip.group_id = None;
-                        self.state.voip.peer_name.clear();
-                        self.state.voip.is_video = false;
-                        self.state.voip.is_group = false;
-                        self.state.voip.status_text.clear();
+                        self.state.voip = VoipUiState::default();
+                        ui::call_view::clear_call_textures(ctx);
                     }
                 }
                 AppEvent::VoipCallAnswered { call_id } => {
@@ -4324,53 +4318,92 @@ impl ZaloApp {
                     }
                     ctx.request_repaint();
                 }
-                AppEvent::VoipAvailability { available, exe_path } => {
-                    self.state.voip.sidecar_available = available;
-                    self.state.voip.sidecar_path = exe_path;
-                    if !available {
-                        self.state.voip.sidecar_active = false;
-                    }
-                }
-                AppEvent::VoipSidecarState {
-                    in_call,
+                AppEvent::VoipCallStateChanged {
+                    phase,
+                    call_id,
                     peer_uid,
                     group_id,
-                    call_id,
                     peer_name,
+                    peer_avatar,
                     is_video,
                     is_group,
                     status_text,
+                    connected_at_ms,
+                    mic_muted,
+                    speaker_muted,
+                    camera_enabled,
+                    remote_camera_enabled,
                 } => {
-                    self.state.voip.sidecar_active = in_call;
+                    let in_call = phase != VoipCallPhase::Idle;
+                    self.state.voip.phase = phase;
                     self.state.voip.in_call = in_call;
+                    self.state.voip.call_id = call_id;
                     self.state.voip.peer_uid = peer_uid;
                     self.state.voip.group_id = group_id;
-                    self.state.voip.call_id = call_id;
                     self.state.voip.peer_name = peer_name;
+                    self.state.voip.peer_avatar = peer_avatar;
                     self.state.voip.is_video = is_video;
                     self.state.voip.is_group = is_group;
                     self.state.voip.status_text = status_text;
+                    self.state.voip.connected_at_ms = connected_at_ms;
+                    self.state.voip.mic_muted = mic_muted;
+                    self.state.voip.speaker_muted = speaker_muted;
+                    self.state.voip.camera_enabled = camera_enabled;
+                    self.state.voip.remote_camera_enabled = remote_camera_enabled;
                     if in_call {
+                        if !camera_enabled {
+                            self.state.voip.local_video_frame = None;
+                            self.state.voip.video_frame_rev =
+                                self.state.voip.video_frame_rev.wrapping_add(1);
+                        }
+                        if !remote_camera_enabled {
+                            self.state.voip.remote_video_frame = None;
+                            self.state.voip.video_frame_rev =
+                                self.state.voip.video_frame_rev.wrapping_add(1);
+                        }
                         self.state.incoming_call = None;
                         self.incoming_call_received_ms = None;
                         self.incoming_call_muted = false;
                         if matches!(self.state.modal, ModalKind::IncomingCall(_)) {
                             self.close_active_modal(ctx);
                         }
+                    } else {
+                        self.state.voip.minimized = false;
+                        self.state.voip.local_mic_level = 0.0;
+                        self.state.voip.remote_audio_level = 0.0;
+                        self.state.voip.local_video_frame = None;
+                        self.state.voip.remote_video_frame = None;
+                        self.state.voip.video_frame_rev =
+                            self.state.voip.video_frame_rev.wrapping_add(1);
+                        ui::call_view::clear_call_textures(ctx);
                     }
                     ctx.request_repaint();
                 }
-                AppEvent::VoipSidecarHandlingIncoming { active } => {
-                    self.state.voip.sidecar_active = active;
-                    if active {
-                        self.state.incoming_call = None;
-                        self.incoming_call_received_ms = None;
-                        self.incoming_call_muted = false;
-                        if matches!(self.state.modal, ModalKind::IncomingCall(_)) {
-                            self.close_active_modal(ctx);
+                AppEvent::VoipVideoFrame {
+                    is_local,
+                    width,
+                    height,
+                    rgba,
+                } => {
+                    if self.state.voip.in_call {
+                        if is_local {
+                            self.state.voip.local_video_frame = Some((width, height, rgba));
+                        } else {
+                            self.state.voip.remote_video_frame = Some((width, height, rgba));
                         }
+                        self.state.voip.video_frame_rev =
+                            self.state.voip.video_frame_rev.wrapping_add(1);
+                        ctx.request_repaint();
                     }
-                    ctx.request_repaint();
+                }
+                AppEvent::VoipAudioLevels {
+                    local_level,
+                    remote_level,
+                } => {
+                    if self.state.voip.in_call {
+                        self.state.voip.local_mic_level = local_level;
+                        self.state.voip.remote_audio_level = remote_level;
+                    }
                 }
                 AppEvent::E2eeStatusUpdated {
                     initialized,
@@ -7237,7 +7270,7 @@ impl eframe::App for ZaloApp {
         {
             self.close_all_popout_threads(ctx);
         }
-        if self.state.voip.sidecar_active && matches!(self.state.modal, ModalKind::IncomingCall(_))
+        if self.state.voip.in_call && matches!(self.state.modal, ModalKind::IncomingCall(_))
         {
             self.state.incoming_call = None;
             self.incoming_call_received_ms = None;
@@ -7626,7 +7659,8 @@ impl eframe::App for ZaloApp {
                 || auth_needs_tick
                 || !self.state.typing_by_thread.is_empty()
                 || self.state.highlight_msg_id.is_some()
-                || self.state.incoming_call.is_some();
+                || self.state.incoming_call.is_some()
+                || self.state.voip.in_call;
             if needs_periodic_tick {
                 ctx.request_repaint_after(Duration::from_millis(200));
             } else {
@@ -8240,19 +8274,29 @@ impl eframe::App for ZaloApp {
         }
 
         let allow_modals = !matches!(self.state.modal, ModalKind::IncomingCall(_))
-            || (!self.state.app_lock.locked && !self.state.voip.sidecar_active);
+            || (!self.state.app_lock.locked && !self.state.voip.in_call);
         if allow_modals {
             ui::modals::draw(ui, &mut self.state, &self.runtime);
         }
         if matches!(self.state.modal, ModalKind::None)
             && !self.state.app_lock.locked
-            && !self.state.voip.sidecar_active
+            && !self.state.voip.in_call
             && self.state.auth_phase == AuthPhase::Authenticated
             && let Some(call) = self.state.incoming_call.clone()
         {
             self.state.modal = ModalKind::IncomingCall(call);
         }
         self.draw_incoming_call_banner(ui.ctx());
+        if self.state.voip.in_call {
+            let pal = theme::resolve_palette(
+                self.state.theme,
+                self.state.settings.accent_preset,
+                self.state.settings.high_contrast_override,
+            );
+            ui::call_view::draw_active_call_overlay(ui.ctx(), &mut self.state, &self.runtime, &pal);
+        } else {
+            ui::call_view::clear_call_textures(ui.ctx());
+        }
 
         draw_toast_overlay(ui.ctx(), &self.state, egui::Id::unique("zalo_toast_overlay"));
         if self.state.pending_drag_out.is_some() {
@@ -8272,7 +8316,7 @@ impl ZaloApp {
         let banner_id = egui::Id::unique("zalo_incoming_call_banner");
         if self.state.auth_phase != AuthPhase::Authenticated
             || self.state.app_lock.locked
-            || self.state.voip.sidecar_active
+            || self.state.voip.in_call
             || matches!(
                 self.state.modal,
                 ModalKind::None | ModalKind::IncomingCall(_)
@@ -8345,7 +8389,7 @@ impl ZaloApp {
                             });
                             ui.add_space(6.0);
 
-                            let can_answer = self.state.voip.sidecar_available;
+                            let can_answer = !self.state.voip.in_call;
                             let answer_btn = ui.add_enabled(
                                 can_answer,
                                 egui::Button::new(theme::semibold(
@@ -8369,7 +8413,7 @@ impl ZaloApp {
                             } else {
                                 answer_btn.on_disabled_hover_text(crate::i18n::tr(
                                     &lang,
-                                    "Tính năng gọi chưa sẵn sàng trên thiết bị này",
+                                    "Đang trong cuộc gọi",
                                 ))
                             };
                             if answer_btn.clicked() {

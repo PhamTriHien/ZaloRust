@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::f32::consts::TAU;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -12,7 +12,7 @@ use rodio::cpal::{
     self,
     traits::{DeviceTrait, HostTrait},
 };
-use rodio::source::{FadeIn, FadeOut, SineWave, TakeDuration, from_iter};
+use rodio::source::{FadeIn, FadeOut, Mix, SineWave, TakeDuration, from_iter};
 use rodio::{ChannelCount, Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, SampleRate, Source};
 
 pub fn list_audio_output_devices() -> Vec<(String, String)> {
@@ -124,6 +124,19 @@ enum AudioCmd {
         volume: f32,
     },
     StopRingtone,
+    StartRingback {
+        volume: f32,
+    },
+    StopRingback,
+    StartVoipPlayback {
+        queue: Arc<Mutex<VecDeque<f32>>>,
+        sample_rate: u32,
+        channels: u16,
+        muted: Arc<AtomicBool>,
+        stopped: Arc<AtomicBool>,
+        echo_ref: Option<Arc<Mutex<VecDeque<f32>>>>,
+    },
+    StopVoipPlayback,
     PushLoopbackPcm {
         samples: Vec<f32>,
         sample_rate: u32,
@@ -136,10 +149,19 @@ enum AudioCmd {
     Shutdown,
 }
 
+struct VoipStreamHandle {
+    queue: Arc<Mutex<VecDeque<f32>>>,
+    channels: u16,
+    max_queue_samples: usize,
+    stopped: Arc<AtomicBool>,
+}
+
 pub struct AudioEngine {
     cmd_tx: mpsc::Sender<AudioCmd>,
     snapshot: Arc<Mutex<AudioPlaybackSnapshot>>,
     state_notify: Arc<tokio::sync::Notify>,
+    voip_handle: Arc<Mutex<Option<VoipStreamHandle>>>,
+    voip_muted: Arc<AtomicBool>,
 }
 
 impl Default for AudioEngine {
@@ -164,6 +186,8 @@ impl AudioEngine {
             cmd_tx,
             snapshot,
             state_notify,
+            voip_handle: Arc::new(Mutex::new(None)),
+            voip_muted: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -390,10 +414,125 @@ impl AudioEngine {
             self.state_notify.notify_one();
         }
     }
+
+    pub fn start_ringback(&self, volume: f32) {
+        let clean_volume = clamp_volume(volume);
+        if self
+            .cmd_tx
+            .send(AudioCmd::StartRingback {
+                volume: clean_volume,
+            })
+            .is_ok()
+        {
+            self.state_notify.notify_one();
+        }
+    }
+
+    pub fn stop_ringback(&self) {
+        if self.cmd_tx.send(AudioCmd::StopRingback).is_ok() {
+            self.state_notify.notify_one();
+        }
+    }
+
+    pub fn start_voip_playback(
+        &self,
+        sample_rate: u32,
+        channels: u16,
+        echo_ref: Option<Arc<Mutex<VecDeque<f32>>>>,
+    ) {
+        let safe_sr = sample_rate.max(1);
+        let safe_ch = channels.max(1);
+        let max_queue_samples = compute_voip_queue_cap(safe_sr, safe_ch);
+        let queue = Arc::new(Mutex::new(VecDeque::with_capacity(max_queue_samples)));
+        let stopped = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = self.voip_handle.lock() {
+            if let Some(prev) = guard.take() {
+                prev.stopped.store(true, Ordering::Release);
+                if let Ok(mut q) = prev.queue.lock() {
+                    q.clear();
+                }
+            }
+            *guard = Some(VoipStreamHandle {
+                queue: Arc::clone(&queue),
+                channels: safe_ch,
+                max_queue_samples,
+                stopped: Arc::clone(&stopped),
+            });
+        }
+        if self
+            .cmd_tx
+            .send(AudioCmd::StartVoipPlayback {
+                queue,
+                sample_rate: safe_sr,
+                channels: safe_ch,
+                muted: Arc::clone(&self.voip_muted),
+                stopped,
+                echo_ref,
+            })
+            .is_ok()
+        {
+            self.state_notify.notify_one();
+        }
+    }
+
+    pub fn push_voip_pcm(&self, samples: &[f32]) {
+        if samples.is_empty() {
+            return;
+        }
+        let (queue, max_samples, channels) = {
+            let Ok(guard) = self.voip_handle.lock() else {
+                return;
+            };
+            let Some(handle) = guard.as_ref() else {
+                return;
+            };
+            if handle.stopped.load(Ordering::Acquire) {
+                return;
+            }
+            (
+                Arc::clone(&handle.queue),
+                handle.max_queue_samples,
+                usize::from(handle.channels),
+            )
+        };
+        if let Ok(mut q) = queue.lock() {
+            for &s in samples {
+                q.push_back(if s.is_finite() {
+                    s.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                });
+            }
+            trim_voip_queue(&mut q, max_samples, channels);
+        }
+    }
+
+    pub fn set_voip_playback_muted(&self, muted: bool) {
+        self.voip_muted.store(muted, Ordering::Release);
+    }
+
+    pub fn stop_voip_playback(&self) {
+        if let Ok(mut guard) = self.voip_handle.lock()
+            && let Some(prev) = guard.take()
+        {
+            prev.stopped.store(true, Ordering::Release);
+            if let Ok(mut q) = prev.queue.lock() {
+                q.clear();
+            }
+        }
+        if self.cmd_tx.send(AudioCmd::StopVoipPlayback).is_ok() {
+            self.state_notify.notify_one();
+        }
+    }
 }
 
 impl Drop for AudioEngine {
     fn drop(&mut self) {
+        if let Ok(mut guard) = self.voip_handle.lock()
+            && let Some(prev) = guard.take()
+        {
+            prev.stopped.store(true, Ordering::Release);
+        }
         let _ = self.cmd_tx.send(AudioCmd::Shutdown);
     }
 }
@@ -483,7 +622,167 @@ const WSOLA_SYNTH_HOP_FRAMES: usize = 1024;
 const WSOLA_SEARCH_RADIUS: usize = 512;
 const MAX_VOICE_PLAYBACK_SAMPLES: usize = 48_000 * 2 * 600;
 const MAX_RINGTONE_DURATION: Duration = Duration::from_secs(60);
+const MAX_RINGBACK_DURATION: Duration = Duration::from_secs(75);
 const IDLE_OUTPUT_RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
+const VOIP_MAX_BUFFER_MS: usize = 160;
+
+fn compute_voip_queue_cap(sample_rate: u32, channels: u16) -> usize {
+    let ch = usize::from(channels.max(1));
+    let raw = (sample_rate.max(1) as usize)
+        .saturating_mul(ch)
+        .saturating_mul(VOIP_MAX_BUFFER_MS)
+        / 1000;
+    ((raw / ch) * ch).max(ch)
+}
+
+fn trim_voip_queue(queue: &mut VecDeque<f32>, max_samples: usize, channels: usize) {
+    if queue.len() <= max_samples {
+        return;
+    }
+    let ch = channels.max(1);
+    let excess = queue.len() - max_samples;
+    let drop_count = if ch > 1 {
+        excess.div_ceil(ch) * ch
+    } else {
+        excess
+    };
+    let actual_drop = drop_count.min(queue.len());
+    queue.drain(..actual_drop);
+}
+
+/// Real-time low-latency PCM audio source for live VoIP playback.
+pub struct VoipPcmSource {
+    queue: Arc<Mutex<VecDeque<f32>>>,
+    sample_rate: u32,
+    channels: u16,
+    max_queue_samples: usize,
+    muted: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
+    echo_ref: Option<Arc<Mutex<VecDeque<f32>>>>,
+    max_echo_samples: usize,
+    last_channel_samples: Vec<f32>,
+    channel_cursor: u16,
+    frame_acc: f32,
+}
+
+impl VoipPcmSource {
+    pub fn new(
+        queue: Arc<Mutex<VecDeque<f32>>>,
+        sample_rate: u32,
+        channels: u16,
+        muted: Arc<AtomicBool>,
+        stopped: Arc<AtomicBool>,
+        echo_ref: Option<Arc<Mutex<VecDeque<f32>>>>,
+    ) -> Self {
+        let safe_sr = sample_rate.max(1);
+        let safe_ch = channels.max(1);
+        let ch_usize = usize::from(safe_ch);
+        let max_queue_samples = compute_voip_queue_cap(safe_sr, safe_ch);
+        let max_echo_samples = (safe_sr as usize).saturating_mul(2).max(1);
+        Self {
+            queue,
+            sample_rate: safe_sr,
+            channels: safe_ch,
+            max_queue_samples,
+            muted,
+            stopped,
+            echo_ref,
+            max_echo_samples,
+            last_channel_samples: vec![0.0; ch_usize],
+            channel_cursor: 0,
+            frame_acc: 0.0,
+        }
+    }
+}
+
+impl Iterator for VoipPcmSource {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        let ch_idx = usize::from(self.channel_cursor);
+        let ch_count = usize::from(self.channels);
+        let popped = if let Ok(mut q) = self.queue.lock() {
+            if q.len() > self.max_queue_samples {
+                trim_voip_queue(&mut q, self.max_queue_samples, ch_count);
+            }
+            q.pop_front()
+        } else {
+            None
+        };
+
+        let is_muted = self.muted.load(Ordering::Acquire);
+        let played = match popped {
+            Some(raw) => {
+                let clean = if raw.is_finite() {
+                    raw.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+                if is_muted {
+                    self.last_channel_samples[ch_idx] = 0.0;
+                    0.0
+                } else {
+                    self.last_channel_samples[ch_idx] = clean;
+                    clean
+                }
+            }
+            None => {
+                if is_muted {
+                    self.last_channel_samples[ch_idx] = 0.0;
+                    0.0
+                } else {
+                    let decayed = self.last_channel_samples[ch_idx] * 0.95;
+                    let clamped = if decayed.abs() < 1e-6 { 0.0 } else { decayed };
+                    self.last_channel_samples[ch_idx] = clamped;
+                    clamped
+                }
+            }
+        };
+
+        self.frame_acc += played;
+        self.channel_cursor += 1;
+        if self.channel_cursor >= self.channels {
+            let mono = self.frame_acc / f32::from(self.channels);
+            self.frame_acc = 0.0;
+            self.channel_cursor = 0;
+            if let Some(ref echo_ref) = self.echo_ref
+                && let Ok(mut echo_q) = echo_ref.lock()
+            {
+                while echo_q.len() >= self.max_echo_samples {
+                    echo_q.pop_front();
+                }
+                echo_q.push_back(mono);
+            }
+        }
+
+        Some(played)
+    }
+}
+
+impl Source for VoipPcmSource {
+    #[inline]
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+
+    #[inline]
+    fn channels(&self) -> ChannelCount {
+        ChannelCount::new(self.channels).expect("nonzero channels")
+    }
+
+    #[inline]
+    fn sample_rate(&self) -> SampleRate {
+        SampleRate::new(self.sample_rate).expect("nonzero sample rate")
+    }
+
+    #[inline]
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
+}
 
 /// Pitch-preserving Waveform Similarity Overlap-Add (WSOLA) audio source.
 pub struct TimeStretchSource {
@@ -823,6 +1122,16 @@ impl ActiveVoiceTrack {
     }
 }
 
+#[derive(Clone)]
+struct ActiveVoipPlayback {
+    queue: Arc<Mutex<VecDeque<f32>>>,
+    sample_rate: u32,
+    channels: u16,
+    muted: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
+    echo_ref: Option<Arc<Mutex<VecDeque<f32>>>>,
+}
+
 struct WorkerState {
     device_sink: Option<MixerDeviceSink>,
     voice_player: Option<Player>,
@@ -830,6 +1139,11 @@ struct WorkerState {
     ringtone_player: Option<Player>,
     ringtone_volume: Option<f32>,
     ringtone_started_at: Option<Instant>,
+    ringback_player: Option<Player>,
+    ringback_volume: Option<f32>,
+    ringback_started_at: Option<Instant>,
+    voip_player: Option<Player>,
+    active_voip: Option<ActiveVoipPlayback>,
     loopback_player: Option<Player>,
     active_track: Option<ActiveVoiceTrack>,
     snapshot: Arc<Mutex<AudioPlaybackSnapshot>>,
@@ -873,6 +1187,13 @@ impl WorkerState {
             || self.chime_player.as_ref().is_some_and(|p| !p.empty())
             || self.ringtone_player.as_ref().is_some_and(|p| !p.empty())
             || self.ringtone_volume.is_some()
+            || self.ringback_player.as_ref().is_some_and(|p| !p.empty())
+            || self.ringback_volume.is_some()
+            || self.voip_player.as_ref().is_some_and(|p| !p.empty())
+            || self
+                .active_voip
+                .as_ref()
+                .is_some_and(|v| !v.stopped.load(Ordering::Acquire))
             || self.loopback_player.as_ref().is_some_and(|p| !p.empty())
     }
 
@@ -889,6 +1210,21 @@ impl WorkerState {
         {
             self.ringtone_player = None;
         }
+        if self.ringback_volume.is_none()
+            && self.ringback_player.as_ref().is_some_and(Player::empty)
+        {
+            self.ringback_player = None;
+        }
+        if self.voip_player.as_ref().is_some_and(Player::empty) {
+            self.voip_player = None;
+            if self
+                .active_voip
+                .as_ref()
+                .is_some_and(|v| v.stopped.load(Ordering::Acquire))
+            {
+                self.active_voip = None;
+            }
+        }
         if self.loopback_player.as_ref().is_some_and(Player::empty) {
             self.loopback_player = None;
         }
@@ -903,6 +1239,8 @@ impl WorkerState {
         self.voice_player = None;
         self.chime_player = None;
         self.ringtone_player = None;
+        self.ringback_player = None;
+        self.voip_player = None;
         self.loopback_player = None;
         self.active_track = None;
         self.device_sink = None;
@@ -929,6 +1267,12 @@ impl WorkerState {
         };
 
         let was_ringing_vol = self.ringtone_volume;
+        let was_ringback_vol = self.ringback_volume;
+        let was_voip = self
+            .active_voip
+            .as_ref()
+            .filter(|v| !v.stopped.load(Ordering::Acquire))
+            .cloned();
 
         if let Some(prev) = self.voice_player.take() {
             prev.stop();
@@ -939,13 +1283,24 @@ impl WorkerState {
         if let Some(prev) = self.ringtone_player.take() {
             prev.stop();
         }
+        if let Some(prev) = self.ringback_player.take() {
+            prev.stop();
+        }
+        if let Some(prev) = self.voip_player.take() {
+            prev.stop();
+        }
         if let Some(prev) = self.loopback_player.take() {
             prev.stop();
         }
         self.device_sink = None;
         self.clear_reopen_flags();
 
-        if !open_if_idle && resume_state.is_none() && was_ringing_vol.is_none() {
+        if !open_if_idle
+            && resume_state.is_none()
+            && was_ringing_vol.is_none()
+            && was_ringback_vol.is_none()
+            && was_voip.is_none()
+        {
             return;
         }
 
@@ -960,6 +1315,36 @@ impl WorkerState {
             } else {
                 self.ringtone_volume = None;
                 self.ringtone_started_at = None;
+            }
+        }
+
+        if let Some(vol) = was_ringback_vol {
+            if let Some(device_sink) = &self.device_sink {
+                let player = Player::connect_new(device_sink.mixer());
+                player.append(build_ringback_burst(vol));
+                self.ringback_player = Some(player);
+                self.ringback_volume = Some(vol);
+            } else {
+                self.ringback_volume = None;
+                self.ringback_started_at = None;
+            }
+        }
+
+        if let Some(voip) = was_voip {
+            if let Some(device_sink) = &self.device_sink {
+                let source = VoipPcmSource::new(
+                    voip.queue,
+                    voip.sample_rate,
+                    voip.channels,
+                    voip.muted,
+                    voip.stopped,
+                    voip.echo_ref,
+                );
+                let player = Player::connect_new(device_sink.mixer());
+                player.append(source);
+                self.voip_player = Some(player);
+            } else {
+                self.voip_player = None;
             }
         }
 
@@ -1085,6 +1470,25 @@ impl WorkerState {
             AudioCmd::StopRingtone => {
                 self.stop_ringtone();
             }
+            AudioCmd::StartRingback { volume } => {
+                self.start_ringback(volume);
+            }
+            AudioCmd::StopRingback => {
+                self.stop_ringback();
+            }
+            AudioCmd::StartVoipPlayback {
+                queue,
+                sample_rate,
+                channels,
+                muted,
+                stopped,
+                echo_ref,
+            } => {
+                self.start_voip_playback(queue, sample_rate, channels, muted, stopped, echo_ref);
+            }
+            AudioCmd::StopVoipPlayback => {
+                self.stop_voip_playback();
+            }
             AudioCmd::PushLoopbackPcm {
                 samples,
                 sample_rate,
@@ -1120,6 +1524,8 @@ impl WorkerState {
             }
             AudioCmd::Shutdown => {
                 self.stop_ringtone();
+                self.stop_ringback();
+                self.stop_voip_playback();
                 self.stop_loopback();
                 if let Some(prev) = self.voice_player.take() {
                     prev.stop();
@@ -1277,12 +1683,7 @@ impl WorkerState {
         self.append_to_chime_player(build_speaker_test_tone(effective_volume))
     }
 
-    fn start_ringtone(&mut self, volume: f32) {
-        let clean_vol = clamp_volume(volume);
-        if clean_vol <= 0.001 {
-            self.stop_ringtone();
-            return;
-        }
+    fn pause_voice_for_call(&mut self) {
         if let Some(voice) = &self.voice_player
             && !voice.is_paused()
         {
@@ -1293,6 +1694,16 @@ impl WorkerState {
             }
             self.state_notify.notify_one();
         }
+    }
+
+    fn start_ringtone(&mut self, volume: f32) {
+        let clean_vol = clamp_volume(volume);
+        if clean_vol <= 0.001 {
+            self.stop_ringtone();
+            return;
+        }
+        self.stop_ringback();
+        self.pause_voice_for_call();
         let already_ringing_same_volume = self
             .ringtone_player
             .as_ref()
@@ -1350,6 +1761,127 @@ impl WorkerState {
             let player = Player::connect_new(device_sink.mixer());
             player.append(build_ringtone_burst(vol));
             self.ringtone_player = Some(player);
+        }
+    }
+
+    fn start_ringback(&mut self, volume: f32) {
+        let clean_vol = clamp_volume(volume);
+        if clean_vol <= 0.001 {
+            self.stop_ringback();
+            return;
+        }
+        self.stop_ringtone();
+        self.pause_voice_for_call();
+        let already_ringback_same_volume = self
+            .ringback_player
+            .as_ref()
+            .is_some_and(|player| !player.empty())
+            && self
+                .ringback_volume
+                .is_some_and(|active_vol| (active_vol - clean_vol).abs() <= 0.001);
+        if already_ringback_same_volume {
+            return;
+        }
+
+        if let Some(prev) = self.ringback_player.take() {
+            prev.stop();
+        }
+        let Some(device_sink) = self.ensure_sink() else {
+            self.ringback_volume = None;
+            self.ringback_started_at = None;
+            return;
+        };
+        let player = Player::connect_new(device_sink.mixer());
+        player.append(build_ringback_burst(clean_vol));
+        self.ringback_player = Some(player);
+        self.ringback_volume = Some(clean_vol);
+        self.ringback_started_at = Some(Instant::now());
+    }
+
+    fn stop_ringback(&mut self) {
+        self.ringback_volume = None;
+        self.ringback_started_at = None;
+        if let Some(prev) = self.ringback_player.take() {
+            prev.stop();
+        }
+    }
+
+    fn refill_ringback(&mut self) {
+        if self
+            .ringback_started_at
+            .is_some_and(|t| t.elapsed() >= MAX_RINGBACK_DURATION)
+        {
+            self.stop_ringback();
+            return;
+        }
+        let Some(vol) = self.ringback_volume else {
+            return;
+        };
+        if vol <= 0.001 {
+            self.stop_ringback();
+            return;
+        }
+        if let Some(player) = &self.ringback_player {
+            if player.empty() {
+                player.append(build_ringback_burst(vol));
+            }
+        } else if let Some(device_sink) = self.ensure_sink() {
+            let player = Player::connect_new(device_sink.mixer());
+            player.append(build_ringback_burst(vol));
+            self.ringback_player = Some(player);
+        }
+    }
+
+    fn start_voip_playback(
+        &mut self,
+        queue: Arc<Mutex<VecDeque<f32>>>,
+        sample_rate: u32,
+        channels: u16,
+        muted: Arc<AtomicBool>,
+        stopped: Arc<AtomicBool>,
+        echo_ref: Option<Arc<Mutex<VecDeque<f32>>>>,
+    ) {
+        if let Some(prev) = self.voip_player.take() {
+            prev.stop();
+        }
+        if let Some(prev_active) = self.active_voip.take()
+            && !Arc::ptr_eq(&prev_active.stopped, &stopped)
+        {
+            prev_active.stopped.store(true, Ordering::Release);
+            if let Ok(mut q) = prev_active.queue.lock() {
+                q.clear();
+            }
+        }
+        self.pause_voice_for_call();
+        if stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let active = ActiveVoipPlayback {
+            queue: Arc::clone(&queue),
+            sample_rate,
+            channels,
+            muted: Arc::clone(&muted),
+            stopped: Arc::clone(&stopped),
+            echo_ref: echo_ref.clone(),
+        };
+        self.active_voip = Some(active);
+        if let Some(device_sink) = self.ensure_sink() {
+            let source = VoipPcmSource::new(queue, sample_rate, channels, muted, stopped, echo_ref);
+            let player = Player::connect_new(device_sink.mixer());
+            player.append(source);
+            self.voip_player = Some(player);
+        }
+    }
+
+    fn stop_voip_playback(&mut self) {
+        if let Some(active) = self.active_voip.take() {
+            active.stopped.store(true, Ordering::Release);
+            if let Ok(mut q) = active.queue.lock() {
+                q.clear();
+            }
+        }
+        if let Some(prev) = self.voip_player.take() {
+            prev.stop();
         }
     }
 
@@ -1572,6 +2104,11 @@ fn audio_worker_loop(
         ringtone_player: None,
         ringtone_volume: None,
         ringtone_started_at: None,
+        ringback_player: None,
+        ringback_volume: None,
+        ringback_started_at: None,
+        voip_player: None,
+        active_voip: None,
         loopback_player: None,
         active_track: None,
         snapshot,
@@ -1638,6 +2175,7 @@ fn audio_worker_loop(
         } else {
             state.sync_snapshot();
             state.refill_ringtone();
+            state.refill_ringback();
             state.drop_finished_players();
         }
 
@@ -2024,6 +2562,25 @@ pub fn build_ringtone_burst(volume: f32) -> impl Source<Item = f32> + Send + 'st
     from_iter(notes)
 }
 
+type RingbackSegment =
+    rodio::source::Amplify<FadeOut<FadeIn<TakeDuration<Mix<SineWave, SineWave>>>>>;
+
+pub fn build_ringback_burst(volume: f32) -> impl Source<Item = f32> + Send + 'static {
+    let vol = clamp_volume(volume);
+    let tone = SineWave::new(440.0).mix(SineWave::new(480.0))
+        .take_duration(Duration::from_millis(1000))
+        .fade_in(Duration::from_millis(25))
+        .fade_out(Duration::from_millis(60))
+        .amplify(0.08 * vol);
+    let silence = SineWave::new(440.0).mix(SineWave::new(480.0))
+        .take_duration(Duration::from_millis(2500))
+        .fade_in(Duration::from_millis(1))
+        .fade_out(Duration::from_millis(1))
+        .amplify(0.0);
+    let segments: [RingbackSegment; 2] = [tone, silence];
+    from_iter(segments)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2225,6 +2782,11 @@ mod tests {
             ringtone_player: None,
             ringtone_volume: None,
             ringtone_started_at: None,
+            ringback_player: None,
+            ringback_volume: None,
+            ringback_started_at: None,
+            voip_player: None,
+            active_voip: None,
             loopback_player: None,
             active_track: Some(ActiveVoiceTrack {
                 samples,
@@ -2290,6 +2852,11 @@ mod tests {
             ringtone_player: None,
             ringtone_volume: None,
             ringtone_started_at: None,
+            ringback_player: None,
+            ringback_volume: None,
+            ringback_started_at: None,
+            voip_player: None,
+            active_voip: None,
             loopback_player: None,
             active_track: None,
             snapshot: Arc::clone(&snapshot),
@@ -2449,6 +3016,11 @@ mod tests {
             ringtone_player: None,
             ringtone_volume: None,
             ringtone_started_at: None,
+            ringback_player: None,
+            ringback_volume: None,
+            ringback_started_at: None,
+            voip_player: None,
+            active_voip: None,
             loopback_player: None,
             active_track: None,
             snapshot: Arc::clone(&snapshot),
@@ -2524,6 +3096,11 @@ mod tests {
             ringtone_player: None,
             ringtone_volume: None,
             ringtone_started_at: None,
+            ringback_player: None,
+            ringback_volume: None,
+            ringback_started_at: None,
+            voip_player: None,
+            active_voip: None,
             loopback_player: None,
             active_track: Some(ActiveVoiceTrack {
                 samples,
@@ -2595,6 +3172,11 @@ mod tests {
             ringtone_player: None,
             ringtone_volume: None,
             ringtone_started_at: None,
+            ringback_player: None,
+            ringback_volume: None,
+            ringback_started_at: None,
+            voip_player: None,
+            active_voip: None,
             loopback_player: Some(player),
             active_track: None,
             snapshot: Arc::new(Mutex::new(AudioPlaybackSnapshot::default())),
@@ -2671,6 +3253,11 @@ mod tests {
             ringtone_player: Some(player),
             ringtone_volume: Some(0.5),
             ringtone_started_at: Some(Instant::now()),
+            ringback_player: None,
+            ringback_volume: None,
+            ringback_started_at: None,
+            voip_player: None,
+            active_voip: None,
             loopback_player: None,
             active_track: None,
             snapshot: Arc::new(Mutex::new(AudioPlaybackSnapshot::default())),
@@ -2752,6 +3339,11 @@ mod tests {
             ringtone_player: Some(player),
             ringtone_volume: Some(0.5),
             ringtone_started_at: Some(expired),
+            ringback_player: None,
+            ringback_volume: None,
+            ringback_started_at: None,
+            voip_player: None,
+            active_voip: None,
             loopback_player: None,
             active_track: None,
             snapshot: Arc::new(Mutex::new(AudioPlaybackSnapshot::default())),
@@ -2791,6 +3383,11 @@ mod tests {
             ringtone_player: None,
             ringtone_volume: None,
             ringtone_started_at: None,
+            ringback_player: None,
+            ringback_volume: None,
+            ringback_started_at: None,
+            voip_player: None,
+            active_voip: None,
             loopback_player: None,
             active_track: None,
             snapshot: Arc::clone(&snapshot),
@@ -2844,6 +3441,11 @@ mod tests {
             ringtone_player: None,
             ringtone_volume: None,
             ringtone_started_at: None,
+            ringback_player: None,
+            ringback_volume: None,
+            ringback_started_at: None,
+            voip_player: None,
+            active_voip: None,
             loopback_player: None,
             active_track: None,
             snapshot: Arc::new(Mutex::new(AudioPlaybackSnapshot::default())),
@@ -2892,6 +3494,11 @@ mod tests {
             ringtone_player: None,
             ringtone_volume: None,
             ringtone_started_at: None,
+            ringback_player: None,
+            ringback_volume: None,
+            ringback_started_at: None,
+            voip_player: None,
+            active_voip: None,
             loopback_player: None,
             active_track: None,
             snapshot: Arc::new(Mutex::new(AudioPlaybackSnapshot::default())),
@@ -2927,5 +3534,181 @@ mod tests {
         worker.sync_snapshot();
         assert!(fut_done.as_mut().enable());
         assert!(!worker.has_active_audio());
+    }
+
+    #[test]
+    fn voip_pcm_source_streams_caps_latency_mutes_ramps_underrun_and_records_echo_ref() {
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let muted = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let echo_ref = Arc::new(Mutex::new(VecDeque::new()));
+
+        let mut src = VoipPcmSource::new(
+            Arc::clone(&queue),
+            16_000,
+            2,
+            Arc::clone(&muted),
+            Arc::clone(&stopped),
+            Some(Arc::clone(&echo_ref)),
+        );
+        assert_eq!(src.sample_rate().get(), 16_000);
+        assert_eq!(src.channels().get(), 2);
+        assert!(src.total_duration().is_none());
+
+        // 1. Streaming + stereo-to-mono echo_ref downmixing ((L+R)*0.5).
+        {
+            let mut q = queue.lock().expect("queue lock");
+            q.extend([0.6_f32, 0.2_f32, -0.4_f32, -0.8_f32]);
+        }
+        let played: Vec<f32> = (&mut src).take(4).collect();
+        assert_eq!(played, vec![0.6, 0.2, -0.4, -0.8]);
+        assert!(queue.lock().expect("queue lock").is_empty());
+        {
+            let er = echo_ref.lock().expect("echo lock");
+            let collected: Vec<f32> = er.iter().copied().collect();
+            assert_eq!(collected.len(), 2);
+            assert!((collected[0] - 0.4).abs() < 1e-6);
+            assert!((collected[1] - (-0.6)).abs() < 1e-6);
+        }
+
+        // 2. Smooth fade-out ramp (0.95 decay) on buffer underrun from last sample.
+        let ramp: Vec<f32> = (&mut src).take(4).collect();
+        assert!((ramp[0] - (-0.4 * 0.95)).abs() < 1e-5);
+        assert!((ramp[1] - (-0.8 * 0.95)).abs() < 1e-5);
+        assert!((ramp[2] - (-0.4 * 0.95 * 0.95)).abs() < 1e-5);
+        assert!((ramp[3] - (-0.8 * 0.95 * 0.95)).abs() < 1e-5);
+
+        // 3. Mute zeroes output and echo_ref while still draining queued samples.
+        {
+            let mut q = queue.lock().expect("queue lock");
+            q.extend([0.5_f32, 0.5_f32, 0.9_f32, 0.9_f32]);
+        }
+        muted.store(true, Ordering::Release);
+        let muted_out: Vec<f32> = (&mut src).take(4).collect();
+        assert_eq!(muted_out, vec![0.0, 0.0, 0.0, 0.0]);
+        assert!(queue.lock().expect("queue lock").is_empty());
+        {
+            let er = echo_ref.lock().expect("echo lock");
+            assert!(er.iter().rev().take(2).all(|&v| v == 0.0));
+        }
+
+        // 4. Latency cap trimming drops oldest samples above 160 ms.
+        muted.store(false, Ordering::Release);
+        let max_cap = compute_voip_queue_cap(16_000, 2); // 5120 samples
+        assert_eq!(max_cap, 5120);
+        {
+            let mut q = queue.lock().expect("queue lock");
+            for i in 0..(max_cap + 200) {
+                q.push_back((i as f32) / 10_000.0);
+            }
+        }
+        let first_after_trim = src.next().expect("trimmed sample");
+        assert!((first_after_trim - (200.0 / 10_000.0)).abs() < 1e-5);
+        let _ = src.next().expect("second channel of trimmed stereo frame");
+        assert_eq!(queue.lock().expect("queue lock").len(), max_cap - 2);
+
+        // 5. echo_ref bounds to sample_rate * 2 samples (32_000).
+        {
+            let mut er = echo_ref.lock().expect("echo lock");
+            er.clear();
+            er.extend(std::iter::repeat_n(0.1_f32, 32_000));
+        }
+        {
+            let mut q = queue.lock().expect("queue lock");
+            q.clear();
+            q.extend([0.25_f32, 0.25_f32]);
+        }
+        let _ = (&mut src).take(2).collect::<Vec<_>>();
+        {
+            let er = echo_ref.lock().expect("echo lock");
+            assert_eq!(er.len(), 32_000);
+            assert!((er.back().copied().unwrap_or_default() - 0.25).abs() < 1e-6);
+        }
+
+        // 6. Stop terminates iterator cleanly.
+        stopped.store(true, Ordering::Release);
+        assert!(src.next().is_none());
+    }
+
+    #[test]
+    fn ringback_burst_and_voip_engine_controls_behave_cleanly() {
+        let burst = build_ringback_burst(1.0);
+        assert_eq!(burst.sample_rate().get(), 48_000);
+        let samples: Vec<f32> = burst.collect();
+        // 1000 ms tone + 2500 ms silence = 3.5s @ 48 kHz (~168,000 samples).
+        assert!(
+            samples.len() > 165_000 && samples.len() < 171_000,
+            "unexpected ringback sample count: {}",
+            samples.len()
+        );
+        assert!(samples.iter().all(|s| s.is_finite() && s.abs() <= 0.18));
+        assert!(samples[samples.len() - 40_000..].iter().all(|&s| s == 0.0));
+
+        let engine = AudioEngine::new();
+        let echo_ref = Arc::new(Mutex::new(VecDeque::new()));
+        engine.start_ringback(0.6);
+        engine.stop_ringback();
+        engine.start_voip_playback(48_000, 1, Some(Arc::clone(&echo_ref)));
+        engine.push_voip_pcm(&[0.25_f32; 960]);
+        engine.set_voip_playback_muted(true);
+        engine.push_voip_pcm(&[0.5_f32; 960]);
+        engine.set_voip_playback_muted(false);
+        engine.stop_voip_playback();
+
+        let mut worker = WorkerState {
+            device_sink: None,
+            voice_player: None,
+            chime_player: None,
+            ringtone_player: None,
+            ringtone_volume: None,
+            ringtone_started_at: None,
+            ringback_player: None,
+            ringback_volume: None,
+            ringback_started_at: None,
+            voip_player: None,
+            active_voip: None,
+            loopback_player: None,
+            active_track: None,
+            snapshot: Arc::new(Mutex::new(AudioPlaybackSnapshot::default())),
+            selected_output_device_id: None,
+            sink_error: Arc::new(AtomicBool::new(false)),
+            device_changed: Arc::new(AtomicBool::new(false)),
+            state_notify: Arc::new(tokio::sync::Notify::new()),
+        };
+
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let muted = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::new(AtomicBool::new(false));
+        assert!(worker.handle_cmd(AudioCmd::StartVoipPlayback {
+            queue: Arc::clone(&queue),
+            sample_rate: 48_000,
+            channels: 1,
+            muted: Arc::clone(&muted),
+            stopped: Arc::clone(&stopped),
+            echo_ref: None,
+        }));
+        assert!(worker.has_active_audio());
+        assert!(worker.handle_cmd(AudioCmd::StopVoipPlayback));
+        assert!(stopped.load(Ordering::Acquire));
+        assert!(worker.active_voip.is_none());
+        assert!(worker.voip_player.is_none());
+
+        let (rb_player, mut rb_out) = Player::new();
+        rb_player.append(SamplesBuffer::new(
+            ChannelCount::new(1).unwrap(),
+            SampleRate::new(8000).unwrap(),
+            vec![0.05_f32; 40],
+        ));
+        worker.ringback_player = Some(rb_player);
+        worker.ringback_volume = Some(0.5);
+        worker.ringback_started_at = Some(Instant::now());
+        while rb_out.next().is_some()
+            && !worker.ringback_player.as_ref().is_some_and(Player::empty)
+        {}
+        worker.refill_ringback();
+        assert!(worker.ringback_player.as_ref().is_some_and(|p| !p.empty()));
+        assert!(worker.handle_cmd(AudioCmd::StopRingback));
+        assert!(worker.ringback_player.is_none());
+        assert!(worker.ringback_volume.is_none());
     }
 }

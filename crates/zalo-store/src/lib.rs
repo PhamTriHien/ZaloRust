@@ -21,7 +21,7 @@ pub use media_cache::{
 };
 pub use paths::{
     account_custom_stickers_dir, account_media_cache_dir, models_dir,
-    peek_account_media_cache_dir, peek_media_cache_dir, peek_models_dir, peek_voip_dir, voip_dir,
+    peek_account_media_cache_dir, peek_media_cache_dir, peek_models_dir,
 };
 pub use session::{
     AccountIndex, AccountProfileSummary, AccountStore, ActiveAccountPaths, AppLockConfig,

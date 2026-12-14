@@ -88,6 +88,7 @@ impl WindowGeometry {
         }
     }
 
+    #[cfg(any(windows, test))]
     pub(crate) fn clamp_to_work_area(
         self,
         work_left: f32,
@@ -1243,18 +1244,19 @@ struct ZipCdRecord {
 }
 
 fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        if meta.file_type().is_symlink() {
             return true;
         }
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
-    false
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 fn sanitize_zip_stem(raw: &str) -> String {
@@ -2810,6 +2812,136 @@ pub mod media_win {
 
     pub fn decode_qr_from_image_bytes(_bytes: &[u8]) -> Option<String> {
         None
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct VideoCaptureDeviceInfo {
+        pub index: usize,
+        pub name: String,
+        pub symbolic_link: String,
+    }
+
+    pub fn list_video_capture_devices() -> Vec<VideoCaptureDeviceInfo> {
+        Vec::new()
+    }
+
+    pub struct WebcamCaptureSession;
+
+    impl WebcamCaptureSession {
+        pub fn start(_device_index: usize) -> anyhow::Result<Self> {
+            Err(anyhow::anyhow!("Webcam chỉ hỗ trợ trên Windows."))
+        }
+
+        pub fn start_for_voip(
+            _device_name: Option<&str>,
+            _target_w: u32,
+            _target_h: u32,
+            _nv12_tx: std::sync::mpsc::SyncSender<(u32, u32, Vec<u8>)>,
+        ) -> anyhow::Result<Self> {
+            Err(anyhow::anyhow!("Webcam VoIP chỉ hỗ trợ trên Windows."))
+        }
+
+        pub fn latest_frame(&self) -> Option<(u32, u32, Vec<u8>)> {
+            None
+        }
+
+        pub fn take_stream_error(&self) -> Option<String> {
+            None
+        }
+
+        pub fn is_disconnected(&self) -> bool {
+            false
+        }
+
+        pub fn take_recording_cap_reached(&self) -> bool {
+            false
+        }
+
+        pub fn start_recording(&self, _mic_device_id: Option<u32>) -> anyhow::Result<()> {
+            Err(anyhow::anyhow!("Quay video webcam chỉ hỗ trợ trên Windows."))
+        }
+
+        pub fn is_recording(&self) -> bool {
+            false
+        }
+
+        pub fn recording_elapsed_ms(&self) -> u64 {
+            0
+        }
+
+        pub fn stop_recording_mp4(&self) -> anyhow::Result<std::path::PathBuf> {
+            Err(anyhow::anyhow!("Quay video webcam chỉ hỗ trợ trên Windows."))
+        }
+
+        pub fn capture_photo_png(&self) -> anyhow::Result<std::path::PathBuf> {
+            Err(anyhow::anyhow!("Chụp ảnh webcam chỉ hỗ trợ trên Windows."))
+        }
+
+        pub fn stop(&self) {}
+    }
+
+    pub struct VoipPcmCapture;
+
+    impl VoipPcmCapture {
+        pub fn start(
+            _device_index: Option<u32>,
+            _sample_rate: u32,
+            _channels: u16,
+            _pcm_tx: std::sync::mpsc::SyncSender<Vec<i16>>,
+        ) -> anyhow::Result<Self> {
+            Err(anyhow::anyhow!(
+                "Thu âm VoIP WinMM hiện chỉ hỗ trợ trên Windows."
+            ))
+        }
+
+        pub fn stop(&self) {}
+    }
+
+    pub struct VoipH264Encoder;
+
+    impl VoipH264Encoder {
+        pub fn new(
+            _width: u32,
+            _height: u32,
+            _fps: u32,
+            _bitrate: u32,
+        ) -> anyhow::Result<Self> {
+            Err(anyhow::anyhow!(
+                "Bộ mã hóa H.264 Media Foundation hiện chỉ hỗ trợ trên Windows."
+            ))
+        }
+
+        pub fn encode_nv12(
+            &mut self,
+            _nv12: &[u8],
+            _width: u32,
+            _height: u32,
+            _timestamp_100ns: i64,
+            _force_keyframe: bool,
+        ) -> anyhow::Result<Vec<Vec<u8>>> {
+            Err(anyhow::anyhow!(
+                "Bộ mã hóa H.264 Media Foundation hiện chỉ hỗ trợ trên Windows."
+            ))
+        }
+    }
+
+    pub struct VoipH264Decoder;
+
+    impl VoipH264Decoder {
+        pub fn new() -> anyhow::Result<Self> {
+            Err(anyhow::anyhow!(
+                "Bộ giải mã H.264 Media Foundation hiện chỉ hỗ trợ trên Windows."
+            ))
+        }
+
+        pub fn decode_annex_b(
+            &mut self,
+            _annex_b: &[u8],
+        ) -> anyhow::Result<Option<(u32, u32, Vec<u8>)>> {
+            Err(anyhow::anyhow!(
+                "Bộ giải mã H.264 Media Foundation hiện chỉ hỗ trợ trên Windows."
+            ))
+        }
     }
 }
 

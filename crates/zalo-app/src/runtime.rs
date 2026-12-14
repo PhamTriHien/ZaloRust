@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{Cursor, SeekFrom};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use chrono::{Timelike, Utc};
 use image::ImageFormat;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{Mutex, mpsc};
 use zalo_proto::api::messaging::SendProgressCallback;
 use zalo_proto::auth::{
@@ -25,7 +24,7 @@ use zalo_proto::signal::{
     strip_e2esession_from_url,
 };
 use zalo_proto::version::{
-    DESKTOP_USER_AGENT, DESKTOP_WIN_API_TYPE, DESKTOP_WIN_API_VERSION, desktop_computer_name,
+    DESKTOP_USER_AGENT, DESKTOP_WIN_API_TYPE, desktop_computer_name,
 };
 use zalo_proto::models::{
     AccountSettings, ArchivedChatItem, AttachmentInput, AutoReplyItem, AvatarSize, BoardTopic,
@@ -60,6 +59,7 @@ use zalo_store::{
 use crate::audio::{AudioEngine, AudioPlaybackSnapshot, extract_audio_waveform_peaks};
 use crate::e2ee_service::E2eeService;
 use crate::mobile_sync::MobileSyncCoordinator;
+use crate::native_voip::NativeVoipController;
 use crate::platform;
 use crate::platform::media_win::{DecodedVideoFrame, VideoPlayerDecoder, VoiceRecorder};
 use crate::state::{
@@ -75,10 +75,6 @@ use crate::state::{
 };
 use crate::theme::ThemeMode;
 use crate::ui::emoticons::slice_sprite_sheet_frames;
-use crate::voip_bridge::{
-    VoipBridge, VoipBridgeEvent, VoipCalConfig, VoipCallType, VoipInitConfig,
-    default_voip_dump_dir, discover_zalo_call_exe, ensure_private_voip_runtime,
-};
 use crate::zcloud_service::ZCloudService;
 
 const ZALO_REFERER: &str = "https://chat.zalo.me/";
@@ -585,14 +581,6 @@ fn build_retry_quote(quote: &DbQuote) -> SendMessageQuote {
     }
 }
 
-const MAX_VOIP_QOS_LOG_BYTES: usize = 256 * 1024;
-
-fn resolve_voip_log_dir() -> PathBuf {
-    paths::logs_dir()
-        .map(|d| d.join("voip"))
-        .unwrap_or_else(|_| PathBuf::from("logs").join("voip"))
-}
-
 fn json_id_str(val: Option<&serde_json::Value>) -> Option<String> {
     let v = val?;
     if let Some(s) = v.as_str() {
@@ -603,103 +591,6 @@ fn json_id_str(val: Option<&serde_json::Value>) -> Option<String> {
         return Some(n.to_string());
     }
     v.as_u64().map(|n| n.to_string())
-}
-
-async fn read_voip_call_log_bytes_async() -> Vec<u8> {
-    let log_dir = resolve_voip_log_dir();
-    let candidate = if tokio::fs::metadata(log_dir.join("call.log"))
-        .await
-        .is_ok_and(|m| m.is_file())
-    {
-        Some(log_dir.join("call.log"))
-    } else {
-        tokio::task::spawn_blocking(move || {
-            std::fs::read_dir(&log_dir)
-                .ok()
-                .into_iter()
-                .flatten()
-                .filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.is_file() && p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("log"))
-                })
-                .max_by_key(|p| {
-                    std::fs::metadata(p)
-                        .and_then(|m| m.modified())
-                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
-                })
-        })
-        .await
-        .ok()
-        .flatten()
-    };
-    let Some(path) = candidate else {
-        return Vec::new();
-    };
-    let Ok(mut file) = tokio::fs::File::open(&path).await else {
-        return Vec::new();
-    };
-    let Ok(meta) = file.metadata().await else {
-        return Vec::new();
-    };
-    let file_len = meta.len();
-    if file_len == 0 {
-        return Vec::new();
-    }
-    let max_bytes = MAX_VOIP_QOS_LOG_BYTES as u64;
-    if file_len > max_bytes {
-        let _ = file.seek(SeekFrom::End(-(MAX_VOIP_QOS_LOG_BYTES as i64))).await;
-    }
-    let mut buf = Vec::with_capacity(file_len.min(max_bytes) as usize);
-    if file.read_to_end(&mut buf).await.is_err() {
-        return Vec::new();
-    }
-    if buf.len() > MAX_VOIP_QOS_LOG_BYTES {
-        buf[buf.len() - MAX_VOIP_QOS_LOG_BYTES..].to_vec()
-    } else {
-        buf
-    }
-}
-
-fn sanitize_voip_ui_text(raw: &str) -> String {
-    let mut out = raw.trim().to_string();
-    for term in ["ZaloCall.exe", "ZaloCall", "Named Pipe", "named pipe"] {
-        if out.contains(term) {
-            out = out.replace(term, "trình gọi thoại");
-        }
-    }
-    out.trim().to_string()
-}
-
-fn friendly_voip_sidecar_error(error: &str, data: &serde_json::Value) -> String {
-    let detail_msg = data
-        .get("message")
-        .or_else(|| data.get("msg"))
-        .and_then(|v| v.as_str())
-        .map(sanitize_voip_ui_text)
-        .filter(|s| !s.is_empty());
-    let code_low = error.trim().to_ascii_lowercase();
-    if code_low.contains("busy") {
-        return "Người nhận đang bận.".to_string();
-    }
-    if code_low.contains("no_answer") || code_low.contains("timeout") {
-        return "Không có phản hồi từ người nhận.".to_string();
-    }
-    if code_low.contains("reject") || code_low.contains("decline") || code_low.contains("cancel") {
-        return "Cuộc gọi đã bị từ chối hoặc hủy.".to_string();
-    }
-    if code_low.contains("device_not_ready") || code_low.contains("audio") || code_low.contains("mic") {
-        return "Thiết bị âm thanh hoặc máy quay chưa sẵn sàng.".to_string();
-    }
-    if code_low.contains("network") || code_low.contains("connect") {
-        return "Kết nối mạng cho cuộc gọi không ổn định.".to_string();
-    }
-    if let Some(msg) = detail_msg
-        && !msg.eq_ignore_ascii_case("undefined_error")
-    {
-        return msg;
-    }
-    "Cuộc gọi gặp sự cố, vui lòng thử lại.".to_string()
 }
 
 fn is_voip_thread_hidden_and_locked(
@@ -828,523 +719,6 @@ fn extract_voip_raw_ts_ms(raw: &serde_json::Value) -> i64 {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn ensure_voip_bridge_raw(
-    account_gen: u64,
-    client: &ZaloClient,
-    self_user: Option<&User>,
-    voip_bridge: &Arc<std::sync::Mutex<Option<VoipBridge>>>,
-    ui_language: &str,
-    audio_input_device: Option<String>,
-    audio_output_device_id: Option<String>,
-    video_device: Option<String>,
-    cal: VoipCalConfig,
-    internal_tx: &mpsc::UnboundedSender<InternalEvent>,
-    event_tx: &mpsc::UnboundedSender<AppEvent>,
-) -> anyhow::Result<VoipBridge> {
-    let mut guard = voip_bridge
-        .lock()
-        .map_err(|_| anyhow::anyhow!("Khóa tiến trình gọi thoại bị lỗi."))?;
-    if let Some(existing) = guard.as_ref()
-        && existing.is_alive()
-    {
-        return Ok(existing.clone());
-    }
-    let exe_path = ensure_private_voip_runtime()
-        .or_else(discover_zalo_call_exe)
-        .ok_or_else(|| anyhow::anyhow!("Chưa tìm thấy thành phần gọi thoại trên máy."))?;
-    let uid = client.uid().to_string();
-    let name = self_user
-        .map(best_user_name)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| uid.clone());
-    let avatar = self_user.map(|u| u.avatar.clone()).unwrap_or_default();
-    let log_dir = resolve_voip_log_dir();
-    let _ = std::fs::create_dir_all(&log_dir);
-    let dump_dir = default_voip_dump_dir()
-        .or_else(|| paths::app_data_dir().ok().map(|d| d.join("voip_dumps")));
-    if let Some(ref d) = dump_dir {
-        let _ = std::fs::create_dir_all(d);
-    }
-    let clean_lang = if ui_language.trim().is_empty() {
-        "vi".to_string()
-    } else {
-        ui_language.trim().to_string()
-    };
-    let cfg = VoipInitConfig {
-        uid,
-        name,
-        avatar,
-        client_version: DESKTOP_WIN_API_VERSION,
-        language: clean_lang,
-        log_dir,
-        dump_dir,
-        audio_input_device: audio_input_device.filter(|s| !s.trim().is_empty()),
-        audio_output_device: audio_output_device_id.filter(|s| !s.trim().is_empty()),
-        video_device: video_device.filter(|s| !s.trim().is_empty()),
-        cal,
-    };
-    let (bridge, mut rx) = VoipBridge::spawn(&exe_path, cfg)?;
-    let bridge_id = bridge.bridge_id();
-    *guard = Some(bridge.clone());
-    drop(guard);
-    let _ = event_tx.send(AppEvent::VoipAvailability {
-        available: true,
-        exe_path: Some(exe_path.display().to_string()),
-    });
-    let tx_int = internal_tx.clone();
-    tokio::spawn(async move {
-        while let Some(ev) = rx.recv().await {
-            if tx_int
-                .send(InternalEvent::VoipBridge(account_gen, bridge_id, ev))
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
-    Ok(bridge)
-}
-
-fn handle_voip_bridge_event(
-    bridge_id: u64,
-    ev: VoipBridgeEvent,
-    sess: &ActiveSession,
-    db: &ZaloDb,
-    audio: &AudioEngine,
-    event_tx: &mpsc::UnboundedSender<AppEvent>,
-    egui_ctx: &egui::Context,
-) {
-    let active_bridge = sess
-        .voip_bridge
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().filter(|b| b.bridge_id() == bridge_id).cloned());
-    let is_current_bridge = active_bridge.is_some();
-    match ev {
-        VoipBridgeEvent::NativeReady => {
-            if !is_current_bridge {
-                return;
-            }
-            tracing::info!(bridge_id, "VoIP sidecar nativeReady");
-            let _ = event_tx.send(AppEvent::VoipAvailability {
-                available: true,
-                exe_path: discover_zalo_call_exe().map(|p| p.display().to_string()),
-            });
-            egui_ctx.request_repaint();
-        }
-        VoipBridgeEvent::CallStateChanged { in_call } => {
-            if !is_current_bridge {
-                return;
-            }
-            audio.stop_ringtone();
-            if in_call {
-                let meta = sess
-                    .voip_active_call
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone())
-                    .unwrap_or_default();
-                let _ = event_tx.send(AppEvent::VoipSidecarHandlingIncoming { active: false });
-                let _ = event_tx.send(AppEvent::VoipSidecarState {
-                    in_call: true,
-                    peer_uid: meta.peer_uid,
-                    group_id: meta.group_id,
-                    call_id: meta.call_id,
-                    peer_name: meta.peer_name,
-                    is_video: meta.is_video,
-                    is_group: meta.is_group,
-                    status_text: "Đang trong cuộc gọi".to_string(),
-                });
-            } else {
-                if let Ok(mut guard) = sess.voip_active_call.lock() {
-                    *guard = None;
-                }
-                let _ = event_tx.send(AppEvent::VoipSidecarHandlingIncoming { active: false });
-                let _ = event_tx.send(AppEvent::VoipSidecarState {
-                    in_call: false,
-                    peer_uid: None,
-                    group_id: None,
-                    call_id: None,
-                    peer_name: String::new(),
-                    is_video: false,
-                    is_group: false,
-                    status_text: String::new(),
-                });
-            }
-            egui_ctx.request_repaint();
-        }
-        VoipBridgeEvent::SendSignal { cmd, data } => {
-            let Some(bridge) = active_bridge else {
-                return;
-            };
-            let client = sess.client.clone();
-            let voip_active_call = Arc::clone(&sess.voip_active_call);
-            let voip_bridge_arc = Arc::clone(&sess.voip_bridge);
-            let tx_clone = event_tx.clone();
-            let ctx_clone = egui_ctx.clone();
-            tokio::spawn(async move {
-                match client.send_voip_ipc_signal(cmd, &data).await {
-                    Ok(resp) => {
-                        if matches!(cmd, 401 | 12433)
-                            && let Some(cid) = json_id_str(
-                                resp.get("callId")
-                                    .or_else(|| resp.get("data").and_then(|d| d.get("callId"))),
-                            )
-                        {
-                            let updated_meta = voip_active_call.lock().ok().and_then(|mut guard| {
-                                let meta = guard.as_mut()?;
-                                meta.call_id = Some(cid.clone());
-                                Some(meta.clone())
-                            });
-                            if let Some(meta) = updated_meta {
-                                let _ = tx_clone.send(AppEvent::VoipSidecarState {
-                                    in_call: true,
-                                    peer_uid: meta.peer_uid,
-                                    group_id: meta.group_id,
-                                    call_id: meta.call_id,
-                                    peer_name: meta.peer_name,
-                                    is_video: meta.is_video,
-                                    is_group: meta.is_group,
-                                    status_text: "Đang gọi...".to_string(),
-                                });
-                                ctx_clone.request_repaint();
-                            }
-                        }
-                        bridge.send_recv_signal(cmd, resp);
-                    }
-                    Err(err) => {
-                        tracing::warn!(cmd, error = %err, "send_voip_ipc_signal failed");
-                        bridge.send_recv_signal(
-                            cmd,
-                            serde_json::json!({
-                                "error_code": -1,
-                                "error_message": friendly_error_text("Tín hiệu cuộc gọi thất bại", &err),
-                                "data": {},
-                            }),
-                        );
-                        let is_fatal_termination = match &err {
-                            ZaloError::NotLoggedIn | ZaloError::MissingCredentials(_) => true,
-                            ZaloError::Api { code: Some(c), .. } => {
-                                !matches!(*c, 408 | 429 | 500..=599)
-                            }
-                            _ => false,
-                        };
-                        let is_still_active = voip_bridge_arc
-                            .lock()
-                            .ok()
-                            .is_some_and(|g| g.as_ref().is_some_and(|b| b.bridge_id() == bridge_id));
-                        if is_fatal_termination && is_still_active {
-                            if let Ok(mut guard) = voip_active_call.lock() {
-                                *guard = None;
-                            }
-                            let _ = tx_clone.send(AppEvent::VoipSidecarHandlingIncoming { active: false });
-                            let _ = tx_clone.send(AppEvent::VoipSidecarState {
-                                in_call: false,
-                                peer_uid: None,
-                                group_id: None,
-                                call_id: None,
-                                peer_name: String::new(),
-                                is_video: false,
-                                is_group: false,
-                                status_text: String::new(),
-                            });
-                        }
-                        let _ = tx_clone.send(AppEvent::Toast {
-                            text: friendly_error_text("Tín hiệu cuộc gọi thất bại", &err),
-                            is_error: true,
-                        });
-                        ctx_clone.request_repaint();
-                    }
-                }
-            });
-        }
-        VoipBridgeEvent::RequestAliasName { data } => {
-            if let Some(bridge) = active_bridge {
-                let noised_id = json_id_str(
-                    data.get("noisedId")
-                        .or_else(|| data.get("uid"))
-                        .or_else(|| data.get("userId")),
-                )
-                .unwrap_or_default();
-                let alias = if noised_id.is_empty() {
-                    String::new()
-                } else {
-                    db.get_user(&noised_id)
-                        .ok()
-                        .flatten()
-                        .map(|u| {
-                            if !u.alias.trim().is_empty() {
-                                u.alias
-                            } else if !u.display_name.trim().is_empty() {
-                                u.display_name
-                            } else {
-                                u.zalo_name
-                            }
-                        })
-                        .unwrap_or_else(|| noised_id.clone())
-                };
-                bridge.send_alias_name_response(&noised_id, &alias);
-            }
-        }
-        VoipBridgeEvent::RequestServerTime { .. } => {
-            if let Some(bridge) = active_bridge {
-                bridge.send_server_time_response(Utc::now().timestamp_millis());
-            }
-        }
-        VoipBridgeEvent::RequestAddUser {
-            is_friend: _is_friend,
-            data,
-        } => {
-            let Some(bridge) = active_bridge else {
-                return;
-            };
-            let client = sess.client.clone();
-            let db_clone = db.clone();
-            tokio::spawn(async move {
-                let extract_entry_id = |it: &serde_json::Value| -> Option<String> {
-                    json_id_str(Some(it)).or_else(|| {
-                        it.as_object().and_then(|obj| {
-                            json_id_str(
-                                obj.get("userId")
-                                    .or_else(|| obj.get("uid"))
-                                    .or_else(|| obj.get("id")),
-                            )
-                        })
-                    })
-                };
-                let mut fids: Vec<String> = Vec::new();
-                let mut seen = HashSet::new();
-                let mut push_unique = |id: String| {
-                    if seen.insert(id.clone()) {
-                        fids.push(id);
-                    }
-                };
-                let mut from_partners = false;
-                if let Some(arr) = data.get("partners").and_then(|v| v.as_array()) {
-                    for it in arr {
-                        if let Some(id) = extract_entry_id(it) {
-                            from_partners = true;
-                            push_unique(id);
-                        }
-                    }
-                }
-                if let Some(arr) = data.get("calleeIds").and_then(|v| v.as_array()) {
-                    for it in arr {
-                        if let Some(id) = extract_entry_id(it) {
-                            push_unique(id);
-                        }
-                    }
-                }
-                if let Some(fid) =
-                    json_id_str(data.get("uid")).or_else(|| json_id_str(data.get("userId")))
-                {
-                    push_unique(fid);
-                }
-                let gid = json_id_str(data.get("groupId"))
-                    .or_else(|| json_id_str(data.get("gid")))
-                    .unwrap_or_default();
-
-                let resolved = if !fids.is_empty() || !gid.is_empty() {
-                    let gids: Vec<String> = (!gid.is_empty())
-                        .then_some(gid.clone())
-                        .into_iter()
-                        .collect();
-                    client.resolve_znoise(&fids, &gids).await.ok()
-                } else {
-                    None
-                };
-
-                let resolved_uids: Vec<String> = match resolved
-                    .as_ref()
-                    .and_then(|res| res.get("fids"))
-                    .and_then(|v| v.as_array())
-                {
-                    Some(arr) => {
-                        let mut out = Vec::new();
-                        let mut seen_out = HashSet::new();
-                        for it in arr {
-                            if let Some(uid) = json_id_str(Some(it))
-                                && seen_out.insert(uid.clone())
-                            {
-                                out.push(uid);
-                            }
-                        }
-                        out
-                    }
-                    None => {
-                        if from_partners {
-                            Vec::new()
-                        } else {
-                            fids
-                        }
-                    }
-                };
-
-                let resolved_gid = resolved
-                    .as_ref()
-                    .and_then(|res| res.get("gids"))
-                    .and_then(|v| v.as_array())
-                    .and_then(|arr| json_id_str(arr.first()))
-                    .unwrap_or(gid);
-
-                let callee_entries: Vec<serde_json::Value> = resolved_uids
-                    .into_iter()
-                    .map(|uid| {
-                        let avatar = db_clone
-                            .get_user(&uid)
-                            .ok()
-                            .flatten()
-                            .map(|u| u.avatar)
-                            .unwrap_or_default();
-                        serde_json::json!({
-                            "userId": uid,
-                            "avatar": avatar,
-                        })
-                    })
-                    .collect();
-
-                bridge.send_add_user_entries_response(
-                    (!resolved_gid.is_empty()).then_some(resolved_gid.as_str()),
-                    callee_entries,
-                );
-            });
-        }
-        VoipBridgeEvent::RequestUploadLog { is_group, data } => {
-            let client = sess.client.clone();
-            let my_uid = client.uid().to_string();
-            tokio::spawn(async move {
-                let call_id = json_id_str(data.get("callId")).unwrap_or_default();
-                let owner_id = json_id_str(data.get("ownerId")).unwrap_or(my_uid);
-                let partner_id = json_id_str(data.get("partnerId")).unwrap_or_default();
-                let ts_ms = data
-                    .get("timestamp")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or_else(|| Utc::now().timestamp_millis());
-                let dur = data
-                    .get("duration")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                let log_bytes = match data
-                    .get("log")
-                    .or_else(|| data.get("content"))
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| s.as_bytes().to_vec())
-                {
-                    Some(b) => b,
-                    None => read_voip_call_log_bytes_async().await,
-                };
-                if !call_id.is_empty() && !log_bytes.is_empty() {
-                    let _ = client
-                        .upload_call_qos_log(
-                            is_group,
-                            &call_id,
-                            &owner_id,
-                            &partner_id,
-                            ts_ms,
-                            dur,
-                            data.get("hostCall").and_then(|v| v.as_str()),
-                            data.get("joinTime").and_then(|v| v.as_i64()),
-                            data.get("type").and_then(|v| v.as_str()),
-                            &log_bytes,
-                        )
-                        .await;
-                }
-            });
-        }
-        VoipBridgeEvent::ShowNotification { data } => {
-            let msg = data
-                .get("message")
-                .or_else(|| data.get("msg"))
-                .or_else(|| data.get("title"))
-                .and_then(|v| v.as_str())
-                .map(sanitize_voip_ui_text)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "Thông báo cuộc gọi".to_string());
-            let _ = event_tx.send(AppEvent::Toast {
-                text: msg,
-                is_error: false,
-            });
-            egui_ctx.request_repaint();
-        }
-        VoipBridgeEvent::ShowError { error, data } => {
-            audio.stop_ringtone();
-            if is_current_bridge {
-                if let Ok(mut guard) = sess.voip_active_call.lock() {
-                    *guard = None;
-                }
-                let _ = event_tx.send(AppEvent::VoipSidecarHandlingIncoming { active: false });
-                let _ = event_tx.send(AppEvent::VoipSidecarState {
-                    in_call: false,
-                    peer_uid: None,
-                    group_id: None,
-                    call_id: None,
-                    peer_name: String::new(),
-                    is_video: false,
-                    is_group: false,
-                    status_text: String::new(),
-                });
-            }
-            let text = friendly_voip_sidecar_error(&error, &data);
-            let _ = event_tx.send(AppEvent::Toast {
-                text,
-                is_error: true,
-            });
-            egui_ctx.request_repaint();
-        }
-        VoipBridgeEvent::ShowPopup {
-            header,
-            content,
-            data,
-        } => {
-            let h = sanitize_voip_ui_text(&header);
-            let c = sanitize_voip_ui_text(&content);
-            let text = match (h.is_empty(), c.is_empty()) {
-                (false, false) => format!("{h}: {c}"),
-                (false, true) => h,
-                (true, false) => c,
-                (true, true) => "Thông báo cuộc gọi".to_string(),
-            };
-            let is_error = data
-                .get("isError")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let _ = event_tx.send(AppEvent::Toast { text, is_error });
-            egui_ctx.request_repaint();
-        }
-        VoipBridgeEvent::KillMe | VoipBridgeEvent::Exited(_) => {
-            audio.stop_ringtone();
-            let cleared = if let Ok(mut guard) = sess.voip_bridge.lock() {
-                if guard.as_ref().is_some_and(|b| b.bridge_id() == bridge_id) {
-                    *guard = None;
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            if cleared {
-                if let Ok(mut guard) = sess.voip_active_call.lock() {
-                    *guard = None;
-                }
-                let _ = event_tx.send(AppEvent::VoipSidecarHandlingIncoming { active: false });
-                let _ = event_tx.send(AppEvent::VoipSidecarState {
-                    in_call: false,
-                    peer_uid: None,
-                    group_id: None,
-                    call_id: None,
-                    peer_name: String::new(),
-                    is_video: false,
-                    is_group: false,
-                    status_text: String::new(),
-                });
-            }
-            egui_ctx.request_repaint();
-        }
-    }
-}
 const CHAT_PAGE_SIZE: usize = 120;
 const APP_SETTINGS_KV_KEY: &str = "app_settings";
 const LABELS_KV_KEY: &str = "conversation_labels";
@@ -4921,16 +4295,6 @@ enum VideoWorkerCmd {
     Stop,
 }
 
-#[derive(Debug, Clone, Default)]
-struct VoipActiveCallMeta {
-    call_id: Option<String>,
-    peer_uid: Option<String>,
-    group_id: Option<String>,
-    peer_name: String,
-    is_video: bool,
-    is_group: bool,
-}
-
 type AutoTranslateBatchMap = HashMap<String, (ThreadKey, String, HashMap<String, String>)>;
 type PendingSeenMap =
     Arc<std::sync::Mutex<HashMap<(String, i32, String), (Vec<String>, Vec<String>)>>>;
@@ -5012,9 +4376,7 @@ struct ActiveSession {
     zcloud: ZCloudService,
     zcloud_filter: Arc<std::sync::Mutex<ZCloudMediaFilter>>,
     zcloud_sort_by_size: Arc<AtomicBool>,
-    voip_bridge: Arc<std::sync::Mutex<Option<VoipBridge>>>,
-    voip_active_call: Arc<std::sync::Mutex<Option<VoipActiveCallMeta>>>,
-    voip_last_incoming_raw: Arc<std::sync::Mutex<Option<(i64, serde_json::Value)>>>,
+    voip: NativeVoipController,
     selected_webcam_device_name: Arc<std::sync::Mutex<Option<String>>>,
     app_lock_locked: Arc<AtomicBool>,
     friend_onlines_404: Arc<AtomicBool>,
@@ -6028,6 +5390,9 @@ async fn run_coordinator(
         app_lock_locked: &app_lock_locked,
         hidden_auto_lock_mins: &hidden_auto_lock_mins,
         active_transfers: &active_transfers,
+        audio: &audio,
+        settings_state: &settings_state,
+        selected_webcam_device_name: &selected_webcam_device_name,
         ws_reconnect_pending: &ws_reconnect_pending,
         internal_tx: &internal_tx,
         event_tx: &event_tx,
@@ -6035,19 +5400,6 @@ async fn run_coordinator(
     };
     let mut active: Option<ActiveSession> = None;
     let mut bg_trim_ticks: u32 = 0;
-
-    {
-        let boot_voip_tx = event_tx.clone();
-        let boot_voip_ctx = egui_ctx.clone();
-        tokio::task::spawn_blocking(move || {
-            let staged = ensure_private_voip_runtime();
-            let _ = boot_voip_tx.send(AppEvent::VoipAvailability {
-                available: staged.is_some(),
-                exe_path: staged.map(|p| p.display().to_string()),
-            });
-            boot_voip_ctx.request_repaint();
-        });
-    }
 
     start_session_restore(
         &db,
@@ -6301,13 +5653,6 @@ async fn run_coordinator(
                         }
                         if updated.ui_language != prev.ui_language {
                             platform::set_ui_language(&updated.ui_language);
-                            if let Some(sess) = active.as_ref()
-                                && let Ok(guard) = sess.voip_bridge.lock()
-                                && let Some(bridge) = guard.as_ref()
-                                && bridge.is_alive()
-                            {
-                                bridge.send_update_lang(&updated.ui_language);
-                            }
                         }
 
                         if (updated.voice_playback_speed - prev.voice_playback_speed).abs() > f32::EPSILON {
@@ -6376,6 +5721,24 @@ async fn run_coordinator(
                                     updated.audio_output_device_id.clone(),
                                 ));
                             }
+                        }
+                        if (updated.mic_device_id != prev.mic_device_id
+                            || updated.mic_noise_gate != prev.mic_noise_gate
+                            || updated.mic_auto_gain != prev.mic_auto_gain)
+                            && let Some(sess) = active.as_ref()
+                        {
+                            let video_dev = sess
+                                .selected_webcam_device_name
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.clone())
+                                .filter(|d| !d.trim().is_empty());
+                            sess.voip.update_audio_input_settings(
+                                updated.mic_device_id,
+                                video_dev,
+                                updated.mic_noise_gate,
+                                updated.mic_auto_gain,
+                            );
                         }
                         if updated.max_cache_mb != prev.max_cache_mb {
                             let prune_cache = media_cache.clone();
@@ -9281,6 +8644,8 @@ async fn run_coordinator(
                         let sess_cam_slot = active
                             .as_ref()
                             .map(|s| Arc::clone(&s.selected_webcam_device_name));
+                        let sess_voip = active.as_ref().map(|s| s.voip.clone());
+                        let settings_arc = Arc::clone(&settings_state);
                         tokio::spawn(async move {
                             let dev_name = tokio::task::spawn_blocking(move || {
                                 list_video_capture_devices_compat()
@@ -9297,7 +8662,19 @@ async fn run_coordinator(
                             if let Some(s_slot) = sess_cam_slot
                                 && let Ok(mut g) = s_slot.lock()
                             {
-                                *g = dev_name;
+                                *g = dev_name.clone();
+                            }
+                            if let Some(voip) = sess_voip {
+                                let (mic_id, noise_gate, auto_gain) = {
+                                    let s = settings_arc.lock().await;
+                                    (s.mic_device_id, s.mic_noise_gate, s.mic_auto_gain)
+                                };
+                                voip.update_audio_input_settings(
+                                    mic_id,
+                                    dev_name.filter(|d| !d.trim().is_empty()),
+                                    noise_gate,
+                                    auto_gain,
+                                );
                             }
                         });
                         spawn_webcam_session_task(
@@ -9316,6 +8693,8 @@ async fn run_coordinator(
                         let sess_cam_slot = active
                             .as_ref()
                             .map(|s| Arc::clone(&s.selected_webcam_device_name));
+                        let sess_voip = active.as_ref().map(|s| s.voip.clone());
+                        let settings_arc = Arc::clone(&settings_state);
                         tokio::spawn(async move {
                             let dev_name = tokio::task::spawn_blocking(move || {
                                 list_video_capture_devices_compat()
@@ -9332,7 +8711,19 @@ async fn run_coordinator(
                             if let Some(s_slot) = sess_cam_slot
                                 && let Ok(mut g) = s_slot.lock()
                             {
-                                *g = dev_name;
+                                *g = dev_name.clone();
+                            }
+                            if let Some(voip) = sess_voip {
+                                let (mic_id, noise_gate, auto_gain) = {
+                                    let s = settings_arc.lock().await;
+                                    (s.mic_device_id, s.mic_noise_gate, s.mic_auto_gain)
+                                };
+                                voip.update_audio_input_settings(
+                                    mic_id,
+                                    dev_name.filter(|d| !d.trim().is_empty()),
+                                    noise_gate,
+                                    auto_gain,
+                                );
                             }
                         });
                         let client_opt = active.as_ref().map(|s| s.client.clone());
@@ -10873,19 +10264,6 @@ async fn run_coordinator(
                     }
                     UiCommand::DismissIncomingCall => {
                         audio.stop_ringtone();
-                        emit(AppEvent::VoipSidecarHandlingIncoming { active: false });
-                        if let Some(sess) = active.as_ref() {
-                            let sidecar_alive = sess
-                                .voip_bridge
-                                .lock()
-                                .ok()
-                                .is_some_and(|g| g.as_ref().is_some_and(|b| b.is_alive()));
-                            if !sidecar_alive
-                                && let Ok(mut guard) = sess.voip_active_call.lock()
-                            {
-                                *guard = None;
-                            }
-                        }
                     }
                     UiCommand::ReconnectWs => {
                         if let Some(sess) = active.as_mut() {
@@ -11693,21 +11071,6 @@ async fn run_coordinator(
                             }
                         }
                     }
-                    InternalEvent::VoipBridge(acct_gen, bridge_id, bridge_ev) => {
-                        if let Some(sess) = active.as_ref()
-                            && sess.account_gen == acct_gen
-                        {
-                            handle_voip_bridge_event(
-                                bridge_id,
-                                bridge_ev,
-                                sess,
-                                &db,
-                                &audio,
-                                &sess.session_event_tx,
-                                &egui_ctx,
-                            );
-                        }
-                    }
                     InternalEvent::SystemProxyDetected(proxy_opt) => {
                         let clean_proxy = proxy_opt.unwrap_or_default().trim().to_string();
                         if !clean_proxy.is_empty() {
@@ -11779,10 +11142,7 @@ async fn run_coordinator(
     }
     if let Some(sess) = active.take() {
         sess.zcloud.cancel_grace_download();
-        let bridge_opt = sess.voip_bridge.lock().ok().and_then(|mut g| g.take());
-        if let Some(bridge) = bridge_opt {
-            let _ = tokio::task::spawn_blocking(move || bridge.shutdown()).await;
-        }
+        sess.voip.shutdown();
         sess.ws_intentional_stop.store(true, Ordering::Relaxed);
         sess.keepalive_stop.store(true, Ordering::Relaxed);
         sess.ws.stop();
@@ -11849,7 +11209,6 @@ enum InternalEvent {
         generation: u64,
         result: Box<zalo_proto::Result<ZaloClient>>,
     },
-    VoipBridge(u64, u64, VoipBridgeEvent),
     SystemProxyDetected(Option<String>),
 }
 
@@ -11907,6 +11266,9 @@ struct AuthSessionDeps<'a> {
     app_lock_locked: &'a Arc<AtomicBool>,
     hidden_auto_lock_mins: &'a Arc<AtomicU32>,
     active_transfers: &'a Arc<std::sync::Mutex<HashMap<String, UploadCancelFlag>>>,
+    audio: &'a Arc<AudioEngine>,
+    settings_state: &'a Arc<Mutex<AppSettings>>,
+    selected_webcam_device_name: &'a Arc<std::sync::Mutex<Option<String>>>,
     ws_reconnect_pending: &'a Arc<AtomicBool>,
     internal_tx: &'a mpsc::UnboundedSender<InternalEvent>,
     event_tx: &'a mpsc::UnboundedSender<AppEvent>,
@@ -11959,25 +11321,7 @@ async fn teardown_active_session(
         sess.zcloud.cancel_grace_download();
         sess.mobile_sync.reset_for_logout();
         sess.hidden_unlocked_until_ms.store(0, Ordering::SeqCst);
-        if let Ok(mut guard) = sess.voip_active_call.lock() {
-            *guard = None;
-        }
-        if let Ok(mut guard) = sess.voip_bridge.lock()
-            && let Some(bridge) = guard.take()
-        {
-            tokio::task::spawn_blocking(move || bridge.shutdown());
-        }
-        let _ = sess.session_event_tx.send(AppEvent::VoipSidecarHandlingIncoming { active: false });
-        let _ = sess.session_event_tx.send(AppEvent::VoipSidecarState {
-            in_call: false,
-            peer_uid: None,
-            group_id: None,
-            call_id: None,
-            peer_name: String::new(),
-            is_video: false,
-            is_group: false,
-            status_text: String::new(),
-        });
+        sess.voip.shutdown();
         let _ = sess.session_event_tx.send(AppEvent::VoipCallEnded {
             call_id: String::new(),
         });
@@ -12295,6 +11639,9 @@ async fn activate_logged_in_client(
         deps.hidden_auto_lock_mins,
         deps.app_lock_locked,
         deps.active_transfers,
+        deps.audio,
+        deps.settings_state,
+        deps.selected_webcam_device_name,
         deps.internal_tx,
         deps.event_tx,
         deps.egui_ctx,
@@ -15709,6 +15056,9 @@ async fn activate_client(
     hidden_auto_lock_mins: &Arc<AtomicU32>,
     app_lock_locked: &Arc<AtomicBool>,
     active_transfers: &Arc<std::sync::Mutex<HashMap<String, UploadCancelFlag>>>,
+    audio: &Arc<AudioEngine>,
+    settings_state: &Arc<Mutex<AppSettings>>,
+    selected_webcam_device_name: &Arc<std::sync::Mutex<Option<String>>>,
     internal_tx: &mpsc::UnboundedSender<InternalEvent>,
     event_tx: &mpsc::UnboundedSender<AppEvent>,
     egui_ctx: &egui::Context,
@@ -16040,24 +15390,26 @@ async fn activate_client(
             }
         });
     }
-    let voip_exe = discover_zalo_call_exe();
-    emit(AppEvent::VoipAvailability {
-        available: voip_exe.is_some(),
-        exe_path: voip_exe.map(|p| p.display().to_string()),
-    });
-    let stage_tx = session_event_tx.clone();
-    let stage_ctx = egui_ctx.clone();
-    tokio::task::spawn_blocking(move || {
-        let staged = ensure_private_voip_runtime();
-        let _ = stage_tx.send(AppEvent::VoipAvailability {
-            available: staged.is_some(),
-            exe_path: staged.map(|p| p.display().to_string()),
-        });
-        stage_ctx.request_repaint();
-    });
-    let voip_bridge = Arc::new(std::sync::Mutex::new(None));
-    let voip_active_call = Arc::new(std::sync::Mutex::new(None));
-    let voip_last_incoming_raw = Arc::new(std::sync::Mutex::new(None));
+    let (mic_device_id, noise_gate, auto_gain) = {
+        let s = settings_state.lock().await;
+        (s.mic_device_id, s.mic_noise_gate, s.mic_auto_gain)
+    };
+    let video_device_name = selected_webcam_device_name
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .filter(|d| !d.trim().is_empty());
+    let voip = NativeVoipController::new(
+        client.clone(),
+        db.clone(),
+        Arc::clone(audio),
+        session_event_tx.clone(),
+        egui_ctx.clone(),
+        mic_device_id,
+        video_device_name,
+        noise_gate,
+        auto_gain,
+    );
 
     let zcloud_initial_synced = Arc::new(AtomicBool::new(false));
     let zcloud_initial_sync_started = Arc::new(AtomicBool::new(true));
@@ -16306,10 +15658,8 @@ async fn activate_client(
         zcloud,
         zcloud_filter: Arc::new(std::sync::Mutex::new(ZCloudMediaFilter::All)),
         zcloud_sort_by_size: Arc::new(AtomicBool::new(false)),
-        voip_bridge,
-        voip_active_call,
-        voip_last_incoming_raw,
-        selected_webcam_device_name: Arc::new(std::sync::Mutex::new(None)),
+        voip,
+        selected_webcam_device_name: Arc::clone(selected_webcam_device_name),
         friend_onlines_404,
         window_visible: Arc::clone(window_visible),
     })
@@ -19190,6 +18540,10 @@ async fn handle_ws_event(
         }
         WsEvent::Closed { code, reason } => {
             audio.stop_ringtone();
+            if matches!(code, 1000 | 3000 | 3003) || sess.ws_intentional_stop.load(Ordering::Relaxed)
+            {
+                sess.voip.shutdown();
+            }
             sess.ws_connected.store(false, Ordering::Release);
             reset_ws_drain_state(sess);
             emit(AppEvent::WsStatusChanged(WsConnectionStatus::Disconnected));
@@ -19338,6 +18692,8 @@ async fn handle_ws_event(
             }
         }
         WsEvent::DuplicateConnection => {
+            audio.stop_ringtone();
+            sess.voip.shutdown();
             sess.ws_connected.store(false, Ordering::Release);
             sess.keepalive_stop.store(true, Ordering::Release);
             sess.ws_intentional_stop.store(true, Ordering::Release);
@@ -21620,12 +20976,8 @@ async fn handle_ws_event(
             let e2ee_bg = sess.e2ee.clone();
             let zcloud_bg = sess.zcloud.clone();
             let acct_gen_bg = sess.account_gen;
-            let self_user_bg = sess.self_user.clone();
             let audio_bg = Arc::clone(audio);
-            let voip_bridge_bg = Arc::clone(&sess.voip_bridge);
-            let voip_active_call_bg = Arc::clone(&sess.voip_active_call);
-            let voip_last_raw_bg = Arc::clone(&sess.voip_last_incoming_raw);
-            let selected_webcam_bg = Arc::clone(&sess.selected_webcam_device_name);
+            let voip_bg = sess.voip.clone();
             let app_lock_locked_bg = Arc::clone(&sess.app_lock_locked);
             let settings_bg = Arc::clone(settings_state);
             let int_tx_bg = internal_tx.clone();
@@ -22179,31 +21531,6 @@ async fn handle_ws_event(
                             tracing::debug!(action = %action_lower, ts = detail_ts_ms, "Discarding stale VoipCall frame");
                         } else if is_terminal {
                             audio_bg.stop_ringtone();
-                            let ended_cid = detail.call_id.as_deref().unwrap_or("").trim();
-                            let cleared_active = if let Ok(mut guard) = voip_active_call_bg.lock()
-                                && guard.as_ref().is_some_and(|m| {
-                                    ended_cid.is_empty()
-                                        || m.call_id.as_deref().unwrap_or("") == ended_cid
-                                })
-                            {
-                                *guard = None;
-                                true
-                            } else {
-                                false
-                            };
-                            let _ = ev_tx_bg.send(AppEvent::VoipSidecarHandlingIncoming { active: false });
-                            if cleared_active {
-                                let _ = ev_tx_bg.send(AppEvent::VoipSidecarState {
-                                    in_call: false,
-                                    peer_uid: None,
-                                    group_id: None,
-                                    call_id: None,
-                                    peer_name: String::new(),
-                                    is_video: false,
-                                    is_group: false,
-                                    status_text: String::new(),
-                                });
-                            }
                             let _ = ev_tx_bg.send(AppEvent::VoipCallEnded {
                                 call_id: detail.call_id.clone().unwrap_or_default(),
                             });
@@ -22224,12 +21551,7 @@ async fn handle_ws_event(
                             if is_answered {
                                 audio_bg.stop_ringtone();
                                 let call_id = detail.call_id.clone().unwrap_or_default();
-                                let _ = ev_tx_bg
-                                    .send(AppEvent::VoipSidecarHandlingIncoming { active: false });
-                                let _ = ev_tx_bg.send(AppEvent::VoipCallAnswered {
-                                    call_id: call_id.clone(),
-                                });
-                                let _ = ev_tx_bg.send(AppEvent::VoipCallEnded { call_id });
+                                let _ = ev_tx_bg.send(AppEvent::VoipCallAnswered { call_id });
                                 let _ = ev_tx_bg.send(AppEvent::VoipCallUpdated(detail));
                             } else if is_ringback || is_self_outgoing {
                                 let _ = ev_tx_bg.send(AppEvent::VoipCallUpdated(detail));
@@ -22256,7 +21578,6 @@ async fn handle_ws_event(
                                     &hidden_pin_arc,
                                     &hidden_unlocked_arc,
                                 );
-                                let sidecar_available = discover_zalo_call_exe().is_some();
                                 if locked {
                                     audio_bg.stop_ringtone();
                                     let s = settings_bg.lock().await.clone();
@@ -22266,109 +21587,7 @@ async fn handle_ws_event(
                                         hidden_locked,
                                         window_visible_bg.load(Ordering::Relaxed),
                                     );
-                                } else if sidecar_available {
-                                    let peer_uid = call_peer_uid.map(str::to_string);
-                                    let group_id = call_group_id.map(str::to_string);
-                                    let is_group = group_id.is_some();
-                                    let peer_name = if let Some(ref gid) = group_id {
-                                        db_bg
-                                            .get_group(gid)
-                                            .ok()
-                                            .flatten()
-                                            .map(|g| g.name)
-                                            .filter(|s| !s.trim().is_empty())
-                                            .unwrap_or_else(|| gid.clone())
-                                    } else if let Some(ref uid) = peer_uid {
-                                        resolve_label_from_db(&db_bg, my_uid, uid, uid)
-                                    } else {
-                                        String::new()
-                                    };
-                                    let (ui_language, mic_device_id, out_opt, cal) = {
-                                        let s = settings_bg.lock().await;
-                                        (
-                                            s.ui_language.clone(),
-                                            s.mic_device_id.map(|id| id.to_string()),
-                                            s.audio_output_device_id
-                                                .clone()
-                                                .filter(|d| !d.trim().is_empty()),
-                                            VoipCalConfig::from_dsp(
-                                                s.mic_noise_gate,
-                                                s.mic_auto_gain,
-                                            ),
-                                        )
-                                    };
-                                    let video_opt = selected_webcam_bg
-                                        .lock()
-                                        .ok()
-                                        .and_then(|g| g.clone())
-                                        .filter(|d| !d.trim().is_empty());
-                                    match ensure_voip_bridge_raw(
-                                        acct_gen_bg,
-                                        &client_bg,
-                                        self_user_bg.as_ref(),
-                                        &voip_bridge_bg,
-                                        &ui_language,
-                                        mic_device_id,
-                                        out_opt,
-                                        video_opt,
-                                        cal,
-                                        &int_tx_bg,
-                                        &ev_tx_bg,
-                                    ) {
-                                        Ok(_) => {
-                                            if let Ok(mut guard) = voip_active_call_bg.lock() {
-                                                *guard = Some(VoipActiveCallMeta {
-                                                    call_id: detail.call_id.clone(),
-                                                    peer_uid,
-                                                    group_id,
-                                                    peer_name,
-                                                    is_video: detail.is_video,
-                                                    is_group,
-                                                });
-                                            }
-                                            let _ = ev_tx_bg.send(
-                                                AppEvent::VoipSidecarHandlingIncoming {
-                                                    active: true,
-                                                },
-                                            );
-                                            let _ = ev_tx_bg.send(AppEvent::VoipCallUpdated(detail));
-                                        }
-                                        Err(err) => {
-                                            tracing::warn!(error = %err, "VoipCall sidecar spawn failed; falling back to built-in incoming modal");
-                                            if let Ok(mut guard) = voip_active_call_bg.lock() {
-                                                *guard = None;
-                                            }
-                                            let s = settings_bg.lock().await;
-                                            let local_hour = chrono::Local::now().hour() as u8;
-                                            if !app_lock_locked_bg.load(Ordering::Acquire)
-                                                && !hidden_locked
-                                                && s.sound_enabled
-                                                && s.notification_volume > 0.001
-                                                && !s.is_in_dnd_window(local_hour)
-                                            {
-                                                audio_bg.start_ringtone(s.notification_volume);
-                                            }
-                                            notify_incoming_voip_window(
-                                                &s,
-                                                app_lock_locked_bg.load(Ordering::Acquire),
-                                                hidden_locked,
-                                                window_visible_bg.load(Ordering::Relaxed),
-                                            );
-                                            drop(s);
-                                            let _ = ev_tx_bg.send(
-                                                AppEvent::VoipSidecarHandlingIncoming {
-                                                    active: false,
-                                                },
-                                            );
-                                            let _ = ev_tx_bg.send(AppEvent::VoipAvailability {
-                                                available: false,
-                                                exe_path: None,
-                                            });
-                                            let _ =
-                                                ev_tx_bg.send(AppEvent::IncomingVoipCall(detail));
-                                        }
-                                    }
-                                } else {
+                                } else if !voip_bg.is_in_call() {
                                     let s = settings_bg.lock().await;
                                     let local_hour = chrono::Local::now().hour() as u8;
                                     if !app_lock_locked_bg.load(Ordering::Acquire)
@@ -22386,8 +21605,6 @@ async fn handle_ws_event(
                                         window_visible_bg.load(Ordering::Relaxed),
                                     );
                                     drop(s);
-                                    let _ = ev_tx_bg
-                                        .send(AppEvent::VoipSidecarHandlingIncoming { active: false });
                                     let _ = ev_tx_bg.send(AppEvent::IncomingVoipCall(detail));
                                 }
                             } else {
@@ -22419,60 +21636,44 @@ async fn handle_ws_event(
                                 .or_else(|| raw.get("caller_id")),
                         );
                         let is_self_outgoing = caller_id.as_deref() == Some(my_uid);
-                        let existing_bridge = voip_bridge_bg
-                            .lock()
-                            .ok()
-                            .and_then(|g| g.as_ref().filter(|b| b.is_alive()).cloned());
 
                         if !is_fresh {
                             tracing::debug!(action = %act_lower, ts = raw_ts_ms, "Discarding stale VoipRaw frame");
-                        } else if is_terminal {
-                            audio_bg.stop_ringtone();
-                            if let Some(bridge) = existing_bridge {
-                                bridge.send_control_event(&raw);
-                            }
-                            let ended_cid = json_id_str(
-                                raw_data
-                                    .get("callId")
-                                    .or_else(|| raw_data.get("call_id"))
-                                    .or_else(|| raw.get("callId")),
-                            )
-                            .unwrap_or_default();
-                            if let Ok(mut guard) = voip_active_call_bg.lock()
-                                && guard.as_ref().is_some_and(|m| {
-                                    ended_cid.is_empty()
-                                        || m.call_id.as_deref().unwrap_or("") == ended_cid
-                                })
-                            {
-                                *guard = None;
-                            }
-                            let _ = ev_tx_bg.send(AppEvent::VoipSidecarHandlingIncoming { active: false });
-                            let _ = ev_tx_bg.send(AppEvent::VoipCallEnded { call_id: ended_cid });
-                        } else if is_answered {
-                            audio_bg.stop_ringtone();
-                            if let Some(bridge) = existing_bridge {
-                                bridge.send_control_event(&raw);
-                            }
-                            let answered_cid = json_id_str(
-                                raw_data
-                                    .get("callId")
-                                    .or_else(|| raw_data.get("call_id"))
-                                    .or_else(|| raw.get("callId")),
-                            )
-                            .unwrap_or_default();
-                            let _ = ev_tx_bg
-                                .send(AppEvent::VoipSidecarHandlingIncoming { active: false });
-                            let _ = ev_tx_bg
-                                .send(AppEvent::VoipCallAnswered { call_id: answered_cid });
-                        } else if is_ringback || is_self_outgoing {
-                            if let Some(bridge) = existing_bridge {
-                                bridge.send_control_event(&raw);
-                            }
-                        } else if app_lock_locked_bg.load(Ordering::Acquire) {
-                            audio_bg.stop_ringtone();
-                            if is_voip_incoming_offer_action(&act_lower)
+                        } else {
+                            voip_bg.handle_ws_voip_raw(&raw);
+                            if is_terminal {
+                                audio_bg.stop_ringtone();
+                                let ended_cid = json_id_str(
+                                    raw_data
+                                        .get("callId")
+                                        .or_else(|| raw_data.get("call_id"))
+                                        .or_else(|| raw.get("callId")),
+                                )
+                                .unwrap_or_default();
+                                let _ = ev_tx_bg.send(AppEvent::VoipCallEnded { call_id: ended_cid });
+                            } else if is_answered {
+                                audio_bg.stop_ringtone();
+                                let answered_cid = json_id_str(
+                                    raw_data
+                                        .get("callId")
+                                        .or_else(|| raw_data.get("call_id"))
+                                        .or_else(|| raw.get("callId")),
+                                )
+                                .unwrap_or_default();
+                                let _ = ev_tx_bg.send(AppEvent::VoipCallAnswered {
+                                    call_id: answered_cid,
+                                });
+                            } else if !is_ringback
+                                && !is_self_outgoing
+                                && is_voip_incoming_offer_action(&act_lower)
                                 && ControlSyncEvent::parse_voip_call_event(&raw).is_none()
                             {
+                                let raw_cid = json_id_str(
+                                    raw_data
+                                        .get("callId")
+                                        .or_else(|| raw_data.get("call_id"))
+                                        .or_else(|| raw.get("callId")),
+                                );
                                 let raw_uid = json_id_str(
                                     raw_data
                                         .get("uidN")
@@ -22487,6 +21688,16 @@ async fn handle_ws_event(
                                         .or_else(|| raw_data.get("gid"))
                                         .or_else(|| raw.get("grid")),
                                 );
+                                let is_video = raw_data
+                                    .get("callType")
+                                    .or_else(|| raw.get("callType"))
+                                    .and_then(|v| v.as_str())
+                                    .is_some_and(|s| s.eq_ignore_ascii_case("video"))
+                                    || raw_data
+                                        .get("isVideo")
+                                        .or_else(|| raw_data.get("is_video"))
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(false);
                                 let hidden_locked = is_voip_thread_hidden_and_locked(
                                     &db_bg,
                                     raw_gid.as_deref(),
@@ -22494,168 +21705,46 @@ async fn handle_ws_event(
                                     &hidden_pin_arc,
                                     &hidden_unlocked_arc,
                                 );
-                                let s = settings_bg.lock().await.clone();
-                                notify_incoming_voip_window(
-                                    &s,
-                                    true,
-                                    hidden_locked,
-                                    window_visible_bg.load(Ordering::Relaxed),
-                                );
-                            }
-                        } else {
-                            if let Ok(mut guard) = voip_last_raw_bg.lock() {
-                                *guard = Some((now_ms, raw.clone()));
-                            }
-                            let raw_cid = json_id_str(
-                                raw_data
-                                    .get("callId")
-                                    .or_else(|| raw_data.get("call_id"))
-                                    .or_else(|| raw.get("callId")),
-                            );
-                            let raw_uid = json_id_str(
-                                raw_data
-                                    .get("uidN")
-                                    .or_else(|| raw_data.get("uid"))
-                                    .or_else(|| raw_data.get("userId"))
-                                    .or_else(|| raw.get("uid")),
-                            );
-                            let raw_gid = json_id_str(
-                                raw_data
-                                    .get("grid")
-                                    .or_else(|| raw_data.get("groupId"))
-                                    .or_else(|| raw_data.get("gid"))
-                                    .or_else(|| raw.get("grid")),
-                            );
-                            let is_video = raw_data
-                                .get("callType")
-                                .or_else(|| raw.get("callType"))
-                                .and_then(|v| v.as_str())
-                                .is_some_and(|s| s.eq_ignore_ascii_case("video"))
-                                || raw_data
-                                    .get("isVideo")
-                                    .or_else(|| raw_data.get("is_video"))
-                                    .and_then(|v| v.as_bool())
-                                    .unwrap_or(false);
-                            let is_group = raw_gid.is_some() || act_lower.starts_with("group_");
-                            let peer_name = if let Some(ref gid) = raw_gid {
-                                db_bg
-                                    .get_group(gid)
-                                    .ok()
-                                    .flatten()
-                                    .map(|g| g.name)
-                                    .filter(|s| !s.trim().is_empty())
-                                    .unwrap_or_else(|| gid.clone())
-                            } else if let Some(uid) = caller_id.as_ref().or(raw_uid.as_ref()) {
-                                resolve_label_from_db(&db_bg, my_uid, uid, uid)
-                            } else {
-                                String::new()
-                            };
-                            let (ui_language, mic_device_id, out_opt, cal) = {
-                                let s = settings_bg.lock().await;
-                                (
-                                    s.ui_language.clone(),
-                                    s.mic_device_id.map(|id| id.to_string()),
-                                    s.audio_output_device_id
-                                        .clone()
-                                        .filter(|d| !d.trim().is_empty()),
-                                    VoipCalConfig::from_dsp(s.mic_noise_gate, s.mic_auto_gain),
-                                )
-                            };
-                            let video_opt = selected_webcam_bg
-                                .lock()
-                                .ok()
-                                .and_then(|g| g.clone())
-                                .filter(|d| !d.trim().is_empty());
-                            let hidden_locked = is_voip_thread_hidden_and_locked(
-                                &db_bg,
-                                raw_gid.as_deref(),
-                                caller_id.as_deref().or(raw_uid.as_deref()),
-                                &hidden_pin_arc,
-                                &hidden_unlocked_arc,
-                            );
-                            match ensure_voip_bridge_raw(
-                                acct_gen_bg,
-                                &client_bg,
-                                self_user_bg.as_ref(),
-                                &voip_bridge_bg,
-                                &ui_language,
-                                mic_device_id,
-                                out_opt,
-                                video_opt,
-                                cal,
-                                &int_tx_bg,
-                                &ev_tx_bg,
-                            ) {
-                                Ok(bridge) => {
-                                    if let Ok(mut guard) = voip_active_call_bg.lock()
-                                        && guard.is_none()
-                                    {
-                                        *guard = Some(VoipActiveCallMeta {
-                                            call_id: raw_cid,
-                                            peer_uid: caller_id.or(raw_uid),
-                                            group_id: raw_gid,
-                                            peer_name,
-                                            is_video,
-                                            is_group,
-                                        });
-                                    }
-                                    let _ = ev_tx_bg
-                                        .send(AppEvent::VoipSidecarHandlingIncoming { active: true });
-                                    bridge.send_control_event(&raw);
+                                if app_lock_locked_bg.load(Ordering::Acquire) {
                                     audio_bg.stop_ringtone();
-                                }
-                                Err(err) => {
-                                    tracing::debug!(error = %err, "VoipRaw sidecar spawn skipped; falling back");
-                                    if let Ok(mut guard) = voip_active_call_bg.lock()
-                                        && guard.as_ref().is_some_and(|m| {
-                                            raw_cid
-                                                .as_deref()
-                                                .unwrap_or("")
-                                                .is_empty()
-                                                || m.call_id == raw_cid
-                                        })
-                                    {
-                                        *guard = None;
-                                    }
-                                    let _ = ev_tx_bg.send(
-                                        AppEvent::VoipSidecarHandlingIncoming { active: false },
+                                    let s = settings_bg.lock().await.clone();
+                                    notify_incoming_voip_window(
+                                        &s,
+                                        true,
+                                        hidden_locked,
+                                        window_visible_bg.load(Ordering::Relaxed),
                                     );
-                                    let _ = ev_tx_bg.send(AppEvent::VoipAvailability {
-                                        available: false,
-                                        exe_path: None,
-                                    });
-                                    if is_voip_incoming_offer_action(&act_lower) {
-                                        let s = settings_bg.lock().await;
-                                        let local_hour = chrono::Local::now().hour() as u8;
-                                        if !app_lock_locked_bg.load(Ordering::Acquire)
-                                            && !hidden_locked
-                                            && s.sound_enabled
-                                            && s.notification_volume > 0.001
-                                            && !s.is_in_dnd_window(local_hour)
-                                        {
-                                            audio_bg.start_ringtone(s.notification_volume);
-                                        }
-                                        notify_incoming_voip_window(
-                                            &s,
-                                            app_lock_locked_bg.load(Ordering::Acquire),
-                                            hidden_locked,
-                                            window_visible_bg.load(Ordering::Relaxed),
-                                        );
-                                        drop(s);
-                                        let _ = ev_tx_bg.send(AppEvent::IncomingVoipCall(
-                                            VoipCallDetail {
-                                                uid: raw_uid.clone().unwrap_or_default(),
-                                                group_id: raw_gid,
-                                                action: act_lower,
-                                                is_video,
-                                                call_id: raw_cid,
-                                                caller_id: caller_id.or(raw_uid),
-                                                callee_id: Some(my_uid.to_string()),
-                                                ts: (raw_ts_ms > 0).then_some(raw_ts_ms),
-                                                ..Default::default()
-                                            },
-                                        ));
+                                } else if !voip_bg.is_in_call() {
+                                    let s = settings_bg.lock().await;
+                                    let local_hour = chrono::Local::now().hour() as u8;
+                                    if !app_lock_locked_bg.load(Ordering::Acquire)
+                                        && !hidden_locked
+                                        && s.sound_enabled
+                                        && s.notification_volume > 0.001
+                                        && !s.is_in_dnd_window(local_hour)
+                                    {
+                                        audio_bg.start_ringtone(s.notification_volume);
                                     }
+                                    notify_incoming_voip_window(
+                                        &s,
+                                        app_lock_locked_bg.load(Ordering::Acquire),
+                                        hidden_locked,
+                                        window_visible_bg.load(Ordering::Relaxed),
+                                    );
+                                    drop(s);
+                                    let _ = ev_tx_bg.send(AppEvent::IncomingVoipCall(
+                                        VoipCallDetail {
+                                            uid: raw_uid.clone().unwrap_or_default(),
+                                            group_id: raw_gid,
+                                            action: act_lower,
+                                            is_video,
+                                            call_id: raw_cid,
+                                            caller_id: caller_id.or(raw_uid),
+                                            callee_id: Some(my_uid.to_string()),
+                                            ts: (raw_ts_ms > 0).then_some(raw_ts_ms),
+                                            ..Default::default()
+                                        },
+                                    ));
                                 }
                             }
                         }
@@ -35625,6 +34714,13 @@ async fn handle_authenticated_cmd(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            if action == CallSignalingAction::End
+                && sess.voip.is_in_call()
+                && (cid.is_none() || sess.voip.active_call_id().as_deref() == cid.as_deref())
+            {
+                sess.voip.hangup();
+                return;
+            }
             let Some(cid) = cid else {
                 emit(AppEvent::Toast {
                     text: "Thiếu mã cuộc gọi để thực hiện thao tác.".into(),
@@ -35632,6 +34728,11 @@ async fn handle_authenticated_cmd(
                 });
                 return;
             };
+            if action == CallSignalingAction::Cancel {
+                sess.voip
+                    .decline_incoming_call(uid, group_id, cid, is_video);
+                return;
+            }
             let client = sess.client.clone();
             let tx_clone = event_tx.clone();
             let ctx_clone = egui_ctx.clone();
@@ -35641,24 +34742,21 @@ async fn handle_authenticated_cmd(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
-                let call_type = if is_video { 2 } else { 1 };
                 let res = if let Some(ref gid) = clean_gid {
                     let payload = serde_json::json!({
                         "groupId": gid,
                         "callId": cid,
                     });
                     match action {
-                        CallSignalingAction::Ring => client.send_call_ring(gid, &cid).await,
-                        CallSignalingAction::Cancel => client.cancel_group_call(&payload).await,
-                        CallSignalingAction::End => client.end_group_call(&payload).await,
+                        CallSignalingAction::Ring => client.send_call_ring(gid, &cid).await.map(|_| ()),
+                        CallSignalingAction::End => client.end_group_call(&payload).await.map(|_| ()),
+                        CallSignalingAction::Cancel => Ok(()),
                     }
                 } else {
                     match action {
-                        CallSignalingAction::Ring => client.send_call_ring(&uid, &cid).await,
-                        CallSignalingAction::Cancel => {
-                            client.cancel_call(&uid, &cid, call_type).await
-                        }
-                        CallSignalingAction::End => client.end_call(&uid, &cid).await,
+                        CallSignalingAction::Ring => client.send_call_ring(&uid, &cid).await.map(|_| ()),
+                        CallSignalingAction::End => client.end_call(&uid, &cid).await.map(|_| ()),
+                        CallSignalingAction::Cancel => Ok(()),
                     }
                 };
                 if let Err(err) = res {
@@ -39801,18 +38899,7 @@ async fn handle_authenticated_cmd(
             peer_avatar,
         } => {
             audio.stop_ringtone();
-            start_1v1_voip_call(
-                sess,
-                db,
-                settings_state,
-                event_tx,
-                egui_ctx,
-                &peer_uid,
-                &peer_name,
-                &peer_avatar,
-                false,
-            )
-            .await;
+            start_1v1_voip_call(sess, db, &peer_uid, &peer_name, &peer_avatar, false);
         }
         UiCommand::StartVideoCall {
             peer_uid,
@@ -39820,18 +38907,7 @@ async fn handle_authenticated_cmd(
             peer_avatar,
         } => {
             audio.stop_ringtone();
-            start_1v1_voip_call(
-                sess,
-                db,
-                settings_state,
-                event_tx,
-                egui_ctx,
-                &peer_uid,
-                &peer_name,
-                &peer_avatar,
-                true,
-            )
-            .await;
+            start_1v1_voip_call(sess, db, &peer_uid, &peer_name, &peer_avatar, true);
         }
         UiCommand::StartGroupVoiceCall {
             group_id,
@@ -39842,15 +38918,13 @@ async fn handle_authenticated_cmd(
             start_group_voip_call(
                 sess,
                 db,
-                settings_state,
                 event_tx,
                 egui_ctx,
                 &group_id,
                 &group_name,
                 member_uids,
                 false,
-            )
-            .await;
+            );
         }
         UiCommand::StartGroupVideoCall {
             group_id,
@@ -39861,15 +38935,13 @@ async fn handle_authenticated_cmd(
             start_group_voip_call(
                 sess,
                 db,
-                settings_state,
                 event_tx,
                 egui_ctx,
                 &group_id,
                 &group_name,
                 member_uids,
                 true,
-            )
-            .await;
+            );
         }
         UiCommand::AcceptIncomingCall {
             call_id,
@@ -39880,125 +38952,46 @@ async fn handle_authenticated_cmd(
             group_id,
         } => {
             audio.stop_ringtone();
-            let (ui_language, mic_device_id, out_opt, cal) = {
-                let s = settings_state.lock().await;
-                (
-                    s.ui_language.clone(),
-                    s.mic_device_id.map(|id| id.to_string()),
-                    s.audio_output_device_id
-                        .clone()
-                        .filter(|d| !d.trim().is_empty()),
-                    VoipCalConfig::from_dsp(s.mic_noise_gate, s.mic_auto_gain),
-                )
-            };
-            let video_opt = sess
-                .selected_webcam_device_name
-                .lock()
-                .ok()
-                .and_then(|g| g.clone())
-                .filter(|d| !d.trim().is_empty());
-            let maybe_raw = sess
-                .voip_last_incoming_raw
-                .lock()
-                .ok()
-                .and_then(|g| g.clone())
-                .filter(|(ts, _)| Utc::now().timestamp_millis().saturating_sub(*ts) < 60_000)
-                .map(|(_, v)| v);
-            match ensure_voip_bridge_raw(
-                sess.account_gen,
-                &sess.client,
-                sess.self_user.as_ref(),
-                &sess.voip_bridge,
-                &ui_language,
-                mic_device_id,
-                out_opt,
-                video_opt,
-                cal,
-                &sess.internal_tx,
-                event_tx,
-            ) {
-                Ok(bridge) => {
-                    if let Some(raw) = maybe_raw {
-                        bridge.send_control_event(&raw);
-                    }
-                    if let Ok(mut guard) = sess.voip_active_call.lock() {
-                        *guard = Some(VoipActiveCallMeta {
-                            call_id: Some(call_id.clone()),
-                            peer_uid: (!caller_uid.trim().is_empty()).then_some(caller_uid.clone()),
-                            group_id: group_id.clone(),
-                            peer_name: caller_name.clone(),
-                            is_video,
-                            is_group,
-                        });
-                    }
-                    emit(AppEvent::VoipSidecarHandlingIncoming { active: false });
-                    emit(AppEvent::VoipSidecarState {
-                        in_call: true,
-                        peer_uid: (!caller_uid.trim().is_empty()).then_some(caller_uid),
-                        group_id,
-                        call_id: Some(call_id),
-                        peer_name: caller_name,
-                        is_video,
-                        is_group,
-                        status_text: "Đang kết nối cuộc gọi...".to_string(),
-                    });
-                }
-                Err(err) => {
-                    if let Ok(mut guard) = sess.voip_active_call.lock() {
-                        *guard = None;
-                    }
-                    emit(AppEvent::VoipSidecarHandlingIncoming { active: false });
-                    emit(AppEvent::VoipAvailability {
-                        available: false,
-                        exe_path: None,
-                    });
-                    emit(AppEvent::Toast {
-                        text: friendly_error_text("Không thể mở trình gọi", &err),
-                        is_error: true,
-                    });
-                }
+            let caller_avatar = if is_group {
+                group_id
+                    .as_deref()
+                    .and_then(|gid| db.get_group(gid).ok().flatten())
+                    .map(|g| g.avatar)
+                    .filter(|a| !a.trim().is_empty())
+            } else {
+                None
             }
+            .or_else(|| {
+                db.get_user(&caller_uid)
+                    .ok()
+                    .flatten()
+                    .map(|u| u.avatar)
+            })
+            .unwrap_or_default();
+            sess.voip.accept_incoming_call(
+                call_id,
+                caller_uid,
+                caller_name,
+                caller_avatar,
+                is_video,
+                is_group,
+                group_id,
+            );
         }
         UiCommand::EndActiveCall => {
             audio.stop_ringtone();
-            let bridge_opt = sess
-                .voip_bridge
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().cloned());
-            if let Some(bridge) = bridge_opt {
-                bridge.send_end_call();
-            }
-            if let Some(meta) = sess.voip_active_call.lock().ok().and_then(|mut g| g.take())
-                && let Some(cid) = meta.call_id.filter(|s| !s.trim().is_empty())
-            {
-                let client = sess.client.clone();
-                if let Some(gid) = meta.group_id.filter(|s| !s.trim().is_empty()) {
-                    tokio::spawn(async move {
-                        let payload = serde_json::json!({
-                            "groupId": gid,
-                            "callId": cid,
-                        });
-                        let _ = client.end_group_call(&payload).await;
-                    });
-                } else if let Some(peer) = meta.peer_uid.filter(|s| !s.trim().is_empty()) {
-                    tokio::spawn(async move {
-                        let _ = client.end_call(&peer, &cid).await;
-                    });
-                }
-            }
-            emit(AppEvent::VoipSidecarHandlingIncoming { active: false });
-            emit(AppEvent::VoipSidecarState {
-                in_call: false,
-                peer_uid: None,
-                group_id: None,
-                call_id: None,
-                peer_name: String::new(),
-                is_video: false,
-                is_group: false,
-                status_text: String::new(),
-            });
+            sess.voip.hangup();
         }
+        UiCommand::ToggleCallMicMute => {
+            sess.voip.toggle_mic_mute();
+        }
+        UiCommand::ToggleCallSpeakerMute => {
+            sess.voip.toggle_speaker_muted();
+        }
+        UiCommand::ToggleCallCamera => {
+            sess.voip.toggle_camera();
+        }
+        UiCommand::ToggleCallMinimized => {}
         UiCommand::UpgradeThreadE2ee { peer_uid } => {
             let e2ee = sess.e2ee.clone();
             let db_clone = db.clone();
@@ -40961,58 +39954,14 @@ async fn handle_authenticated_cmd(
     let _ = settings_state;
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn start_1v1_voip_call(
+fn start_1v1_voip_call(
     sess: &ActiveSession,
     db: &ZaloDb,
-    settings_state: &Arc<Mutex<AppSettings>>,
-    event_tx: &mpsc::UnboundedSender<AppEvent>,
-    egui_ctx: &egui::Context,
     peer_uid: &str,
     peer_name: &str,
     peer_avatar: &str,
     is_video: bool,
 ) {
-    let (ui_language, mic_device_id, out_opt, cal) = {
-        let s = settings_state.lock().await;
-        (
-            s.ui_language.clone(),
-            s.mic_device_id.map(|id| id.to_string()),
-            s.audio_output_device_id
-                .clone()
-                .filter(|d| !d.trim().is_empty()),
-            VoipCalConfig::from_dsp(s.mic_noise_gate, s.mic_auto_gain),
-        )
-    };
-    let video_opt = sess
-        .selected_webcam_device_name
-        .lock()
-        .ok()
-        .and_then(|g| g.clone())
-        .filter(|d| !d.trim().is_empty());
-    let bridge = match ensure_voip_bridge_raw(
-        sess.account_gen,
-        &sess.client,
-        sess.self_user.as_ref(),
-        &sess.voip_bridge,
-        &ui_language,
-        mic_device_id,
-        out_opt,
-        video_opt,
-        cal,
-        &sess.internal_tx,
-        event_tx,
-    ) {
-        Ok(b) => b,
-        Err(err) => {
-            let _ = event_tx.send(AppEvent::Toast {
-                text: friendly_error_text("Không khởi chạy được trình gọi", &err),
-                is_error: true,
-            });
-            egui_ctx.request_repaint();
-            return;
-        }
-    };
     let user_row = db.get_user(peer_uid).ok().flatten();
     let final_name = if !peer_name.trim().is_empty() {
         peer_name.trim().to_string()
@@ -41030,49 +39979,14 @@ async fn start_1v1_voip_call(
     } else {
         user_row.map(|u| u.avatar).unwrap_or_default()
     };
-    if let Ok(mut guard) = sess.voip_active_call.lock() {
-        *guard = Some(VoipActiveCallMeta {
-            call_id: None,
-            peer_uid: Some(peer_uid.to_string()),
-            group_id: None,
-            peer_name: final_name.clone(),
-            is_video,
-            is_group: false,
-        });
-    }
-    let call_type = if is_video {
-        VoipCallType::Video1v1
-    } else {
-        VoipCallType::Audio1v1
-    };
-    bridge.send_make_call(
-        vec![serde_json::json!({
-            "uid": peer_uid,
-            "name": final_name,
-            "avatar": final_avatar,
-        })],
-        call_type,
-        None,
-    );
-    let _ = event_tx.send(AppEvent::VoipSidecarHandlingIncoming { active: false });
-    let _ = event_tx.send(AppEvent::VoipSidecarState {
-        in_call: true,
-        peer_uid: Some(peer_uid.to_string()),
-        group_id: None,
-        call_id: None,
-        peer_name: final_name,
-        is_video,
-        is_group: false,
-        status_text: "Đang gọi...".to_string(),
-    });
-    egui_ctx.request_repaint();
+    sess.voip
+        .start_1v1_call(peer_uid.to_string(), final_name, final_avatar, is_video);
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn start_group_voip_call(
+fn start_group_voip_call(
     sess: &ActiveSession,
     db: &ZaloDb,
-    settings_state: &Arc<Mutex<AppSettings>>,
     event_tx: &mpsc::UnboundedSender<AppEvent>,
     egui_ctx: &egui::Context,
     group_id: &str,
@@ -41087,13 +40001,15 @@ async fn start_group_voip_call(
         .map(|u| u.trim().to_string())
         .filter(|uid| !uid.is_empty() && uid != my_uid && seen_uids.insert(uid.clone()))
         .collect();
+    let grp_row = db.get_group(group_id).ok().flatten();
     if resolved_uids.is_empty()
-        && let Ok(Some(grp)) = db.get_group(group_id)
+        && let Some(ref grp) = grp_row
     {
         for uid in grp
             .member_ids
-            .into_iter()
-            .chain(grp.members.into_iter().map(|m| m.uid))
+            .iter()
+            .cloned()
+            .chain(grp.members.iter().map(|m| m.uid.clone()))
         {
             let clean = uid.trim().to_string();
             if !clean.is_empty() && clean != my_uid && seen_uids.insert(clean.clone()) {
@@ -41101,31 +40017,7 @@ async fn start_group_voip_call(
             }
         }
     }
-    let partners: Vec<serde_json::Value> = resolved_uids
-        .into_iter()
-        .take(32)
-        .map(|uid| {
-            let u = db.get_user(&uid).ok().flatten();
-            let name = u
-                .as_ref()
-                .map(|r| {
-                    if !r.display_name.trim().is_empty() {
-                        r.display_name.clone()
-                    } else {
-                        r.zalo_name.clone()
-                    }
-                })
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| uid.clone());
-            let avatar = u.map(|r| r.avatar).unwrap_or_default();
-            serde_json::json!({
-                "uid": uid,
-                "name": name,
-                "avatar": avatar,
-            })
-        })
-        .collect();
-    if partners.is_empty() {
+    if resolved_uids.is_empty() {
         let _ = event_tx.send(AppEvent::Toast {
             text: "Không tìm thấy thành viên nhóm để bắt đầu cuộc gọi.".into(),
             is_error: true,
@@ -41133,81 +40025,24 @@ async fn start_group_voip_call(
         egui_ctx.request_repaint();
         return;
     }
-    let (ui_language, mic_device_id, out_opt, cal) = {
-        let s = settings_state.lock().await;
-        (
-            s.ui_language.clone(),
-            s.mic_device_id.map(|id| id.to_string()),
-            s.audio_output_device_id
-                .clone()
-                .filter(|d| !d.trim().is_empty()),
-            VoipCalConfig::from_dsp(s.mic_noise_gate, s.mic_auto_gain),
-        )
-    };
-    let video_opt = sess
-        .selected_webcam_device_name
-        .lock()
-        .ok()
-        .and_then(|g| g.clone())
-        .filter(|d| !d.trim().is_empty());
-    let bridge = match ensure_voip_bridge_raw(
-        sess.account_gen,
-        &sess.client,
-        sess.self_user.as_ref(),
-        &sess.voip_bridge,
-        &ui_language,
-        mic_device_id,
-        out_opt,
-        video_opt,
-        cal,
-        &sess.internal_tx,
-        event_tx,
-    ) {
-        Ok(b) => b,
-        Err(err) => {
-            let _ = event_tx.send(AppEvent::Toast {
-                text: friendly_error_text("Không khởi chạy được trình gọi nhóm", &err),
-                is_error: true,
-            });
-            egui_ctx.request_repaint();
-            return;
-        }
-    };
-    if let Ok(mut guard) = sess.voip_active_call.lock() {
-        *guard = Some(VoipActiveCallMeta {
-            call_id: None,
-            peer_uid: None,
-            group_id: Some(group_id.to_string()),
-            peer_name: group_name.to_string(),
-            is_video,
-            is_group: true,
-        });
-    }
-    let call_type = if is_video {
-        VoipCallType::GroupVideo
+    let final_name = if !group_name.trim().is_empty() {
+        group_name.trim().to_string()
     } else {
-        VoipCallType::GroupAudio
+        grp_row
+            .as_ref()
+            .map(|g| g.name.clone())
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| group_id.to_string())
     };
-    bridge.send_make_call(
-        partners,
-        call_type,
-        Some(serde_json::json!({
-            "groupId": group_id,
-            "name": group_name,
-        })),
-    );
-    let _ = event_tx.send(AppEvent::VoipSidecarHandlingIncoming { active: false });
-    let _ = event_tx.send(AppEvent::VoipSidecarState {
-        in_call: true,
-        peer_uid: None,
-        group_id: Some(group_id.to_string()),
-        call_id: None,
-        peer_name: group_name.to_string(),
+    let group_avatar = grp_row.map(|g| g.avatar).unwrap_or_default();
+    let capped_uids: Vec<String> = resolved_uids.into_iter().take(32).collect();
+    sess.voip.start_group_call(
+        group_id.to_string(),
+        final_name,
+        group_avatar,
+        capped_uids,
         is_video,
-        is_group: true,
-        status_text: "Đang gọi nhóm...".to_string(),
-    });
-    egui_ctx.request_repaint();
+    );
 }
 
 #[allow(clippy::too_many_arguments)]

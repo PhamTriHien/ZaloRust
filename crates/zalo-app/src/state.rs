@@ -1244,19 +1244,39 @@ pub enum ZCloudMediaFilter {
     Files,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VoipCallPhase {
+    #[default]
+    Idle,
+    OutgoingDialing,
+    OutgoingRinging,
+    Connecting,
+    Active,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct VoipUiState {
-    pub sidecar_available: bool,
-    pub sidecar_path: Option<String>,
-    pub sidecar_active: bool,
+    pub phase: VoipCallPhase,
     pub in_call: bool,
     pub call_id: Option<String>,
     pub peer_uid: Option<String>,
     pub group_id: Option<String>,
     pub peer_name: String,
+    pub peer_avatar: String,
     pub is_video: bool,
     pub is_group: bool,
     pub status_text: String,
+    pub connected_at_ms: Option<i64>,
+    pub mic_muted: bool,
+    pub speaker_muted: bool,
+    pub camera_enabled: bool,
+    pub remote_camera_enabled: bool,
+    pub minimized: bool,
+    pub local_mic_level: f32,
+    pub remote_audio_level: f32,
+    pub local_video_frame: Option<(u32, u32, Vec<u8>)>,
+    pub remote_video_frame: Option<(u32, u32, Vec<u8>)>,
+    pub video_frame_rev: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -5039,6 +5059,10 @@ pub enum UiCommand {
     },
     EndActiveCall,
     DismissIncomingCall,
+    ToggleCallMicMute,
+    ToggleCallSpeakerMute,
+    ToggleCallCamera,
+    ToggleCallMinimized,
     UpgradeThreadE2ee {
         peer_uid: String,
     },
@@ -5764,22 +5788,31 @@ pub enum AppEvent {
     MessageStatusRefreshed {
         thread: ThreadKey,
     },
-    VoipAvailability {
-        available: bool,
-        exe_path: Option<String>,
-    },
-    VoipSidecarState {
-        in_call: bool,
+    VoipCallStateChanged {
+        phase: VoipCallPhase,
+        call_id: Option<String>,
         peer_uid: Option<String>,
         group_id: Option<String>,
-        call_id: Option<String>,
         peer_name: String,
+        peer_avatar: String,
         is_video: bool,
         is_group: bool,
         status_text: String,
+        connected_at_ms: Option<i64>,
+        mic_muted: bool,
+        speaker_muted: bool,
+        camera_enabled: bool,
+        remote_camera_enabled: bool,
     },
-    VoipSidecarHandlingIncoming {
-        active: bool,
+    VoipVideoFrame {
+        is_local: bool,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+    VoipAudioLevels {
+        local_level: f32,
+        remote_level: f32,
     },
     E2eeStatusUpdated {
         initialized: bool,
@@ -10871,17 +10904,27 @@ mod tests {
         };
 
         st.voip = VoipUiState {
-            sidecar_available: true,
-            sidecar_path: Some("ZaloCall.exe".into()),
-            sidecar_active: true,
+            phase: VoipCallPhase::Active,
             in_call: true,
             call_id: Some("c1".into()),
             peer_uid: Some("u2".into()),
             group_id: Some("g1".into()),
             peer_name: "Minh".into(),
+            peer_avatar: "https://ava.jpg".into(),
             is_video: true,
             is_group: true,
             status_text: "Connected".into(),
+            connected_at_ms: Some(12345),
+            mic_muted: true,
+            speaker_muted: true,
+            camera_enabled: true,
+            remote_camera_enabled: true,
+            minimized: true,
+            local_mic_level: 0.4,
+            remote_audio_level: 0.6,
+            local_video_frame: Some((2, 2, vec![1; 16])),
+            remote_video_frame: Some((2, 2, vec![2; 16])),
+            video_frame_rev: 9,
         };
         st.e2ee = E2eeUiState {
             initialized: true,
@@ -10946,17 +10989,27 @@ mod tests {
         assert!(st.app_lock.unlock_error.is_none());
         assert_eq!(st.app_lock.last_activity_ms, 0);
 
-        assert!(!st.voip.sidecar_available);
-        assert!(st.voip.sidecar_path.is_none());
-        assert!(!st.voip.sidecar_active);
+        assert_eq!(st.voip.phase, VoipCallPhase::Idle);
         assert!(!st.voip.in_call);
         assert!(st.voip.call_id.is_none());
         assert!(st.voip.peer_uid.is_none());
         assert!(st.voip.group_id.is_none());
         assert!(st.voip.peer_name.is_empty());
+        assert!(st.voip.peer_avatar.is_empty());
         assert!(!st.voip.is_video);
         assert!(!st.voip.is_group);
         assert!(st.voip.status_text.is_empty());
+        assert!(st.voip.connected_at_ms.is_none());
+        assert!(!st.voip.mic_muted);
+        assert!(!st.voip.speaker_muted);
+        assert!(!st.voip.camera_enabled);
+        assert!(!st.voip.remote_camera_enabled);
+        assert!(!st.voip.minimized);
+        assert_eq!(st.voip.local_mic_level, 0.0);
+        assert_eq!(st.voip.remote_audio_level, 0.0);
+        assert!(st.voip.local_video_frame.is_none());
+        assert!(st.voip.remote_video_frame.is_none());
+        assert_eq!(st.voip.video_frame_rev, 0);
 
         assert!(!st.e2ee.initialized);
         assert_eq!(st.e2ee.device_id, 0);

@@ -17,8 +17,8 @@ use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Storage::Streams::{DataReader, DataWriter, InMemoryRandomAccessStream};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
-    WAIT_OBJECT_0,
+    CloseHandle, E_NOTIMPL, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE, RPC_E_CHANGED_MODE,
+    S_FALSE, S_OK, VARIANT_FALSE, VARIANT_TRUE, WAIT_OBJECT_0,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
@@ -54,10 +54,14 @@ use windows::Win32::Media::Audio::{
     waveInUnprepareHeader,
 };
 use windows::Win32::Media::MediaFoundation::{
-    IMF2DBuffer, IMFActivate, IMFAttributes, IMFMediaBuffer, IMFMediaSource, IMFMediaType,
-    IMFSample, IMFSinkWriter, IMFSourceReader, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
-    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
-    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+    CLSID_MSH264DecoderMFT, CLSID_MSH264EncoderMFT, CODECAPI_AVEncCommonRateControlMode,
+    CODECAPI_AVEncCommonRealTime, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame,
+    CODECAPI_AVLowLatencyMode, ICodecAPI, IMF2DBuffer, IMFActivate, IMFAttributes, IMFMediaBuffer,
+    IMFMediaSource, IMFMediaType, IMFSample, IMFSinkWriter, IMFSourceReader, IMFTransform,
+    MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_E_NOTACCEPTING,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
     MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE,
     MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
     MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE,
@@ -68,13 +72,20 @@ use windows::Win32::Media::MediaFoundation::{
     MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
     MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
     MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
-    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_TRANSCODE_CONTAINERTYPE, MF_VERSION,
-    MFAudioFormat_AAC, MFAudioFormat_Float, MFAudioFormat_PCM, MFCreateAttributes,
-    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_TRANSCODE_CONTAINERTYPE,
+    MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFAudioFormat_AAC,
+    MFAudioFormat_Float, MFAudioFormat_PCM, MFCreateAttributes, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
     MFCreateSourceReaderFromMediaSource, MFCreateSourceReaderFromURL, MFEnumDeviceSources,
     MFMediaType_Audio, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup,
-    MFTranscodeContainerType_MPEG4, MFVideoArea, MFVideoFormat_ARGB32, MFVideoFormat_H264,
-    MFVideoFormat_NV12, MFVideoFormat_RGB32, MFVideoFormat_YUY2, MFVideoInterlace_Progressive,
+    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
+    MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
+    MFT_OUTPUT_STREAM_INFO, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO,
+    MFTEnumEx, MFTranscodeContainerType_MPEG4, MFVideoArea, MFVideoFormat_ARGB32,
+    MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoFormat_RGB32, MFVideoFormat_YUY2,
+    MFVideoInterlace_Progressive, eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Base,
     eAVEncH264VProfile_Main,
 };
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
@@ -91,7 +102,9 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::Threading::{
     CreateEventW, SetEvent, WaitForMultipleObjects,
 };
-use windows::Win32::System::Variant::{VT_I8, VT_UI8};
+use windows::Win32::System::Variant::{
+    VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_I8, VT_UI4, VT_UI8, VariantClear,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
@@ -4480,13 +4493,25 @@ fn read_webcam_stream_format(reader: &IMFSourceReader) -> Result<WebcamStreamFor
     })
 }
 
-fn negotiate_webcam_stream_format(reader: &IMFSourceReader) -> Result<WebcamStreamFormat, String> {
-    let preferred_subtypes = [
-        MFVideoFormat_RGB32,
-        MFVideoFormat_ARGB32,
-        MFVideoFormat_NV12,
-        MFVideoFormat_YUY2,
-    ];
+fn negotiate_webcam_stream_format(
+    reader: &IMFSourceReader,
+    prefer_nv12: bool,
+) -> Result<WebcamStreamFormat, String> {
+    let preferred_subtypes = if prefer_nv12 {
+        [
+            MFVideoFormat_NV12,
+            MFVideoFormat_YUY2,
+            MFVideoFormat_RGB32,
+            MFVideoFormat_ARGB32,
+        ]
+    } else {
+        [
+            MFVideoFormat_RGB32,
+            MFVideoFormat_ARGB32,
+            MFVideoFormat_NV12,
+            MFVideoFormat_YUY2,
+        ]
+    };
     let mut configured = false;
     for subtype in preferred_subtypes {
         if let Ok(target_type) = unsafe { MFCreateMediaType() } {
@@ -4541,6 +4566,195 @@ fn negotiate_webcam_stream_format(reader: &IMFSourceReader) -> Result<WebcamStre
         return Err("Camera không hỗ trợ định dạng RGB32, ARGB32, NV12 hoặc YUY2".to_string());
     }
     read_webcam_stream_format(reader)
+}
+
+fn negotiate_voip_webcam_stream_format(
+    reader: &IMFSourceReader,
+    target_w: u32,
+    target_h: u32,
+) -> Result<WebcamStreamFormat, String> {
+    struct NativeCandidate {
+        native_type: IMFMediaType,
+        subtype: GUID,
+        width: u32,
+        height: u32,
+        packed_fps: Option<u64>,
+        low_fps_penalty: u8,
+        size_diff: i64,
+        format_rank: u8,
+        undersize_penalty: u8,
+        fps_neg: i64,
+    }
+
+    let mut candidates = Vec::new();
+    for idx in 0..128u32 {
+        let Ok(native_type) =
+            (unsafe { reader.GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, idx) })
+        else {
+            break;
+        };
+        let attrs: &IMFAttributes = (&native_type).into();
+        let Ok(subtype) = (unsafe { attrs.GetGUID(&MF_MT_SUBTYPE) }) else {
+            continue;
+        };
+        let Ok(packed_size) = (unsafe { attrs.GetUINT64(&MF_MT_FRAME_SIZE) }) else {
+            continue;
+        };
+        let width = (packed_size >> 32) as u32;
+        let height = (packed_size & 0xFFFF_FFFF) as u32;
+        if width < 2 || height < 2 {
+            continue;
+        }
+        let packed_fps = unsafe { attrs.GetUINT64(&MF_MT_FRAME_RATE) }.ok();
+        let fps = packed_fps
+            .map(|p| {
+                let num = (p >> 32) as u32;
+                let den = (p & 0xFFFF_FFFF) as u32;
+                if den > 0 {
+                    f64::from(num) / f64::from(den)
+                } else {
+                    0.0
+                }
+            })
+            .unwrap_or(30.0);
+        let format_rank = if subtype == MFVideoFormat_NV12 {
+            0
+        } else if subtype == MFVideoFormat_YUY2 {
+            1
+        } else if subtype == MFVideoFormat_RGB32 || subtype == MFVideoFormat_ARGB32 {
+            2
+        } else {
+            3
+        };
+        let low_fps_penalty = u8::from(fps < 14.5);
+        let size_diff = (i64::from(width) - i64::from(target_w)).abs()
+            + (i64::from(height) - i64::from(target_h)).abs();
+        let undersize_penalty = u8::from(width < target_w || height < target_h);
+        let fps_neg = -((fps.min(120.0) * 100.0) as i64);
+
+        candidates.push(NativeCandidate {
+            native_type,
+            subtype,
+            width,
+            height,
+            packed_fps,
+            low_fps_penalty,
+            size_diff,
+            format_rank,
+            undersize_penalty,
+            fps_neg,
+        });
+    }
+
+    candidates.sort_by_key(|c| {
+        (
+            c.low_fps_penalty,
+            c.size_diff,
+            c.format_rank,
+            c.undersize_penalty,
+            c.fps_neg,
+        )
+    });
+
+    for cand in &candidates {
+        if let Ok(nv12_type) = unsafe { MFCreateMediaType() } {
+            let attrs: &IMFAttributes = (&nv12_type).into();
+            let set_res = unsafe {
+                attrs
+                    .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                    .and_then(|()| attrs.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12))
+                    .and_then(|()| {
+                        attrs.SetUINT64(
+                            &MF_MT_FRAME_SIZE,
+                            pack_u32_pair(cand.width, cand.height),
+                        )
+                    })
+                    .and_then(|()| {
+                        if let Some(fps_val) = cand.packed_fps {
+                            attrs.SetUINT64(&MF_MT_FRAME_RATE, fps_val)
+                        } else {
+                            Ok(())
+                        }
+                    })
+                    .and_then(|()| {
+                        reader.SetCurrentMediaType(
+                            MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                            None,
+                            &nv12_type,
+                        )
+                    })
+            };
+            if set_res.is_ok()
+                && let Ok(fmt) = read_webcam_stream_format(reader)
+            {
+                return Ok(fmt);
+            }
+        }
+
+        if subtype_to_webcam_pixel_format(&cand.subtype).is_some()
+            && unsafe {
+                reader.SetCurrentMediaType(
+                    MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                    None,
+                    &cand.native_type,
+                )
+            }
+            .is_ok()
+            && let Ok(fmt) = read_webcam_stream_format(reader)
+        {
+            return Ok(fmt);
+        }
+    }
+
+    negotiate_webcam_stream_format(reader, true)
+}
+
+fn extract_packed_nv12_even(
+    raw: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let even_w = (width & !1) as usize;
+    let even_h = (height & !1) as usize;
+    if even_w < 2 || even_h < 2 {
+        return Err("Độ phân giải camera quá nhỏ để xử lý NV12".to_string());
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let min_uv_row_bytes = w.div_ceil(2) * 2;
+    if stride < w || stride < min_uv_row_bytes {
+        return Err("Stride khung hình NV12 nhỏ hơn yêu cầu".to_string());
+    }
+    let y_plane_bytes = stride
+        .checked_mul(h)
+        .ok_or_else(|| "Kích thước mặt phẳng Y NV12 bị tràn".to_string())?;
+    let uv_rows = h.div_ceil(2);
+    let required = y_plane_bytes
+        .checked_add(stride.saturating_mul(uv_rows.saturating_sub(1)))
+        .and_then(|v| v.checked_add(min_uv_row_bytes))
+        .ok_or_else(|| "Kích thước bộ đệm NV12 bị tràn".to_string())?;
+    if raw.len() < required {
+        return Err("Bộ đệm khung hình NV12 quá ngắn".to_string());
+    }
+
+    let out_y_bytes = even_w * even_h;
+    let out_uv_rows = even_h / 2;
+    let out_len = out_y_bytes + out_uv_rows * even_w;
+    if stride == even_w && h == even_h {
+        return Ok((even_w as u32, even_h as u32, raw[..out_len].to_vec()));
+    }
+
+    let mut out = Vec::with_capacity(out_len);
+    for row in 0..even_h {
+        let start = row * stride;
+        out.extend_from_slice(&raw[start..start + even_w]);
+    }
+    for row in 0..out_uv_rows {
+        let start = y_plane_bytes + row * stride;
+        out.extend_from_slice(&raw[start..start + even_w]);
+    }
+    Ok((even_w as u32, even_h as u32, out))
 }
 
 fn decode_webcam_buffer_to_rgba(raw: &[u8], fmt: WebcamStreamFormat) -> Result<Vec<u8>, String> {
@@ -4611,9 +4825,52 @@ pub struct WebcamCaptureSession {
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
+fn resolve_webcam_device_index(device_name: Option<&str>) -> usize {
+    let Some(target) = device_name.map(str::trim).filter(|s| !s.is_empty()) else {
+        return 0;
+    };
+    let devices = list_video_capture_devices();
+    if let Some(dev) = devices
+        .iter()
+        .find(|d| d.name.eq_ignore_ascii_case(target) || d.symbolic_link.eq_ignore_ascii_case(target))
+    {
+        return dev.index;
+    }
+    let lower = target.to_ascii_lowercase();
+    if let Some(dev) = devices
+        .iter()
+        .find(|d| d.name.to_ascii_lowercase().contains(&lower))
+    {
+        return dev.index;
+    }
+    0
+}
+
 impl WebcamCaptureSession {
     /// Opens the webcam at `device_index` and starts capturing live RGBA preview frames.
     pub fn start(device_index: usize) -> anyhow::Result<Self> {
+        Self::start_inner(device_index, None, None)
+    }
+
+    /// Opens the named (or default) webcam and streams even-cropped NV12 frames for VoIP encoding
+    /// while also updating `latest_frame` RGBA for local PiP preview.
+    pub fn start_for_voip(
+        device_name: Option<&str>,
+        target_w: u32,
+        target_h: u32,
+        nv12_tx: std::sync::mpsc::SyncSender<(u32, u32, Vec<u8>)>,
+    ) -> anyhow::Result<Self> {
+        let device_index = resolve_webcam_device_index(device_name);
+        let safe_w = target_w.max(2) & !1;
+        let safe_h = target_h.max(2) & !1;
+        Self::start_inner(device_index, Some((safe_w, safe_h)), Some(nv12_tx))
+    }
+
+    fn start_inner(
+        device_index: usize,
+        voip_target: Option<(u32, u32)>,
+        voip_nv12_tx: Option<std::sync::mpsc::SyncSender<(u32, u32, Vec<u8>)>>,
+    ) -> anyhow::Result<Self> {
         let latest_frame = Arc::new(Mutex::new(None));
         let recording = Arc::new(Mutex::new(WebcamRecordingState::default()));
         let recording_active = Arc::new(AtomicBool::new(false));
@@ -4636,6 +4893,8 @@ impl WebcamCaptureSession {
             .spawn(move || {
                 run_webcam_capture_loop(
                     device_index,
+                    voip_target,
+                    voip_nv12_tx,
                     w_latest,
                     w_rec,
                     w_rec_active,
@@ -4869,6 +5128,8 @@ fn record_webcam_disconnect(
 #[allow(clippy::too_many_arguments)]
 fn run_webcam_capture_loop(
     device_index: usize,
+    voip_target: Option<(u32, u32)>,
+    voip_nv12_tx: Option<std::sync::mpsc::SyncSender<(u32, u32, Vec<u8>)>>,
     latest_frame: WebcamFrameSlot,
     recording: Arc<Mutex<WebcamRecordingState>>,
     recording_active: Arc<AtomicBool>,
@@ -4973,7 +5234,11 @@ fn run_webcam_capture_loop(
         return;
     }
 
-    let mut fmt = match negotiate_webcam_stream_format(&reader) {
+    let mut fmt = match if let Some((tw, th)) = voip_target {
+        negotiate_voip_webcam_stream_format(&reader, tw, th)
+    } else {
+        negotiate_webcam_stream_format(&reader, false)
+    } {
         Ok(f) => f,
         Err(e) => {
             let _ = init_tx.send(Err(anyhow::anyhow!(e)));
@@ -5043,6 +5308,11 @@ fn run_webcam_capture_loop(
                 continue;
             }
             let raw = unsafe { std::slice::from_raw_parts(ptr, cur_len as usize) };
+            let voip_nv12 = if voip_nv12_tx.is_some() && fmt.pixel_format == WebcamPixelFormat::Nv12 {
+                extract_packed_nv12_even(raw, fmt.width, fmt.height, fmt.abs_stride).ok()
+            } else {
+                None
+            };
             let decoded = decode_webcam_buffer_to_rgba(raw, fmt);
             drop(lock_guard);
 
@@ -5050,7 +5320,19 @@ fn run_webcam_capture_loop(
                 continue;
             };
 
-            if recording_active.load(Ordering::Acquire)
+            let rec_active = recording_active.load(Ordering::Acquire);
+            if let Some(ref tx) = voip_nv12_tx {
+                if let Some((even_w, even_h, nv12)) = voip_nv12 {
+                    let _ = tx.try_send((even_w, even_h, nv12));
+                } else if let Ok((even_w, even_h, even_rgba)) =
+                    crop_rgba_even(&rgba, fmt.width, fmt.height)
+                    && let Ok(nv12) = rgba_to_nv12(&even_rgba, even_w, even_h)
+                {
+                    let _ = tx.try_send((even_w, even_h, nv12));
+                }
+            }
+
+            if rec_active
                 && let Ok((even_w, even_h, even_rgba)) = crop_rgba_even(&rgba, fmt.width, fmt.height)
                 && let Ok(nv12) = rgba_to_nv12(&even_rgba, even_w, even_h)
             {
@@ -5105,6 +5387,16 @@ fn configure_h264_output_type(
     fps: u32,
     bitrate: u32,
 ) -> anyhow::Result<IMFMediaType> {
+    configure_h264_output_type_with_profile(width, height, fps, bitrate, eAVEncH264VProfile_Main.0 as u32)
+}
+
+fn configure_h264_output_type_with_profile(
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate: u32,
+    profile: u32,
+) -> anyhow::Result<IMFMediaType> {
     let media_type = unsafe { MFCreateMediaType() }
         .map_err(|e| anyhow::anyhow!("Không tạo được kiểu đầu ra H.264: {e}"))?;
     let attrs: &IMFAttributes = (&media_type).into();
@@ -5117,7 +5409,7 @@ fn configure_h264_output_type(
             attrs.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(width, height))?;
             attrs.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps, 1))?;
             attrs.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))?;
-            attrs.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32)?;
+            attrs.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
         }
         Ok(())
     })()
@@ -5405,6 +5697,988 @@ fn encode_nv12_frames_to_h264_mp4(
     }
     cleanup_guard.disarm();
     Ok(out_path)
+}
+
+const VOIP_CAPTURE_BUFFER_COUNT: usize = 6;
+
+/// Real-time 20 ms WinMM `waveIn*` PCM audio capture stream for VoIP calls.
+pub struct VoipPcmCapture {
+    stopped: Arc<AtomicBool>,
+    stop_event: SendHandle,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl VoipPcmCapture {
+    /// Starts capturing 16-bit PCM audio in 20 ms chunks from `device_index` (or default `WAVE_MAPPER`).
+    pub fn start(
+        device_index: Option<u32>,
+        sample_rate: u32,
+        channels: u16,
+        pcm_tx: std::sync::mpsc::SyncSender<Vec<i16>>,
+    ) -> anyhow::Result<Self> {
+        if sample_rate == 0 || channels == 0 {
+            return Err(anyhow::anyhow!(
+                "Thông số thu âm VoIP không hợp lệ ({sample_rate} Hz, {channels} kênh)"
+            ));
+        }
+        if unsafe { waveInGetNumDevs() } == 0 {
+            return Err(anyhow::anyhow!(
+                "Không tìm thấy micro. Vui lòng kết nối thiết bị thu âm."
+            ));
+        }
+
+        let stop_event_handle = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+            .map_err(|e| anyhow::anyhow!("Không tạo được tín hiệu dừng thu âm VoIP: {e}"))?;
+        let stop_event = SendHandle::from_handle(stop_event_handle);
+        let worker_stop_event = SendHandle::from_handle(stop_event_handle);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let worker_stopped = Arc::clone(&stopped);
+        let (init_tx, init_rx) = mpsc::sync_channel::<anyhow::Result<()>>(1);
+
+        let worker = thread::Builder::new()
+            .name("zalo-voip-mic".to_string())
+            .spawn(move || {
+                run_voip_wavein_loop(
+                    device_index,
+                    sample_rate,
+                    channels,
+                    pcm_tx,
+                    worker_stop_event,
+                    worker_stopped,
+                    init_tx,
+                );
+            })
+            .map_err(|e| {
+                let _ = unsafe { CloseHandle(stop_event_handle) };
+                anyhow::anyhow!("Không khởi tạo được luồng thu âm VoIP: {e}")
+            })?;
+
+        match init_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                stopped,
+                stop_event,
+                worker: Mutex::new(Some(worker)),
+            }),
+            Ok(Err(err)) => {
+                stopped.store(true, Ordering::Release);
+                let _ = unsafe { SetEvent(stop_event_handle) };
+                let _ = worker.join();
+                let _ = unsafe { CloseHandle(stop_event_handle) };
+                Err(err)
+            }
+            Err(_) => {
+                stopped.store(true, Ordering::Release);
+                let _ = unsafe { SetEvent(stop_event_handle) };
+                let _ = worker.join();
+                let _ = unsafe { CloseHandle(stop_event_handle) };
+                Err(anyhow::anyhow!("Luồng thu âm VoIP dừng đột ngột khi khởi động"))
+            }
+        }
+    }
+
+    /// Signals the WinMM capture loop to stop and joins its worker thread.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        let h = self.stop_event.as_handle();
+        if !h.is_invalid() {
+            let _ = unsafe { SetEvent(h) };
+        }
+        if let Ok(mut guard) = self.worker.lock()
+            && let Some(handle) = guard.take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for VoipPcmCapture {
+    fn drop(&mut self) {
+        self.stop();
+        let h = self.stop_event.as_handle();
+        if !h.is_invalid() {
+            let _ = unsafe { CloseHandle(h) };
+            self.stop_event = SendHandle::from_handle(HANDLE::default());
+        }
+    }
+}
+
+fn run_voip_wavein_loop(
+    device_index: Option<u32>,
+    sample_rate: u32,
+    channels: u16,
+    pcm_tx: mpsc::SyncSender<Vec<i16>>,
+    stop_event_send: SendHandle,
+    stopped: Arc<AtomicBool>,
+    init_tx: mpsc::SyncSender<anyhow::Result<()>>,
+) {
+    let stop_event = stop_event_send.as_handle();
+    let chunk_frames = (sample_rate / 50).max(1);
+    let chunk_bytes = (chunk_frames as usize)
+        .saturating_mul(usize::from(channels))
+        .saturating_mul(2);
+    let Ok(chunk_bytes_u32) = u32::try_from(chunk_bytes) else {
+        let _ = init_tx.send(Err(anyhow::anyhow!("Kích thước bộ đệm VoIP vượt giới hạn")));
+        return;
+    };
+
+    let data_event = match unsafe { CreateEventW(None, false, false, PCWSTR::null()) } {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = init_tx.send(Err(anyhow::anyhow!(
+                "Không tạo được sự kiện bộ đệm thu âm VoIP: {e}"
+            )));
+            return;
+        }
+    };
+    let _data_event_guard = HandleGuard(data_event);
+
+    let block_align = channels.saturating_mul(2);
+    let wfx = WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_PCM as u16,
+        nChannels: channels,
+        nSamplesPerSec: sample_rate,
+        nAvgBytesPerSec: sample_rate.saturating_mul(u32::from(block_align)),
+        nBlockAlign: block_align,
+        wBitsPerSample: 16,
+        cbSize: 0,
+    };
+
+    let mut hwi = HWAVEIN::default();
+    let target_device_id = device_index.unwrap_or(WAVE_MAPPER);
+    let open_res = unsafe {
+        waveInOpen(
+            Some(&mut hwi),
+            target_device_id,
+            &wfx,
+            Some(data_event.0 as usize),
+            None,
+            CALLBACK_EVENT,
+        )
+    };
+    if open_res != 0 || hwi.is_invalid() {
+        let _ = init_tx.send(Err(anyhow::anyhow!(map_wavein_open_error(open_res))));
+        return;
+    }
+    let _wave_guard = WaveInGuard(hwi);
+
+    struct VoipPingPongBuf {
+        hdr: Box<WAVEHDR>,
+        data: Box<[u8]>,
+        prepared: bool,
+    }
+
+    let hdr_size = u32::try_from(std::mem::size_of::<WAVEHDR>()).unwrap_or(0);
+    let mut buffers: Vec<VoipPingPongBuf> = Vec::with_capacity(VOIP_CAPTURE_BUFFER_COUNT);
+    for _ in 0..VOIP_CAPTURE_BUFFER_COUNT {
+        let mut data = vec![0u8; chunk_bytes].into_boxed_slice();
+        let mut hdr = Box::new(WAVEHDR {
+            lpData: windows::core::PSTR(data.as_mut_ptr()),
+            dwBufferLength: chunk_bytes_u32,
+            ..Default::default()
+        });
+        let prep_res = unsafe { waveInPrepareHeader(hwi, hdr.as_mut(), hdr_size) };
+        if prep_res != 0 {
+            for b in &mut buffers {
+                if b.prepared {
+                    let _ = unsafe { waveInUnprepareHeader(hwi, b.hdr.as_mut(), hdr_size) };
+                }
+            }
+            let _ = init_tx.send(Err(anyhow::anyhow!(
+                "Không chuẩn bị được bộ đệm micro VoIP ({})",
+                format_wavein_error(prep_res)
+            )));
+            return;
+        }
+        buffers.push(VoipPingPongBuf {
+            hdr,
+            data,
+            prepared: true,
+        });
+    }
+
+    for buf in &mut buffers {
+        let add_res = unsafe { waveInAddBuffer(hwi, buf.hdr.as_mut(), hdr_size) };
+        if add_res != 0 {
+            let _ = unsafe { waveInReset(hwi) };
+            for b in &mut buffers {
+                if b.prepared {
+                    let _ = unsafe { waveInUnprepareHeader(hwi, b.hdr.as_mut(), hdr_size) };
+                }
+            }
+            let _ = init_tx.send(Err(anyhow::anyhow!(
+                "Không nạp được bộ đệm micro VoIP ({})",
+                format_wavein_error(add_res)
+            )));
+            return;
+        }
+    }
+
+    let start_res = unsafe { waveInStart(hwi) };
+    if start_res != 0 {
+        let _ = unsafe { waveInReset(hwi) };
+        for b in &mut buffers {
+            if b.prepared {
+                let _ = unsafe { waveInUnprepareHeader(hwi, b.hdr.as_mut(), hdr_size) };
+            }
+        }
+        let _ = init_tx.send(Err(anyhow::anyhow!(map_wavein_open_error(start_res))));
+        return;
+    }
+
+    let _ = init_tx.send(Ok(()));
+
+    let wait_handles = [stop_event, data_event];
+    let mut disconnected = false;
+    while !stopped.load(Ordering::Acquire) && !disconnected {
+        let wait = unsafe { WaitForMultipleObjects(&wait_handles, false, 100) };
+        if wait == WAIT_OBJECT_0 || stopped.load(Ordering::Acquire) {
+            break;
+        }
+        for buf in &mut buffers {
+            if (buf.hdr.dwFlags & WHDR_DONE) == 0 {
+                continue;
+            }
+            let recorded = (buf.hdr.dwBytesRecorded as usize).min(buf.data.len());
+            let pair_bytes = recorded - (recorded % 2);
+            if pair_bytes > 0 {
+                let pcm: Vec<i16> = buf.data[..pair_bytes]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| i16::from_le_bytes(*pair))
+                    .collect();
+                if let Err(mpsc::TrySendError::Disconnected(_)) = pcm_tx.try_send(pcm) {
+                    disconnected = true;
+                }
+            }
+            buf.hdr.dwBytesRecorded = 0;
+            buf.hdr.dwFlags &= !WHDR_DONE;
+            if !disconnected && !stopped.load(Ordering::Acquire) {
+                let _ = unsafe { waveInAddBuffer(hwi, buf.hdr.as_mut(), hdr_size) };
+            }
+        }
+    }
+
+    let _ = unsafe { waveInStop(hwi) };
+    let _ = unsafe { waveInReset(hwi) };
+    for buf in &mut buffers {
+        if buf.prepared {
+            let _ = unsafe { waveInUnprepareHeader(hwi, buf.hdr.as_mut(), hdr_size) };
+            buf.prepared = false;
+        }
+    }
+}
+
+struct VariantGuard(VARIANT);
+
+impl Drop for VariantGuard {
+    fn drop(&mut self) {
+        let _ = unsafe { VariantClear(&mut self.0) };
+    }
+}
+
+fn make_variant_bool(val: bool) -> VariantGuard {
+    let mut v = VARIANT::default();
+    v.Anonymous = VARIANT_0 {
+        Anonymous: std::mem::ManuallyDrop::new(VARIANT_0_0 {
+            vt: VT_BOOL,
+            wReserved1: 0,
+            wReserved2: 0,
+            wReserved3: 0,
+            Anonymous: VARIANT_0_0_0 {
+                boolVal: if val { VARIANT_TRUE } else { VARIANT_FALSE },
+            },
+        }),
+    };
+    VariantGuard(v)
+}
+
+fn make_variant_u32(val: u32) -> VariantGuard {
+    let mut v = VARIANT::default();
+    v.Anonymous = VARIANT_0 {
+        Anonymous: std::mem::ManuallyDrop::new(VARIANT_0_0 {
+            vt: VT_UI4,
+            wReserved1: 0,
+            wReserved2: 0,
+            wReserved3: 0,
+            Anonymous: VARIANT_0_0_0 { ulVal: val },
+        }),
+    };
+    VariantGuard(v)
+}
+
+struct MftOutputBufferGuard(MFT_OUTPUT_DATA_BUFFER);
+
+impl Drop for MftOutputBufferGuard {
+    fn drop(&mut self) {
+        let _ = self.0.pSample.take();
+        let _ = self.0.pEvents.take();
+    }
+}
+
+fn resolve_mft_stream_ids(mft: &IMFTransform) -> (u32, u32) {
+    let mut in_count = 0u32;
+    let mut out_count = 0u32;
+    if unsafe { mft.GetStreamCount(&mut in_count, &mut out_count) }.is_err()
+        || in_count == 0
+        || out_count == 0
+    {
+        return (0, 0);
+    }
+    let mut in_ids = vec![0u32; in_count as usize];
+    let mut out_ids = vec![0u32; out_count as usize];
+    match unsafe { mft.GetStreamIDs(&mut in_ids, &mut out_ids) } {
+        Ok(()) => (in_ids[0], out_ids[0]),
+        Err(e) if e.code() == E_NOTIMPL => (0, 0),
+        Err(_) => (0, 0),
+    }
+}
+
+fn mft_provides_output_samples(out_info: MFT_OUTPUT_STREAM_INFO) -> bool {
+    (out_info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0
+        || (out_info.cbSize == 0
+            && (out_info.dwFlags & MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32) != 0)
+}
+
+fn create_mf_sample_from_bytes(
+    bytes: &[u8],
+    timestamp_100ns: Option<i64>,
+    duration_100ns: Option<i64>,
+) -> anyhow::Result<IMFSample> {
+    let byte_len = u32::try_from(bytes.len())
+        .map_err(|_| anyhow::anyhow!("Kích thước dữ liệu khung hình vượt giới hạn bộ đệm MF"))?;
+    let buffer: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(byte_len.max(1)) }
+        .map_err(|e| anyhow::anyhow!("Không cấp phát được bộ đệm MF: {e}"))?;
+    if !bytes.is_empty() {
+        let mut dst_ptr: *mut u8 = std::ptr::null_mut();
+        unsafe { buffer.Lock(&mut dst_ptr, None, None) }
+            .map_err(|e| anyhow::anyhow!("Không khóa được bộ đệm MF: {e}"))?;
+        let _lock_guard = MediaBufferLockGuard { buf: &buffer };
+        if dst_ptr.is_null() {
+            return Err(anyhow::anyhow!("Con trỏ bộ đệm MF rỗng"));
+        }
+        let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr, byte_len as usize) };
+        dst_slice.copy_from_slice(bytes);
+    }
+    unsafe { buffer.SetCurrentLength(byte_len) }
+        .map_err(|e| anyhow::anyhow!("Không đặt được độ dài bộ đệm MF: {e}"))?;
+
+    let sample: IMFSample =
+        unsafe { MFCreateSample() }.map_err(|e| anyhow::anyhow!("Không tạo được IMFSample: {e}"))?;
+    (|| -> windows::core::Result<()> {
+        unsafe {
+            sample.AddBuffer(&buffer)?;
+            if let Some(ts) = timestamp_100ns {
+                sample.SetSampleTime(ts)?;
+            }
+            if let Some(dur) = duration_100ns {
+                sample.SetSampleDuration(dur)?;
+            }
+        }
+        Ok(())
+    })()
+    .map_err(|e| anyhow::anyhow!("Không cấu hình được IMFSample: {e}"))?;
+    Ok(sample)
+}
+
+fn allocate_mft_output_sample(min_bytes: u32) -> anyhow::Result<IMFSample> {
+    let buffer: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(min_bytes.max(4096)) }
+        .map_err(|e| anyhow::anyhow!("Không cấp phát được bộ đệm đầu ra MFT: {e}"))?;
+    let sample: IMFSample = unsafe { MFCreateSample() }
+        .map_err(|e| anyhow::anyhow!("Không tạo được mẫu đầu ra MFT: {e}"))?;
+    unsafe { sample.AddBuffer(&buffer) }
+        .map_err(|e| anyhow::anyhow!("Không gắn bộ đệm vào mẫu đầu ra MFT: {e}"))?;
+    Ok(sample)
+}
+
+fn read_contiguous_sample_bytes(sample: &IMFSample) -> anyhow::Result<Vec<u8>> {
+    let buffer = unsafe { sample.ConvertToContiguousBuffer() }
+        .map_err(|e| anyhow::anyhow!("Không chuyển đổi được bộ đệm đầu ra MFT: {e}"))?;
+    let mut ptr: *mut u8 = std::ptr::null_mut();
+    let mut cur_len = 0u32;
+    unsafe { buffer.Lock(&mut ptr, None, Some(&mut cur_len)) }
+        .map_err(|e| anyhow::anyhow!("Không khóa được bộ đệm đầu ra MFT: {e}"))?;
+    let _lock_guard = MediaBufferLockGuard { buf: &buffer };
+    if ptr.is_null() || cur_len == 0 {
+        return Ok(Vec::new());
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr, cur_len as usize) };
+    Ok(slice.to_vec())
+}
+
+fn instantiate_h264_encoder_mft() -> anyhow::Result<IMFTransform> {
+    if let Ok(mft) = unsafe {
+        CoCreateInstance::<_, IMFTransform>(&CLSID_MSH264EncoderMFT, None, CLSCTX_INPROC_SERVER)
+    } {
+        return Ok(mft);
+    }
+    let out_info = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: MFVideoFormat_H264,
+    };
+    let mut activates_ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
+    let mut count = 0u32;
+    let flags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_HARDWARE;
+    unsafe {
+        MFTEnumEx(
+            MFT_CATEGORY_VIDEO_ENCODER,
+            flags,
+            None,
+            Some(&out_info),
+            &mut activates_ptr,
+            &mut count,
+        )
+    }
+    .map_err(|e| anyhow::anyhow!("Không tìm thấy bộ mã hóa H.264 Media Foundation: {e}"))?;
+    let guard = ActivateArrayGuard {
+        ptr: activates_ptr,
+        count,
+    };
+    let slice = if guard.ptr.is_null() || guard.count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(guard.ptr, guard.count as usize) }
+    };
+    for slot in slice {
+        let Some(activate) = slot.as_ref() else {
+            continue;
+        };
+        if let Ok(mft) = unsafe { activate.ActivateObject::<IMFTransform>() } {
+            if let Ok(attrs) = unsafe { mft.GetAttributes() }
+                && unsafe { attrs.GetUINT32(&MF_TRANSFORM_ASYNC) }.unwrap_or(0) != 0
+            {
+                let _ = unsafe { attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1) };
+            }
+            return Ok(mft);
+        }
+    }
+    Err(anyhow::anyhow!(
+        "Không khởi tạo được bộ mã hóa H.264 Media Foundation"
+    ))
+}
+
+/// Real-time low-latency Media Foundation H.264 Annex-B encoder for VoIP video streams.
+pub struct VoipH264Encoder {
+    mft: IMFTransform,
+    in_stream_id: u32,
+    out_stream_id: u32,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate: u32,
+    frame_duration_100ns: i64,
+    out_info: MFT_OUTPUT_STREAM_INFO,
+    _mf: MfSessionGuard,
+    _mta: MtaGuard,
+}
+
+unsafe impl Send for VoipH264Encoder {}
+
+impl VoipH264Encoder {
+    /// Creates and starts a low-latency H.264 Baseline MFT encoder expecting NV12 frames.
+    pub fn new(width: u32, height: u32, fps: u32, bitrate: u32) -> anyhow::Result<Self> {
+        if width < 2 || height < 2 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            return Err(anyhow::anyhow!(
+                "Kích thước khung hình H.264 phải là số chẵn >= 2 (nhận {width}x{height})"
+            ));
+        }
+        let safe_fps = fps.clamp(1, 60);
+        let safe_bitrate = bitrate.clamp(100_000, 12_000_000);
+        let mta = MtaGuard::acquire().map_err(|e| anyhow::anyhow!(e))?;
+        let mf = MfSessionGuard::start().map_err(|e| anyhow::anyhow!(e))?;
+
+        let mft = instantiate_h264_encoder_mft()?;
+        if let Ok(attrs) = unsafe { mft.GetAttributes() } {
+            let _ = unsafe { attrs.SetUINT32(&MF_LOW_LATENCY, 1) };
+        }
+        if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
+            let low_lat = make_variant_bool(true);
+            let _ = unsafe { codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &low_lat.0) };
+            let real_time = make_variant_bool(true);
+            let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonRealTime, &real_time.0) };
+            let cbr = make_variant_u32(eAVEncCommonRateControlMode_CBR.0 as u32);
+            let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &cbr.0) };
+            let gop = make_variant_u32(30);
+            let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &gop.0) };
+        }
+
+        let (in_stream_id, out_stream_id) = resolve_mft_stream_ids(&mft);
+
+        let base_out_type = configure_h264_output_type_with_profile(
+            width,
+            height,
+            safe_fps,
+            safe_bitrate,
+            eAVEncH264VProfile_Base.0 as u32,
+        )?;
+        if let Err(base_err) = unsafe { mft.SetOutputType(out_stream_id, &base_out_type, 0) } {
+            let main_out_type = configure_h264_output_type_with_profile(
+                width,
+                height,
+                safe_fps,
+                safe_bitrate,
+                eAVEncH264VProfile_Main.0 as u32,
+            )?;
+            unsafe { mft.SetOutputType(out_stream_id, &main_out_type, 0) }.map_err(|_| {
+                anyhow::anyhow!("Bộ mã hóa H.264 không chấp nhận kiểu đầu ra: {base_err}")
+            })?;
+        }
+
+        let in_type = configure_raw_video_input_type(
+            &MFVideoFormat_NV12,
+            width,
+            height,
+            safe_fps,
+            width,
+        )?;
+        unsafe { mft.SetInputType(in_stream_id, &in_type, 0) }
+            .map_err(|e| anyhow::anyhow!("Bộ mã hóa H.264 không chấp nhận đầu vào NV12: {e}"))?;
+
+        unsafe { mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0) }
+            .map_err(|e| anyhow::anyhow!("Không khởi động luồng mã hóa H.264: {e}"))?;
+        unsafe { mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0) }
+            .map_err(|e| anyhow::anyhow!("Không bắt đầu phiên mã hóa H.264: {e}"))?;
+
+        let out_info = unsafe { mft.GetOutputStreamInfo(out_stream_id) }.unwrap_or_default();
+
+        Ok(Self {
+            mft,
+            in_stream_id,
+            out_stream_id,
+            width,
+            height,
+            fps: safe_fps,
+            bitrate: safe_bitrate,
+            frame_duration_100ns: (10_000_000i64 / i64::from(safe_fps)).max(1),
+            out_info,
+            _mf: mf,
+            _mta: mta,
+        })
+    }
+
+    /// Encodes a tightly packed NV12 frame into one or more Annex-B H.264 byte packets.
+    pub fn encode_nv12(
+        &mut self,
+        nv12: &[u8],
+        width: u32,
+        height: u32,
+        timestamp_100ns: i64,
+        force_keyframe: bool,
+    ) -> anyhow::Result<Vec<Vec<u8>>> {
+        if width < 2 || height < 2 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            return Err(anyhow::anyhow!(
+                "Kích thước khung hình NV12 phải là số chẵn >= 2 (nhận {width}x{height})"
+            ));
+        }
+        let expected_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|y| y.checked_mul(3))
+            .map(|n| n / 2)
+            .ok_or_else(|| anyhow::anyhow!("Kích thước khung hình NV12 bị tràn"))?;
+        if nv12.len() < expected_len {
+            return Err(anyhow::anyhow!(
+                "Bộ đệm NV12 quá ngắn ({} < {expected_len})",
+                nv12.len()
+            ));
+        }
+
+        if width != self.width || height != self.height {
+            *self = Self::new(width, height, self.fps, self.bitrate)?;
+        }
+
+        if force_keyframe && let Ok(codec_api) = self.mft.cast::<ICodecAPI>() {
+            let kf_u32 = make_variant_u32(1);
+            if unsafe { codec_api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &kf_u32.0) }.is_err()
+            {
+                let kf_bool = make_variant_bool(true);
+                let _ =
+                    unsafe { codec_api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &kf_bool.0) };
+            }
+        }
+
+        let in_sample = create_mf_sample_from_bytes(
+            &nv12[..expected_len],
+            Some(timestamp_100ns),
+            Some(self.frame_duration_100ns),
+        )?;
+
+        let mut packets = Vec::new();
+        let input_res = unsafe { self.mft.ProcessInput(self.in_stream_id, &in_sample, 0) };
+        if let Err(err) = input_res {
+            if err.code() == MF_E_NOTACCEPTING {
+                self.drain_output(&mut packets)?;
+                unsafe { self.mft.ProcessInput(self.in_stream_id, &in_sample, 0) }.map_err(
+                    |e| anyhow::anyhow!("Bộ mã hóa H.264 từ chối khung hình đầu vào: {e}"),
+                )?;
+            } else {
+                return Err(anyhow::anyhow!(
+                    "Lỗi nạp khung hình vào bộ mã hóa H.264: {err}"
+                ));
+            }
+        }
+
+        self.drain_output(&mut packets)?;
+        Ok(packets)
+    }
+
+    fn drain_output(&mut self, packets: &mut Vec<Vec<u8>>) -> anyhow::Result<()> {
+        for _ in 0..32 {
+            let provides_samples = mft_provides_output_samples(self.out_info);
+            let sample_for_call = if provides_samples {
+                None
+            } else {
+                let min_bytes = self
+                    .out_info
+                    .cbSize
+                    .max(self.width.saturating_mul(self.height).max(65_536));
+                Some(allocate_mft_output_sample(min_bytes)?)
+            };
+            let mut out_buf = MftOutputBufferGuard(MFT_OUTPUT_DATA_BUFFER {
+                dwStreamID: self.out_stream_id,
+                pSample: std::mem::ManuallyDrop::new(sample_for_call),
+                dwStatus: 0,
+                pEvents: std::mem::ManuallyDrop::new(None),
+            });
+            let mut status = 0u32;
+            let res = unsafe {
+                self.mft.ProcessOutput(
+                    0,
+                    std::slice::from_mut(&mut out_buf.0),
+                    &mut status,
+                )
+            };
+            match res {
+                Ok(()) => {
+                    let format_changed =
+                        (out_buf.0.dwStatus & MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE.0 as u32) != 0;
+                    if let Some(sample) = out_buf.0.pSample.take() {
+                        let bytes = read_contiguous_sample_bytes(&sample)?;
+                        if !bytes.is_empty() {
+                            packets.push(bytes);
+                        }
+                    }
+                    if format_changed {
+                        if let Ok(new_type) =
+                            unsafe { self.mft.GetOutputAvailableType(self.out_stream_id, 0) }
+                        {
+                            let _ = unsafe { self.mft.SetOutputType(self.out_stream_id, &new_type, 0) };
+                        }
+                        self.out_info =
+                            unsafe { self.mft.GetOutputStreamInfo(self.out_stream_id) }
+                                .unwrap_or_default();
+                    }
+                }
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
+                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    if let Ok(new_type) =
+                        unsafe { self.mft.GetOutputAvailableType(self.out_stream_id, 0) }
+                    {
+                        let _ = unsafe { self.mft.SetOutputType(self.out_stream_id, &new_type, 0) };
+                    }
+                    self.out_info = unsafe { self.mft.GetOutputStreamInfo(self.out_stream_id) }
+                        .unwrap_or_default();
+                }
+                Err(e) => {
+                    return Err(anyhow::anyhow!("Lỗi xuất gói H.264 từ MFT: {e}"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for VoipH264Encoder {
+    fn drop(&mut self) {
+        let _ = unsafe { self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0) };
+        let _ = unsafe { self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0) };
+    }
+}
+
+struct DecoderOutputFormat {
+    coded_w: u32,
+    coded_h: u32,
+    abs_stride: usize,
+    crop: Option<(u32, u32, u32, u32)>,
+}
+
+fn select_decoder_nv12_output_type(
+    mft: &IMFTransform,
+    out_stream_id: u32,
+) -> anyhow::Result<DecoderOutputFormat> {
+    let mut selected = false;
+    for idx in 0..64u32 {
+        let Ok(avail) = (unsafe { mft.GetOutputAvailableType(out_stream_id, idx) }) else {
+            break;
+        };
+        let attrs: &IMFAttributes = (&avail).into();
+        if unsafe { attrs.GetGUID(&MF_MT_SUBTYPE) }.ok() == Some(MFVideoFormat_NV12)
+            && unsafe { mft.SetOutputType(out_stream_id, &avail, 0) }.is_ok()
+        {
+            selected = true;
+            break;
+        }
+    }
+    if !selected {
+        return Err(anyhow::anyhow!(
+            "Bộ giải mã H.264 không cung cấp định dạng đầu ra NV12"
+        ));
+    }
+
+    let cur_type = unsafe { mft.GetOutputCurrentType(out_stream_id) }
+        .map_err(|e| anyhow::anyhow!("Không đọc được định dạng đầu ra giải mã H.264: {e}"))?;
+    let cur_attrs: &IMFAttributes = (&cur_type).into();
+    let packed_size = unsafe { cur_attrs.GetUINT64(&MF_MT_FRAME_SIZE) }
+        .map_err(|e| anyhow::anyhow!("Không lấy được kích thước khung hình giải mã H.264: {e}"))?;
+    let coded_w = (packed_size >> 32) as u32;
+    let coded_h = (packed_size & 0xFFFF_FFFF) as u32;
+    if coded_w < 2 || coded_h < 2 {
+        return Err(anyhow::anyhow!(
+            "Kích thước khung hình giải mã H.264 không hợp lệ: {coded_w}x{coded_h}"
+        ));
+    }
+    let default_stride = unsafe { cur_attrs.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
+        .map(|v| v as i32)
+        .unwrap_or(coded_w as i32);
+    let abs_stride = (default_stride.unsigned_abs() as usize).max(coded_w as usize);
+    let crop = read_mf_video_area(cur_attrs).and_then(|(ax, ay, aw, ah)| {
+        let cx = ax.min(coded_w - 1);
+        let cy = ay.min(coded_h - 1);
+        let cw = aw.min(coded_w - cx);
+        let ch = ah.min(coded_h - cy);
+        ((cx != 0 || cy != 0 || cw < coded_w || ch < coded_h) && cw > 0 && ch > 0)
+            .then_some((cx, cy, cw, ch))
+    });
+
+    Ok(DecoderOutputFormat {
+        coded_w,
+        coded_h,
+        abs_stride,
+        crop,
+    })
+}
+
+fn crop_decoded_rgba(
+    rgba: Vec<u8>,
+    coded_w: u32,
+    crop: Option<(u32, u32, u32, u32)>,
+    coded_h: u32,
+) -> (u32, u32, Vec<u8>) {
+    let Some((cx, cy, cw, ch)) = crop else {
+        return (coded_w, coded_h, rgba);
+    };
+    let src_stride = (coded_w as usize) * 4;
+    let dst_row_bytes = (cw as usize) * 4;
+    let mut out = Vec::with_capacity(dst_row_bytes * (ch as usize));
+    for row in 0..(ch as usize) {
+        let start = (cy as usize + row) * src_stride + (cx as usize) * 4;
+        if start + dst_row_bytes <= rgba.len() {
+            out.extend_from_slice(&rgba[start..start + dst_row_bytes]);
+        }
+    }
+    if out.len() == dst_row_bytes * (ch as usize) {
+        (cw, ch, out)
+    } else {
+        (coded_w, coded_h, rgba)
+    }
+}
+
+/// Real-time low-latency Media Foundation H.264 Annex-B decoder producing RGBA8 frames.
+pub struct VoipH264Decoder {
+    mft: IMFTransform,
+    in_stream_id: u32,
+    out_stream_id: u32,
+    out_fmt: DecoderOutputFormat,
+    out_info: MFT_OUTPUT_STREAM_INFO,
+    next_pts_100ns: i64,
+    _mf: MfSessionGuard,
+    _mta: MtaGuard,
+}
+
+unsafe impl Send for VoipH264Decoder {}
+
+impl VoipH264Decoder {
+    /// Creates and starts a low-latency H.264 MFT decoder outputting RGBA8 frames via NV12.
+    pub fn new() -> anyhow::Result<Self> {
+        let mta = MtaGuard::acquire().map_err(|e| anyhow::anyhow!(e))?;
+        let mf = MfSessionGuard::start().map_err(|e| anyhow::anyhow!(e))?;
+
+        let mft: IMFTransform = unsafe {
+            CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)
+        }
+        .map_err(|e| anyhow::anyhow!("Không khởi tạo được bộ giải mã H.264 Media Foundation: {e}"))?;
+
+        if let Ok(attrs) = unsafe { mft.GetAttributes() } {
+            let _ = unsafe { attrs.SetUINT32(&MF_LOW_LATENCY, 1) };
+        }
+        if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
+            let low_lat = make_variant_bool(true);
+            let _ = unsafe { codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &low_lat.0) };
+        }
+
+        let (in_stream_id, out_stream_id) = resolve_mft_stream_ids(&mft);
+
+        let in_type = unsafe { MFCreateMediaType() }
+            .map_err(|e| anyhow::anyhow!("Không tạo được kiểu đầu vào H.264: {e}"))?;
+        let in_attrs: &IMFAttributes = (&in_type).into();
+        (|| -> windows::core::Result<()> {
+            unsafe {
+                in_attrs.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+                in_attrs.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+                in_attrs.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+                in_attrs.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(640, 480))?;
+                in_attrs.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(30, 1))?;
+                in_attrs.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))?;
+            }
+            Ok(())
+        })()
+        .map_err(|e| anyhow::anyhow!("Lỗi cấu hình đầu vào giải mã H.264: {e}"))?;
+        unsafe { mft.SetInputType(in_stream_id, &in_type, 0) }
+            .map_err(|e| anyhow::anyhow!("Bộ giải mã H.264 không chấp nhận đầu vào H.264: {e}"))?;
+
+        let out_fmt = select_decoder_nv12_output_type(&mft, out_stream_id)?;
+
+        unsafe { mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0) }
+            .map_err(|e| anyhow::anyhow!("Không khởi động luồng giải mã H.264: {e}"))?;
+        unsafe { mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0) }
+            .map_err(|e| anyhow::anyhow!("Không bắt đầu phiên giải mã H.264: {e}"))?;
+
+        let out_info = unsafe { mft.GetOutputStreamInfo(out_stream_id) }.unwrap_or_default();
+
+        Ok(Self {
+            mft,
+            in_stream_id,
+            out_stream_id,
+            out_fmt,
+            out_info,
+            next_pts_100ns: 0,
+            _mf: mf,
+            _mta: mta,
+        })
+    }
+
+    /// Feeds one Annex-B H.264 access unit and returns the latest decoded `(width, height, rgba)` frame.
+    pub fn decode_annex_b(
+        &mut self,
+        annex_b: &[u8],
+    ) -> anyhow::Result<Option<(u32, u32, Vec<u8>)>> {
+        if annex_b.is_empty() {
+            return Ok(None);
+        }
+
+        let pts = self.next_pts_100ns;
+        self.next_pts_100ns = self.next_pts_100ns.saturating_add(333_333);
+        let in_sample = create_mf_sample_from_bytes(annex_b, Some(pts), Some(333_333))?;
+
+        let mut latest_rgba = None;
+        let input_res = unsafe { self.mft.ProcessInput(self.in_stream_id, &in_sample, 0) };
+        if let Err(err) = input_res {
+            if err.code() == MF_E_NOTACCEPTING {
+                self.drain_output(&mut latest_rgba)?;
+                unsafe { self.mft.ProcessInput(self.in_stream_id, &in_sample, 0) }.map_err(
+                    |e| anyhow::anyhow!("Bộ giải mã H.264 từ chối gói đầu vào: {e}"),
+                )?;
+            } else {
+                return Err(anyhow::anyhow!("Lỗi nạp gói H.264 vào bộ giải mã: {err}"));
+            }
+        }
+
+        self.drain_output(&mut latest_rgba)?;
+        Ok(latest_rgba)
+    }
+
+    fn refresh_output_format(&mut self) -> anyhow::Result<()> {
+        self.out_fmt = select_decoder_nv12_output_type(&self.mft, self.out_stream_id)?;
+        self.out_info = unsafe { self.mft.GetOutputStreamInfo(self.out_stream_id) }
+            .unwrap_or_default();
+        Ok(())
+    }
+
+    fn drain_output(
+        &mut self,
+        latest_rgba: &mut Option<(u32, u32, Vec<u8>)>,
+    ) -> anyhow::Result<()> {
+        for _ in 0..32 {
+            let provides_samples = mft_provides_output_samples(self.out_info);
+            let min_nv12_bytes = (self.out_fmt.abs_stride as u32)
+                .max(self.out_fmt.coded_w)
+                .saturating_mul(self.out_fmt.coded_h)
+                .saturating_mul(3)
+                / 2;
+            let sample_for_call = if provides_samples {
+                None
+            } else {
+                Some(allocate_mft_output_sample(self.out_info.cbSize.max(min_nv12_bytes))?)
+            };
+            let mut out_buf = MftOutputBufferGuard(MFT_OUTPUT_DATA_BUFFER {
+                dwStreamID: self.out_stream_id,
+                pSample: std::mem::ManuallyDrop::new(sample_for_call),
+                dwStatus: 0,
+                pEvents: std::mem::ManuallyDrop::new(None),
+            });
+            let mut status = 0u32;
+            let res = unsafe {
+                self.mft.ProcessOutput(
+                    0,
+                    std::slice::from_mut(&mut out_buf.0),
+                    &mut status,
+                )
+            };
+            match res {
+                Ok(()) => {
+                    let format_changed =
+                        (out_buf.0.dwStatus & MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE.0 as u32) != 0;
+                    let sample_opt = out_buf.0.pSample.take();
+                    if format_changed {
+                        self.refresh_output_format()?;
+                    }
+                    if let Some(sample) = sample_opt {
+                        let raw = read_contiguous_sample_bytes(&sample)?;
+                        if !raw.is_empty() {
+                            let coded_w = self.out_fmt.coded_w;
+                            let coded_h = self.out_fmt.coded_h;
+                            let stride_needed = self
+                                .out_fmt
+                                .abs_stride
+                                .saturating_mul(coded_h as usize)
+                                .saturating_mul(3)
+                                / 2;
+                            let stride = if raw.len() >= stride_needed
+                                && self.out_fmt.abs_stride >= coded_w as usize
+                            {
+                                self.out_fmt.abs_stride
+                            } else {
+                                coded_w as usize
+                            };
+                            if let Ok(rgba) = nv12_to_rgba(&raw, coded_w, coded_h, stride) {
+                                let (out_w, out_h, out_rgba) = crop_decoded_rgba(
+                                    rgba,
+                                    coded_w,
+                                    self.out_fmt.crop,
+                                    coded_h,
+                                );
+                                *latest_rgba = Some((out_w, out_h, out_rgba));
+                            }
+                        }
+                    }
+                }
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
+                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    self.refresh_output_format()?;
+                }
+                Err(e) => {
+                    return Err(anyhow::anyhow!("Lỗi giải mã khung hình H.264: {e}"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for VoipH264Decoder {
+    fn drop(&mut self) {
+        let _ = unsafe { self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0) };
+        let _ = unsafe { self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0) };
+    }
 }
 
 #[cfg(test)]
@@ -6267,5 +7541,86 @@ mod tests {
             ..base
         };
         assert_eq!(uhd_4k_rotated.display_dimensions(), (1080, 1920));
+    }
+
+    #[test]
+    fn voip_nv12_helper_and_capture_validation_behave_cleanly() {
+        let (tx, _rx) = mpsc::sync_channel(4);
+        assert!(VoipPcmCapture::start(None, 0, 1, tx.clone()).is_err());
+        assert!(VoipPcmCapture::start(None, 16_000, 0, tx).is_err());
+
+        // Odd dimensions (5x5) and padded stride=6 extract cleanly to tightly packed 4x4 NV12.
+        let mut raw = vec![0u8; 6 * 5 + 6 * 3];
+        for row in 0..4usize {
+            raw[row * 6..row * 6 + 4].fill(81);
+        }
+        for row in 0..2usize {
+            let base = 6 * 5 + row * 6;
+            raw[base] = 90;
+            raw[base + 1] = 240;
+            raw[base + 2] = 90;
+            raw[base + 3] = 240;
+        }
+        let (ew, eh, packed) =
+            extract_packed_nv12_even(&raw, 5, 5, 6).expect("odd padded NV12 extracts cleanly");
+        assert_eq!((ew, eh), (4, 4));
+        assert_eq!(packed.len(), 24);
+        assert!(packed[..16].iter().all(|&y| y == 81));
+        assert_eq!(&packed[16..20], &[90, 240, 90, 240]);
+    }
+
+    #[test]
+    fn voip_h264_encoder_and_decoder_roundtrip_nv12_to_rgba() {
+        assert!(VoipH264Encoder::new(63, 64, 30, 500_000).is_err());
+
+        let Ok(mut enc) = VoipH264Encoder::new(160, 120, 30, 400_000) else {
+            return;
+        };
+        let Ok(mut dec) = VoipH264Decoder::new() else {
+            return;
+        };
+
+        assert!(enc.encode_nv12(&[0u8; 10], 160, 120, 0, false).is_err());
+        assert!(dec.decode_annex_b(&[]).expect("empty annex-b").is_none());
+
+        let green_rgba = [0u8, 220u8, 0u8, 255u8].repeat(160 * 120);
+        let green_nv12 = rgba_to_nv12(&green_rgba, 160, 120).expect("rgba->nv12 160x120");
+        let mut decoded_frame = None;
+        for i in 0..5i64 {
+            let packets = enc
+                .encode_nv12(&green_nv12, 160, 120, i * 333_333, i == 0)
+                .expect("encode 160x120 NV12");
+            for pkt in packets {
+                assert!(
+                    pkt.windows(4).any(|w| w == [0, 0, 0, 1])
+                        || pkt.windows(3).any(|w| w == [0, 0, 1]),
+                    "expected Annex-B start code in H.264 packet"
+                );
+                if let Some(frame) = dec.decode_annex_b(&pkt).expect("decode H.264 packet") {
+                    decoded_frame = Some(frame);
+                }
+            }
+        }
+        if let Some((w, h, rgba)) = decoded_frame {
+            assert_eq!((w, h), (160, 120));
+            assert_eq!(rgba.len(), 160 * 120 * 4);
+        }
+
+        // Dynamic dimension change triggers clean MFT reconfiguration.
+        let blue_rgba = [0u8, 0u8, 220u8, 255u8].repeat(320 * 240);
+        let blue_nv12 = rgba_to_nv12(&blue_rgba, 320, 240).expect("rgba->nv12 320x240");
+        let packets = enc
+            .encode_nv12(&blue_nv12, 320, 240, 2_000_000, true)
+            .expect("encode resized 320x240 NV12");
+        let mut resized_frame = None;
+        for pkt in packets {
+            if let Some(frame) = dec.decode_annex_b(&pkt).expect("decode resized H.264 packet") {
+                resized_frame = Some(frame);
+            }
+        }
+        if let Some((w, h, rgba)) = resized_frame {
+            assert_eq!((w, h), (320, 240));
+            assert_eq!(rgba.len(), 320 * 240 * 4);
+        }
     }
 }

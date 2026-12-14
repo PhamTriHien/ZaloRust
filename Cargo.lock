@@ -4219,6 +4219,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
+name = "rusty-opus"
+version = "1.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3255d1fe9772031f725ddb6207044332972ce62ec16f838fc41eeace8983fba8"
+
+[[package]]
 name = "ruzstd"
 version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4377,6 +4383,17 @@ dependencies = [
  "itoa",
  "ryu",
  "serde",
+]
+
+[[package]]
+name = "sha1"
+version = "0.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest 0.10.7",
 ]
 
 [[package]]
@@ -6245,7 +6262,7 @@ dependencies = [
 
 [[package]]
 name = "zalo-app"
-version = "1.0.12"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -6261,6 +6278,7 @@ dependencies = [
  "rodio",
  "rqrr",
  "rustls",
+ "rusty-opus",
  "serde",
  "serde_json",
  "tokio",
@@ -6275,11 +6293,10 @@ dependencies = [
 
 [[package]]
 name = "zalo-proto"
-version = "1.0.12"
+version = "1.1.0"
 dependencies = [
  "aes",
  "aes-gcm",
- "anyhow",
  "base64 0.22.1",
  "cbc",
  "chacha20poly1305",
@@ -6301,6 +6318,7 @@ dependencies = [
  "ruzstd",
  "serde",
  "serde_json",
+ "sha1",
  "sha2",
  "thiserror 2.0.21",
  "tokio",
@@ -6312,7 +6330,7 @@ dependencies = [
 
 [[package]]
 name = "zalo-store"
-version = "1.0.12"
+version = "1.1.0"
 dependencies = [
  "aes-gcm",
  "anyhow",

@@ -6,10 +6,13 @@ pub mod crypto;
 pub mod error;
 pub mod http;
 pub mod models;
+pub mod rtp;
 pub mod signal;
+pub mod srtp;
 pub mod sync2;
 pub mod version;
 pub mod ws;
+pub mod zrtc;
 
 pub use api::e2ee::*;
 pub use api::voip::*;

@@ -849,6 +849,7 @@ fn unprotect_bytes(_ciphertext: &[u8], _entropy: &[u8]) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     fn temp_vault_path(label: &str) -> PathBuf {
         let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir()
@@ -861,6 +862,7 @@ mod tests {
             .join("session.dat")
     }
 
+    #[cfg(windows)]
     fn sample_credentials() -> SessionCredentials {
         SessionCredentials {
             cookies: vec![

@@ -1,0 +1,5078 @@
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasher, Hasher};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use chrono::Utc;
+use rusty_opus::{Application, OpusDecoder, OpusEncoder};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::sync::{Notify, mpsc};
+use zalo_proto::ZaloClient;
+use zalo_proto::rtp::{
+    H264Depacketizer, RtpPacket, alaw_decode, alaw_encode, build_rtcp_pli, build_rtcp_rr,
+    build_rtcp_sr, packetize_h264_annex_b, ulaw_decode, ulaw_encode,
+};
+use zalo_proto::srtp::{SrtpConfig, SrtpContext, SrtpMode};
+use zalo_proto::zrtc::{
+    MAX_UDP_DATAGRAM_LEN, RelayMediaOutKind, TcpFrameDecoder, ZrtpPacket, encode_tcp_frame,
+};
+use zalo_store::ZaloDb;
+
+use crate::audio::AudioEngine;
+use crate::platform::media_win::{
+    VoipH264Decoder, VoipH264Encoder, VoipPcmCapture, WebcamCaptureSession,
+};
+use crate::state::{AppEvent, VoipCallPhase};
+
+const DEFAULT_RELAY_FALLBACK: &str = "120.138.69.88:3015";
+const OPUS_16K_PAYLOAD_TYPE: u8 = 112;
+const OPUS_48K_PAYLOAD_TYPE: u8 = 113;
+const PCMU_PAYLOAD_TYPE: u8 = 0;
+const PCMA_PAYLOAD_TYPE: u8 = 8;
+const DUMMY_AUDIO_PAYLOAD_TYPE: u8 = 101;
+const H264_PAYLOAD_TYPE: u8 = 97;
+const MAX_H264_RTP_PAYLOAD: usize = 1180;
+const ECHO_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
+const INIT_ZRTP_RETRY_DELAY: Duration = Duration::from_millis(450);
+const INIT_ZRTP_ATTEMPTS: usize = 3;
+const RELAY_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(2);
+const GROUP_PING_INTERVAL: Duration = Duration::from_secs(5);
+const OUTGOING_RING_TIMEOUT: Duration = Duration::from_secs(45);
+const INCOMING_OFFER_MAX_AGE_MS: i64 = 60_000;
+const RINGBACK_VOLUME: f32 = 0.72;
+const VIDEO_TARGET_WIDTH: u32 = 640;
+const VIDEO_TARGET_HEIGHT: u32 = 480;
+const VIDEO_TARGET_FPS: u32 = 20;
+const VIDEO_TARGET_BITRATE: u32 = 550_000;
+const VIDEO_FRAME_INTERVAL: Duration = Duration::from_millis(50);
+const PLI_THROTTLE_INTERVAL: Duration = Duration::from_secs(1);
+
+const CALLER_CODEC_OFFER_JSON: &str = r#"[{"name":"opus/16000/1","payload":112,"frmPtime":20,"dynamicFptime":0},{"name":"opus/48000/2","payload":113,"frmPtime":20,"dynamicFptime":0}]"#;
+
+static CALL_SEQ: AtomicU64 = AtomicU64::new(1);
+static ECHO_SEQ: AtomicU32 = AtomicU32::new(1);
+
+/// Zalo VoIP call media type constants matching the Zalo signaling protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum VoipCallType {
+    Audio1v1 = 1,
+    Video1v1 = 3,
+    GroupAudio = 5,
+    GroupVideo = 6,
+}
+
+impl VoipCallType {
+    /// Returns the matching call type integer for `(is_group, is_video)`.
+    pub const fn from_flags(is_group: bool, is_video: bool) -> Self {
+        match (is_group, is_video) {
+            (false, false) => Self::Audio1v1,
+            (false, true) => Self::Video1v1,
+            (true, false) => Self::GroupAudio,
+            (true, true) => Self::GroupVideo,
+        }
+    }
+}
+
+/// Real-time microphone DSP pipeline with DC removal, NLMS echo suppression,
+/// optional noise gate, and optional soft AGC targeting ~-16 dBFS.
+pub struct VoipAudioDsp {
+    sample_rate: u32,
+    channels: usize,
+    dc_prev_x: [f32; 2],
+    dc_prev_y: [f32; 2],
+    echo_ref: Option<Arc<Mutex<VecDeque<f32>>>>,
+    ref_history: VecDeque<f32>,
+    nlms_delay: VecDeque<f32>,
+    nlms_weights: Vec<f32>,
+    echo_gain: f32,
+    noise_gate: bool,
+    auto_gain: bool,
+    gate_gain: f32,
+    gate_hold_frames: u8,
+    agc_rms_env: f32,
+    agc_gain: f32,
+}
+
+impl VoipAudioDsp {
+    const NLMS_TAPS: usize = 64;
+    const DC_BLOCK_R: f32 = 0.995;
+    const GATE_OPEN_THRESHOLD: f32 = 0.012;
+    const GATE_HOLD_FRAMES: u8 = 6;
+    const GATE_CLOSED_GAIN: f32 = 0.06;
+    const AGC_TARGET_RMS: f32 = 0.1585; // ~-16 dBFS
+    const AGC_ACTIVE_FLOOR: f32 = 0.005;
+    const AGC_MIN_GAIN: f32 = 0.35;
+    const AGC_MAX_GAIN: f32 = 3.5;
+
+    /// Creates a new DSP pipeline for `sample_rate` and `channels` with optional speaker echo reference.
+    pub fn new(
+        sample_rate: u32,
+        channels: u16,
+        noise_gate: bool,
+        auto_gain: bool,
+        echo_ref: Option<Arc<Mutex<VecDeque<f32>>>>,
+    ) -> Self {
+        let sr = sample_rate.max(8000);
+        let ch = usize::from(channels.clamp(1, 2));
+        Self {
+            sample_rate: sr,
+            channels: ch,
+            dc_prev_x: [0.0; 2],
+            dc_prev_y: [0.0; 2],
+            echo_ref,
+            ref_history: VecDeque::with_capacity((sr as usize / 2).max(Self::NLMS_TAPS * 2)),
+            nlms_delay: VecDeque::from(vec![0.0; Self::NLMS_TAPS]),
+            nlms_weights: vec![0.0; Self::NLMS_TAPS],
+            echo_gain: 1.0,
+            noise_gate,
+            auto_gain,
+            gate_gain: if noise_gate { Self::GATE_CLOSED_GAIN } else { 1.0 },
+            gate_hold_frames: 0,
+            agc_rms_env: Self::AGC_TARGET_RMS,
+            agc_gain: 1.0,
+        }
+    }
+
+    /// Updates noise-gate and auto-gain flags dynamically during an active call.
+    pub fn set_flags(&mut self, noise_gate: bool, auto_gain: bool) {
+        self.noise_gate = noise_gate;
+        self.auto_gain = auto_gain;
+    }
+
+    /// Converts 16-bit PCM `samples` into `out_f32`, processes in-place, and returns output RMS in `[0.0, 1.0]`.
+    pub fn process_i16_frame(&mut self, samples: &[i16], out_f32: &mut Vec<f32>) -> f32 {
+        out_f32.clear();
+        out_f32.reserve(samples.len());
+        for &s in samples {
+            out_f32.push(f32::from(s) / 32_768.0);
+        }
+        self.process_f32_frame(out_f32)
+    }
+
+    /// Processes a normalized `f32` PCM frame in-place and returns output RMS in `[0.0, 1.0]`.
+    pub fn process_f32_frame(&mut self, samples: &mut [f32]) -> f32 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let ch = self.channels;
+        for (idx, s) in samples.iter_mut().enumerate() {
+            let x = if s.is_finite() { *s } else { 0.0 };
+            let c = idx % ch;
+            let mut y = x - self.dc_prev_x[c] + Self::DC_BLOCK_R * self.dc_prev_y[c];
+            if y.abs() < 1e-20 {
+                y = 0.0;
+            }
+            self.dc_prev_x[c] = x;
+            self.dc_prev_y[c] = y;
+            *s = y;
+        }
+
+        let post_dc_rms = compute_rms(samples);
+        self.apply_echo_suppressor(samples, post_dc_rms);
+
+        let post_echo_rms = compute_rms(samples);
+        let gate_open = if self.noise_gate {
+            let open = if post_echo_rms >= Self::GATE_OPEN_THRESHOLD {
+                self.gate_hold_frames = Self::GATE_HOLD_FRAMES;
+                true
+            } else if self.gate_hold_frames > 0 {
+                self.gate_hold_frames -= 1;
+                true
+            } else {
+                false
+            };
+            let target_gate = if open { 1.0 } else { Self::GATE_CLOSED_GAIN };
+            let attack_step = (1.0 - Self::GATE_CLOSED_GAIN) / 160.0;
+            let release_step = (1.0 - Self::GATE_CLOSED_GAIN) / 2400.0;
+            for s in samples.iter_mut() {
+                if self.gate_gain < target_gate {
+                    self.gate_gain = (self.gate_gain + attack_step).min(target_gate);
+                } else if self.gate_gain > target_gate {
+                    self.gate_gain = (self.gate_gain - release_step).max(target_gate);
+                }
+                *s *= self.gate_gain;
+            }
+            open
+        } else {
+            self.gate_gain = 1.0;
+            true
+        };
+
+        if self.auto_gain {
+            let speech_active = if self.noise_gate {
+                gate_open && post_echo_rms >= Self::GATE_OPEN_THRESHOLD
+            } else {
+                post_echo_rms >= Self::AGC_ACTIVE_FLOOR
+            };
+            let start_gain = self.agc_gain;
+            let end_gain = if speech_active {
+                let post_gate_rms = compute_rms(samples);
+                if post_gate_rms >= Self::AGC_ACTIVE_FLOOR {
+                    self.agc_rms_env = self.agc_rms_env * 0.70 + post_gate_rms * 0.30;
+                    let desired = (Self::AGC_TARGET_RMS
+                        / self.agc_rms_env.max(Self::AGC_ACTIVE_FLOOR))
+                    .clamp(Self::AGC_MIN_GAIN, Self::AGC_MAX_GAIN);
+                    let delta = (desired - start_gain).clamp(-0.50, 0.35);
+                    (start_gain + delta).clamp(Self::AGC_MIN_GAIN, Self::AGC_MAX_GAIN)
+                } else {
+                    start_gain
+                }
+            } else {
+                start_gain
+            };
+
+            let len_f = samples.len() as f32;
+            for (idx, s) in samples.iter_mut().enumerate() {
+                let t = (idx + 1) as f32 / len_f;
+                let gain = start_gain + (end_gain - start_gain) * t;
+                *s = soft_limit_sample(*s * gain);
+            }
+            self.agc_gain = end_gain;
+        }
+
+        for s in samples.iter_mut() {
+            *s = if s.is_finite() {
+                s.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+        }
+
+        compute_rms(samples).clamp(0.0, 1.0)
+    }
+
+    fn apply_echo_suppressor(&mut self, samples: &mut [f32], mic_rms: f32) {
+        let Some(ref echo_arc) = self.echo_ref else {
+            return;
+        };
+
+        let max_hist = (self.sample_rate as usize / 2).max(Self::NLMS_TAPS * 4);
+        if let Ok(mut q) = echo_arc.lock() {
+            while let Some(v) = q.pop_front() {
+                if self.ref_history.len() >= max_hist {
+                    self.ref_history.pop_front();
+                }
+                self.ref_history.push_back(if v.is_finite() { v } else { 0.0 });
+            }
+        }
+
+        let recent_window = (self.sample_rate as usize * 12 / 100).max(samples.len() / self.channels);
+        let ref_rms = compute_tail_rms(&self.ref_history, recent_window);
+        if ref_rms <= 0.005 || self.ref_history.is_empty() {
+            self.echo_gain += 0.20 * (1.0 - self.echo_gain);
+            if self.echo_gain < 0.999 {
+                for s in samples.iter_mut() {
+                    *s *= self.echo_gain;
+                }
+            } else {
+                self.echo_gain = 1.0;
+            }
+            return;
+        }
+
+        let frames = samples.len() / self.channels;
+        let ref_start = self.ref_history.len().saturating_sub(frames);
+        let double_talk = mic_rms > ref_rms * 1.6;
+
+        for frame_idx in 0..frames {
+            let ref_sample = self
+                .ref_history
+                .get(ref_start + frame_idx)
+                .copied()
+                .unwrap_or(0.0);
+            if self.nlms_delay.len() >= Self::NLMS_TAPS {
+                self.nlms_delay.pop_front();
+            }
+            self.nlms_delay.push_back(ref_sample);
+
+            let mut y_hat = 0.0f32;
+            let mut norm2 = 1e-3f32;
+            for (w, &x) in self.nlms_weights.iter().zip(self.nlms_delay.iter()) {
+                y_hat += w * x;
+                norm2 += x * x;
+            }
+
+            let base = frame_idx * self.channels;
+            let mono_mic = if self.channels == 2 {
+                0.5 * (samples[base] + samples[base + 1])
+            } else {
+                samples[base]
+            };
+            let err = mono_mic - y_hat;
+
+            if !double_talk {
+                let step = 0.25 * err / norm2;
+                for (w, &x) in self.nlms_weights.iter_mut().zip(self.nlms_delay.iter()) {
+                    *w = (*w + step * x).clamp(-2.0, 2.0);
+                }
+            }
+
+            if err.abs() <= mono_mic.abs() + 1e-4 {
+                for c in 0..self.channels {
+                    samples[base + c] -= y_hat;
+                }
+            }
+        }
+
+        let post_nlms_rms = compute_rms(samples);
+        let target_echo_gain = if ref_rms > 0.015 && post_nlms_rms < ref_rms * 1.4 {
+            (post_nlms_rms / (ref_rms * 1.8)).clamp(0.12, 0.75)
+        } else {
+            1.0
+        };
+        let alpha = if target_echo_gain < self.echo_gain {
+            0.45
+        } else {
+            0.12
+        };
+        self.echo_gain += alpha * (target_echo_gain - self.echo_gain);
+        for s in samples.iter_mut() {
+            *s *= self.echo_gain;
+        }
+    }
+}
+
+fn soft_limit_sample(x: f32) -> f32 {
+    const KNEE: f32 = 0.85;
+    let abs_x = x.abs();
+    if abs_x <= KNEE {
+        x
+    } else {
+        let excess = abs_x - KNEE;
+        let headroom = 1.0 - KNEE;
+        let compressed = KNEE + headroom * (excess / headroom).tanh();
+        x.signum() * compressed.min(1.0)
+    }
+}
+
+fn compute_rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f64 = samples
+        .iter()
+        .map(|&v| {
+            let x = if v.is_finite() { f64::from(v) } else { 0.0 };
+            x * x
+        })
+        .sum();
+    (sum_sq / samples.len() as f64).sqrt() as f32
+}
+
+fn compute_tail_rms(queue: &VecDeque<f32>, tail_len: usize) -> f32 {
+    if queue.is_empty() || tail_len == 0 {
+        return 0.0;
+    }
+    let start = queue.len().saturating_sub(tail_len);
+    let count = queue.len() - start;
+    let sum_sq: f64 = queue
+        .iter()
+        .skip(start)
+        .map(|&v| {
+            let x = f64::from(v);
+            x * x
+        })
+        .sum();
+    (sum_sq / count as f64).sqrt() as f32
+}
+
+/// Computes signed 16-bit wrapping RTP sequence delta (`a - b`).
+#[inline]
+pub fn seq_diff(a: u16, b: u16) -> i32 {
+    i32::from(a.wrapping_sub(b) as i16)
+}
+
+/// RTP jitter buffer for 20 ms Opus/G.711 audio frames with wraparound-safe reordering.
+#[derive(Debug, Clone)]
+pub struct AudioJitterBuffer {
+    target_depth: usize,
+    max_depth: usize,
+    primed: bool,
+    anchor_seq: Option<i64>,
+    next_seq: i64,
+    empty_ticks: usize,
+    packets: BTreeMap<i64, (u8, Vec<u8>)>,
+}
+
+impl Default for AudioJitterBuffer {
+    fn default() -> Self {
+        Self::new(2)
+    }
+}
+
+impl AudioJitterBuffer {
+    /// Creates a jitter buffer targeting `target_depth` frames (40–60 ms for `2..=3`).
+    pub fn new(target_depth: usize) -> Self {
+        Self {
+            target_depth: target_depth.clamp(1, 10),
+            max_depth: 16,
+            primed: false,
+            anchor_seq: None,
+            next_seq: 0,
+            empty_ticks: 0,
+            packets: BTreeMap::new(),
+        }
+    }
+
+    /// Returns `true` once the buffer has primed and begun playout.
+    pub fn is_primed(&self) -> bool {
+        self.primed
+    }
+
+    /// Returns the number of queued packets awaiting playout.
+    pub fn len(&self) -> usize {
+        self.packets.len()
+    }
+
+    /// Returns `true` when no packets are queued.
+    pub fn is_empty(&self) -> bool {
+        self.packets.is_empty()
+    }
+
+    /// Resets buffer state cleanly (e.g. on SSRC change or sequence discontinuity).
+    pub fn reset(&mut self) {
+        self.primed = false;
+        self.anchor_seq = None;
+        self.next_seq = 0;
+        self.empty_ticks = 0;
+        self.packets.clear();
+    }
+
+    /// Inserts an RTP audio packet, ignoring dummy `PT 101` and empty payloads.
+    pub fn push(&mut self, payload_type: u8, seq: u16, payload: Vec<u8>) {
+        if payload_type == DUMMY_AUDIO_PAYLOAD_TYPE || payload.is_empty() {
+            return;
+        }
+        let unwrapped = match self.anchor_seq {
+            None => {
+                let base = i64::from(seq);
+                self.anchor_seq = Some(base);
+                base
+            }
+            Some(anchor) => {
+                let diff = i64::from(seq_diff(seq, (anchor & 0xffff) as u16));
+                if self.primed && diff.abs() > 1000 {
+                    self.reset();
+                    let base = i64::from(seq);
+                    self.anchor_seq = Some(base);
+                    base
+                } else {
+                    let u = anchor + diff;
+                    if diff > 0 {
+                        self.anchor_seq = Some(u);
+                    }
+                    u
+                }
+            }
+        };
+
+        if self.primed && unwrapped < self.next_seq {
+            return;
+        }
+        self.packets.insert(unwrapped, (payload_type, payload));
+
+        while self.packets.len() > self.max_depth {
+            if let Some((oldest_key, _)) = self.packets.pop_first()
+                && self.primed
+                && self.next_seq <= oldest_key
+            {
+                self.next_seq = oldest_key + 1;
+            }
+        }
+    }
+
+    /// Pops the next in-order payload (`Some`) or signals PLC/buffering (`None`).
+    pub fn pop(&mut self) -> Option<Vec<u8>> {
+        self.pop_with_pt().map(|(_, payload)| payload)
+    }
+
+    /// Pops `(payload_type, payload)` for the next scheduled playout slot, or `None` when
+    /// still buffering or on packet loss (triggering Opus PLC while `is_primed()`).
+    pub fn pop_with_pt(&mut self) -> Option<(u8, Vec<u8>)> {
+        if !self.primed {
+            if self.packets.len() < self.target_depth {
+                return None;
+            }
+            let first_seq = *self.packets.keys().next()?;
+            self.primed = true;
+            self.next_seq = first_seq;
+            self.empty_ticks = 0;
+        }
+
+        if let Some(item) = self.packets.remove(&self.next_seq) {
+            self.next_seq += 1;
+            self.empty_ticks = 0;
+            Some(item)
+        } else {
+            self.next_seq += 1;
+            if self.packets.is_empty() {
+                self.empty_ticks += 1;
+                if self.empty_ticks >= 10 {
+                    self.primed = false;
+                }
+            } else {
+                self.empty_ticks = 0;
+            }
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AudioCodecKind {
+    Opus16kMono,
+    Opus48kStereo,
+    Pcmu,
+    Pcma,
+}
+
+#[derive(Debug, Clone)]
+struct NegotiatedAudioCodec {
+    kind: AudioCodecKind,
+    name: String,
+    payload_type: u8,
+    sample_rate: u32,
+    channels: u16,
+    frame_samples: usize,
+    bitrate_bps: i32,
+}
+
+impl Default for NegotiatedAudioCodec {
+    fn default() -> Self {
+        Self::opus_16k(OPUS_16K_PAYLOAD_TYPE)
+    }
+}
+
+impl NegotiatedAudioCodec {
+    fn opus_16k(payload_type: u8) -> Self {
+        Self {
+            kind: AudioCodecKind::Opus16kMono,
+            name: "opus/16000/1".to_string(),
+            payload_type,
+            sample_rate: 16_000,
+            channels: 1,
+            frame_samples: 320,
+            bitrate_bps: 20_000,
+        }
+    }
+
+    fn opus_48k(payload_type: u8) -> Self {
+        Self {
+            kind: AudioCodecKind::Opus48kStereo,
+            name: "opus/48000/2".to_string(),
+            payload_type,
+            sample_rate: 48_000,
+            channels: 2,
+            frame_samples: 960,
+            bitrate_bps: 32_000,
+        }
+    }
+
+    fn pcmu(payload_type: u8) -> Self {
+        Self {
+            kind: AudioCodecKind::Pcmu,
+            name: "PCMU/8000/1".to_string(),
+            payload_type,
+            sample_rate: 8_000,
+            channels: 1,
+            frame_samples: 160,
+            bitrate_bps: 64_000,
+        }
+    }
+
+    fn pcma(payload_type: u8) -> Self {
+        Self {
+            kind: AudioCodecKind::Pcma,
+            name: "PCMA/8000/1".to_string(),
+            payload_type,
+            sample_rate: 8_000,
+            channels: 1,
+            frame_samples: 160,
+            bitrate_bps: 64_000,
+        }
+    }
+
+    fn to_single_element_json(&self) -> String {
+        serde_json::json!([{
+            "name": self.name,
+            "payload": self.payload_type,
+            "frmPtime": 20,
+            "dynamicFptime": 0,
+        }])
+        .to_string()
+    }
+}
+
+/// Relay server endpoint metadata parsed from Zalo VoIP signaling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZrtpRelayServerInfo {
+    pub rtp_addr: String,
+    pub rtcp_addr: String,
+    pub rtp_ipv6: String,
+    pub rtcp_ipv6: String,
+    pub sp_tcp: i32,
+    pub tp_type: i32,
+}
+
+impl Default for ZrtpRelayServerInfo {
+    fn default() -> Self {
+        Self {
+            rtp_addr: DEFAULT_RELAY_FALLBACK.to_string(),
+            rtcp_addr: DEFAULT_RELAY_FALLBACK.to_string(),
+            rtp_ipv6: String::new(),
+            rtcp_ipv6: String::new(),
+            sp_tcp: 1,
+            tp_type: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ZrtpSignalingConfig {
+    srtp_mode: i32,
+    srtcp: i32,
+    srtp_key: String,
+    srtp_no_seq: bool,
+    aud_srtp_no_seq: bool,
+    srtp_no_ssrc: bool,
+    aud_srtp_no_ssrc: bool,
+    force_tcp: bool,
+}
+
+impl Default for ZrtpSignalingConfig {
+    fn default() -> Self {
+        Self {
+            srtp_mode: 1,
+            srtcp: 1,
+            srtp_key: String::new(),
+            srtp_no_seq: false,
+            aud_srtp_no_seq: false,
+            srtp_no_ssrc: false,
+            aud_srtp_no_ssrc: false,
+            force_tcp: false,
+        }
+    }
+}
+
+/// Thread-safe handle to an active ZRTC relay connection (UDP or TCP fallback).
+pub struct ZrtpRelayHandle {
+    user_id: u32,
+    token: u32,
+    call_id: u32,
+    session_id: String,
+    server_info: ZrtpRelayServerInfo,
+    server_addr: SocketAddr,
+    is_tcp: bool,
+    transport: RelaySendTransport,
+}
+
+enum RelaySendTransport {
+    Udp(Arc<UdpSocket>),
+    Tcp(mpsc::Sender<Vec<u8>>),
+}
+
+/// Active ZRTC relay transport session providing bidirectional packet send/receive.
+pub struct ZrtpRelaySession {
+    handle: Arc<ZrtpRelayHandle>,
+    recv_transport: RelayRecvTransport,
+}
+
+enum RelayRecvTransport {
+    Udp(Arc<UdpSocket>, Vec<u8>),
+    Tcp(mpsc::Receiver<ZrtpPacket>),
+}
+
+impl ZrtpRelayHandle {
+    /// Returns the relay-assigned 32-bit session token.
+    pub fn token(&self) -> u32 {
+        self.token
+    }
+
+    /// Returns the selected relay server metadata.
+    pub fn server_info(&self) -> &ZrtpRelayServerInfo {
+        &self.server_info
+    }
+
+    /// Returns the resolved relay socket address.
+    pub fn server_addr(&self) -> SocketAddr {
+        self.server_addr
+    }
+
+    /// Returns `true` if connected via TCP framing fallback.
+    pub fn is_tcp(&self) -> bool {
+        self.is_tcp
+    }
+
+    /// Non-blocking best-effort packet send suitable for real-time audio/video threads.
+    pub fn try_send_packet(&self, pkt: &ZrtpPacket) -> anyhow::Result<()> {
+        let raw = pkt.encode()?;
+        match &self.transport {
+            RelaySendTransport::Udp(sock) => {
+                let _ = sock.try_send(&raw);
+                Ok(())
+            }
+            RelaySendTransport::Tcp(tx) => {
+                let framed = encode_tcp_frame(&raw)?;
+                let _ = tx.try_send(framed);
+                Ok(())
+            }
+        }
+    }
+
+    /// Sends a ZRTC control or media packet asynchronously.
+    pub async fn send_packet(&self, pkt: &ZrtpPacket) -> anyhow::Result<()> {
+        let raw = pkt.encode()?;
+        match &self.transport {
+            RelaySendTransport::Udp(sock) => {
+                sock.send(&raw).await?;
+                Ok(())
+            }
+            RelaySendTransport::Tcp(tx) => {
+                let framed = encode_tcp_frame(&raw)?;
+                tx.send(framed)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("ZRTC TCP writer channel closed"))?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Sends a ZRTC `EndCallReq` (`cmd = 3`) teardown packet to the relay.
+    pub async fn send_end_call(&self) -> anyhow::Result<()> {
+        let pkt = ZrtpPacket::EndCallReq {
+            version: 0x7e,
+            user_id: self.user_id,
+            token: self.token,
+            sub_cmd: 0,
+            call_id: self.call_id,
+        };
+        self.send_packet(&pkt).await
+    }
+
+    /// Sends a ZRTC `RelayPing` (`cmd = 2`) keepalive packet to the relay.
+    pub async fn send_relay_ping(&self) -> anyhow::Result<()> {
+        let pkt = ZrtpPacket::RelayPing {
+            user_id: self.user_id,
+            token: self.token,
+            session_id: self.session_id.clone(),
+        };
+        self.send_packet(&pkt).await
+    }
+}
+
+impl ZrtpRelaySession {
+    /// Returns a shareable handle for concurrent TX threads and control tasks.
+    pub fn handle(&self) -> Arc<ZrtpRelayHandle> {
+        Arc::clone(&self.handle)
+    }
+
+    /// Returns the relay-assigned 32-bit session token.
+    pub fn token(&self) -> u32 {
+        self.handle.token
+    }
+
+    /// Returns the selected relay server metadata.
+    pub fn server_info(&self) -> &ZrtpRelayServerInfo {
+        &self.handle.server_info
+    }
+
+    /// Returns the resolved relay socket address.
+    pub fn server_addr(&self) -> SocketAddr {
+        self.handle.server_addr
+    }
+
+    /// Returns `true` if using TCP framing fallback.
+    pub fn is_tcp(&self) -> bool {
+        self.handle.is_tcp
+    }
+
+    /// Connects to the best candidate ZRTC relay via parallel Echo RTT probing and `InitZRTP`
+    /// (with automatic TCP fallback if `force_tcp` is set or UDP times out when `sp_tcp != 0`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect(
+        servers: &[ZrtpRelayServerInfo],
+        force_tcp: bool,
+        is_caller: bool,
+        is_group: bool,
+        user_id: u32,
+        call_id: u32,
+        partner_id: i32,
+        session_id: String,
+    ) -> anyhow::Result<Self> {
+        let candidates = if force_tcp {
+            resolve_candidates_in_order(servers).await
+        } else {
+            probe_candidates_by_echo(servers).await
+        };
+        if candidates.is_empty() {
+            anyhow::bail!("Không tìm thấy địa chỉ máy chủ truyền tải VoIP hợp lệ");
+        }
+
+        let extra_data = if is_group {
+            vec![0x00, 0x03, 0x00, 0x01]
+        } else {
+            Vec::new()
+        };
+        let req_pkt = ZrtpPacket::InitZrtpReq {
+            is_caller,
+            is_group,
+            user_id,
+            call_id,
+            partner_id,
+            session_id: session_id.clone(),
+            extra_data,
+        };
+        let req_bytes = req_pkt.encode()?;
+
+        let mut last_err: Option<anyhow::Error> = None;
+
+        if !force_tcp {
+            for (info, addr) in &candidates {
+                match try_udp_init_zrtp(*addr, &req_bytes).await {
+                    Ok((sock, token)) => {
+                        let sock = Arc::new(sock);
+                        let handle = Arc::new(ZrtpRelayHandle {
+                            user_id,
+                            token,
+                            call_id,
+                            session_id,
+                            server_info: info.clone(),
+                            server_addr: *addr,
+                            is_tcp: false,
+                            transport: RelaySendTransport::Udp(Arc::clone(&sock)),
+                        });
+                        return Ok(Self {
+                            handle,
+                            recv_transport: RelayRecvTransport::Udp(
+                                sock,
+                                vec![0u8; MAX_UDP_DATAGRAM_LEN + 64],
+                            ),
+                        });
+                    }
+                    Err(err) => {
+                        tracing::debug!(addr = %addr, error = %err, "UDP InitZRTP failed");
+                        last_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        for (info, addr) in &candidates {
+            if !force_tcp && info.sp_tcp == 0 {
+                continue;
+            }
+            match try_tcp_init_zrtp(*addr, &req_bytes).await {
+                Ok((tx, rx, token)) => {
+                    let handle = Arc::new(ZrtpRelayHandle {
+                        user_id,
+                        token,
+                        call_id,
+                        session_id,
+                        server_info: info.clone(),
+                        server_addr: *addr,
+                        is_tcp: true,
+                        transport: RelaySendTransport::Tcp(tx),
+                    });
+                    return Ok(Self {
+                        handle,
+                        recv_transport: RelayRecvTransport::Tcp(rx),
+                    });
+                }
+                Err(err) => {
+                    tracing::debug!(addr = %addr, error = %err, "TCP InitZRTP failed");
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Kết nối máy chủ VoIP thất bại")))
+    }
+
+    /// Receives and decodes the next ZRTC packet from the relay.
+    pub async fn recv_packet(&mut self) -> anyhow::Result<ZrtpPacket> {
+        match &mut self.recv_transport {
+            RelayRecvTransport::Udp(sock, buf) => loop {
+                let n = sock.recv(buf).await?;
+                match ZrtpPacket::decode(&buf[..n]) {
+                    Ok(pkt) => return Ok(pkt),
+                    Err(err) => {
+                        tracing::debug!(bytes = n, error = %err, "Ignoring malformed UDP ZRTC packet");
+                    }
+                }
+            },
+            RelayRecvTransport::Tcp(rx) => rx
+                .recv()
+                .await
+                .ok_or_else(|| anyhow::anyhow!("Kết nối ZRTC TCP đã đóng")),
+        }
+    }
+
+    /// Sends a ZRTC `EndCallReq` packet cleanly.
+    pub async fn send_end_call(&self) -> anyhow::Result<()> {
+        self.handle.send_end_call().await
+    }
+}
+
+async fn resolve_server_socket_addr(info: &ZrtpRelayServerInfo) -> Option<SocketAddr> {
+    let raw = info.rtp_addr.trim();
+    if let Ok(addr) = raw.parse::<SocketAddr>() {
+        return Some(addr);
+    }
+    if !raw.is_empty()
+        && let Ok(mut addrs) = tokio::net::lookup_host(raw).await
+        && let Some(addr) = addrs.next()
+    {
+        return Some(addr);
+    }
+    let v6 = info.rtp_ipv6.trim();
+    if !v6.is_empty() {
+        if let Ok(addr) = v6.parse::<SocketAddr>() {
+            return Some(addr);
+        }
+        if let Ok(mut addrs) = tokio::net::lookup_host(v6).await {
+            return addrs.next();
+        }
+    }
+    None
+}
+
+async fn resolve_candidates_in_order(
+    servers: &[ZrtpRelayServerInfo],
+) -> Vec<(ZrtpRelayServerInfo, SocketAddr)> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for srv in servers {
+        if let Some(addr) = resolve_server_socket_addr(srv).await
+            && seen.insert(addr)
+        {
+            out.push((srv.clone(), addr));
+        }
+    }
+    if out.is_empty()
+        && let Ok(fallback_addr) = DEFAULT_RELAY_FALLBACK.parse::<SocketAddr>()
+    {
+        out.push((ZrtpRelayServerInfo::default(), fallback_addr));
+    }
+    out
+}
+
+async fn probe_candidates_by_echo(
+    servers: &[ZrtpRelayServerInfo],
+) -> Vec<(ZrtpRelayServerInfo, SocketAddr)> {
+    let resolved = resolve_candidates_in_order(servers).await;
+    if resolved.is_empty() {
+        return resolved;
+    }
+
+    let mut handles = Vec::with_capacity(resolved.len());
+    for (idx, (info, addr)) in resolved.iter().cloned().enumerate() {
+        handles.push(tokio::spawn(async move {
+            let bind_addr: SocketAddr = if addr.is_ipv6() {
+                "[::]:0".parse().expect("valid ipv6 bind")
+            } else {
+                "0.0.0.0:0".parse().expect("valid ipv4 bind")
+            };
+            let Ok(sock) = UdpSocket::bind(bind_addr).await else {
+                return (idx, info, addr, None);
+            };
+            if sock.connect(addr).await.is_err() {
+                return (idx, info, addr, None);
+            }
+            let seq = ECHO_SEQ.fetch_add(1, Ordering::Relaxed);
+            let ts_ascii = Utc::now().timestamp_millis().to_string();
+            let pkt = ZrtpPacket::Echo {
+                seq,
+                timestamp_ascii: ts_ascii,
+            };
+            let Ok(encoded) = pkt.encode() else {
+                return (idx, info, addr, None);
+            };
+            let started = Instant::now();
+            if sock.send(&encoded).await.is_err() {
+                return (idx, info, addr, None);
+            }
+            let mut buf = [0u8; 512];
+            let deadline = tokio::time::Instant::now() + ECHO_PROBE_TIMEOUT;
+            let rtt = loop {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    break None;
+                }
+                let rem = deadline.saturating_duration_since(now);
+                match tokio::time::timeout(rem, sock.recv(&mut buf)).await {
+                    Ok(Ok(n)) => {
+                        if let Ok(ZrtpPacket::Echo { .. }) = ZrtpPacket::decode(&buf[..n]) {
+                            break Some(started.elapsed());
+                        }
+                    }
+                    _ => break None,
+                }
+            };
+            (idx, info, addr, rtt)
+        }));
+    }
+
+    let mut probed = Vec::with_capacity(handles.len());
+    for h in handles {
+        if let Ok(item) = h.await {
+            probed.push(item);
+        }
+    }
+    probed.sort_by_key(|(idx, _, _, rtt)| match rtt {
+        Some(d) => (0u8, d.as_micros(), *idx),
+        None => (1u8, u128::MAX, *idx),
+    });
+    probed
+        .into_iter()
+        .map(|(_, info, addr, _)| (info, addr))
+        .collect()
+}
+
+async fn try_udp_init_zrtp(
+    addr: SocketAddr,
+    req_bytes: &[u8],
+) -> anyhow::Result<(UdpSocket, u32)> {
+    let bind_addr: SocketAddr = if addr.is_ipv6() {
+        "[::]:0".parse()?
+    } else {
+        "0.0.0.0:0".parse()?
+    };
+    let sock = UdpSocket::bind(bind_addr).await?;
+    sock.connect(addr).await?;
+    let mut buf = [0u8; MAX_UDP_DATAGRAM_LEN];
+
+    for _attempt in 0..INIT_ZRTP_ATTEMPTS {
+        sock.send(req_bytes).await?;
+        let deadline = tokio::time::Instant::now() + INIT_ZRTP_RETRY_DELAY;
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let rem = deadline.saturating_duration_since(now);
+            match tokio::time::timeout(rem, sock.recv(&mut buf)).await {
+                Ok(Ok(n)) => {
+                    if let Ok(ZrtpPacket::InitZrtpResp {
+                        res_code, token, ..
+                    }) = ZrtpPacket::decode(&buf[..n])
+                    {
+                        if res_code == 0 {
+                            return Ok((sock, token));
+                        }
+                        anyhow::bail!("InitZRTP UDP rejected with code {res_code}");
+                    }
+                }
+                Ok(Err(err)) => return Err(err.into()),
+                Err(_) => break,
+            }
+        }
+    }
+
+    anyhow::bail!("InitZRTP UDP timed out after {INIT_ZRTP_ATTEMPTS} retries")
+}
+
+async fn try_tcp_init_zrtp(
+    addr: SocketAddr,
+    req_bytes: &[u8],
+) -> anyhow::Result<(mpsc::Sender<Vec<u8>>, mpsc::Receiver<ZrtpPacket>, u32)> {
+    let stream = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr)).await??;
+    let _ = stream.set_nodelay(true);
+    let (mut rd, mut wr) = stream.into_split();
+
+    let framed_req = encode_tcp_frame(req_bytes)?;
+    wr.write_all(&framed_req).await?;
+
+    let mut decoder = TcpFrameDecoder::new();
+    let mut chunk = [0u8; 4096];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut pending_packets = VecDeque::new();
+    let token = loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            anyhow::bail!("InitZRTP TCP timed out");
+        }
+        let rem = deadline.saturating_duration_since(now);
+        let n = tokio::time::timeout(rem, rd.read(&mut chunk)).await??;
+        if n == 0 {
+            anyhow::bail!("ZRTC TCP closed before InitZrtpResp");
+        }
+        let frames = decoder.decode_frames(&chunk[..n])?;
+        let mut found_token = None;
+        for frame in frames {
+            if let Ok(pkt) = ZrtpPacket::decode(&frame) {
+                match pkt {
+                    ZrtpPacket::InitZrtpResp {
+                        res_code, token, ..
+                    } if found_token.is_none() => {
+                        if res_code == 0 {
+                            found_token = Some(token);
+                        } else {
+                            anyhow::bail!("InitZRTP TCP rejected with code {res_code}");
+                        }
+                    }
+                    other => pending_packets.push_back(other),
+                }
+            }
+        }
+        if let Some(tok) = found_token {
+            break tok;
+        }
+    };
+
+    let (tx_out, mut rx_out) = mpsc::channel::<Vec<u8>>(256);
+    tokio::spawn(async move {
+        while let Some(framed) = rx_out.recv().await {
+            if wr.write_all(&framed).await.is_err() {
+                break;
+            }
+        }
+        let _ = wr.shutdown().await;
+    });
+
+    let (tx_in, rx_in) = mpsc::channel::<ZrtpPacket>(256);
+    tokio::spawn(async move {
+        while let Some(pkt) = pending_packets.pop_front() {
+            if tx_in.send(pkt).await.is_err() {
+                return;
+            }
+        }
+        let mut read_buf = [0u8; 4096];
+        loop {
+            match rd.read(&mut read_buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let Ok(frames) = decoder.decode_frames(&read_buf[..n]) else {
+                        break;
+                    };
+                    for frame in frames {
+                        if let Ok(pkt) = ZrtpPacket::decode(&frame)
+                            && tx_in.send(pkt).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    Ok((tx_out, rx_in, token))
+}
+
+#[derive(Debug, Clone)]
+enum WsVoipSignal {
+    Ringback,
+    Answer(serde_json::Value),
+    AnswerAck,
+    Terminate(String),
+}
+
+#[derive(Debug, Clone)]
+struct AudioInputSettings {
+    mic_device_id: Option<u32>,
+    video_device_name: Option<String>,
+    noise_gate: Arc<AtomicBool>,
+    auto_gain: Arc<AtomicBool>,
+    mic_rev: Arc<AtomicU64>,
+}
+
+struct VideoTxControl {
+    stop_flag: Arc<AtomicBool>,
+    force_keyframe: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl VideoTxControl {
+    fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for VideoTxControl {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct ActiveCallContext {
+    call_seq: u64,
+    call_id: Mutex<String>,
+    call_id_u32: AtomicU32,
+    peer_uid: Option<String>,
+    group_id: Option<String>,
+    host_uid: String,
+    peer_name: String,
+    peer_avatar: String,
+    is_video: bool,
+    is_group: bool,
+    is_caller: bool,
+    phase: Mutex<VoipCallPhase>,
+    connected_at_ms: Mutex<Option<i64>>,
+    status_text: Mutex<String>,
+    mic_muted: Arc<AtomicBool>,
+    speaker_muted: Arc<AtomicBool>,
+    camera_enabled: Arc<AtomicBool>,
+    remote_camera_enabled: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
+    signal_tx: mpsc::UnboundedSender<WsVoipSignal>,
+    relay_handle: Mutex<Option<Arc<ZrtpRelayHandle>>>,
+    video_srtp_cfg: Mutex<Option<SrtpConfig>>,
+    local_video_ssrc: u32,
+    video_tx: Mutex<Option<VideoTxControl>>,
+    media_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    echo_ref: Arc<Mutex<VecDeque<f32>>>,
+}
+
+impl ActiveCallContext {
+    fn current_call_id(&self) -> String {
+        self.call_id
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    fn current_phase(&self) -> VoipCallPhase {
+        self.phase
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(VoipCallPhase::Idle)
+    }
+
+    fn request_stop(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.cancel_notify.notify_waiters();
+        let ctrl_opt = self.video_tx.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut ctrl) = ctrl_opt {
+            ctrl.stop();
+        }
+    }
+
+    fn join_media_threads(&self) {
+        let ctrl_opt = self.video_tx.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut ctrl) = ctrl_opt {
+            ctrl.stop();
+        }
+        let handles = if let Ok(mut guard) = self.media_threads.lock() {
+            std::mem::take(&mut *guard)
+        } else {
+            Vec::new()
+        };
+        let cur_tid = std::thread::current().id();
+        for handle in handles {
+            if handle.thread().id() != cur_tid {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+struct PreconnectState {
+    result: Option<anyhow::Result<ZrtpRelaySession>>,
+    notify: Arc<Notify>,
+}
+
+struct PendingIncomingOffer {
+    call_id: String,
+    call_id_u32: u32,
+    caller_uid: String,
+    group_id: Option<String>,
+    host_uid: String,
+    is_video: bool,
+    is_group: bool,
+    sess_id: String,
+    codec_raw: Option<serde_json::Value>,
+    extend_data_raw: Option<serde_json::Value>,
+    zrtc_config_raw: Option<serde_json::Value>,
+    servers: Vec<ZrtpRelayServerInfo>,
+    preconnect: Arc<tokio::sync::Mutex<PreconnectState>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+enum RuntimeExecutor {
+    Existing(tokio::runtime::Handle),
+    Owned(Arc<tokio::runtime::Runtime>),
+}
+
+impl RuntimeExecutor {
+    fn current_or_new() -> Self {
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => Self::Existing(handle),
+            Err(_) => {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .expect("create fallback tokio runtime for native VoIP");
+                Self::Owned(Arc::new(rt))
+            }
+        }
+    }
+
+    fn spawn<F>(&self, fut: F) -> tokio::task::JoinHandle<F::Output>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        match self {
+            Self::Existing(h) => h.spawn(fut),
+            Self::Owned(rt) => rt.spawn(fut),
+        }
+    }
+}
+
+struct NativeVoipInner {
+    client: ZaloClient,
+    db: ZaloDb,
+    audio: Arc<AudioEngine>,
+    event_tx: mpsc::UnboundedSender<AppEvent>,
+    egui_ctx: egui::Context,
+    executor: RuntimeExecutor,
+    audio_settings: Mutex<AudioInputSettings>,
+    active_call: Mutex<Option<Arc<ActiveCallContext>>>,
+    pending_incoming: Mutex<Option<Arc<PendingIncomingOffer>>>,
+    shutting_down: AtomicBool,
+}
+
+/// Pure-Rust VoIP engine implementing Zalo signaling, ZRTC UDP/TCP relay,
+/// RFC 3711 SRTP/SRTCP, Opus/G.711 audio, and Media Foundation H.264 video.
+#[derive(Clone)]
+pub struct NativeVoipController {
+    inner: Arc<NativeVoipInner>,
+}
+
+impl NativeVoipController {
+    /// Creates a new [`NativeVoipController`] bound to an authenticated [`ZaloClient`], database, and [`AudioEngine`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        client: ZaloClient,
+        db: ZaloDb,
+        audio: Arc<AudioEngine>,
+        event_tx: mpsc::UnboundedSender<AppEvent>,
+        egui_ctx: egui::Context,
+        mic_device_id: Option<u32>,
+        video_device_name: Option<String>,
+        noise_gate: bool,
+        auto_gain: bool,
+    ) -> Self {
+        let executor = RuntimeExecutor::current_or_new();
+        let inner = Arc::new(NativeVoipInner {
+            client,
+            db,
+            audio,
+            event_tx,
+            egui_ctx,
+            executor,
+            audio_settings: Mutex::new(AudioInputSettings {
+                mic_device_id,
+                video_device_name: video_device_name.filter(|s| !s.trim().is_empty()),
+                noise_gate: Arc::new(AtomicBool::new(noise_gate)),
+                auto_gain: Arc::new(AtomicBool::new(auto_gain)),
+                mic_rev: Arc::new(AtomicU64::new(1)),
+            }),
+            active_call: Mutex::new(None),
+            pending_incoming: Mutex::new(None),
+            shutting_down: AtomicBool::new(false),
+        });
+        Self { inner }
+    }
+
+    /// Updates microphone, camera, and DSP flags, taking effect immediately on any active call.
+    pub fn update_audio_input_settings(
+        &self,
+        mic_device_id: Option<u32>,
+        video_device_name: Option<String>,
+        noise_gate: bool,
+        auto_gain: bool,
+    ) {
+        if let Ok(mut cfg) = self.inner.audio_settings.lock() {
+            let mic_changed = cfg.mic_device_id != mic_device_id;
+            cfg.mic_device_id = mic_device_id;
+            cfg.video_device_name = video_device_name.filter(|s| !s.trim().is_empty());
+            cfg.noise_gate.store(noise_gate, Ordering::Release);
+            cfg.auto_gain.store(auto_gain, Ordering::Release);
+            if mic_changed {
+                cfg.mic_rev.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    /// Returns `true` when an outgoing, connecting, or active call is currently held.
+    pub fn is_in_call(&self) -> bool {
+        self.inner
+            .active_call
+            .lock()
+            .ok()
+            .is_some_and(|g| g.is_some())
+    }
+
+    /// Returns the active `call_id`, if any call is currently in progress.
+    pub fn active_call_id(&self) -> Option<String> {
+        self.inner
+            .active_call
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|c| c.current_call_id()))
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Initiates an outgoing 1:1 voice or video call.
+    pub fn start_1v1_call(
+        &self,
+        peer_uid: String,
+        peer_name: String,
+        peer_avatar: String,
+        is_video: bool,
+    ) {
+        if self.inner.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let clean_uid = peer_uid.trim().to_string();
+        if clean_uid.is_empty() {
+            return;
+        }
+        if self.is_in_call() {
+            self.emit_toast("Bạn đang trong một cuộc gọi khác.", true);
+            return;
+        }
+
+        let (resolved_name, resolved_avatar) =
+            resolve_peer_display(&self.inner.db, &clean_uid, &peer_name, &peer_avatar);
+        let call_id_u32 = generate_call_id_u32();
+        let call_id_str = call_id_u32.to_string();
+        let (signal_tx, signal_rx) = mpsc::unbounded_channel();
+
+        let ctx = Arc::new(ActiveCallContext {
+            call_seq: CALL_SEQ.fetch_add(1, Ordering::Relaxed),
+            call_id: Mutex::new(call_id_str.clone()),
+            call_id_u32: AtomicU32::new(call_id_u32),
+            peer_uid: Some(clean_uid.clone()),
+            group_id: None,
+            host_uid: self.inner.client.uid().to_string(),
+            peer_name: resolved_name,
+            peer_avatar: resolved_avatar,
+            is_video,
+            is_group: false,
+            is_caller: true,
+            phase: Mutex::new(VoipCallPhase::OutgoingDialing),
+            connected_at_ms: Mutex::new(None),
+            status_text: Mutex::new("Đang kết nối...".to_string()),
+            mic_muted: Arc::new(AtomicBool::new(false)),
+            speaker_muted: Arc::new(AtomicBool::new(false)),
+            camera_enabled: Arc::new(AtomicBool::new(is_video)),
+            remote_camera_enabled: Arc::new(AtomicBool::new(false)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            cancel_notify: Arc::new(Notify::new()),
+            signal_tx,
+            relay_handle: Mutex::new(None),
+            video_srtp_cfg: Mutex::new(None),
+            local_video_ssrc: generate_random_u32(),
+            video_tx: Mutex::new(None),
+            media_threads: Mutex::new(Vec::new()),
+            echo_ref: Arc::new(Mutex::new(VecDeque::with_capacity(32_768))),
+        });
+
+        {
+            let Ok(mut guard) = self.inner.active_call.lock() else {
+                return;
+            };
+            if guard.is_some() {
+                self.emit_toast("Bạn đang trong một cuộc gọi khác.", true);
+                return;
+            }
+            *guard = Some(Arc::clone(&ctx));
+        }
+
+        self.inner.audio.stop_ringtone();
+        self.inner.audio.set_voip_playback_muted(false);
+        self.inner.audio.start_ringback(RINGBACK_VOLUME);
+        self.emit_call_state(&ctx);
+
+        let inner = Arc::clone(&self.inner);
+        self.inner.executor.spawn(async move {
+            run_outgoing_1v1_call(inner, ctx, clean_uid, signal_rx).await;
+        });
+    }
+
+    /// Initiates an outgoing group voice or video call.
+    pub fn start_group_call(
+        &self,
+        group_id: String,
+        group_name: String,
+        peer_avatar: String,
+        member_uids: Vec<String>,
+        is_video: bool,
+    ) {
+        if self.inner.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let clean_gid = group_id.trim().to_string();
+        if clean_gid.is_empty() {
+            return;
+        }
+        if self.is_in_call() {
+            self.emit_toast("Bạn đang trong một cuộc gọi khác.", true);
+            return;
+        }
+
+        let my_uid = self.inner.client.uid();
+        let mut seen = HashSet::new();
+        let mut callees: Vec<String> = member_uids
+            .into_iter()
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty() && u != my_uid && seen.insert(u.clone()))
+            .collect();
+
+        let grp = self.inner.db.get_group(&clean_gid).ok().flatten();
+        if callees.is_empty()
+            && let Some(ref g) = grp
+        {
+            for uid in g
+                .member_ids
+                .iter()
+                .cloned()
+                .chain(g.members.iter().map(|m| m.uid.clone()))
+            {
+                let clean = uid.trim().to_string();
+                if !clean.is_empty() && clean != my_uid && seen.insert(clean.clone()) {
+                    callees.push(clean);
+                }
+            }
+        }
+        if callees.is_empty() {
+            self.emit_toast("Không tìm thấy thành viên nhóm để bắt đầu cuộc gọi.", true);
+            return;
+        }
+        callees.truncate(32);
+
+        let resolved_name = if !group_name.trim().is_empty() {
+            group_name.trim().to_string()
+        } else if let Some(ref g) = grp
+            && !g.name.trim().is_empty()
+        {
+            g.name.clone()
+        } else {
+            clean_gid.clone()
+        };
+        let resolved_avatar = if !peer_avatar.trim().is_empty() {
+            peer_avatar.trim().to_string()
+        } else {
+            grp.map(|g| g.avatar).unwrap_or_default()
+        };
+
+        let call_id_u32 = generate_call_id_u32();
+        let call_id_str = call_id_u32.to_string();
+        let (signal_tx, signal_rx) = mpsc::unbounded_channel();
+
+        let ctx = Arc::new(ActiveCallContext {
+            call_seq: CALL_SEQ.fetch_add(1, Ordering::Relaxed),
+            call_id: Mutex::new(call_id_str),
+            call_id_u32: AtomicU32::new(call_id_u32),
+            peer_uid: None,
+            group_id: Some(clean_gid.clone()),
+            host_uid: my_uid.to_string(),
+            peer_name: resolved_name,
+            peer_avatar: resolved_avatar,
+            is_video,
+            is_group: true,
+            is_caller: true,
+            phase: Mutex::new(VoipCallPhase::OutgoingDialing),
+            connected_at_ms: Mutex::new(None),
+            status_text: Mutex::new("Đang gọi nhóm...".to_string()),
+            mic_muted: Arc::new(AtomicBool::new(false)),
+            speaker_muted: Arc::new(AtomicBool::new(false)),
+            camera_enabled: Arc::new(AtomicBool::new(is_video)),
+            remote_camera_enabled: Arc::new(AtomicBool::new(false)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            cancel_notify: Arc::new(Notify::new()),
+            signal_tx,
+            relay_handle: Mutex::new(None),
+            video_srtp_cfg: Mutex::new(None),
+            local_video_ssrc: generate_random_u32(),
+            video_tx: Mutex::new(None),
+            media_threads: Mutex::new(Vec::new()),
+            echo_ref: Arc::new(Mutex::new(VecDeque::with_capacity(32_768))),
+        });
+
+        {
+            let Ok(mut guard) = self.inner.active_call.lock() else {
+                return;
+            };
+            if guard.is_some() {
+                self.emit_toast("Bạn đang trong một cuộc gọi khác.", true);
+                return;
+            }
+            *guard = Some(Arc::clone(&ctx));
+        }
+
+        self.inner.audio.stop_ringtone();
+        self.inner.audio.set_voip_playback_muted(false);
+        self.inner.audio.start_ringback(RINGBACK_VOLUME);
+        self.emit_call_state(&ctx);
+
+        let inner = Arc::clone(&self.inner);
+        self.inner.executor.spawn(async move {
+            run_outgoing_group_call(inner, ctx, clean_gid, callees, signal_rx).await;
+        });
+    }
+
+    /// Processes a raw incoming WebSocket VoIP signaling frame (`cmd = 601/603/604`).
+    pub fn handle_ws_voip_raw(&self, raw: &serde_json::Value) {
+        if self.inner.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let raw_ts_ms = extract_voip_raw_ts_ms(raw);
+        let now_ms = Utc::now().timestamp_millis();
+        if raw_ts_ms > 0 && now_ms.saturating_sub(raw_ts_ms) >= INCOMING_OFFER_MAX_AGE_MS {
+            return;
+        }
+
+        let data_owned = parse_nested_json_value(raw.get("data"));
+        let data = data_owned.as_ref().unwrap_or(raw);
+
+        let act = pick_str(&[Some(data), Some(raw)], &["act", "action", "type"])
+            .to_ascii_lowercase();
+        let call_id = pick_str(&[Some(data), Some(raw)], &["callId", "call_id"]);
+        let my_uid = self.inner.client.uid();
+
+        if is_voip_incoming_offer_act(&act) {
+            let caller_uid = pick_str(
+                &[Some(data), Some(raw)],
+                &["callerId", "callerUid", "fromUid", "uidN", "uid", "userId"],
+            );
+            if caller_uid == my_uid {
+                return;
+            }
+            let group_id = opt_non_empty(pick_str(
+                &[Some(data), Some(raw)],
+                &["gid", "groupId", "group_id", "grid"],
+            ));
+            let is_group = group_id.is_some()
+                || act.starts_with("group_")
+                || matches!(
+                    pick_i64(&[Some(data), Some(raw)], &["callType", "call_type"]),
+                    Some(5 | 6)
+                );
+            let is_video = detect_voip_is_video(data, raw);
+
+            if let Ok(active_guard) = self.inner.active_call.lock()
+                && let Some(active) = active_guard.as_ref()
+            {
+                if active.current_call_id() != call_id && !call_id.is_empty() {
+                    let client = self.inner.client.clone();
+                    let cid = call_id;
+                    let uid = caller_uid;
+                    let gid = group_id;
+                    self.inner.executor.spawn(async move {
+                        if let Some(g) = gid {
+                            let _ = client
+                                .send_voip_ipc_signal(
+                                    12436,
+                                    &serde_json::json!({
+                                        "groupId": g,
+                                        "callerId": uid,
+                                        "callId": cid,
+                                        "status": 1,
+                                    }),
+                                )
+                                .await;
+                        } else if !uid.is_empty() {
+                            let _ = client
+                                .send_voip_ipc_signal(
+                                    402,
+                                    &serde_json::json!({
+                                        "callerId": uid,
+                                        "callId": cid,
+                                        "status": 1,
+                                    }),
+                                )
+                                .await;
+                        }
+                    });
+                }
+                return;
+            }
+
+            if call_id.is_empty() {
+                return;
+            }
+
+            let call_id_u32 = call_id
+                .parse::<u32>()
+                .unwrap_or_else(|_| generate_call_id_u32());
+            let sess_id = pick_str(
+                &[Some(data), Some(raw)],
+                &["sessId", "session", "session_id", "sessionId"],
+            );
+            let (mut servers, sig_cfg) = parse_servers_and_config(data, raw);
+            if servers.is_empty() {
+                servers.push(ZrtpRelayServerInfo::default());
+            }
+            let host_uid = opt_non_empty(pick_str(
+                &[Some(data), Some(raw)],
+                &["hostCall", "host_call", "callerId"],
+            ))
+            .unwrap_or_else(|| caller_uid.clone());
+
+            let offer = Arc::new(PendingIncomingOffer {
+                call_id: call_id.clone(),
+                call_id_u32,
+                caller_uid: caller_uid.clone(),
+                group_id: group_id.clone(),
+                host_uid,
+                is_video,
+                is_group,
+                sess_id: sess_id.clone(),
+                codec_raw: data.get("codec").or_else(|| raw.get("codec")).cloned(),
+                extend_data_raw: data
+                    .get("extendData")
+                    .or_else(|| raw.get("extendData"))
+                    .cloned(),
+                zrtc_config_raw: data
+                    .get("zrtc_config")
+                    .or_else(|| raw.get("zrtc_config"))
+                    .cloned(),
+                servers: servers.clone(),
+                preconnect: Arc::new(tokio::sync::Mutex::new(PreconnectState {
+                    result: None,
+                    notify: Arc::new(Notify::new()),
+                })),
+                cancelled: Arc::new(AtomicBool::new(false)),
+            });
+
+            if let Ok(mut pending_guard) = self.inner.pending_incoming.lock() {
+                if pending_guard
+                    .as_ref()
+                    .is_some_and(|prev| prev.call_id == offer.call_id)
+                {
+                    return;
+                }
+                if let Some(prev) = pending_guard.take() {
+                    prev.cancelled.store(true, Ordering::Release);
+                }
+                *pending_guard = Some(Arc::clone(&offer));
+            }
+
+            let client = self.inner.client.clone();
+            let my_uid_u32 = client.uid().parse::<u32>().unwrap_or(0);
+            let partner_i32 = caller_uid.parse::<i32>().unwrap_or(-1);
+            let offer_bg = Arc::clone(&offer);
+            self.inner.executor.spawn(async move {
+                if is_group {
+                    if let Some(ref gid) = group_id {
+                        let _ = client
+                            .send_voip_ipc_signal(
+                                12439,
+                                &serde_json::json!({
+                                    "groupId": gid,
+                                    "callId": call_id,
+                                    "hostCall": offer_bg.host_uid,
+                                    "status": 0,
+                                }),
+                            )
+                            .await;
+                    }
+                } else if !caller_uid.is_empty() {
+                    let _ = client
+                        .send_voip_ipc_signal(
+                            407,
+                            &serde_json::json!({
+                                "callerId": caller_uid,
+                                "callId": call_id,
+                                "status": 0,
+                            }),
+                        )
+                        .await;
+                }
+
+                if offer_bg.cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                let res = ZrtpRelaySession::connect(
+                    &servers,
+                    sig_cfg.force_tcp,
+                    false,
+                    is_group,
+                    my_uid_u32,
+                    call_id_u32,
+                    if is_group { 0 } else { partner_i32 },
+                    sess_id,
+                )
+                .await;
+
+                if offer_bg.cancelled.load(Ordering::Acquire) {
+                    if let Ok(session) = res {
+                        let _ = session.send_end_call().await;
+                    }
+                    return;
+                }
+
+                let mut pre = offer_bg.preconnect.lock().await;
+                pre.result = Some(res);
+                pre.notify.notify_waiters();
+            });
+            return;
+        }
+
+        if is_voip_ringback_act(&act) {
+            if let Ok(guard) = self.inner.active_call.lock()
+                && let Some(active) = guard.as_ref()
+                && (call_id.is_empty() || active.current_call_id() == call_id)
+            {
+                let _ = active.signal_tx.send(WsVoipSignal::Ringback);
+            }
+            return;
+        }
+
+        if act == "answer_ack" || act == "answerack" {
+            if let Ok(guard) = self.inner.active_call.lock()
+                && let Some(active) = guard.as_ref()
+                && (call_id.is_empty() || active.current_call_id() == call_id)
+            {
+                let _ = active.signal_tx.send(WsVoipSignal::AnswerAck);
+            }
+            return;
+        }
+
+        if is_voip_answered_act(&act) {
+            if let Ok(guard) = self.inner.active_call.lock()
+                && let Some(active) = guard.as_ref()
+                && (call_id.is_empty() || active.current_call_id() == call_id)
+            {
+                let _ = active.signal_tx.send(WsVoipSignal::Answer(raw.clone()));
+            } else if let Ok(mut pending_guard) = self.inner.pending_incoming.lock()
+                && let Some(pending) = pending_guard.as_ref()
+                && (call_id.is_empty() || pending.call_id == call_id)
+            {
+                let p = pending_guard.take().expect("checked");
+                p.cancelled.store(true, Ordering::Release);
+                self.inner.audio.stop_ringtone();
+                let inner = Arc::clone(&self.inner);
+                self.inner.executor.spawn(async move {
+                    let mut pre = p.preconnect.lock().await;
+                    if let Some(Ok(sess)) = pre.result.take() {
+                        let _ = sess.send_end_call().await;
+                    }
+                    let _ = inner.event_tx.send(AppEvent::VoipCallEnded {
+                        call_id: p.call_id.clone(),
+                    });
+                });
+            }
+            return;
+        }
+
+        if matches!(act.as_str(), "conf" | "config" | "group_state" | "group_notify") {
+            if let Ok(guard) = self.inner.active_call.lock()
+                && let Some(active) = guard.as_ref()
+                && (call_id.is_empty() || active.current_call_id() == call_id)
+                && let Some(vid_on) = parse_remote_video_state(data, raw)
+            {
+                let prev = active
+                    .remote_camera_enabled
+                    .swap(vid_on, Ordering::AcqRel);
+                if prev != vid_on {
+                    self.emit_call_state(active);
+                }
+            }
+            return;
+        }
+
+        if is_voip_terminal_act(&act) {
+            let mut cleared_pending = false;
+            if let Ok(mut pending_guard) = self.inner.pending_incoming.lock()
+                && pending_guard
+                    .as_ref()
+                    .is_some_and(|p| call_id.is_empty() || p.call_id == call_id)
+                && let Some(p) = pending_guard.take()
+            {
+                p.cancelled.store(true, Ordering::Release);
+                cleared_pending = true;
+                self.inner.audio.stop_ringtone();
+                let inner = Arc::clone(&self.inner);
+                self.inner.executor.spawn(async move {
+                    let mut pre = p.preconnect.lock().await;
+                    if let Some(Ok(sess)) = pre.result.take() {
+                        let _ = sess.send_end_call().await;
+                    }
+                    let _ = inner.event_tx.send(AppEvent::VoipCallEnded {
+                        call_id: p.call_id.clone(),
+                    });
+                    inner.egui_ctx.request_repaint();
+                });
+            }
+
+            if let Ok(guard) = self.inner.active_call.lock()
+                && let Some(active) = guard.as_ref()
+                && (call_id.is_empty() || active.current_call_id() == call_id)
+            {
+                let should_terminate_group = !active.is_group
+                    || matches!(
+                        act.as_str(),
+                        "group_end" | "group_ended" | "group_finish" | "end" | "ended" | "finish"
+                    );
+                if should_terminate_group {
+                    let reason = match act.as_str() {
+                        "busy" => "Người nhận đang bận.",
+                        "reject" | "rejected" | "decline" | "declined" => "Cuộc gọi bị từ chối.",
+                        "miss" | "missed" | "timeout" | "group_timeout" => "Không có phản hồi.",
+                        _ => "",
+                    };
+                    let _ = active
+                        .signal_tx
+                        .send(WsVoipSignal::Terminate(reason.to_string()));
+                    if active.current_phase() == VoipCallPhase::Active {
+                        let inner = Arc::clone(&self.inner);
+                        let seq = active.call_seq;
+                        let r = reason.to_string();
+                        self.inner.executor.spawn(async move {
+                            teardown_active_call(&inner, seq, r, false).await;
+                        });
+                    }
+                }
+            } else if cleared_pending {
+                self.inner.egui_ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Accepts an incoming 1:1 or group call, completing `InitZRTP` and `402`/`12436` answer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn accept_incoming_call(
+        &self,
+        call_id: String,
+        caller_uid: String,
+        caller_name: String,
+        caller_avatar: String,
+        is_video: bool,
+        is_group: bool,
+        group_id: Option<String>,
+    ) {
+        if self.inner.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        self.inner.audio.stop_ringtone();
+        self.inner.audio.stop_ringback();
+
+        let pending_opt = self
+            .inner
+            .pending_incoming
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+
+        let clean_call_id = if !call_id.trim().is_empty() {
+            call_id.trim().to_string()
+        } else if let Some(ref p) = pending_opt {
+            p.call_id.clone()
+        } else {
+            return;
+        };
+
+        let clean_caller = if !caller_uid.trim().is_empty() {
+            caller_uid.trim().to_string()
+        } else if let Some(ref p) = pending_opt {
+            p.caller_uid.clone()
+        } else {
+            String::new()
+        };
+
+        let clean_gid = group_id
+            .and_then(opt_non_empty)
+            .or_else(|| pending_opt.as_ref().and_then(|p| p.group_id.clone()));
+        let effective_is_group = is_group
+            || clean_gid.is_some()
+            || pending_opt.as_ref().is_some_and(|p| p.is_group);
+        let effective_is_video = is_video
+            || pending_opt.as_ref().is_some_and(|p| p.is_video);
+
+        let (resolved_name, resolved_avatar) = if effective_is_group {
+            let gid_ref = clean_gid.as_deref().unwrap_or("");
+            let grp = (!gid_ref.is_empty())
+                .then(|| self.inner.db.get_group(gid_ref).ok().flatten())
+                .flatten();
+            let name = if !caller_name.trim().is_empty() {
+                caller_name.trim().to_string()
+            } else if let Some(ref g) = grp
+                && !g.name.trim().is_empty()
+            {
+                g.name.clone()
+            } else {
+                gid_ref.to_string()
+            };
+            let avatar = if !caller_avatar.trim().is_empty() {
+                caller_avatar.trim().to_string()
+            } else {
+                grp.map(|g| g.avatar).unwrap_or_default()
+            };
+            (name, avatar)
+        } else {
+            resolve_peer_display(&self.inner.db, &clean_caller, &caller_name, &caller_avatar)
+        };
+
+        let call_id_u32 = clean_call_id
+            .parse::<u32>()
+            .unwrap_or_else(|_| pending_opt.as_ref().map_or_else(generate_call_id_u32, |p| p.call_id_u32));
+        let (signal_tx, signal_rx) = mpsc::unbounded_channel();
+
+        let host_uid = pending_opt
+            .as_ref()
+            .map(|p| p.host_uid.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| clean_caller.clone());
+
+        let ctx = Arc::new(ActiveCallContext {
+            call_seq: CALL_SEQ.fetch_add(1, Ordering::Relaxed),
+            call_id: Mutex::new(clean_call_id.clone()),
+            call_id_u32: AtomicU32::new(call_id_u32),
+            peer_uid: (!clean_caller.is_empty()).then_some(clean_caller.clone()),
+            group_id: clean_gid.clone(),
+            host_uid,
+            peer_name: resolved_name,
+            peer_avatar: resolved_avatar,
+            is_video: effective_is_video,
+            is_group: effective_is_group,
+            is_caller: false,
+            phase: Mutex::new(VoipCallPhase::Connecting),
+            connected_at_ms: Mutex::new(None),
+            status_text: Mutex::new("Đang kết nối...".to_string()),
+            mic_muted: Arc::new(AtomicBool::new(false)),
+            speaker_muted: Arc::new(AtomicBool::new(false)),
+            camera_enabled: Arc::new(AtomicBool::new(effective_is_video)),
+            remote_camera_enabled: Arc::new(AtomicBool::new(effective_is_video)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            cancel_notify: Arc::new(Notify::new()),
+            signal_tx,
+            relay_handle: Mutex::new(None),
+            video_srtp_cfg: Mutex::new(None),
+            local_video_ssrc: generate_random_u32(),
+            video_tx: Mutex::new(None),
+            media_threads: Mutex::new(Vec::new()),
+            echo_ref: Arc::new(Mutex::new(VecDeque::with_capacity(32_768))),
+        });
+
+        {
+            let Ok(mut guard) = self.inner.active_call.lock() else {
+                return;
+            };
+            if guard.is_some() {
+                self.emit_toast("Bạn đang trong một cuộc gọi khác.", true);
+                return;
+            }
+            *guard = Some(Arc::clone(&ctx));
+        }
+
+        self.inner.audio.set_voip_playback_muted(false);
+        self.emit_call_state(&ctx);
+
+        let inner = Arc::clone(&self.inner);
+        self.inner.executor.spawn(async move {
+            run_accept_incoming_call(
+                inner,
+                ctx,
+                pending_opt,
+                clean_call_id,
+                clean_caller,
+                clean_gid,
+                effective_is_video,
+                effective_is_group,
+                signal_rx,
+            )
+            .await;
+        });
+    }
+
+    /// Declines an incoming call (`402 status=3` or `12436 status=3`) and closes any preconnect relay.
+    pub fn decline_incoming_call(
+        &self,
+        uid: String,
+        group_id: Option<String>,
+        call_id: String,
+        _is_video: bool,
+    ) {
+        self.inner.audio.stop_ringtone();
+        let clean_cid = call_id.trim().to_string();
+        let clean_uid = uid.trim().to_string();
+        let clean_gid = group_id.and_then(opt_non_empty);
+
+        let pending_opt = if let Ok(mut guard) = self.inner.pending_incoming.lock() {
+            if guard
+                .as_ref()
+                .is_some_and(|p| clean_cid.is_empty() || p.call_id == clean_cid)
+            {
+                let p = guard.take();
+                if let Some(ref item) = p {
+                    item.cancelled.store(true, Ordering::Release);
+                }
+                p
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let inner = Arc::clone(&self.inner);
+        self.inner.executor.spawn(async move {
+            let (pending_gid, pending_uid, pending_cid) = if let Some(p) = pending_opt {
+                let gid = p.group_id.clone();
+                let uid = p.caller_uid.clone();
+                let cid = p.call_id.clone();
+                let mut pre = p.preconnect.lock().await;
+                if let Some(Ok(sess)) = pre.result.take() {
+                    let _ = sess.send_end_call().await;
+                }
+                (gid, uid, cid)
+            } else {
+                (None, String::new(), String::new())
+            };
+            let effective_gid = clean_gid.or(pending_gid);
+            let effective_uid = if !clean_uid.is_empty() {
+                clean_uid
+            } else {
+                pending_uid
+            };
+            let effective_cid = if !clean_cid.is_empty() {
+                clean_cid
+            } else {
+                pending_cid
+            };
+            if let Some(gid) = effective_gid {
+                let _ = inner
+                    .client
+                    .send_voip_ipc_signal(
+                        12436,
+                        &serde_json::json!({
+                            "groupId": gid,
+                            "callerId": effective_uid,
+                            "callId": effective_cid,
+                            "status": 3,
+                        }),
+                    )
+                    .await;
+            } else if !effective_uid.is_empty() && !effective_cid.is_empty() {
+                let _ = inner
+                    .client
+                    .send_voip_ipc_signal(
+                        402,
+                        &serde_json::json!({
+                            "callerId": effective_uid,
+                            "callId": effective_cid,
+                            "status": 3,
+                        }),
+                    )
+                    .await;
+            }
+            if !effective_cid.is_empty() {
+                let _ = inner
+                    .event_tx
+                    .send(AppEvent::VoipCallEnded { call_id: effective_cid });
+                inner.egui_ctx.request_repaint();
+            }
+        });
+    }
+
+    /// Ends the active or outgoing call cleanly, stopping media and notifying the peer/relay.
+    pub fn hangup(&self) {
+        self.inner.audio.stop_ringtone();
+        self.inner.audio.stop_ringback();
+
+        let active_opt = self
+            .inner
+            .active_call
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        let Some(ctx) = active_opt else {
+            self.emit_idle_state();
+            return;
+        };
+
+        let phase_before = ctx.current_phase();
+        let call_id = ctx.current_call_id();
+        let connected_at_ms = ctx.connected_at_ms.lock().ok().and_then(|g| *g);
+        ctx.request_stop();
+        let _ = ctx
+            .signal_tx
+            .send(WsVoipSignal::Terminate(String::new()));
+        self.inner.audio.stop_voip_playback();
+        self.emit_idle_state();
+        if !call_id.is_empty() {
+            let _ = self.inner.event_tx.send(AppEvent::VoipCallEnded {
+                call_id: call_id.clone(),
+            });
+        }
+
+        let inner = Arc::clone(&self.inner);
+        self.inner.executor.spawn(async move {
+            ctx.join_media_threads();
+            send_hangup_signals(&inner.client, &ctx, phase_before, &call_id, connected_at_ms).await;
+        });
+    }
+
+    /// Toggles local microphone mute, notifies the peer via `/api/voicecall/conf`, and returns the new muted state.
+    pub fn toggle_mic_mute(&self) -> bool {
+        let Some(ctx) = self
+            .inner
+            .active_call
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+        else {
+            return false;
+        };
+        let new_muted = !ctx.mic_muted.load(Ordering::Acquire);
+        ctx.mic_muted.store(new_muted, Ordering::Release);
+        self.emit_call_state(&ctx);
+        spawn_conf_update(&self.inner, &ctx);
+        new_muted
+    }
+
+    /// Toggles speaker output mute via [`AudioEngine::set_voip_playback_muted`] and returns the new muted state.
+    pub fn toggle_speaker_muted(&self) -> bool {
+        let Some(ctx) = self
+            .inner
+            .active_call
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+        else {
+            return false;
+        };
+        let new_muted = !ctx.speaker_muted.load(Ordering::Acquire);
+        ctx.speaker_muted.store(new_muted, Ordering::Release);
+        self.inner.audio.set_voip_playback_muted(new_muted);
+        self.emit_call_state(&ctx);
+        new_muted
+    }
+
+    /// Toggles local camera capture/H.264 transmission live, notifies peer via `12006`, and returns the new camera state.
+    pub fn toggle_camera(&self) -> bool {
+        let Some(ctx) = self
+            .inner
+            .active_call
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+        else {
+            return false;
+        };
+        let target_enabled = !ctx.camera_enabled.load(Ordering::Acquire);
+        ctx.camera_enabled.store(target_enabled, Ordering::Release);
+
+        if target_enabled {
+            let relay_opt = ctx.relay_handle.lock().ok().and_then(|g| g.clone());
+            let srtp_opt = ctx.video_srtp_cfg.lock().ok().and_then(|g| g.clone());
+            if let (Some(relay), Some(srtp_cfg)) = (relay_opt, srtp_opt) {
+                let video_dev = self
+                    .inner
+                    .audio_settings
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.video_device_name.clone());
+                match start_video_tx_worker(
+                    Arc::clone(&ctx),
+                    relay,
+                    srtp_cfg,
+                    video_dev,
+                    self.inner.event_tx.clone(),
+                    self.inner.egui_ctx.clone(),
+                ) {
+                    Ok(ctrl) => {
+                        let prev = ctx.video_tx.lock().ok().and_then(|mut g| g.replace(ctrl));
+                        if let Some(mut old) = prev {
+                            old.stop();
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "Failed to start VoIP webcam");
+                        ctx.camera_enabled.store(false, Ordering::Release);
+                        self.emit_toast("Không thể bật camera trên thiết bị này.", true);
+                    }
+                }
+            }
+        } else {
+            let prev = ctx.video_tx.lock().ok().and_then(|mut g| g.take());
+            if let Some(mut ctrl) = prev {
+                ctrl.stop();
+            }
+        }
+
+        let actual = ctx.camera_enabled.load(Ordering::Acquire);
+        self.emit_call_state(&ctx);
+        spawn_conf_update(&self.inner, &ctx);
+        actual
+    }
+
+    /// Shuts down the VoIP engine, hanging up any active call and closing pending incoming offers.
+    pub fn shutdown(&self) {
+        self.inner.shutting_down.store(true, Ordering::Release);
+        self.inner.audio.stop_ringtone();
+        self.inner.audio.stop_ringback();
+        if let Ok(mut guard) = self.inner.pending_incoming.lock()
+            && let Some(pending) = guard.take()
+        {
+            pending.cancelled.store(true, Ordering::Release);
+        }
+        self.hangup();
+    }
+
+    fn emit_call_state(&self, ctx: &ActiveCallContext) {
+        emit_call_state_inner(&self.inner, ctx);
+    }
+
+    fn emit_idle_state(&self) {
+        emit_idle_state_inner(&self.inner);
+    }
+
+    fn emit_toast(&self, text: impl Into<String>, is_error: bool) {
+        let _ = self.inner.event_tx.send(AppEvent::Toast {
+            text: text.into(),
+            is_error,
+        });
+        self.inner.egui_ctx.request_repaint();
+    }
+}
+
+fn emit_call_state_inner(inner: &NativeVoipInner, ctx: &ActiveCallContext) {
+    let phase = ctx.current_phase();
+    let status_text = ctx
+        .status_text
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let connected_at_ms = ctx.connected_at_ms.lock().ok().and_then(|g| *g);
+    let _ = inner.event_tx.send(AppEvent::VoipCallStateChanged {
+        phase,
+        call_id: opt_non_empty(ctx.current_call_id()),
+        peer_uid: ctx.peer_uid.clone(),
+        group_id: ctx.group_id.clone(),
+        peer_name: ctx.peer_name.clone(),
+        peer_avatar: ctx.peer_avatar.clone(),
+        is_video: ctx.is_video,
+        is_group: ctx.is_group,
+        status_text,
+        connected_at_ms,
+        mic_muted: ctx.mic_muted.load(Ordering::Acquire),
+        speaker_muted: ctx.speaker_muted.load(Ordering::Acquire),
+        camera_enabled: ctx.camera_enabled.load(Ordering::Acquire),
+        remote_camera_enabled: ctx.remote_camera_enabled.load(Ordering::Acquire),
+    });
+    inner.egui_ctx.request_repaint();
+}
+
+fn emit_idle_state_inner(inner: &NativeVoipInner) {
+    let _ = inner.event_tx.send(AppEvent::VoipCallStateChanged {
+        phase: VoipCallPhase::Idle,
+        call_id: None,
+        peer_uid: None,
+        group_id: None,
+        peer_name: String::new(),
+        peer_avatar: String::new(),
+        is_video: false,
+        is_group: false,
+        status_text: String::new(),
+        connected_at_ms: None,
+        mic_muted: false,
+        speaker_muted: false,
+        camera_enabled: false,
+        remote_camera_enabled: false,
+    });
+    inner.egui_ctx.request_repaint();
+}
+
+fn spawn_conf_update(inner: &Arc<NativeVoipInner>, ctx: &Arc<ActiveCallContext>) {
+    let client = inner.client.clone();
+    let call_id = ctx.current_call_id();
+    let target_id = ctx
+        .peer_uid
+        .clone()
+        .or_else(|| ctx.group_id.clone())
+        .unwrap_or_default();
+    let mic_muted = ctx.mic_muted.load(Ordering::Acquire);
+    let camera_enabled = ctx.camera_enabled.load(Ordering::Acquire);
+    if call_id.is_empty() {
+        return;
+    }
+    inner.executor.spawn(async move {
+        let _ = client
+            .send_voip_ipc_signal(
+                12006,
+                &serde_json::json!({
+                    "callId": call_id,
+                    "calleeId": target_id,
+                    "toId": target_id,
+                    "audioState": if mic_muted { 0 } else { 1 },
+                    "videoState": if camera_enabled { 1 } else { 0 },
+                    "mute": mic_muted,
+                    "camera": camera_enabled,
+                }),
+            )
+            .await;
+    });
+}
+
+async fn run_outgoing_1v1_call(
+    inner: Arc<NativeVoipInner>,
+    ctx: Arc<ActiveCallContext>,
+    peer_uid: String,
+    mut signal_rx: mpsc::UnboundedReceiver<WsVoipSignal>,
+) {
+    let call_type = VoipCallType::from_flags(false, ctx.is_video) as i32;
+    let init_cid = ctx.current_call_id();
+
+    let resp_401 = match inner
+        .client
+        .send_voip_ipc_signal(
+            401,
+            &serde_json::json!({
+                "calleeId": peer_uid,
+                "callId": init_cid,
+                "typeRequest": call_type,
+                "codec": CALLER_CODEC_OFFER_JSON,
+            }),
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::warn!(error = %err, "VoIP 401 requestcall failed");
+            teardown_active_call(&inner, ctx.call_seq, format!("Không thể thực hiện cuộc gọi: {err}"), true).await;
+            return;
+        }
+    };
+
+    if ctx.cancelled.load(Ordering::Acquire) {
+        return;
+    }
+
+    let d401 = unwrap_data_obj(&resp_401);
+    if let Some(srv_cid) = opt_non_empty(pick_str(&[Some(d401), Some(&resp_401)], &["callId", "call_id"])) {
+        if let Ok(mut g) = ctx.call_id.lock() {
+            *g = srv_cid.clone();
+        }
+        if let Ok(num) = srv_cid.parse::<u32>() {
+            ctx.call_id_u32.store(num, Ordering::Release);
+        }
+    }
+
+    let sess_id = opt_non_empty(pick_str(
+        &[Some(d401), Some(&resp_401)],
+        &["sessId", "session", "session_id", "sessionId"],
+    ))
+    .unwrap_or_else(|| format!("zrtc_{}_{}", ctx.call_id_u32.load(Ordering::Acquire), Utc::now().timestamp_millis()));
+
+    let (mut servers, sig_cfg) = parse_servers_and_config(d401, &resp_401);
+    if servers.is_empty() {
+        servers.push(ZrtpRelayServerInfo::default());
+    }
+
+    let my_uid_u32 = inner.client.uid().parse::<u32>().unwrap_or(0);
+    let partner_i32 = peer_uid.parse::<i32>().unwrap_or(-1);
+    let call_id_u32 = ctx.call_id_u32.load(Ordering::Acquire);
+    let call_id_str = ctx.current_call_id();
+
+    let relay = match ZrtpRelaySession::connect(
+        &servers,
+        sig_cfg.force_tcp,
+        true,
+        false,
+        my_uid_u32,
+        call_id_u32,
+        partner_i32,
+        sess_id.clone(),
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::warn!(error = %err, "Outgoing 1:1 InitZRTP failed");
+            let _ = inner
+                .client
+                .send_voip_ipc_signal(
+                    405,
+                    &serde_json::json!({
+                        "callerId": peer_uid,
+                        "callId": call_id_str,
+                        "callType": call_type,
+                        "status": 0,
+                    }),
+                )
+                .await;
+            teardown_active_call(&inner, ctx.call_seq, "Không kết nối được máy chủ cuộc gọi.".into(), true).await;
+            return;
+        }
+    };
+
+    if ctx.cancelled.load(Ordering::Acquire) {
+        let _ = relay.send_end_call().await;
+        return;
+    }
+
+    if let Ok(mut rh) = ctx.relay_handle.lock() {
+        *rh = Some(relay.handle());
+    }
+
+    let extend_str = build_extend_data_json(
+        call_type,
+        &sig_cfg,
+        relay.server_info(),
+        relay.is_tcp(),
+        ctx.is_video,
+    );
+
+    if let Err(err) = inner
+        .client
+        .send_voip_ipc_signal(
+            416,
+            &serde_json::json!({
+                "calleeId": peer_uid,
+                "callId": call_id_str,
+                "callType": call_type,
+                "session": sess_id,
+                "rtpAddress": relay.server_info().rtp_addr,
+                "rtcpAddress": relay.server_info().rtcp_addr,
+                "codec": CALLER_CODEC_OFFER_JSON,
+                "extendData": extend_str,
+            }),
+        )
+        .await
+    {
+        tracing::warn!(error = %err, "VoIP 416 request failed");
+        let _ = relay.send_end_call().await;
+        teardown_active_call(&inner, ctx.call_seq, format!("Không gửi được yêu cầu gọi: {err}"), true).await;
+        return;
+    }
+
+    let deadline = tokio::time::Instant::now() + OUTGOING_RING_TIMEOUT;
+    let answer_raw = loop {
+        if ctx.cancelled.load(Ordering::Acquire) {
+            let _ = relay.send_end_call().await;
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            let _ = relay.send_end_call().await;
+            let _ = inner
+                .client
+                .send_voip_ipc_signal(
+                    405,
+                    &serde_json::json!({
+                        "callerId": peer_uid,
+                        "callId": call_id_str,
+                        "callType": call_type,
+                        "status": 0,
+                    }),
+                )
+                .await;
+            teardown_active_call(&inner, ctx.call_seq, "Không có phản hồi từ người nhận.".into(), false).await;
+            return;
+        }
+        let rem = deadline.saturating_duration_since(now);
+        tokio::select! {
+            _ = ctx.cancel_notify.notified() => {
+                let _ = relay.send_end_call().await;
+                return;
+            }
+            ev = tokio::time::timeout(rem, signal_rx.recv()) => {
+                match ev {
+                    Ok(Some(WsVoipSignal::Ringback)) => {
+                        if ctx.current_phase() == VoipCallPhase::OutgoingDialing {
+                            if let Ok(mut p) = ctx.phase.lock() {
+                                *p = VoipCallPhase::OutgoingRinging;
+                            }
+                            if let Ok(mut s) = ctx.status_text.lock() {
+                                *s = "Đang đổ chuông...".to_string();
+                            }
+                            emit_call_state_inner(&inner, &ctx);
+                        }
+                    }
+                    Ok(Some(WsVoipSignal::Answer(raw))) => {
+                        break raw;
+                    }
+                    Ok(Some(WsVoipSignal::AnswerAck)) => {}
+                    Ok(Some(WsVoipSignal::Terminate(reason))) => {
+                        let _ = relay.send_end_call().await;
+                        teardown_active_call(&inner, ctx.call_seq, reason, false).await;
+                        return;
+                    }
+                    Ok(None) | Err(_) => {
+                        let _ = relay.send_end_call().await;
+                        let _ = inner
+                            .client
+                            .send_voip_ipc_signal(
+                                405,
+                                &serde_json::json!({
+                                    "callerId": peer_uid,
+                                    "callId": call_id_str,
+                                    "callType": call_type,
+                                    "status": 0,
+                                }),
+                            )
+                            .await;
+                        teardown_active_call(&inner, ctx.call_seq, "Không có phản hồi từ người nhận.".into(), false).await;
+                        return;
+                    }
+                }
+            }
+        }
+    };
+
+    let ans_owned = parse_nested_json_value(answer_raw.get("data"));
+    let ans_data = ans_owned.as_ref().unwrap_or(&answer_raw);
+    let status = pick_i64(&[Some(ans_data), Some(&answer_raw)], &["status"]).unwrap_or(0);
+    if status != 0 {
+        let msg = match status {
+            1 => "Người nhận đang bận.",
+            3 => "Cuộc gọi bị từ chối.",
+            _ => "Cuộc gọi không được trả lời.",
+        };
+        let _ = relay.send_end_call().await;
+        teardown_active_call(&inner, ctx.call_seq, msg.to_string(), false).await;
+        return;
+    }
+
+    let codec = negotiate_audio_codec(ans_data.get("codec").or_else(|| answer_raw.get("codec")));
+    let mut final_cfg = sig_cfg.clone();
+    apply_peer_extend_data(
+        ans_data.get("extendData").or_else(|| answer_raw.get("extendData")),
+        &mut final_cfg,
+    );
+
+    if let Err(err) = inner
+        .client
+        .send_voip_ipc_signal(
+            408,
+            &serde_json::json!({
+                "calleeId": peer_uid,
+                "callId": call_id_str,
+                "status": 0,
+            }),
+        )
+        .await
+    {
+        tracing::warn!(error = %err, "VoIP 408 answerack failed");
+    }
+
+    inner.audio.stop_ringback();
+    activate_and_run_media(inner, ctx, relay, codec, final_cfg, sess_id, false).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_accept_incoming_call(
+    inner: Arc<NativeVoipInner>,
+    ctx: Arc<ActiveCallContext>,
+    pending_opt: Option<Arc<PendingIncomingOffer>>,
+    call_id: String,
+    caller_uid: String,
+    group_id: Option<String>,
+    is_video: bool,
+    is_group: bool,
+    _signal_rx: mpsc::UnboundedReceiver<WsVoipSignal>,
+) {
+    let my_uid_u32 = inner.client.uid().parse::<u32>().unwrap_or(0);
+    let partner_i32 = caller_uid.parse::<i32>().unwrap_or(-1);
+    let call_id_u32 = ctx.call_id_u32.load(Ordering::Acquire);
+
+    let (sess_id, codec, mut sig_cfg, relay_res) = if let Some(p) = pending_opt {
+        let mut servers_mut = p.servers.clone();
+        if servers_mut.is_empty() {
+            servers_mut.push(ZrtpRelayServerInfo::default());
+        }
+        let (_, mut cfg) = parse_zrtc_and_extend_only(
+            p.zrtc_config_raw.as_ref(),
+            p.extend_data_raw.as_ref(),
+        );
+        if is_group {
+            cfg.srtp_mode = 1;
+            cfg.srtcp = 0;
+        }
+        let codec = negotiate_audio_codec(p.codec_raw.as_ref());
+        let sess = if p.sess_id.is_empty() {
+            format!("zrtc_{call_id_u32}_{}", Utc::now().timestamp_millis())
+        } else {
+            p.sess_id.clone()
+        };
+
+        let pre_res = loop {
+            if ctx.cancelled.load(Ordering::Acquire) {
+                return;
+            }
+            let notify = {
+                let mut pre = p.preconnect.lock().await;
+                if let Some(res) = pre.result.take() {
+                    break res;
+                }
+                Arc::clone(&pre.notify)
+            };
+            tokio::select! {
+                _ = ctx.cancel_notify.notified() => return,
+                _ = notify.notified() => {}
+            }
+        };
+        (sess, codec, cfg, pre_res)
+    } else {
+        let servers = vec![ZrtpRelayServerInfo::default()];
+        let mut cfg = ZrtpSignalingConfig::default();
+        if is_group {
+            cfg.srtp_mode = 1;
+            cfg.srtcp = 0;
+            cfg.srtp_no_seq = true;
+            cfg.aud_srtp_no_seq = true;
+        }
+        let sess = format!("zrtc_{call_id_u32}_{}", Utc::now().timestamp_millis());
+        let res = ZrtpRelaySession::connect(
+            &servers,
+            false,
+            false,
+            is_group,
+            my_uid_u32,
+            call_id_u32,
+            if is_group { 0 } else { partner_i32 },
+            sess.clone(),
+        )
+        .await;
+        (sess, NegotiatedAudioCodec::default(), cfg, res)
+    };
+
+    let relay = match relay_res {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::warn!(error = %err, "Incoming InitZRTP failed");
+            teardown_active_call(&inner, ctx.call_seq, "Không kết nối được máy chủ cuộc gọi.".into(), true).await;
+            return;
+        }
+    };
+
+    if ctx.cancelled.load(Ordering::Acquire) {
+        let _ = relay.send_end_call().await;
+        return;
+    }
+
+    if let Ok(mut rh) = ctx.relay_handle.lock() {
+        *rh = Some(relay.handle());
+    }
+
+    let call_type = VoipCallType::from_flags(is_group, is_video) as i32;
+    let extend_str = build_extend_data_json(
+        call_type,
+        &sig_cfg,
+        relay.server_info(),
+        relay.is_tcp(),
+        is_video,
+    );
+
+    if is_group {
+        let gid = group_id.clone().unwrap_or_default();
+        if let Err(err) = inner
+            .client
+            .send_voip_ipc_signal(
+                12436,
+                &serde_json::json!({
+                    "groupId": gid,
+                    "callerId": caller_uid,
+                    "callId": call_id,
+                    "status": 0,
+                    "session": sess_id,
+                    "rtpAddress": relay.server_info().rtp_addr,
+                    "rtcpAddress": relay.server_info().rtcp_addr,
+                    "codec": codec.to_single_element_json(),
+                    "extendData": extend_str,
+                }),
+            )
+            .await
+        {
+            let _ = relay.send_end_call().await;
+            teardown_active_call(&inner, ctx.call_seq, format!("Không thể tham gia cuộc gọi nhóm: {err}"), true).await;
+            return;
+        }
+        let _ = inner
+            .client
+            .send_voip_ipc_signal(
+                12043,
+                &serde_json::json!({
+                    "userId": inner.client.uid(),
+                    "groupId": gid,
+                    "callId": call_id,
+                    "hostCall": ctx.host_uid,
+                    "status": 1,
+                    "srcJoinCall": 1,
+                    "audioState": 1,
+                    "videoState": if is_video { 1 } else { 0 },
+                }),
+            )
+            .await;
+        sig_cfg.srtcp = 0;
+    } else if let Err(err) = inner
+        .client
+        .send_voip_ipc_signal(
+            402,
+            &serde_json::json!({
+                "callerId": caller_uid,
+                "callId": call_id,
+                "status": 0,
+                "session": sess_id,
+                "rtpAddress": relay.server_info().rtp_addr,
+                "rtcpAddress": relay.server_info().rtcp_addr,
+                "codec": codec.to_single_element_json(),
+                "extendData": extend_str,
+            }),
+        )
+        .await
+    {
+        let _ = relay.send_end_call().await;
+        teardown_active_call(&inner, ctx.call_seq, format!("Không thể trả lời cuộc gọi: {err}"), true).await;
+        return;
+    }
+
+    activate_and_run_media(inner, ctx, relay, codec, sig_cfg, sess_id, is_group).await;
+}
+
+async fn run_outgoing_group_call(
+    inner: Arc<NativeVoipInner>,
+    ctx: Arc<ActiveCallContext>,
+    group_id: String,
+    callees: Vec<String>,
+    mut signal_rx: mpsc::UnboundedReceiver<WsVoipSignal>,
+) {
+    let call_type = VoipCallType::from_flags(true, ctx.is_video) as i32;
+    let init_cid = ctx.current_call_id();
+    let my_uid = inner.client.uid().to_string();
+
+    let resp_12433 = match inner
+        .client
+        .send_voip_ipc_signal(
+            12433,
+            &serde_json::json!({
+                "groupId": group_id,
+                "callId": init_cid,
+                "callees": callees,
+                "type": call_type,
+                "codec": CALLER_CODEC_OFFER_JSON,
+            }),
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::warn!(error = %err, "VoIP 12433 group/requestcall failed");
+            teardown_active_call(&inner, ctx.call_seq, format!("Không thể gọi nhóm: {err}"), true).await;
+            return;
+        }
+    };
+
+    if ctx.cancelled.load(Ordering::Acquire) {
+        return;
+    }
+
+    let d_req = unwrap_data_obj(&resp_12433);
+    if let Some(srv_cid) = opt_non_empty(pick_str(&[Some(d_req), Some(&resp_12433)], &["callId", "call_id"])) {
+        if let Ok(mut g) = ctx.call_id.lock() {
+            *g = srv_cid.clone();
+        }
+        if let Ok(num) = srv_cid.parse::<u32>() {
+            ctx.call_id_u32.store(num, Ordering::Release);
+        }
+    }
+
+    let sess_id = opt_non_empty(pick_str(
+        &[Some(d_req), Some(&resp_12433)],
+        &["sessId", "session", "session_id", "sessionId"],
+    ))
+    .unwrap_or_else(|| format!("zrtc_{}_{}", ctx.call_id_u32.load(Ordering::Acquire), Utc::now().timestamp_millis()));
+
+    let (mut servers, mut sig_cfg) = parse_servers_and_config(d_req, &resp_12433);
+    if servers.is_empty() {
+        servers.push(ZrtpRelayServerInfo::default());
+    }
+    sig_cfg.srtp_mode = 1;
+    sig_cfg.srtcp = 0;
+
+    let my_uid_u32 = my_uid.parse::<u32>().unwrap_or(0);
+    let call_id_u32 = ctx.call_id_u32.load(Ordering::Acquire);
+    let call_id_str = ctx.current_call_id();
+
+    let relay = match ZrtpRelaySession::connect(
+        &servers,
+        sig_cfg.force_tcp,
+        true,
+        true,
+        my_uid_u32,
+        call_id_u32,
+        0,
+        sess_id.clone(),
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = inner
+                .client
+                .send_voip_ipc_signal(
+                    12437,
+                    &serde_json::json!({
+                        "groupId": group_id,
+                        "callId": call_id_str,
+                    }),
+                )
+                .await;
+            teardown_active_call(&inner, ctx.call_seq, format!("Không kết nối được máy chủ gọi nhóm: {err}"), true).await;
+            return;
+        }
+    };
+
+    if ctx.cancelled.load(Ordering::Acquire) {
+        let _ = relay.send_end_call().await;
+        return;
+    }
+
+    if let Ok(mut rh) = ctx.relay_handle.lock() {
+        *rh = Some(relay.handle());
+    }
+
+    let extend_str = build_extend_data_json(
+        call_type,
+        &sig_cfg,
+        relay.server_info(),
+        relay.is_tcp(),
+        ctx.is_video,
+    );
+
+    if let Err(err) = inner
+        .client
+        .send_voip_ipc_signal(
+            12434,
+            &serde_json::json!({
+                "groupId": group_id,
+                "callId": call_id_str,
+                "session": sess_id,
+                "rtpAddress": relay.server_info().rtp_addr,
+                "rtcpAddress": relay.server_info().rtcp_addr,
+                "codec": CALLER_CODEC_OFFER_JSON,
+                "extendData": extend_str,
+            }),
+        )
+        .await
+    {
+        let _ = relay.send_end_call().await;
+        teardown_active_call(&inner, ctx.call_seq, format!("Không gửi được lời mời gọi nhóm: {err}"), true).await;
+        return;
+    }
+
+    let _ = inner
+        .client
+        .send_voip_ipc_signal(
+            12043,
+            &serde_json::json!({
+                "userId": my_uid,
+                "groupId": group_id,
+                "callId": call_id_str,
+                "hostCall": my_uid,
+                "status": 1,
+                "srcJoinCall": 1,
+                "audioState": 1,
+                "videoState": if ctx.is_video { 1 } else { 0 },
+            }),
+        )
+        .await;
+
+    while let Ok(sig) = signal_rx.try_recv() {
+        if let WsVoipSignal::Terminate(reason) = sig {
+            let _ = relay.send_end_call().await;
+            teardown_active_call(&inner, ctx.call_seq, reason, false).await;
+            return;
+        }
+    }
+
+    inner.audio.stop_ringback();
+    let codec = NegotiatedAudioCodec::opus_16k(OPUS_16K_PAYLOAD_TYPE);
+    activate_and_run_media(inner, ctx, relay, codec, sig_cfg, sess_id, true).await;
+}
+
+async fn activate_and_run_media(
+    inner: Arc<NativeVoipInner>,
+    ctx: Arc<ActiveCallContext>,
+    mut relay: ZrtpRelaySession,
+    codec: NegotiatedAudioCodec,
+    sig_cfg: ZrtpSignalingConfig,
+    sess_id: String,
+    is_group: bool,
+) {
+    if ctx.cancelled.load(Ordering::Acquire) {
+        let _ = relay.send_end_call().await;
+        return;
+    }
+
+    let now_ms = Utc::now().timestamp_millis();
+    if let Ok(mut p) = ctx.phase.lock() {
+        *p = VoipCallPhase::Active;
+    }
+    if let Ok(mut c) = ctx.connected_at_ms.lock() {
+        *c = Some(now_ms);
+    }
+    if let Ok(mut s) = ctx.status_text.lock() {
+        *s = "Đang trong cuộc gọi".to_string();
+    }
+    emit_call_state_inner(&inner, &ctx);
+
+    let srtp_mode = SrtpMode::from_i32(sig_cfg.srtp_mode);
+    let protect_rtcp = !is_group && sig_cfg.srtcp != 0;
+
+    let audio_srtp_cfg = SrtpConfig::from_zalo_key(
+        srtp_mode,
+        protect_rtcp,
+        sig_cfg.aud_srtp_no_seq,
+        sig_cfg.aud_srtp_no_ssrc,
+        &sig_cfg.srtp_key,
+        &sess_id,
+    )
+    .unwrap_or(SrtpConfig {
+        mode: SrtpMode::Disabled,
+        protect_rtcp: false,
+        no_seq: false,
+        no_ssrc: false,
+        master_key: [0u8; 16],
+        master_salt: [0u8; 14],
+    });
+
+    let video_srtp_cfg = SrtpConfig::from_zalo_key(
+        srtp_mode,
+        protect_rtcp,
+        sig_cfg.srtp_no_seq,
+        sig_cfg.srtp_no_ssrc,
+        &sig_cfg.srtp_key,
+        &sess_id,
+    )
+    .unwrap_or_else(|_| audio_srtp_cfg.clone());
+
+    if let Ok(mut vcfg) = ctx.video_srtp_cfg.lock() {
+        *vcfg = Some(video_srtp_cfg.clone());
+    }
+
+    inner.audio.start_voip_playback(
+        codec.sample_rate,
+        codec.channels,
+        Some(Arc::clone(&ctx.echo_ref)),
+    );
+
+    let local_audio_ssrc = generate_random_u32();
+    let local_mic_level_bits = Arc::new(AtomicU32::new(0));
+    let remote_audio_level_bits = Arc::new(AtomicU32::new(0));
+
+    start_audio_tx_worker(
+        Arc::clone(&inner),
+        Arc::clone(&ctx),
+        relay.handle(),
+        audio_srtp_cfg.clone(),
+        codec.clone(),
+        local_audio_ssrc,
+        Arc::clone(&local_mic_level_bits),
+    );
+
+    if ctx.is_video && ctx.camera_enabled.load(Ordering::Acquire) {
+        let video_dev = inner
+            .audio_settings
+            .lock()
+            .ok()
+            .and_then(|s| s.video_device_name.clone());
+        match start_video_tx_worker(
+            Arc::clone(&ctx),
+            relay.handle(),
+            video_srtp_cfg.clone(),
+            video_dev,
+            inner.event_tx.clone(),
+            inner.egui_ctx.clone(),
+        ) {
+            Ok(ctrl) => {
+                if let Ok(mut guard) = ctx.video_tx.lock() {
+                    *guard = Some(ctrl);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "VoIP webcam unavailable; continuing audio-only");
+                ctx.camera_enabled.store(false, Ordering::Release);
+                emit_call_state_inner(&inner, &ctx);
+            }
+        }
+    }
+
+    let (video_dec_tx, video_dec_rx) = std::sync::mpsc::sync_channel::<(u32, Vec<u8>)>(8);
+    start_video_rx_decoder_worker(
+        Arc::clone(&inner),
+        Arc::clone(&ctx),
+        video_dec_rx,
+    );
+
+    let mut audio_rx_srtp = SrtpContext::new(audio_srtp_cfg.clone());
+    let mut audio_rtcp_tx_srtp = SrtpContext::new(audio_srtp_cfg);
+    let mut video_rx_srtp = SrtpContext::new(video_srtp_cfg.clone());
+    let mut video_rtcp_tx_srtp = SrtpContext::new(video_srtp_cfg);
+    let mut audio_streams: HashMap<u32, AudioRxStream> = HashMap::new();
+    let mut video_streams: HashMap<u32, VideoRxStream> = HashMap::new();
+    let mut last_pli_sent: Option<Instant> = None;
+
+    let mut keepalive_tick = tokio::time::interval(RELAY_KEEPALIVE_INTERVAL);
+    keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut playout_tick = tokio::time::interval(Duration::from_millis(20));
+    playout_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut group_ping_tick = tokio::time::interval(GROUP_PING_INTERVAL);
+    group_ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut level_tick_counter = 0u32;
+    let mut mixed_pcm = vec![0.0f32; codec.frame_samples * usize::from(codec.channels)];
+    let mut decode_scratch = vec![0.0f32; (codec.sample_rate as usize * 120 / 1000) * usize::from(codec.channels)];
+
+    let mut termination_reason = String::new();
+
+    loop {
+        if ctx.cancelled.load(Ordering::Acquire) {
+            break;
+        }
+        tokio::select! {
+            _ = ctx.cancel_notify.notified() => {
+                break;
+            }
+            _ = keepalive_tick.tick() => {
+                if let Err(err) = relay.handle().send_relay_ping().await {
+                    tracing::debug!(error = %err, "RelayPing send failed");
+                }
+                for (&media_ssrc, stream) in &audio_streams {
+                    let Some(highest_seq) = stream.highest_seq else {
+                        continue;
+                    };
+                    let rr = build_rtcp_rr(
+                        local_audio_ssrc,
+                        media_ssrc,
+                        u32::from(highest_seq),
+                        0,
+                        0,
+                        0,
+                    );
+                    if let Ok(protected) = audio_rtcp_tx_srtp.protect_rtcp(&rr) {
+                        let _ = relay.handle().try_send_packet(&ZrtpPacket::RelayMediaOut {
+                            media_type: RelayMediaOutKind::AudioRtcp,
+                            token: relay.token(),
+                            payload: protected,
+                        });
+                    }
+                }
+            }
+            _ = group_ping_tick.tick(), if is_group => {
+                let client = inner.client.clone();
+                let gid = ctx.group_id.clone().unwrap_or_default();
+                let cid = ctx.current_call_id();
+                let host = ctx.host_uid.clone();
+                let uid = client.uid().to_string();
+                let mic_muted = ctx.mic_muted.load(Ordering::Acquire);
+                let cam_on = ctx.camera_enabled.load(Ordering::Acquire);
+                if !gid.is_empty() && !cid.is_empty() {
+                    inner.executor.spawn(async move {
+                        let _ = client.send_voip_ipc_signal(
+                            12097,
+                            &serde_json::json!({
+                                "callId": cid,
+                                "groupId": gid,
+                                "hostCall": host,
+                                "userId": uid,
+                                "callState": 2,
+                                "audioState": if mic_muted { 0 } else { 1 },
+                                "videoState": if cam_on { 1 } else { 0 },
+                            }),
+                        ).await;
+                    });
+                }
+            }
+            _ = playout_tick.tick() => {
+                mixed_pcm.fill(0.0);
+                let mut any_audio = false;
+                let now_inst = Instant::now();
+                let stale_ssrcs: Vec<u32> = audio_streams
+                    .iter()
+                    .filter(|(_, s)| now_inst.duration_since(s.last_pkt_at) > Duration::from_secs(6))
+                    .map(|(&ssrc, _)| ssrc)
+                    .collect();
+                for ssrc in stale_ssrcs {
+                    if audio_streams.len() > 1 {
+                        audio_streams.remove(&ssrc);
+                    }
+                }
+
+                let needed_len = codec.frame_samples * usize::from(codec.channels);
+                for stream in audio_streams.values_mut() {
+                    let was_primed = stream.jitter.is_primed();
+                    let decoded_samples = match stream.jitter.pop_with_pt() {
+                        Some((pt, payload)) => decode_audio_payload(
+                            &mut stream.opus_dec,
+                            pt,
+                            &payload,
+                            &codec,
+                            &mut decode_scratch,
+                        ),
+                        None if was_primed => decode_audio_plc(
+                            &mut stream.opus_dec,
+                            &codec,
+                            &mut decode_scratch,
+                        ),
+                        None => 0,
+                    };
+                    if decoded_samples > 0 {
+                        any_audio = true;
+                        let count = decoded_samples.min(needed_len);
+                        for (dst, &src) in mixed_pcm[..count].iter_mut().zip(&decode_scratch[..count]) {
+                            *dst += src;
+                        }
+                    }
+                }
+
+                let remote_rms = if any_audio {
+                    for s in &mut mixed_pcm {
+                        *s = s.clamp(-1.0, 1.0);
+                    }
+                    inner.audio.push_voip_pcm(&mixed_pcm);
+                    compute_rms(&mixed_pcm).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                remote_audio_level_bits.store(remote_rms.to_bits(), Ordering::Release);
+
+                level_tick_counter = level_tick_counter.wrapping_add(1);
+                if level_tick_counter.is_multiple_of(5) {
+                    let local_level = f32::from_bits(local_mic_level_bits.load(Ordering::Acquire));
+                    let _ = inner.event_tx.send(AppEvent::VoipAudioLevels {
+                        local_level,
+                        remote_level: remote_rms,
+                    });
+                }
+            }
+            pkt_res = relay.recv_packet() => {
+                match pkt_res {
+                    Ok(ZrtpPacket::RelayRtpIn { is_video: false, is_aux: false, payload }) => {
+                        if let Ok(plain) = audio_rx_srtp.unprotect_rtp(&payload)
+                            && let Ok(rtp) = RtpPacket::parse(&plain)
+                        {
+                            let stream = audio_streams
+                                .entry(rtp.ssrc)
+                                .or_insert_with(|| AudioRxStream::new(&codec));
+                            stream.last_pkt_at = Instant::now();
+                            if stream
+                                .highest_seq
+                                .is_none_or(|prev| seq_diff(rtp.sequence_number, prev) > 0)
+                            {
+                                stream.highest_seq = Some(rtp.sequence_number);
+                            }
+                            stream.jitter.push(rtp.payload_type, rtp.sequence_number, rtp.payload);
+                        }
+                    }
+                    Ok(ZrtpPacket::RelayRtpIn { is_video: true, is_aux: false, payload }) => {
+                        if let Ok(plain) = video_rx_srtp.unprotect_rtp(&payload)
+                            && let Ok(rtp) = RtpPacket::parse(&plain)
+                        {
+                            let stream = video_streams
+                                .entry(rtp.ssrc)
+                                .or_insert_with(VideoRxStream::new);
+                            let has_gap = stream
+                                .last_seq
+                                .is_some_and(|prev| rtp.sequence_number != prev.wrapping_add(1));
+                            stream.last_seq = Some(rtp.sequence_number);
+
+                            if has_gap
+                                && last_pli_sent
+                                    .is_none_or(|t| t.elapsed() >= PLI_THROTTLE_INTERVAL)
+                            {
+                                last_pli_sent = Some(Instant::now());
+                                let pli = build_rtcp_pli(ctx.local_video_ssrc, rtp.ssrc);
+                                if let Ok(protected) = video_rtcp_tx_srtp.protect_rtcp(&pli) {
+                                    let _ = relay.handle().try_send_packet(&ZrtpPacket::RelayMediaOut {
+                                        media_type: RelayMediaOutKind::VideoRtcp,
+                                        token: relay.token(),
+                                        payload: protected,
+                                    });
+                                }
+                            }
+
+                            if let Some(annex_b) = stream.depacketizer.push_rtp(&rtp) {
+                                let _ = video_dec_tx.try_send((rtp.ssrc, annex_b));
+                            }
+                        }
+                    }
+                    Ok(ZrtpPacket::RelayRtcpIn { is_video: true, payload, .. }) => {
+                        if let Ok(plain) = video_rx_srtp.unprotect_rtcp(&payload)
+                            && is_rtcp_keyframe_request(&plain)
+                            && let Ok(mut guard) = ctx.video_tx.lock()
+                            && let Some(ctrl) = guard.as_mut()
+                        {
+                            ctrl.force_keyframe.store(true, Ordering::Release);
+                        }
+                    }
+                    Ok(ZrtpPacket::InCallPingPong { seq, sub_cmd: 11, body, .. }) => {
+                        let pong = ZrtpPacket::InCallPingPong {
+                            seq,
+                            user_id: relay.handle().user_id,
+                            token: relay.token(),
+                            sub_cmd: 16,
+                            body,
+                        };
+                        let _ = relay.handle().try_send_packet(&pong);
+                    }
+                    Ok(ZrtpPacket::EndCallReq { .. }) => {
+                        termination_reason = "Cuộc gọi đã kết thúc.".to_string();
+                        break;
+                    }
+                    Ok(ZrtpPacket::GroupControl { cmd, sub_cmd, .. }) => {
+                        tracing::debug!(cmd, sub_cmd, "Received ZRTC GroupControl packet");
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(error = %err, "ZRTC relay receive loop ended");
+                        termination_reason = "Mất kết nối máy chủ cuộc gọi.".to_string();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    drop(video_dec_tx);
+    let _ = relay.send_end_call().await;
+    teardown_active_call(&inner, ctx.call_seq, termination_reason, false).await;
+}
+
+struct AudioRxStream {
+    jitter: AudioJitterBuffer,
+    opus_dec: Option<OpusDecoder>,
+    last_pkt_at: Instant,
+    highest_seq: Option<u16>,
+}
+
+impl AudioRxStream {
+    fn new(codec: &NegotiatedAudioCodec) -> Self {
+        let opus_dec = OpusDecoder::new(codec.sample_rate as i32, usize::from(codec.channels)).ok();
+        Self {
+            jitter: AudioJitterBuffer::new(2),
+            opus_dec,
+            last_pkt_at: Instant::now(),
+            highest_seq: None,
+        }
+    }
+}
+
+struct VideoRxStream {
+    depacketizer: H264Depacketizer,
+    last_seq: Option<u16>,
+}
+
+impl VideoRxStream {
+    fn new() -> Self {
+        Self {
+            depacketizer: H264Depacketizer::new(),
+            last_seq: None,
+        }
+    }
+}
+
+fn decode_audio_payload(
+    opus_dec: &mut Option<OpusDecoder>,
+    pt: u8,
+    payload: &[u8],
+    codec: &NegotiatedAudioCodec,
+    out: &mut [f32],
+) -> usize {
+    let ch = usize::from(codec.channels);
+    match pt {
+        PCMU_PAYLOAD_TYPE => decode_g711_resampled(payload, true, codec.sample_rate, ch, out),
+        PCMA_PAYLOAD_TYPE => decode_g711_resampled(payload, false, codec.sample_rate, ch, out),
+        _ => {
+            let Some(dec) = opus_dec.as_mut() else {
+                return 0;
+            };
+            let max_frame = (codec.sample_rate as usize * 120) / 1000;
+            match dec.decode(payload, max_frame, out) {
+                Ok(samples_per_ch) => samples_per_ch * ch,
+                Err(_) => 0,
+            }
+        }
+    }
+}
+
+fn decode_audio_plc(
+    opus_dec: &mut Option<OpusDecoder>,
+    codec: &NegotiatedAudioCodec,
+    out: &mut [f32],
+) -> usize {
+    let ch = usize::from(codec.channels);
+    if matches!(codec.kind, AudioCodecKind::Pcmu | AudioCodecKind::Pcma) {
+        let total = codec.frame_samples * ch;
+        out[..total].fill(0.0);
+        return total;
+    }
+    let Some(dec) = opus_dec.as_mut() else {
+        return 0;
+    };
+    match dec.decode(&[], codec.frame_samples, out) {
+        Ok(samples_per_ch) => samples_per_ch * ch,
+        Err(_) => 0,
+    }
+}
+
+fn decode_g711_resampled(
+    payload: &[u8],
+    is_ulaw: bool,
+    target_rate: u32,
+    target_channels: usize,
+    out: &mut [f32],
+) -> usize {
+    if payload.is_empty() {
+        return 0;
+    }
+    let ratio = (target_rate / 8_000).max(1) as usize;
+    let mut written = 0usize;
+    for &b in payload {
+        let s = if is_ulaw { ulaw_decode(b) } else { alaw_decode(b) };
+        let f = f32::from(s) / 32_768.0;
+        for _ in 0..ratio {
+            for _ in 0..target_channels {
+                if written < out.len() {
+                    out[written] = f;
+                    written += 1;
+                }
+            }
+        }
+    }
+    written
+}
+
+fn start_audio_tx_worker(
+    inner: Arc<NativeVoipInner>,
+    ctx: Arc<ActiveCallContext>,
+    relay: Arc<ZrtpRelayHandle>,
+    srtp_cfg: SrtpConfig,
+    codec: NegotiatedAudioCodec,
+    local_ssrc: u32,
+    local_mic_level_bits: Arc<AtomicU32>,
+) {
+    let ctx_for_guard = Arc::clone(&ctx);
+    let Ok(handle) = std::thread::Builder::new()
+        .name("zalo-voip-aud-tx".to_string())
+        .spawn(move || {
+            let (
+                mut cur_mic_id,
+                noise_gate_flag,
+                auto_gain_flag,
+                mic_rev_atomic,
+            ) = {
+                let Ok(cfg) = inner.audio_settings.lock() else {
+                    return;
+                };
+                (
+                    cfg.mic_device_id,
+                    Arc::clone(&cfg.noise_gate),
+                    Arc::clone(&cfg.auto_gain),
+                    Arc::clone(&cfg.mic_rev),
+                )
+            };
+            let mut last_mic_rev = mic_rev_atomic.load(Ordering::Acquire);
+
+            let (mut pcm_tx, mut pcm_rx) = std::sync::mpsc::sync_channel::<Vec<i16>>(16);
+            let mut capture = match VoipPcmCapture::start(
+                cur_mic_id,
+                codec.sample_rate,
+                codec.channels,
+                pcm_tx.clone(),
+            ) {
+                Ok(cap) => Some(cap),
+                Err(err) => {
+                    tracing::warn!(error = %err, "VoIP mic capture unavailable; continuing RX-only");
+                    let _ = inner.event_tx.send(AppEvent::Toast {
+                        text: format!("Không mở được micro: {err}"),
+                        is_error: false,
+                    });
+                    None
+                }
+            };
+
+            let mut encoder = match codec.kind {
+                AudioCodecKind::Opus16kMono | AudioCodecKind::Opus48kStereo => {
+                    match OpusEncoder::new(
+                        codec.sample_rate as i32,
+                        usize::from(codec.channels),
+                        Application::Voip,
+                    ) {
+                        Ok(mut enc) => {
+                            enc.complexity = 10;
+                            enc.use_dtx = false;
+                            enc.use_inband_fec = true;
+                            enc.packet_loss_perc = 5;
+                            enc.bitrate_bps = codec.bitrate_bps;
+                            Some(enc)
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "Failed to initialize OpusEncoder");
+                            None
+                        }
+                    }
+                }
+                AudioCodecKind::Pcmu | AudioCodecKind::Pcma => None,
+            };
+
+            let mut dsp = VoipAudioDsp::new(
+                codec.sample_rate,
+                codec.channels,
+                noise_gate_flag.load(Ordering::Acquire),
+                auto_gain_flag.load(Ordering::Acquire),
+                Some(Arc::clone(&ctx.echo_ref)),
+            );
+            let mut tx_srtp = SrtpContext::new(srtp_cfg);
+
+            let frame_total_samples = codec.frame_samples * usize::from(codec.channels);
+            let mut pcm_accum: Vec<i16> = Vec::with_capacity(frame_total_samples * 2);
+            let mut frame_f32: Vec<f32> = Vec::with_capacity(frame_total_samples);
+            let mut opus_out = [0u8; 1275];
+            let mut seq: u16 = (generate_random_u32() & 0xffff) as u16;
+            let mut rtp_ts: u32 = generate_random_u32();
+            let mut pkt_count: u32 = 0;
+            let mut octet_count: u32 = 0;
+            let mut last_sr = Instant::now();
+
+            while !ctx.cancelled.load(Ordering::Acquire) {
+                let cur_rev = mic_rev_atomic.load(Ordering::Acquire);
+                if cur_rev != last_mic_rev {
+                    last_mic_rev = cur_rev;
+                    cur_mic_id = inner
+                        .audio_settings
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.mic_device_id);
+                    drop(capture.take());
+                    let (new_tx, new_rx) = std::sync::mpsc::sync_channel::<Vec<i16>>(16);
+                    pcm_tx = new_tx;
+                    pcm_rx = new_rx;
+                    pcm_accum.clear();
+                    capture = VoipPcmCapture::start(
+                        cur_mic_id,
+                        codec.sample_rate,
+                        codec.channels,
+                        pcm_tx.clone(),
+                    )
+                    .ok();
+                }
+
+                dsp.set_flags(
+                    noise_gate_flag.load(Ordering::Acquire),
+                    auto_gain_flag.load(Ordering::Acquire),
+                );
+
+                match pcm_rx.recv_timeout(Duration::from_millis(25)) {
+                    Ok(chunk) => {
+                        pcm_accum.extend_from_slice(&chunk);
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if capture.is_none() {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        continue;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        if ctx.cancelled.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                        continue;
+                    }
+                }
+
+                while pcm_accum.len() >= frame_total_samples {
+                    if ctx.cancelled.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let drain_frame: Vec<i16> = pcm_accum.drain(..frame_total_samples).collect();
+                    let mic_muted = ctx.mic_muted.load(Ordering::Acquire);
+                    if mic_muted {
+                        local_mic_level_bits.store(0.0f32.to_bits(), Ordering::Release);
+                        rtp_ts = rtp_ts.wrapping_add(codec.frame_samples as u32);
+                        continue;
+                    }
+
+                    let level = dsp.process_i16_frame(&drain_frame, &mut frame_f32);
+                    local_mic_level_bits.store(level.to_bits(), Ordering::Release);
+
+                    let encoded_payload: Option<Vec<u8>> = match codec.kind {
+                        AudioCodecKind::Opus16kMono | AudioCodecKind::Opus48kStereo => {
+                            if let Some(enc) = encoder.as_mut() {
+                                enc.encode(&frame_f32, codec.frame_samples, &mut opus_out)
+                                    .ok()
+                                    .map(|len| opus_out[..len].to_vec())
+                            } else {
+                                None
+                            }
+                        }
+                        AudioCodecKind::Pcmu => Some(
+                            frame_f32
+                                .iter()
+                                .map(|&s| {
+                                    let sample = (s.clamp(-1.0, 1.0) * 32_767.0) as i16;
+                                    ulaw_encode(sample)
+                                })
+                                .collect(),
+                        ),
+                        AudioCodecKind::Pcma => Some(
+                            frame_f32
+                                .iter()
+                                .map(|&s| {
+                                    let sample = (s.clamp(-1.0, 1.0) * 32_767.0) as i16;
+                                    alaw_encode(sample)
+                                })
+                                .collect(),
+                        ),
+                    };
+
+                    if let Some(payload) = encoded_payload {
+                        let rtp = RtpPacket {
+                            version: 2,
+                            padding: false,
+                            extension: false,
+                            marker: false,
+                            payload_type: codec.payload_type,
+                            sequence_number: seq,
+                            timestamp: rtp_ts,
+                            ssrc: local_ssrc,
+                            csrc: Vec::new(),
+                            extension_profile: 0,
+                            extension_data: Vec::new(),
+                            payload,
+                        };
+                        let rtp_wire = rtp.encode();
+                        if let Ok(protected) = tx_srtp.protect_rtp(&rtp_wire) {
+                            let _ = relay.try_send_packet(&ZrtpPacket::RelayMediaOut {
+                                media_type: RelayMediaOutKind::AudioRtp,
+                                token: relay.token(),
+                                payload: protected,
+                            });
+                            pkt_count = pkt_count.wrapping_add(1);
+                            octet_count = octet_count.wrapping_add(rtp.payload.len() as u32);
+                        }
+                        seq = seq.wrapping_add(1);
+                    }
+                    rtp_ts = rtp_ts.wrapping_add(codec.frame_samples as u32);
+
+                    if last_sr.elapsed() >= RELAY_KEEPALIVE_INTERVAL {
+                        last_sr = Instant::now();
+                        let (ntp_sec, ntp_frac) = current_ntp_timestamp();
+                        let sr = build_rtcp_sr(
+                            local_ssrc,
+                            ntp_sec,
+                            ntp_frac,
+                            rtp_ts,
+                            pkt_count,
+                            octet_count,
+                        );
+                        if let Ok(protected_rtcp) = tx_srtp.protect_rtcp(&sr) {
+                            let _ = relay.try_send_packet(&ZrtpPacket::RelayMediaOut {
+                                media_type: RelayMediaOutKind::AudioRtcp,
+                                token: relay.token(),
+                                payload: protected_rtcp,
+                            });
+                        }
+                    }
+                }
+            }
+            drop(capture);
+        })
+    else {
+        return;
+    };
+
+    if let Ok(mut guard) = ctx_for_guard.media_threads.lock() {
+        guard.push(handle);
+    }
+}
+
+fn start_video_tx_worker(
+    ctx: Arc<ActiveCallContext>,
+    relay: Arc<ZrtpRelayHandle>,
+    srtp_cfg: SrtpConfig,
+    video_device_name: Option<String>,
+    event_tx: mpsc::UnboundedSender<AppEvent>,
+    egui_ctx: egui::Context,
+) -> anyhow::Result<VideoTxControl> {
+    let (nv12_tx, nv12_rx) = std::sync::mpsc::sync_channel::<(u32, u32, Vec<u8>)>(2);
+    let webcam = WebcamCaptureSession::start_for_voip(
+        video_device_name.as_deref(),
+        VIDEO_TARGET_WIDTH,
+        VIDEO_TARGET_HEIGHT,
+        nv12_tx,
+    )?;
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let force_keyframe = Arc::new(AtomicBool::new(true));
+    let stop_w = Arc::clone(&stop_flag);
+    let kf_w = Arc::clone(&force_keyframe);
+    let local_ssrc = ctx.local_video_ssrc;
+
+    let worker = std::thread::Builder::new()
+        .name("zalo-voip-vid-tx".to_string())
+        .spawn(move || {
+            let mut encoder: Option<VoipH264Encoder> = None;
+            let mut tx_srtp = SrtpContext::new(srtp_cfg);
+            let mut seq: u16 = (generate_random_u32() & 0xffff) as u16;
+            let started = Instant::now();
+            let mut last_encode: Option<Instant> = None;
+            let mut last_preview: Option<Instant> = None;
+
+            while !stop_w.load(Ordering::Acquire) && !ctx.cancelled.load(Ordering::Acquire) {
+                if webcam.is_disconnected() {
+                    break;
+                }
+                match nv12_rx.recv_timeout(Duration::from_millis(25)) {
+                    Ok((w, h, nv12)) => {
+                        if last_preview.is_none_or(|t| t.elapsed() >= VIDEO_FRAME_INTERVAL)
+                            && let Some((pw, ph, rgba)) = webcam.latest_frame()
+                        {
+                            last_preview = Some(Instant::now());
+                            let _ = event_tx.send(AppEvent::VoipVideoFrame {
+                                is_local: true,
+                                width: pw,
+                                height: ph,
+                                rgba,
+                            });
+                            egui_ctx.request_repaint();
+                        }
+
+                        if last_encode.is_some_and(|t| t.elapsed() < VIDEO_FRAME_INTERVAL) {
+                            continue;
+                        }
+                        last_encode = Some(Instant::now());
+
+                        let enc = match encoder.as_mut() {
+                            Some(e) => e,
+                            None => {
+                                match VoipH264Encoder::new(
+                                    w,
+                                    h,
+                                    VIDEO_TARGET_FPS,
+                                    VIDEO_TARGET_BITRATE,
+                                ) {
+                                    Ok(created) => encoder.insert(created),
+                                    Err(err) => {
+                                        tracing::warn!(error = %err, "Failed to init VoIP H.264 encoder");
+                                        break;
+                                    }
+                                }
+                            }
+                        };
+
+                        let force_kf = kf_w.swap(false, Ordering::AcqRel);
+                        let elapsed = started.elapsed();
+                        let pts_100ns = (elapsed.as_nanos() / 100) as i64;
+                        let rtp_ts = (elapsed.as_secs_f64() * 90_000.0) as u32;
+
+                        if let Ok(annex_b_pkts) = enc.encode_nv12(&nv12, w, h, pts_100ns, force_kf) {
+                            for au in annex_b_pkts {
+                                let rtp_fragments = packetize_h264_annex_b(&au, MAX_H264_RTP_PAYLOAD);
+                                for (marker, payload) in rtp_fragments {
+                                    let rtp = RtpPacket {
+                                        version: 2,
+                                        padding: false,
+                                        extension: false,
+                                        marker,
+                                        payload_type: H264_PAYLOAD_TYPE,
+                                        sequence_number: seq,
+                                        timestamp: rtp_ts,
+                                        ssrc: local_ssrc,
+                                        csrc: Vec::new(),
+                                        extension_profile: 0,
+                                        extension_data: Vec::new(),
+                                        payload,
+                                    };
+                                    seq = seq.wrapping_add(1);
+                                    if let Ok(protected) = tx_srtp.protect_rtp(&rtp.encode()) {
+                                        let _ = relay.try_send_packet(&ZrtpPacket::RelayMediaOut {
+                                            media_type: RelayMediaOutKind::VideoRtp,
+                                            token: relay.token(),
+                                            payload: protected,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            webcam.stop();
+        })?;
+
+    Ok(VideoTxControl {
+        stop_flag,
+        force_keyframe,
+        worker: Some(worker),
+    })
+}
+
+fn start_video_rx_decoder_worker(
+    inner: Arc<NativeVoipInner>,
+    ctx: Arc<ActiveCallContext>,
+    rx: std::sync::mpsc::Receiver<(u32, Vec<u8>)>,
+) {
+    let ctx_for_guard = Arc::clone(&ctx);
+    let Ok(handle) = std::thread::Builder::new()
+        .name("zalo-voip-vid-rx".to_string())
+        .spawn(move || {
+            let mut decoders: HashMap<u32, VoipH264Decoder> = HashMap::new();
+            while !ctx.cancelled.load(Ordering::Acquire) {
+                let Ok((ssrc, annex_b)) = rx.recv() else {
+                    break;
+                };
+                if ctx.cancelled.load(Ordering::Acquire) {
+                    break;
+                }
+                let dec = match decoders.entry(ssrc) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let Ok(created) = VoipH264Decoder::new() else {
+                            continue;
+                        };
+                        e.insert(created)
+                    }
+                };
+                if let Ok(Some((width, height, rgba))) = dec.decode_annex_b(&annex_b) {
+                    if !ctx.remote_camera_enabled.swap(true, Ordering::AcqRel) {
+                        emit_call_state_inner(&inner, &ctx);
+                    }
+                    let _ = inner.event_tx.send(AppEvent::VoipVideoFrame {
+                        is_local: false,
+                        width,
+                        height,
+                        rgba,
+                    });
+                    inner.egui_ctx.request_repaint();
+                }
+            }
+        })
+    else {
+        return;
+    };
+
+    if let Ok(mut guard) = ctx_for_guard.media_threads.lock() {
+        guard.push(handle);
+    }
+}
+
+async fn teardown_active_call(
+    inner: &NativeVoipInner,
+    target_call_seq: u64,
+    toast_reason: String,
+    is_error: bool,
+) {
+    let taken = {
+        let Ok(mut guard) = inner.active_call.lock() else {
+            return;
+        };
+        if guard.as_ref().is_some_and(|c| c.call_seq == target_call_seq) {
+            guard.take()
+        } else {
+            None
+        }
+    };
+
+    let Some(ctx) = taken else {
+        return;
+    };
+    inner.audio.stop_ringtone();
+    inner.audio.stop_ringback();
+    ctx.request_stop();
+    inner.audio.stop_voip_playback();
+    ctx.join_media_threads();
+
+    let call_id = ctx.current_call_id();
+    emit_idle_state_inner(inner);
+    if !call_id.is_empty() {
+        let _ = inner.event_tx.send(AppEvent::VoipCallEnded { call_id });
+    }
+    if !toast_reason.trim().is_empty() {
+        let _ = inner.event_tx.send(AppEvent::Toast {
+            text: toast_reason,
+            is_error,
+        });
+    }
+    inner.egui_ctx.request_repaint();
+}
+
+async fn send_hangup_signals(
+    client: &ZaloClient,
+    ctx: &ActiveCallContext,
+    phase_before: VoipCallPhase,
+    call_id: &str,
+    connected_at_ms: Option<i64>,
+) {
+    let relay_opt = ctx.relay_handle.lock().ok().and_then(|g| g.clone());
+    if let Some(relay) = relay_opt {
+        let _ = relay.send_end_call().await;
+    }
+    if call_id.is_empty() {
+        return;
+    }
+
+    if ctx.is_group {
+        let Some(ref gid) = ctx.group_id else {
+            return;
+        };
+        if ctx.is_caller && matches!(phase_before, VoipCallPhase::OutgoingDialing | VoipCallPhase::OutgoingRinging) {
+            let _ = client
+                .send_voip_ipc_signal(
+                    12437,
+                    &serde_json::json!({
+                        "groupId": gid,
+                        "callId": call_id,
+                    }),
+                )
+                .await;
+        } else {
+            let _ = client
+                .send_voip_ipc_signal(
+                    12438,
+                    &serde_json::json!({
+                        "groupId": gid,
+                        "callId": call_id,
+                    }),
+                )
+                .await;
+        }
+        return;
+    }
+
+    let Some(ref peer_uid) = ctx.peer_uid else {
+        return;
+    };
+    let call_type = VoipCallType::from_flags(false, ctx.is_video) as i32;
+    if ctx.is_caller && matches!(phase_before, VoipCallPhase::OutgoingDialing | VoipCallPhase::OutgoingRinging) {
+        let _ = client
+            .send_voip_ipc_signal(
+                405,
+                &serde_json::json!({
+                    "callerId": peer_uid,
+                    "callId": call_id,
+                    "callType": call_type,
+                    "status": 0,
+                }),
+            )
+            .await;
+    } else {
+        let _ = client
+            .send_voip_ipc_signal(
+                409,
+                &serde_json::json!({
+                    "uidTo": peer_uid,
+                    "callId": call_id,
+                    "status": 3,
+                }),
+            )
+            .await;
+        let duration_secs = connected_at_ms
+            .map(|t| (Utc::now().timestamp_millis().saturating_sub(t) / 1000).max(0))
+            .unwrap_or(0);
+        let _ = client
+            .send_voip_ipc_signal(
+                406,
+                &serde_json::json!({
+                    "call_id": call_id,
+                    "partner_id": peer_uid,
+                    "duration": duration_secs,
+                    "logdata": "{}",
+                }),
+            )
+            .await;
+    }
+}
+
+fn negotiate_audio_codec(codec_val: Option<&serde_json::Value>) -> NegotiatedAudioCodec {
+    let parsed_val = codec_val.and_then(|v| {
+        if v.is_array() {
+            Some(v.clone())
+        } else if let Some(s) = v.as_str() {
+            serde_json::from_str::<serde_json::Value>(s.trim()).ok()
+        } else {
+            None
+        }
+    });
+    let Some(arr) = parsed_val.as_ref().and_then(|v| v.as_array()) else {
+        return NegotiatedAudioCodec::default();
+    };
+
+    let mut has_opus_16 = None;
+    let mut has_opus_48 = None;
+    let mut has_pcmu = None;
+    let mut has_pcma = None;
+
+    for item in arr {
+        let name = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let pt = item
+            .get("payload")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u8::try_from(n).ok());
+
+        if name.contains("opus/16000") || (name == "opus" && pt == Some(OPUS_16K_PAYLOAD_TYPE)) {
+            has_opus_16 = Some(pt.unwrap_or(OPUS_16K_PAYLOAD_TYPE));
+        } else if name.contains("opus/48000") || (name == "opus" && pt == Some(OPUS_48K_PAYLOAD_TYPE)) {
+            has_opus_48 = Some(pt.unwrap_or(OPUS_48K_PAYLOAD_TYPE));
+        } else if name.starts_with("opus") && has_opus_16.is_none() {
+            has_opus_16 = Some(pt.unwrap_or(OPUS_16K_PAYLOAD_TYPE));
+        } else if name.contains("pcmu") || pt == Some(PCMU_PAYLOAD_TYPE) {
+            has_pcmu = Some(pt.unwrap_or(PCMU_PAYLOAD_TYPE));
+        } else if name.contains("pcma") || pt == Some(PCMA_PAYLOAD_TYPE) {
+            has_pcma = Some(pt.unwrap_or(PCMA_PAYLOAD_TYPE));
+        }
+    }
+
+    if let Some(pt) = has_opus_16 {
+        NegotiatedAudioCodec::opus_16k(pt)
+    } else if let Some(pt) = has_opus_48 {
+        NegotiatedAudioCodec::opus_48k(pt)
+    } else if let Some(pt) = has_pcmu {
+        NegotiatedAudioCodec::pcmu(pt)
+    } else if let Some(pt) = has_pcma {
+        NegotiatedAudioCodec::pcma(pt)
+    } else {
+        NegotiatedAudioCodec::default()
+    }
+}
+
+fn parse_servers_and_config(
+    primary: &serde_json::Value,
+    fallback: &serde_json::Value,
+) -> (Vec<ZrtpRelayServerInfo>, ZrtpSignalingConfig) {
+    let mut servers = Vec::new();
+    let servers_val = primary
+        .get("servers")
+        .or_else(|| fallback.get("servers"))
+        .and_then(|v| parse_nested_json_value(Some(v)).or_else(|| Some(v.clone())));
+
+    if let Some(serde_json::Value::Array(arr)) = servers_val {
+        for entry in arr {
+            let Some(obj) = entry.as_object() else {
+                continue;
+            };
+            let rtp_addr = pick_map_str(obj, &["rtpaddr", "rtpAddress", "rtp_address"]);
+            let rtcp_addr = pick_map_str(obj, &["rtcpaddr", "rtcpAddress", "rtcp_address"]);
+            let rtp_ipv6 = pick_map_str(obj, &["rtpIPv6", "rtpIpv6"]);
+            let rtcp_ipv6 = pick_map_str(obj, &["rtcpIPv6", "rtcpIpv6"]);
+            if rtp_addr.is_empty() && rtp_ipv6.is_empty() {
+                continue;
+            }
+            let resolved_rtcp = if rtcp_addr.is_empty() {
+                rtp_addr.clone()
+            } else {
+                rtcp_addr
+            };
+            let sp_tcp = pick_map_i32(obj, &["spTcp", "sp_tcp"]).unwrap_or(1);
+            let tp_type = pick_map_i32(obj, &["tpType", "tp_type"]).unwrap_or(0);
+            servers.push(ZrtpRelayServerInfo {
+                rtp_addr,
+                rtcp_addr: resolved_rtcp,
+                rtp_ipv6,
+                rtcp_ipv6,
+                sp_tcp,
+                tp_type,
+            });
+        }
+    }
+
+    if servers.is_empty() {
+        let top_rtp = pick_str(&[Some(primary), Some(fallback)], &["rtpaddr", "rtpAddress", "rtp_address"]);
+        if !top_rtp.is_empty() {
+            let top_rtcp = opt_non_empty(pick_str(
+                &[Some(primary), Some(fallback)],
+                &["rtcpaddr", "rtcpAddress", "rtcp_address"],
+            ))
+            .unwrap_or_else(|| top_rtp.clone());
+            servers.push(ZrtpRelayServerInfo {
+                rtp_addr: top_rtp,
+                rtcp_addr: top_rtcp,
+                rtp_ipv6: String::new(),
+                rtcp_ipv6: String::new(),
+                sp_tcp: 1,
+                tp_type: 0,
+            });
+        }
+    }
+
+    let zrtc_raw = primary
+        .get("zrtc_config")
+        .or_else(|| fallback.get("zrtc_config"));
+    let ext_raw = primary
+        .get("extendData")
+        .or_else(|| fallback.get("extendData"));
+    let (_, cfg) = parse_zrtc_and_extend_only(zrtc_raw, ext_raw);
+    (servers, cfg)
+}
+
+fn parse_zrtc_and_extend_only(
+    zrtc_raw: Option<&serde_json::Value>,
+    extend_raw: Option<&serde_json::Value>,
+) -> (Option<serde_json::Value>, ZrtpSignalingConfig) {
+    let mut cfg = ZrtpSignalingConfig::default();
+    let zrtc_obj = parse_nested_json_value(zrtc_raw).or_else(|| zrtc_raw.cloned());
+    if let Some(ref z) = zrtc_obj {
+        if let Some(m) = pick_i64(&[Some(z)], &["srtpMode", "srtp_mode"]) {
+            cfg.srtp_mode = m as i32;
+        }
+        if let Some(s) = pick_i64(&[Some(z)], &["srtcp"]) {
+            cfg.srtcp = s as i32;
+        }
+        let k = pick_str(&[Some(z)], &["srtpKey", "srtp_key"]);
+        if !k.is_empty() {
+            cfg.srtp_key = k;
+        }
+        if let Some(no_seq) = parse_bool_or_int(z.get("srtpNoSeq")) {
+            cfg.srtp_no_seq = no_seq;
+            cfg.aud_srtp_no_seq = no_seq;
+        }
+        if let Some(aud_no_seq) = parse_bool_or_int(z.get("audSrtpNoSeq")) {
+            cfg.aud_srtp_no_seq = aud_no_seq;
+        }
+        if let Some(no_ssrc) = parse_bool_or_int(z.get("srtpNoSsrc")) {
+            cfg.srtp_no_ssrc = no_ssrc;
+            cfg.aud_srtp_no_ssrc = no_ssrc;
+        }
+        if let Some(aud_no_ssrc) = parse_bool_or_int(z.get("audSrtpNoSsrc")) {
+            cfg.aud_srtp_no_ssrc = aud_no_ssrc;
+        }
+        if let Some(force) = parse_bool_or_int(z.get("forceTCP").or_else(|| z.get("forceTcp"))) {
+            cfg.force_tcp = force;
+        }
+    }
+    apply_peer_extend_data(extend_raw, &mut cfg);
+    (zrtc_obj, cfg)
+}
+
+fn apply_peer_extend_data(extend_raw: Option<&serde_json::Value>, cfg: &mut ZrtpSignalingConfig) {
+    let ext_obj = parse_nested_json_value(extend_raw).or_else(|| extend_raw.cloned());
+    let Some(ref ext) = ext_obj else {
+        return;
+    };
+    if let Some(m) = pick_i64(&[Some(ext)], &["srtpMode", "srtp_mode"]) {
+        cfg.srtp_mode = m as i32;
+    }
+    if let Some(s) = pick_i64(&[Some(ext)], &["srtcp"]) {
+        cfg.srtcp = s as i32;
+    }
+    let k = pick_str(&[Some(ext)], &["srtpKey", "srtp_key"]);
+    if !k.is_empty() {
+        cfg.srtp_key = k;
+    }
+    if let Some(force) = parse_bool_or_int(ext.get("forceTCP").or_else(|| ext.get("forceTcp"))) {
+        cfg.force_tcp = force;
+    }
+}
+
+fn build_extend_data_json(
+    call_type: i32,
+    cfg: &ZrtpSignalingConfig,
+    server: &ZrtpRelayServerInfo,
+    is_tcp: bool,
+    is_video: bool,
+) -> String {
+    let mut obj = serde_json::Map::new();
+    obj.insert("callType".into(), serde_json::json!(call_type));
+    obj.insert("newZrtc".into(), serde_json::json!(1));
+    obj.insert("platform".into(), serde_json::json!(2));
+    obj.insert("packetMode".into(), serde_json::json!(2));
+    obj.insert("srtpMode".into(), serde_json::json!(cfg.srtp_mode));
+    obj.insert("srtcp".into(), serde_json::json!(cfg.srtcp));
+    obj.insert("sP2P".into(), serde_json::json!(0));
+    obj.insert(
+        "tpType".into(),
+        serde_json::json!(if is_tcp { 1 } else { server.tp_type }),
+    );
+    obj.insert("spTcp".into(), serde_json::json!(server.sp_tcp));
+    obj.insert("supportCallBusy".into(), serde_json::json!(1));
+    obj.insert("supportHevcDecode".into(), serde_json::json!(0));
+    obj.insert("serverAddr".into(), serde_json::json!(server.rtp_addr));
+    if is_video {
+        obj.insert(
+            "video".into(),
+            serde_json::json!({
+                "codec": [{ "name": "h264", "payload": H264_PAYLOAD_TYPE }]
+            }),
+        );
+    }
+    serde_json::Value::Object(obj).to_string()
+}
+
+fn is_rtcp_keyframe_request(rtcp: &[u8]) -> bool {
+    if rtcp.len() < 8 {
+        return false;
+    }
+    let pt = rtcp[1];
+    let fmt = rtcp[0] & 0x1f;
+    (pt == 206 && (fmt == 1 || fmt == 4)) || (pt == 205 && fmt == 1)
+}
+
+fn parse_remote_video_state(data: &serde_json::Value, raw: &serde_json::Value) -> Option<bool> {
+    for key in ["videoState", "videostate", "camera", "camState", "isVideo"] {
+        if let Some(b) = parse_bool_or_int(data.get(key).or_else(|| raw.get(key))) {
+            return Some(b);
+        }
+    }
+    None
+}
+
+fn detect_voip_is_video(data: &serde_json::Value, raw: &serde_json::Value) -> bool {
+    if let Some(ct_num) = pick_i64(&[Some(data), Some(raw)], &["callType", "call_type", "mediaType"])
+        && matches!(ct_num, 3 | 6)
+    {
+        return true;
+    }
+    let ct_str = pick_str(&[Some(data), Some(raw)], &["callType", "call_type"]).to_ascii_lowercase();
+    if ct_str.contains("video") {
+        return true;
+    }
+    if parse_bool_or_int(
+        data.get("isVideo")
+            .or_else(|| data.get("is_video"))
+            .or_else(|| raw.get("isVideo"))
+            .or_else(|| raw.get("is_video")),
+    ) == Some(true)
+    {
+        return true;
+    }
+    let ext = parse_nested_json_value(data.get("extendData").or_else(|| raw.get("extendData")));
+    if let Some(ref e) = ext
+        && (e.get("video").is_some_and(|v| !v.is_null())
+            || matches!(pick_i64(&[Some(e)], &["callType"]), Some(3 | 6)))
+    {
+        return true;
+    }
+    false
+}
+
+fn is_voip_incoming_offer_act(act: &str) -> bool {
+    matches!(
+        act,
+        "req"
+            | "request"
+            | "offer"
+            | "incoming"
+            | "call"
+            | "invite"
+            | "group_req"
+            | "group_request"
+            | "group_offer"
+            | "group_incoming"
+            | "group_invite"
+            | "group_call"
+    )
+}
+
+fn is_voip_ringback_act(act: &str) -> bool {
+    matches!(
+        act,
+        "ring" | "ringing" | "ring_ring" | "ringring" | "ringback" | "group_ring" | "group_ringing" | "group_ringring"
+    )
+}
+
+fn is_voip_answered_act(act: &str) -> bool {
+    matches!(
+        act,
+        "accept"
+            | "accepted"
+            | "answer"
+            | "answered"
+            | "connect"
+            | "connected"
+            | "group_accept"
+            | "group_accepted"
+            | "group_answer"
+            | "group_answered"
+            | "group_connect"
+            | "group_connected"
+    )
+}
+
+fn is_voip_terminal_act(act: &str) -> bool {
+    matches!(
+        act,
+        "end"
+            | "ended"
+            | "cancel"
+            | "cancelled"
+            | "canceled"
+            | "reject"
+            | "rejected"
+            | "decline"
+            | "declined"
+            | "miss"
+            | "missed"
+            | "busy"
+            | "timeout"
+            | "finish"
+            | "group_end"
+            | "group_ended"
+            | "group_cancel"
+            | "group_cancelled"
+            | "group_canceled"
+            | "group_reject"
+            | "group_rejected"
+            | "group_timeout"
+            | "group_finish"
+    )
+}
+
+fn extract_voip_raw_ts_ms(raw: &serde_json::Value) -> i64 {
+    let ts_val = raw
+        .get("ts")
+        .or_else(|| raw.get("time"))
+        .or_else(|| raw.get("data").and_then(|d| d.get("ts").or_else(|| d.get("time"))));
+    let raw_num = ts_val
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        })
+        .unwrap_or(0);
+    if raw_num > 0 && raw_num < 10_000_000_000 {
+        raw_num.saturating_mul(1000)
+    } else {
+        raw_num
+    }
+}
+
+fn resolve_peer_display(
+    db: &ZaloDb,
+    peer_uid: &str,
+    peer_name: &str,
+    peer_avatar: &str,
+) -> (String, String) {
+    let user = (!peer_uid.is_empty())
+        .then(|| db.get_user(peer_uid).ok().flatten())
+        .flatten();
+    let final_name = if !peer_name.trim().is_empty() {
+        peer_name.trim().to_string()
+    } else if let Some(ref u) = user {
+        if !u.alias.trim().is_empty() {
+            u.alias.clone()
+        } else if !u.display_name.trim().is_empty() {
+            u.display_name.clone()
+        } else if !u.zalo_name.trim().is_empty() {
+            u.zalo_name.clone()
+        } else {
+            peer_uid.to_string()
+        }
+    } else {
+        peer_uid.to_string()
+    };
+    let final_avatar = if !peer_avatar.trim().is_empty() {
+        peer_avatar.trim().to_string()
+    } else {
+        user.map(|u| u.avatar).unwrap_or_default()
+    };
+    (final_name, final_avatar)
+}
+
+fn unwrap_data_obj(val: &serde_json::Value) -> &serde_json::Value {
+    val.get("data").filter(|d| d.is_object()).unwrap_or(val)
+}
+
+fn parse_nested_json_value(val: Option<&serde_json::Value>) -> Option<serde_json::Value> {
+    let v = val?;
+    if v.is_object() || v.is_array() {
+        return Some(v.clone());
+    }
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if (trimmed.starts_with('{') || trimmed.starts_with('['))
+            && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed)
+        {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+fn pick_str(sources: &[Option<&serde_json::Value>], keys: &[&str]) -> String {
+    for src in sources.iter().flatten() {
+        for key in keys {
+            if let Some(val) = src.get(*key) {
+                if let Some(s) = val.as_str() {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        return t.to_string();
+                    }
+                } else if let Some(n) = val.as_i64() {
+                    return n.to_string();
+                } else if let Some(n) = val.as_u64() {
+                    return n.to_string();
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn pick_i64(sources: &[Option<&serde_json::Value>], keys: &[&str]) -> Option<i64> {
+    for src in sources.iter().flatten() {
+        for key in keys {
+            if let Some(val) = src.get(*key) {
+                if let Some(n) = val.as_i64() {
+                    return Some(n);
+                }
+                if let Some(s) = val.as_str()
+                    && let Ok(n) = s.trim().parse::<i64>()
+                {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn pick_map_str(map: &serde_json::Map<String, serde_json::Value>, keys: &[&str]) -> String {
+    for key in keys {
+        if let Some(s) = map.get(*key).and_then(|v| v.as_str()) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return t.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn pick_map_i32(map: &serde_json::Map<String, serde_json::Value>, keys: &[&str]) -> Option<i32> {
+    for key in keys {
+        if let Some(v) = map.get(*key) {
+            if let Some(n) = v.as_i64() {
+                return i32::try_from(n).ok();
+            }
+            if let Some(b) = v.as_bool() {
+                return Some(i32::from(b));
+            }
+            if let Some(s) = v.as_str()
+                && let Ok(n) = s.trim().parse::<i32>()
+            {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+fn parse_bool_or_int(val: Option<&serde_json::Value>) -> Option<bool> {
+    let v = val?;
+    if let Some(b) = v.as_bool() {
+        return Some(b);
+    }
+    if let Some(n) = v.as_i64() {
+        return Some(n != 0);
+    }
+    if let Some(s) = v.as_str() {
+        let t = s.trim().to_ascii_lowercase();
+        if t == "true" || t == "1" {
+            return Some(true);
+        }
+        if t == "false" || t == "0" {
+            return Some(false);
+        }
+    }
+    None
+}
+
+fn opt_non_empty(s: String) -> Option<String> {
+    let t = s.trim();
+    (!t.is_empty()).then(|| t.to_string())
+}
+
+fn generate_call_id_u32() -> u32 {
+    let raw = (Utc::now().timestamp_millis() & 0x7fff_ffff) as u32;
+    if raw == 0 { 1 } else { raw }
+}
+
+fn generate_random_u32() -> u32 {
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(CALL_SEQ.fetch_add(1, Ordering::Relaxed));
+    let raw = hasher.finish() as u32;
+    if raw == 0 { 0x1357_2468 } else { raw }
+}
+
+fn current_ntp_timestamp() -> (u32, u32) {
+    const NTP_EPOCH_OFFSET_SECS: u64 = 2_208_988_800;
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let ntp_secs = (dur.as_secs() + NTP_EPOCH_OFFSET_SECS) as u32;
+    let ntp_frac = ((u64::from(dur.subsec_nanos()) << 32) / 1_000_000_000) as u32;
+    (ntp_secs, ntp_frac)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f32::consts::TAU;
+
+    use super::*;
+
+    #[test]
+    fn rusty_opus_16k_mono_48k_stereo_encode_decode_and_plc() {
+        // 16 kHz mono (320 samples / 20 ms)
+        let mut enc_16k = OpusEncoder::new(16_000, 1, Application::Voip).unwrap();
+        enc_16k.complexity = 10;
+        enc_16k.use_dtx = false;
+        enc_16k.use_inband_fec = true;
+        enc_16k.bitrate_bps = 20_000;
+
+        let mut dec_16k = OpusDecoder::new(16_000, 1).unwrap();
+        let mut pkt = [0u8; 1275];
+        let mut out_16k = vec![0.0f32; 320];
+
+        let mut last_energy = 0.0f32;
+        for frame_idx in 0..4 {
+            let pcm: Vec<f32> = (0..320)
+                .map(|i| {
+                    let t = ((frame_idx * 320 + i) as f32) / 16_000.0;
+                    0.45 * (TAU * 440.0 * t).sin()
+                })
+                .collect();
+            let nbytes = enc_16k.encode(&pcm, 320, &mut pkt).unwrap();
+            assert!(nbytes > 2);
+            let decoded = dec_16k.decode(&pkt[..nbytes], 320, &mut out_16k).unwrap();
+            assert_eq!(decoded, 320);
+            last_energy = compute_rms(&out_16k);
+        }
+        assert!(last_energy > 0.05, "expected audible decoded 16k Opus signal");
+
+        // Opus PLC on lost frame (empty packet)
+        let mut plc_16k = vec![0.0f32; 320];
+        let plc_len = dec_16k.decode(&[], 320, &mut plc_16k).unwrap();
+        assert_eq!(plc_len, 320);
+        assert!(plc_16k.iter().all(|s| s.is_finite()));
+
+        // 48 kHz stereo (960 samples/ch / 20 ms)
+        let mut enc_48k = OpusEncoder::new(48_000, 2, Application::Voip).unwrap();
+        enc_48k.complexity = 10;
+        enc_48k.use_dtx = false;
+        enc_48k.use_inband_fec = true;
+        enc_48k.bitrate_bps = 32_000;
+
+        let mut dec_48k = OpusDecoder::new(48_000, 2).unwrap();
+        let mut out_48k = vec![0.0f32; 960 * 2];
+
+        let mut stereo_energy = 0.0f32;
+        for frame_idx in 0..4 {
+            let mut pcm = Vec::with_capacity(960 * 2);
+            for i in 0..960 {
+                let t = ((frame_idx * 960 + i) as f32) / 48_000.0;
+                let s = 0.4 * (TAU * 520.0 * t).sin();
+                pcm.push(s);
+                pcm.push(s * 0.8);
+            }
+            let nbytes = enc_48k.encode(&pcm, 960, &mut pkt).unwrap();
+            assert!(nbytes > 2);
+            let decoded = dec_48k.decode(&pkt[..nbytes], 960, &mut out_48k).unwrap();
+            assert_eq!(decoded, 960);
+            stereo_energy = compute_rms(&out_48k);
+        }
+        assert!(stereo_energy > 0.05, "expected audible decoded 48k stereo Opus signal");
+
+        let mut plc_48k = vec![0.0f32; 960 * 2];
+        assert_eq!(dec_48k.decode(&[], 960, &mut plc_48k).unwrap(), 960);
+    }
+
+    #[test]
+    fn audio_jitter_buffer_reorders_wraps_skips_pt101_and_signals_loss() {
+        let mut jb = AudioJitterBuffer::new(2);
+
+        // Dummy PT 101 must be ignored completely.
+        jb.push(DUMMY_AUDIO_PAYLOAD_TYPE, 1, vec![0xaa, 0xbb]);
+        assert!(jb.is_empty());
+
+        // Single packet is below target depth (2 frames = 40 ms).
+        jb.push(OPUS_16K_PAYLOAD_TYPE, 65_535, vec![2]);
+        assert!(!jb.is_primed());
+        assert!(jb.pop().is_none());
+
+        // Out-of-order packets across 65535 -> 0 wraparound: 65534, 65535, 0, 1 (with 2 missing, 3 present).
+        jb.push(OPUS_16K_PAYLOAD_TYPE, 1, vec![4]);
+        jb.push(OPUS_16K_PAYLOAD_TYPE, 65_534, vec![1]);
+        jb.push(OPUS_16K_PAYLOAD_TYPE, 0, vec![3]);
+        jb.push(OPUS_16K_PAYLOAD_TYPE, 3, vec![6]); // seq 2 is lost!
+
+        assert_eq!(jb.pop(), Some(vec![1])); // 65534
+        assert!(jb.is_primed());
+        assert_eq!(jb.pop(), Some(vec![2])); // 65535
+        assert_eq!(jb.pop(), Some(vec![3])); // 0
+        assert_eq!(jb.pop(), Some(vec![4])); // 1
+        assert_eq!(jb.pop(), None); // 2 lost -> PLC None!
+        assert_eq!(jb.pop(), Some(vec![6])); // 3 recovers cleanly!
+    }
+
+    #[test]
+    fn voip_audio_dsp_echo_suppression_dc_removal_noise_gate_and_agc() {
+        let echo_ref = Arc::new(Mutex::new(VecDeque::new()));
+        let mut dsp = VoipAudioDsp::new(16_000, 1, true, true, Some(Arc::clone(&echo_ref)));
+
+        // 1. Strong speaker echo reference + correlated mic signal -> echo suppressor attenuates heavily.
+        let mut speaker_buf = Vec::with_capacity(320);
+        let mut mic_echo = Vec::with_capacity(320);
+        for i in 0..320 {
+            let s = 0.50 * (TAU * 350.0 * (i as f32) / 16_000.0).sin();
+            speaker_buf.push(s);
+            mic_echo.push(0.25 * s);
+        }
+        let raw_echo_rms = compute_rms(&mic_echo);
+        for _ in 0..4 {
+            {
+                let mut q = echo_ref.lock().unwrap();
+                q.extend(speaker_buf.iter().copied());
+            }
+            let mut frame = mic_echo.clone();
+            let _ = dsp.process_f32_frame(&mut frame);
+        }
+        {
+            let mut q = echo_ref.lock().unwrap();
+            q.extend(speaker_buf.iter().copied());
+        }
+        let mut final_echo = mic_echo;
+        let suppressed_rms = dsp.process_f32_frame(&mut final_echo);
+        assert!(
+            suppressed_rms < raw_echo_rms * 0.45,
+            "expected echo suppression ({suppressed_rms} vs {raw_echo_rms})"
+        );
+
+        // 2. Quiet hum below noise-gate threshold with silent speaker -> attenuated & DC removed.
+        let mut gate_dsp = VoipAudioDsp::new(16_000, 1, true, false, None);
+        let mut hum_out = Vec::new();
+        let mut gated_rms = 1.0_f32;
+        for frame_idx in 0..16_usize {
+            let base = frame_idx * 320;
+            hum_out = (0..320)
+                .map(|i| 0.05 + 0.004 * (TAU * 60.0 * ((base + i) as f32) / 16_000.0).sin())
+                .collect();
+            gated_rms = gate_dsp.process_f32_frame(&mut hum_out);
+        }
+        let ac_mean = hum_out.iter().sum::<f32>() / hum_out.len() as f32;
+        assert!(ac_mean.abs() < 0.015, "DC blocker should remove offset, mean={ac_mean}");
+        assert!(gated_rms < 0.002, "noise gate should attenuate quiet hum, rms={gated_rms}");
+
+        // 3. Quiet speech with AGC enabled -> boosted cleanly within [-1.0, 1.0].
+        let mut agc_dsp = VoipAudioDsp::new(16_000, 1, false, true, None);
+        let quiet_speech: Vec<f32> = (0..320)
+            .map(|i| 0.025 * (TAU * 300.0 * (i as f32) / 16_000.0).sin())
+            .collect();
+        let in_rms = compute_rms(&quiet_speech);
+        let mut boosted_rms = 0.0;
+        for _ in 0..8 {
+            let mut frame = quiet_speech.clone();
+            boosted_rms = agc_dsp.process_f32_frame(&mut frame);
+            assert!(frame.iter().all(|&s| (-1.0..=1.0).contains(&s)));
+        }
+        assert!(
+            boosted_rms > in_rms * 2.0 && (0.0..=1.0).contains(&boosted_rms),
+            "expected AGC boost ({boosted_rms} vs {in_rms})"
+        );
+    }
+
+    #[test]
+    fn signaling_json_parsers_handle_strings_arrays_and_fallback() {
+        let payload = serde_json::json!({
+            "servers": serde_json::json!([{
+                "rtpaddr": "10.20.30.40:3015",
+                "rtcpaddr": "10.20.30.40:3016",
+                "spTcp": 1,
+                "tpType": 0
+            }]).to_string(),
+            "zrtc_config": serde_json::json!({
+                "srtpMode": 1,
+                "srtcp": 0,
+                "srtpKey": "0123456789abcdef0123456789abcd",
+                "srtpNoSeq": 1,
+                "forceTCP": 1
+            }).to_string()
+        });
+        let (srvs, cfg) = parse_servers_and_config(&payload, &serde_json::Value::Null);
+        assert_eq!(srvs.len(), 1);
+        assert_eq!(srvs[0].rtp_addr, "10.20.30.40:3015");
+        assert_eq!(srvs[0].rtcp_addr, "10.20.30.40:3016");
+        assert_eq!(cfg.srtp_mode, 1);
+        assert_eq!(cfg.srtcp, 0);
+        assert!(cfg.srtp_no_seq);
+        assert!(cfg.aud_srtp_no_seq);
+        assert!(cfg.force_tcp);
+
+        let empty = serde_json::json!({});
+        let (empty_srvs, _) = parse_servers_and_config(&empty, &serde_json::Value::Null);
+        assert!(empty_srvs.is_empty());
+
+        let codec = negotiate_audio_codec(Some(&serde_json::json!(CALLER_CODEC_OFFER_JSON)));
+        assert_eq!(codec.payload_type, OPUS_16K_PAYLOAD_TYPE);
+        assert_eq!(codec.sample_rate, 16_000);
+        assert_eq!(codec.channels, 1);
+    }
+
+    #[tokio::test]
+    async fn full_loopback_udp_relay_opus_srtp_end_to_end() {
+        let srv_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = srv_sock.local_addr().unwrap();
+        let expected_call_id = 42_424_242u32;
+        let expected_token = 0x1234_5678u32;
+
+        let (end_tx, end_rx) = tokio::sync::oneshot::channel::<u32>();
+        let srv_task = tokio::spawn(async move {
+            let mut buf = [0u8; MAX_UDP_DATAGRAM_LEN];
+            let mut end_sender = Some(end_tx);
+            loop {
+                let Ok((n, peer)) = srv_sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let Ok(pkt) = ZrtpPacket::decode(&buf[..n]) else {
+                    continue;
+                };
+                match pkt {
+                    ZrtpPacket::Echo {
+                        seq,
+                        timestamp_ascii,
+                    } => {
+                        let reply = ZrtpPacket::Echo {
+                            seq,
+                            timestamp_ascii,
+                        }
+                        .encode()
+                        .unwrap();
+                        let _ = srv_sock.send_to(&reply, peer).await;
+                    }
+                    ZrtpPacket::InitZrtpReq {
+                        user_id,
+                        call_id,
+                        is_caller,
+                        ..
+                    } => {
+                        let resp = ZrtpPacket::InitZrtpResp {
+                            cmd: if is_caller { 11 } else { 12 },
+                            user_id,
+                            res_code: 0,
+                            call_id,
+                            token: expected_token,
+                            extra_data: Vec::new(),
+                        }
+                        .encode()
+                        .unwrap();
+                        let _ = srv_sock.send_to(&resp, peer).await;
+                    }
+                    ZrtpPacket::RelayMediaOut {
+                        media_type: RelayMediaOutKind::AudioRtp,
+                        token,
+                        payload,
+                    } => {
+                        assert_eq!(token, expected_token);
+                        let inbound = ZrtpPacket::RelayRtpIn {
+                            is_video: false,
+                            is_aux: false,
+                            payload,
+                        }
+                        .encode()
+                        .unwrap();
+                        let _ = srv_sock.send_to(&inbound, peer).await;
+                    }
+                    ZrtpPacket::EndCallReq { call_id, token, .. } => {
+                        assert_eq!(token, expected_token);
+                        if let Some(tx) = end_sender.take() {
+                            let _ = tx.send(call_id);
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let servers = vec![ZrtpRelayServerInfo {
+            rtp_addr: srv_addr.to_string(),
+            rtcp_addr: srv_addr.to_string(),
+            rtp_ipv6: String::new(),
+            rtcp_ipv6: String::new(),
+            sp_tcp: 1,
+            tp_type: 0,
+        }];
+        let mut relay = ZrtpRelaySession::connect(
+            &servers,
+            false,
+            true,
+            false,
+            10001,
+            expected_call_id,
+            20002,
+            "session_loopback_0123456789abcdef".to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(relay.token(), expected_token);
+        assert!(!relay.is_tcp());
+
+        let srtp_cfg = SrtpConfig::from_zalo_key(
+            SrtpMode::AesCm128HmacSha1_80,
+            true,
+            false,
+            false,
+            "0123456789abcdef0123456789abcd",
+            "session_loopback_0123456789abcdef",
+        )
+        .unwrap();
+        let mut tx_srtp = SrtpContext::new(srtp_cfg.clone());
+        let mut rx_srtp = SrtpContext::new(srtp_cfg);
+
+        let mut opus_enc = OpusEncoder::new(16_000, 1, Application::Voip).unwrap();
+        opus_enc.bitrate_bps = 20_000;
+        let mut opus_dec = OpusDecoder::new(16_000, 1).unwrap();
+        let mut enc_buf = [0u8; 1275];
+
+        // Prime two frames so SILK output settles with strong audible energy.
+        let mut decoded_pcm = vec![0.0f32; 320];
+        for idx in 0..3u16 {
+            let pcm: Vec<f32> = (0..320)
+                .map(|i| 0.5 * (TAU * 440.0 * ((usize::from(idx) * 320 + i) as f32) / 16_000.0).sin())
+                .collect();
+            let nbytes = opus_enc.encode(&pcm, 320, &mut enc_buf).unwrap();
+            let rtp = RtpPacket {
+                version: 2,
+                padding: false,
+                extension: false,
+                marker: false,
+                payload_type: OPUS_16K_PAYLOAD_TYPE,
+                sequence_number: 100 + idx,
+                timestamp: 1000 + u32::from(idx) * 320,
+                ssrc: 0x0a0b_0c0d,
+                csrc: Vec::new(),
+                extension_profile: 0,
+                extension_data: Vec::new(),
+                payload: enc_buf[..nbytes].to_vec(),
+            };
+            let protected = tx_srtp.protect_rtp(&rtp.encode()).unwrap();
+            relay
+                .handle()
+                .send_packet(&ZrtpPacket::RelayMediaOut {
+                    media_type: RelayMediaOutKind::AudioRtp,
+                    token: relay.token(),
+                    payload: protected,
+                })
+                .await
+                .unwrap();
+
+            let rx_pkt = tokio::time::timeout(Duration::from_secs(2), relay.recv_packet())
+                .await
+                .unwrap()
+                .unwrap();
+            let ZrtpPacket::RelayRtpIn {
+                is_video: false,
+                is_aux: false,
+                payload: rx_srtp_bytes,
+            } = rx_pkt
+            else {
+                panic!("Expected Audio RelayRtpIn packet");
+            };
+            let plain_rtp = rx_srtp.unprotect_rtp(&rx_srtp_bytes).unwrap();
+            let parsed_rtp = RtpPacket::parse(&plain_rtp).unwrap();
+            assert_eq!(parsed_rtp.payload_type, OPUS_16K_PAYLOAD_TYPE);
+            let dec_len = opus_dec
+                .decode(&parsed_rtp.payload, 320, &mut decoded_pcm)
+                .unwrap();
+            assert_eq!(dec_len, 320);
+        }
+        assert!(
+            compute_rms(&decoded_pcm) > 0.05,
+            "expected non-empty decoded PCM matching frame length"
+        );
+
+        relay.send_end_call().await.unwrap();
+        let ended_cid = tokio::time::timeout(Duration::from_secs(2), end_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ended_cid, expected_call_id);
+        srv_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn full_loopback_tcp_fallback_end_to_end() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = listener.local_addr().unwrap();
+        let expected_call_id = 51_515_151u32;
+        let expected_token = 0x8765_4321u32;
+
+        let (end_tx, end_rx) = tokio::sync::oneshot::channel::<u32>();
+        let srv_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut decoder = TcpFrameDecoder::new();
+            let mut buf = [0u8; 4096];
+            let mut end_sender = Some(end_tx);
+            loop {
+                let n = stream.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                let frames = decoder.decode_frames(&buf[..n]).unwrap();
+                for frame in frames {
+                    let pkt = ZrtpPacket::decode(&frame).unwrap();
+                    match pkt {
+                        ZrtpPacket::InitZrtpReq {
+                            user_id,
+                            call_id,
+                            is_caller,
+                            ..
+                        } => {
+                            let resp = ZrtpPacket::InitZrtpResp {
+                                cmd: if is_caller { 11 } else { 12 },
+                                user_id,
+                                res_code: 0,
+                                call_id,
+                                token: expected_token,
+                                extra_data: Vec::new(),
+                            }
+                            .encode()
+                            .unwrap();
+                            let framed = encode_tcp_frame(&resp).unwrap();
+                            stream.write_all(&framed).await.unwrap();
+                        }
+                        ZrtpPacket::RelayMediaOut {
+                            media_type: RelayMediaOutKind::AudioRtp,
+                            token,
+                            payload,
+                        } => {
+                            assert_eq!(token, expected_token);
+                            let inbound = ZrtpPacket::RelayRtpIn {
+                                is_video: false,
+                                is_aux: false,
+                                payload,
+                            }
+                            .encode()
+                            .unwrap();
+                            let framed = encode_tcp_frame(&inbound).unwrap();
+                            stream.write_all(&framed).await.unwrap();
+                        }
+                        ZrtpPacket::EndCallReq { call_id, token, .. } => {
+                            assert_eq!(token, expected_token);
+                            if let Some(tx) = end_sender.take() {
+                                let _ = tx.send(call_id);
+                            }
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let servers = vec![ZrtpRelayServerInfo {
+            rtp_addr: srv_addr.to_string(),
+            rtcp_addr: srv_addr.to_string(),
+            rtp_ipv6: String::new(),
+            rtcp_ipv6: String::new(),
+            sp_tcp: 1,
+            tp_type: 0,
+        }];
+        let mut relay = ZrtpRelaySession::connect(
+            &servers,
+            false,
+            true,
+            false,
+            10001,
+            expected_call_id,
+            20002,
+            "session_tcp_fallback_0123456789abc".to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(relay.token(), expected_token);
+        assert!(relay.is_tcp());
+
+        let srtp_cfg = SrtpConfig::from_zalo_key(
+            SrtpMode::AesCm128HmacSha1_80,
+            true,
+            false,
+            false,
+            "0123456789abcdef0123456789abcd",
+            "session_tcp_fallback_0123456789abc",
+        )
+        .unwrap();
+        let mut tx_srtp = SrtpContext::new(srtp_cfg.clone());
+        let mut rx_srtp = SrtpContext::new(srtp_cfg);
+
+        let mut opus_enc = OpusEncoder::new(16_000, 1, Application::Voip).unwrap();
+        opus_enc.bitrate_bps = 20_000;
+        let mut opus_dec = OpusDecoder::new(16_000, 1).unwrap();
+        let mut enc_buf = [0u8; 1275];
+        let mut decoded_pcm = vec![0.0f32; 320];
+
+        for idx in 0..3u16 {
+            let pcm: Vec<f32> = (0..320)
+                .map(|i| 0.5 * (TAU * 440.0 * ((usize::from(idx) * 320 + i) as f32) / 16_000.0).sin())
+                .collect();
+            let nbytes = opus_enc.encode(&pcm, 320, &mut enc_buf).unwrap();
+            let rtp = RtpPacket {
+                version: 2,
+                padding: false,
+                extension: false,
+                marker: false,
+                payload_type: OPUS_16K_PAYLOAD_TYPE,
+                sequence_number: 200 + idx,
+                timestamp: 2000 + u32::from(idx) * 320,
+                ssrc: 0x1122_3344,
+                csrc: Vec::new(),
+                extension_profile: 0,
+                extension_data: Vec::new(),
+                payload: enc_buf[..nbytes].to_vec(),
+            };
+            let protected = tx_srtp.protect_rtp(&rtp.encode()).unwrap();
+            relay
+                .handle()
+                .send_packet(&ZrtpPacket::RelayMediaOut {
+                    media_type: RelayMediaOutKind::AudioRtp,
+                    token: relay.token(),
+                    payload: protected,
+                })
+                .await
+                .unwrap();
+
+            let rx_pkt = tokio::time::timeout(Duration::from_secs(2), relay.recv_packet())
+                .await
+                .unwrap()
+                .unwrap();
+            let ZrtpPacket::RelayRtpIn {
+                is_video: false,
+                is_aux: false,
+                payload: rx_srtp_bytes,
+            } = rx_pkt
+            else {
+                panic!("Expected Audio RelayRtpIn over TCP");
+            };
+            let plain_rtp = rx_srtp.unprotect_rtp(&rx_srtp_bytes).unwrap();
+            let parsed_rtp = RtpPacket::parse(&plain_rtp).unwrap();
+            assert_eq!(parsed_rtp.payload_type, OPUS_16K_PAYLOAD_TYPE);
+            assert_eq!(
+                opus_dec.decode(&parsed_rtp.payload, 320, &mut decoded_pcm).unwrap(),
+                320
+            );
+        }
+        assert!(compute_rms(&decoded_pcm) > 0.05);
+
+        relay.send_end_call().await.unwrap();
+        let ended_cid = tokio::time::timeout(Duration::from_secs(2), end_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ended_cid, expected_call_id);
+        srv_task.await.unwrap();
+    }
+}
