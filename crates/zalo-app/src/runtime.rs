@@ -5102,10 +5102,11 @@ fn spawn_session_keepalive_task(
                         }
                         if !all_friends.is_empty() {
                             let now = Utc::now().timestamp_millis();
-                            let db_users: Vec<DbUser> = all_friends
+                            let mut db_users: Vec<DbUser> = all_friends
                                 .iter()
                                 .map(|u| proto_user_to_db(u, true, now))
                                 .collect();
+                            preserve_higher_res_avatars(&db, &mut db_users);
                             log_db_err(
                                 db.upsert_users(&db_users),
                                 "fallback get_all_friends upsert_users",
@@ -16095,11 +16096,12 @@ async fn sync_account_and_bootstrap(
 
     match client.get_all_friends(20_000, 1, AvatarSize::Small).await {
         Ok(friends) => {
-            let db_users: Vec<DbUser> = friends
+            let mut db_users: Vec<DbUser> = friends
                 .iter()
                 .map(|u| proto_user_to_db(u, true, now))
                 .collect();
             let friend_ids: Vec<String> = friends.iter().map(|u| u.user_id.clone()).collect();
+            preserve_higher_res_avatars(db, &mut db_users);
             log_db_err(db.upsert_users(&db_users), "upsert friends");
             log_db_err(db.sync_friend_flags(&friend_ids), "bootstrap sync_friend_flags");
 
@@ -16135,7 +16137,7 @@ async fn sync_account_and_bootstrap(
                     Ok(info_resp) => {
                         for (_, grp) in info_resp.grid_info_map {
                             let all_mids = grp.all_member_ids();
-                            let current_mem_users: Vec<DbUser> = grp
+                            let mut current_mem_users: Vec<DbUser> = grp
                                 .current_mems
                                 .iter()
                                 .filter(|m| !m.id.is_empty())
@@ -16163,6 +16165,7 @@ async fn sync_account_and_bootstrap(
                                 })
                                 .collect();
                             if !current_mem_users.is_empty() {
+                                preserve_higher_res_avatars(db, &mut current_mem_users);
                                 log_db_err(
                                     db.upsert_users_preserve_friendship(&current_mem_users),
                                     "upsert current_mems users",
@@ -16596,7 +16599,7 @@ async fn hydrate_missing_group_members_bg(
         match client.get_group_members_info(&refs).await {
             Ok(members_resp) => {
                 let now = Utc::now().timestamp_millis();
-                let profiles: Vec<DbUser> = members_resp
+                let mut profiles: Vec<DbUser> = members_resp
                     .profiles
                     .into_iter()
                     .map(|(raw_key, p)| {
@@ -16623,6 +16626,7 @@ async fn hydrate_missing_group_members_bg(
                     .collect();
                 if !profiles.is_empty() {
                     fetched_any = true;
+                    preserve_higher_res_avatars(&db, &mut profiles);
                     log_db_err(
                         db.upsert_users_preserve_friendship(&profiles),
                         "upsert bg group members",
@@ -21272,12 +21276,13 @@ async fn handle_ws_event(
                     if let Ok(friends) = client_bg.get_all_friends(20_000, 1, AvatarSize::Small).await
                     {
                         let now = Utc::now().timestamp_millis();
-                        let db_users: Vec<DbUser> = friends
+                        let mut db_users: Vec<DbUser> = friends
                             .iter()
                             .map(|u| proto_user_to_db(u, true, now))
                             .collect();
                         let friend_ids: Vec<String> =
                             friends.iter().map(|u| u.user_id.clone()).collect();
+                        preserve_higher_res_avatars(&db_bg, &mut db_users);
                         log_db_err(db_bg.upsert_users(&db_users), "ws friend list upsert");
                         log_db_err(db_bg.sync_friend_flags(&friend_ids), "ws sync_friend_flags");
                         let _ = int_tx_bg.send(InternalEvent::WsRefreshUsers(acct_gen_bg));
@@ -22731,12 +22736,13 @@ async fn handle_ws_event(
                             client_bg.get_all_friends(20_000, 1, AvatarSize::Small).await
                         {
                             let now = Utc::now().timestamp_millis();
-                            let db_users: Vec<DbUser> = friends
+                            let mut db_users: Vec<DbUser> = friends
                                 .iter()
                                 .map(|u| proto_user_to_db(u, true, now))
                                 .collect();
                             let friend_ids: Vec<String> =
                                 friends.iter().map(|u| u.user_id.clone()).collect();
+                            preserve_higher_res_avatars(&db_bg, &mut db_users);
                             log_db_err(db_bg.upsert_users(&db_users), "ws sync friends upsert");
                             log_db_err(
                                 db_bg.sync_friend_flags(&friend_ids),
@@ -24041,16 +24047,11 @@ fn dispatch_lp_ctrl_item(
     }
 }
 
-async fn refresh_friend_requests_and_suggestions(
+async fn refresh_recommended_friends(
     client: &ZaloClient,
     caches: &FriendRequestCaches,
     event_tx: &mpsc::UnboundedSender<AppEvent>,
 ) {
-    if let Ok(map) = client.get_sent_friend_requests().await {
-        let list: Vec<_> = map.into_values().collect();
-        *caches.sent.lock().await = list.clone();
-        let _ = event_tx.send(AppEvent::SentRequestsUpdated(list));
-    }
     if let Ok(items) = client.get_recommended_friends().await {
         let mut inc = Vec::new();
         let mut inc_raw = Vec::new();
@@ -24089,6 +24090,19 @@ async fn refresh_friend_requests_and_suggestions(
         let _ = event_tx.send(AppEvent::IncomingFriendRequestsLoaded(inc_raw));
         let _ = event_tx.send(AppEvent::FriendSuggestionsUpdated(sug));
     }
+}
+
+async fn refresh_friend_requests_and_suggestions(
+    client: &ZaloClient,
+    caches: &FriendRequestCaches,
+    event_tx: &mpsc::UnboundedSender<AppEvent>,
+) {
+    if let Ok(map) = client.get_sent_friend_requests().await {
+        let list: Vec<_> = map.into_values().collect();
+        *caches.sent.lock().await = list.clone();
+        let _ = event_tx.send(AppEvent::SentRequestsUpdated(list));
+    }
+    refresh_recommended_friends(client, caches, event_tx).await;
 }
 
 async fn compute_jump_has_more(
@@ -28688,12 +28702,13 @@ async fn handle_authenticated_cmd(
                     Ok(()) => {
                         if let Ok(friends) = client.get_all_friends(20_000, 1, AvatarSize::Small).await {
                             let now = Utc::now().timestamp_millis();
-                            let db_users: Vec<DbUser> = friends
+                            let mut db_users: Vec<DbUser> = friends
                                 .iter()
                                 .map(|u| proto_user_to_db(u, true, now))
                                 .collect();
                             let friend_ids: Vec<String> =
                                 friends.iter().map(|u| u.user_id.clone()).collect();
+                            preserve_higher_res_avatars(&db_clone, &mut db_users);
                             log_db_err(db_clone.upsert_users(&db_users), "accept friend upsert");
                             log_db_err(db_clone.sync_friend_flags(&friend_ids), "accept sync_friend_flags");
                             if let Ok(list) = db_clone.list_all_users() {
@@ -31290,9 +31305,17 @@ async fn handle_authenticated_cmd(
                 };
                 let _ = tx_clone.send(AppEvent::CommonGroupsLoaded {
                     uid: clean_uid,
-                    group_ids,
+                    group_ids: group_ids.clone(),
                 });
                 ctx_clone.request_repaint();
+                hydrate_missing_groups_by_ids(
+                    &client,
+                    &db_clone,
+                    &group_ids,
+                    &tx_clone,
+                    &ctx_clone,
+                )
+                .await;
             });
         }
         UiCommand::LoadBlockedUsers => {
@@ -32956,16 +32979,24 @@ async fn handle_authenticated_cmd(
             }
             let client = sess.client.clone();
             let db_clone = db.clone();
+            let caches = sess.friend_request_caches();
             let tx_clone = event_tx.clone();
             let ctx_clone = egui_ctx.clone();
             tokio::spawn(async move {
                 let c_extra = client.clone();
+                let db_extra = db_clone.clone();
                 let uid_extra = clean_uid.clone();
                 let tx_extra = tx_clone.clone();
                 let ctx_extra = ctx_clone.clone();
                 tokio::spawn(async move {
-                    fetch_and_emit_profile_extra(&c_extra, &uid_extra, &tx_extra, &ctx_extra)
-                        .await;
+                    fetch_and_emit_profile_extra(
+                        &c_extra,
+                        &db_extra,
+                        &uid_extra,
+                        &tx_extra,
+                        &ctx_extra,
+                    )
+                    .await;
                 });
                 let c_avt = client.clone();
                 let uid_avt = clean_uid.clone();
@@ -33135,6 +33166,72 @@ async fn handle_authenticated_cmd(
                             }
                         }
                     }
+
+                    let profile_user = db_clone.get_user(&clean_uid).ok().flatten();
+                    let is_oa = profile_user.as_ref().is_some_and(is_oa_user);
+                    let is_friend = profile_user.as_ref().is_some_and(|u| u.is_friend);
+                    if !is_oa {
+                        let c_rank = client.clone();
+                        let uid_rank = clean_uid.clone();
+                        let tx_rank = tx_clone.clone();
+                        let ctx_rank = ctx_clone.clone();
+                        tokio::spawn(async move {
+                            match c_rank.get_profile_rank(&uid_rank).await {
+                                Ok(rank) => {
+                                    if !rank.rank_type.trim().is_empty() {
+                                        let _ = tx_rank.send(AppEvent::ProfileRankLoaded {
+                                            uid: uid_rank,
+                                            rank_type: rank.rank_type,
+                                        });
+                                        ctx_rank.request_repaint();
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::debug!(
+                                        uid = %uid_rank,
+                                        error = %err,
+                                        "get_profile_rank failed"
+                                    );
+                                }
+                            }
+                        });
+
+                        if !is_friend {
+                            let c_req = client.clone();
+                            let uid_req = clean_uid.clone();
+                            let caches_req = caches.clone();
+                            let tx_req = tx_clone.clone();
+                            let ctx_req = ctx_clone.clone();
+                            tokio::spawn(async move {
+                                match c_req.get_friend_request_status(&uid_req).await {
+                                    Ok(status) => {
+                                        let is_requesting = status.is_requesting;
+                                        let _ = tx_req.send(AppEvent::FriendRequestStatusLoaded {
+                                            uid: uid_req,
+                                            status,
+                                        });
+                                        ctx_req.request_repaint();
+                                        if is_requesting {
+                                            refresh_recommended_friends(
+                                                &c_req,
+                                                &caches_req,
+                                                &tx_req,
+                                            )
+                                            .await;
+                                            ctx_req.request_repaint();
+                                        }
+                                    }
+                                    Err(err) => {
+                                        tracing::debug!(
+                                            uid = %uid_req,
+                                            error = %err,
+                                            "get_friend_request_status failed"
+                                        );
+                                    }
+                                }
+                            });
+                        }
+                    }
                 }
                 let _ = tx_clone.send(AppEvent::UserProfileFetchFinished(clean_uid));
                 ctx_clone.request_repaint();
@@ -33212,10 +33309,18 @@ async fn handle_authenticated_cmd(
                 return;
             }
             let client = sess.client.clone();
+            let db_clone = db.clone();
             let tx_clone = event_tx.clone();
             let ctx_clone = egui_ctx.clone();
             tokio::spawn(async move {
-                fetch_and_emit_profile_extra(&client, &clean_uid, &tx_clone, &ctx_clone).await;
+                fetch_and_emit_profile_extra(
+                    &client,
+                    &db_clone,
+                    &clean_uid,
+                    &tx_clone,
+                    &ctx_clone,
+                )
+                .await;
             });
         }
         UiCommand::FetchFullAvatar(uid) => {
@@ -36180,7 +36285,7 @@ async fn handle_authenticated_cmd(
                 match client.get_group_info_page(&group_id, mpage, 50).await {
                     Ok(grp) => {
                         let now = Utc::now().timestamp_millis();
-                        let current_mem_users: Vec<DbUser> = grp
+                        let mut current_mem_users: Vec<DbUser> = grp
                             .current_mems
                             .iter()
                             .filter(|m| !m.id.is_empty())
@@ -36203,6 +36308,7 @@ async fn handle_authenticated_cmd(
                             })
                             .collect();
                         if !current_mem_users.is_empty() {
+                            preserve_higher_res_avatars(&db_clone, &mut current_mem_users);
                             log_db_err(
                                 db_clone.upsert_users_preserve_friendship(&current_mem_users),
                                 "group page upsert current_mems",
@@ -36225,7 +36331,7 @@ async fn handle_authenticated_cmd(
                         for chunk in missing_uids.chunks(50) {
                             let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
                             if let Ok(members_resp) = client.get_group_members_info(&refs).await {
-                                let fetched: Vec<DbUser> = members_resp
+                                let mut fetched: Vec<DbUser> = members_resp
                                     .profiles
                                     .into_iter()
                                     .map(|(raw_key, p)| {
@@ -36254,6 +36360,7 @@ async fn handle_authenticated_cmd(
                                     .filter(|u| !u.uid.is_empty())
                                     .collect();
                                 if !fetched.is_empty() {
+                                    preserve_higher_res_avatars(&db_clone, &mut fetched);
                                     log_db_err(
                                         db_clone.upsert_users_preserve_friendship(&fetched),
                                         "group page upsert member profiles",
@@ -42664,7 +42771,9 @@ type MediaRenewContext = (
 fn max_decode_dim_for_image_key(key: &str) -> u32 {
     match key.split_once(':') {
         Some(("msg_hd", _)) => 2048,
-        Some(("avt", _)) => 160,
+        Some(("cov", _)) => 1600,
+        Some(("profile_avt", _)) => 512,
+        Some(("avt", _)) => 256,
         Some(("stk" | "custom_sticker", _)) => 256,
         Some(("msg_img" | "vid_th" | "ecard_img", _)) => 512,
         _ => 768,
@@ -44732,6 +44841,17 @@ fn preserve_existing_avatars(db: &ZaloDb, users: &mut [DbUser]) {
     }
 }
 
+fn preserve_higher_res_avatars(db: &ZaloDb, users: &mut [DbUser]) {
+    for du in users {
+        if !du.uid.is_empty()
+            && let Ok(Some(existing)) = db.get_user(&du.uid)
+            && !existing.avatar.trim().is_empty()
+        {
+            du.avatar = crate::state::prefer_higher_res_avatar(&existing.avatar, &du.avatar);
+        }
+    }
+}
+
 async fn sync_all_aliases(
     client: &ZaloClient,
     db: &ZaloDb,
@@ -44831,15 +44951,18 @@ async fn sync_all_blocked_users(
     (last_ok_page, last_has_more)
 }
 
-fn is_non_oa_biz_user(user: &DbUser) -> bool {
+fn is_oa_user(user: &DbUser) -> bool {
     if is_oa_account_type(user.account_type) {
-        return false;
+        return true;
     }
-    if !user.oa_info_json.trim().is_empty()
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&user.oa_info_json)
-        && !val.is_null()
-        && val.as_object().is_none_or(|o| !o.is_empty())
-    {
+    !user.oa_info_json.trim().is_empty()
+        && serde_json::from_str::<serde_json::Value>(&user.oa_info_json)
+            .ok()
+            .is_some_and(|val| !val.is_null() && val.as_object().is_none_or(|o| !o.is_empty()))
+}
+
+fn is_non_oa_biz_user(user: &DbUser) -> bool {
+    if is_oa_user(user) {
         return false;
     }
     let raw = user.biz_pkg_json.trim();
@@ -44928,6 +45051,7 @@ fn evict_profile_media_caches(
         }
         let _ = std::fs::remove_file(cache.cached_path(url));
         evict.push(format!("avt:{url}"));
+        evict.push(format!("profile_avt:{url}"));
         evict.push(format!("scan_avt:{url}"));
         evict.push(format!("msg_hd:{url}"));
     }
@@ -45037,20 +45161,93 @@ async fn fetch_and_save_self_profile(
     Ok(saved)
 }
 
+async fn hydrate_missing_groups_by_ids(
+    client: &ZaloClient,
+    db: &ZaloDb,
+    group_ids: &[String],
+    tx: &mpsc::UnboundedSender<AppEvent>,
+    ctx: &egui::Context,
+) {
+    let mut seen = HashSet::new();
+    let mut missing = Vec::new();
+    for raw in group_ids {
+        let gid = raw.trim();
+        if gid.is_empty() || !seen.insert(gid.to_string()) {
+            continue;
+        }
+        let needs_fetch = match db.get_group(gid) {
+            Ok(None) => true,
+            Ok(Some(g)) => g.name.trim().is_empty(),
+            Err(_) => false,
+        };
+        if needs_fetch {
+            missing.push(gid.to_string());
+        }
+    }
+    if missing.is_empty() {
+        return;
+    }
+
+    let mut hydrated_any = false;
+    for chunk in missing.chunks(50) {
+        let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
+        match client.get_group_info(&refs).await {
+            Ok(info_resp) => {
+                let now = Utc::now().timestamp_millis();
+                let mut new_groups = Vec::new();
+                for (gid_key, grp_info) in info_resp.grid_info_map {
+                    let mut dbg = proto_group_to_db(&grp_info, db, now);
+                    if dbg.group_id.trim().is_empty() {
+                        dbg.group_id = gid_key.trim().to_string();
+                    }
+                    if !dbg.group_id.trim().is_empty() {
+                        new_groups.push(dbg);
+                    }
+                }
+                if !new_groups.is_empty() {
+                    log_db_err(
+                        db.upsert_groups(&new_groups),
+                        "hydrate_missing_groups_by_ids upsert_groups",
+                    );
+                    hydrated_any = true;
+                }
+            }
+            Err(err) => {
+                tracing::debug!(
+                    count = refs.len(),
+                    error = %err,
+                    "hydrate_missing_groups_by_ids get_group_info failed"
+                );
+            }
+        }
+    }
+    if hydrated_any {
+        if let Ok(groups) = db.list_groups() {
+            let _ = tx.send(AppEvent::GroupsUpdated(groups));
+        }
+        ctx.request_repaint();
+    }
+}
+
 async fn fetch_and_emit_profile_extra(
     client: &ZaloClient,
+    db: &ZaloDb,
     uid: &str,
     tx: &mpsc::UnboundedSender<AppEvent>,
     ctx: &egui::Context,
 ) {
     match client.get_profile_extra(uid).await {
         Ok(info) => {
+            let group_ids = info.group_ids.clone();
             let extra = ProfileExtraCache::from_proto(info, Utc::now().timestamp_millis());
             let _ = tx.send(AppEvent::ProfileExtraLoaded {
                 uid: uid.to_string(),
                 extra,
             });
             ctx.request_repaint();
+            if !group_ids.is_empty() {
+                hydrate_missing_groups_by_ids(client, db, &group_ids, tx, ctx).await;
+            }
         }
         Err(err) => {
             tracing::debug!(uid = %uid, error = %err, "get_profile_extra failed");
@@ -45073,7 +45270,7 @@ async fn fetch_and_emit_full_avatar(
             ctx.request_repaint();
         }
         Err(err) => {
-            tracing::debug!(uid = %uid, error = %err, "get_full_avatar failed");
+            tracing::warn!(uid = %uid, error = %err, "get_full_avatar failed");
         }
     }
 }
@@ -49704,13 +49901,14 @@ mod tests {
     fn max_decode_dim_for_image_key_maps_prefixes() {
         let cases = [
             ("msg_hd:https://example.com/a.jpg", 2048),
-            ("avt:https://example.com/u.jpg", 160),
+            ("cov:https://example.com/c.jpg", 1600),
+            ("profile_avt:https://example.com/p.jpg", 512),
+            ("avt:https://example.com/u.jpg", 256),
             ("stk:https://example.com/s.webp", 256),
             ("custom_sticker:cs_1", 256),
             ("msg_img:https://example.com/p.jpg", 512),
             ("vid_th:https://example.com/v.jpg", 512),
             ("ecard_img:https://example.com/e.jpg", 512),
-            ("cov:https://example.com/c.jpg", 768),
             ("msg_gif:https://example.com/g.gif", 768),
             ("other:https://example.com/x.png", 768),
             ("unprefixed", 768),
@@ -50971,5 +51169,101 @@ mod tests {
             parse_qr_zalo_target("zalo://zaloapp.com/alias/myalias"),
             Some((None, None, Some("myalias".to_string())))
         );
+    }
+
+    #[test]
+    fn preserve_higher_res_avatars_keeps_s240_over_lower_res_same_photo() {
+        let db = ZaloDb::open_in_memory().expect("in-memory db");
+        let s240 = "https://s240-ava-talk.zadn.vn/a/b/c.jpg?key=old";
+        let s120 = "https://s120-ava-talk.zadn.vn/a/b/c.jpg?key=new";
+        let different = "https://s120-ava-talk.zadn.vn/a/b/other.jpg";
+
+        db.upsert_users(&[
+            DbUser {
+                uid: "u_same".into(),
+                avatar: s240.into(),
+                ..Default::default()
+            },
+            DbUser {
+                uid: "u_diff".into(),
+                avatar: s240.into(),
+                ..Default::default()
+            },
+        ])
+        .expect("seed users");
+
+        let mut incoming = vec![
+            DbUser {
+                uid: "u_same".into(),
+                avatar: s120.into(),
+                ..Default::default()
+            },
+            DbUser {
+                uid: "u_diff".into(),
+                avatar: different.into(),
+                ..Default::default()
+            },
+        ];
+        preserve_higher_res_avatars(&db, &mut incoming);
+
+        assert_eq!(incoming[0].avatar, s240);
+        assert_eq!(incoming[1].avatar, different);
+    }
+
+    #[test]
+    fn evict_profile_media_caches_includes_profile_avt_key() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "zalo_rust_evict_profile_media_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let cache = MediaCache::new(&tmp_dir).expect("media cache");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let url = "https://s240-ava-talk.zadn.vn/a/b/c.jpg";
+        evict_profile_media_caches(&cache, &tx, &[url], &[]);
+
+        match rx.try_recv().expect("evict event") {
+            AppEvent::EvictTextureKeys(keys) => {
+                assert!(keys.contains(&format!("avt:{url}")));
+                assert!(keys.contains(&format!("profile_avt:{url}")));
+                assert!(keys.contains(&format!("scan_avt:{url}")));
+                assert!(keys.contains(&format!("msg_hd:{url}")));
+            }
+            other => panic!(
+                "expected EvictTextureKeys, got {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn is_oa_user_ignores_null_and_empty_oa_json() {
+        let regular = DbUser {
+            uid: "u1".into(),
+            oa_info_json: "{}".into(),
+            ..Default::default()
+        };
+        let null_oa = DbUser {
+            uid: "u2".into(),
+            oa_info_json: " null ".into(),
+            ..Default::default()
+        };
+        let oa_type = DbUser {
+            uid: "u3".into(),
+            account_type: 1,
+            ..Default::default()
+        };
+        let oa_json = DbUser {
+            uid: "u4".into(),
+            oa_info_json: r#"{"id":"u4"}"#.into(),
+            ..Default::default()
+        };
+
+        assert!(!is_oa_user(&regular));
+        assert!(!is_oa_user(&null_oa));
+        assert!(is_oa_user(&oa_type));
+        assert!(is_oa_user(&oa_json));
     }
 }

@@ -152,6 +152,49 @@ pub fn draw_avatar(
     )
 }
 
+fn load_avatar_texture_for_frame(
+    state: &mut AppState,
+    runtime: &RuntimeHandle,
+    prefix: &str,
+    url: &str,
+    near_vp: bool,
+    on_screen: bool,
+) -> Option<egui::TextureHandle> {
+    if url.is_empty() {
+        return None;
+    }
+    let key = image_key_for_url(prefix, url);
+    if near_vp {
+        let _ = ensure_image_texture(state, runtime, &key, url);
+    }
+    if on_screen {
+        state.get_texture_touch(&key)
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_avatar_with_decorations(
+    ui: &egui::Ui,
+    rect: Rect,
+    diameter: f32,
+    tex: Option<&egui::TextureHandle>,
+    display_name: &str,
+    dot_color: Option<Color32>,
+    ring_bg: Color32,
+    outer_ring: Option<Stroke>,
+) {
+    paint_circular_avatar_core(ui, rect, diameter, tex, display_name);
+    if let Some(ring_stroke) = outer_ring {
+        ui.painter()
+            .circle_stroke(rect.center(), diameter * 0.5, ring_stroke);
+    }
+    if let Some(color) = dot_color {
+        paint_online_indicator(ui, rect, diameter, color, ring_bg);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_avatar_impl(
     ui: &mut egui::Ui,
@@ -174,18 +217,10 @@ fn draw_avatar_impl(
         return response;
     }
     let trimmed_url = url.trim();
-    let tex_opt = if is_cloud || trimmed_url.is_empty() {
+    let tex_opt = if is_cloud {
         None
     } else {
-        let key = image_key_for_url("avt", trimmed_url);
-        if near_vp {
-            let _ = ensure_image_texture(state, runtime, &key, trimmed_url);
-        }
-        if on_screen {
-            state.get_texture_touch(&key)
-        } else {
-            None
-        }
+        load_avatar_texture_for_frame(state, runtime, "avt", trimmed_url, near_vp, on_screen)
     };
 
     if !on_screen {
@@ -207,15 +242,66 @@ fn draw_avatar_impl(
                 .circle_stroke(rect.center(), diameter * 0.5, ring_stroke);
         }
     } else {
-        paint_circular_avatar_core(ui, rect, diameter, tex_opt.as_ref(), display_name);
-        if let Some(ring_stroke) = outer_ring {
-            ui.painter()
-                .circle_stroke(rect.center(), diameter * 0.5, ring_stroke);
-        }
-        if let Some(color) = dot_color {
-            paint_online_indicator(ui, rect, diameter, color, ring_bg);
-        }
+        paint_avatar_with_decorations(
+            ui,
+            rect,
+            diameter,
+            tex_opt.as_ref(),
+            display_name,
+            dot_color,
+            ring_bg,
+            outer_ring,
+        );
     }
+
+    response
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_profile_hero_avatar(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    runtime: &RuntimeHandle,
+    _pal: &ZaloPalette,
+    hd_url: &str,
+    fallback_url: &str,
+    display_name: &str,
+    diameter: f32,
+    dot_color: Option<Color32>,
+    ring_bg: Color32,
+    outer_ring: Option<Stroke>,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::click());
+    let on_screen = ui.is_rect_visible(rect);
+    let near_vp = !ui.is_sizing_pass() && ui.is_rect_visible(rect.expand(240.0));
+    if !on_screen && !near_vp {
+        return response;
+    }
+    let hd_trimmed = hd_url.trim();
+    let fb_trimmed = fallback_url.trim();
+    let hd_tex =
+        load_avatar_texture_for_frame(state, runtime, "profile_avt", hd_trimmed, near_vp, on_screen);
+    let fb_tex = if hd_tex.is_none() {
+        load_avatar_texture_for_frame(state, runtime, "avt", fb_trimmed, near_vp, on_screen)
+    } else {
+        None
+    };
+    let tex_opt = hd_tex.or(fb_tex);
+
+    if !on_screen {
+        return response;
+    }
+
+    paint_avatar_with_decorations(
+        ui,
+        rect,
+        diameter,
+        tex_opt.as_ref(),
+        display_name,
+        dot_color,
+        ring_bg,
+        outer_ring,
+    );
 
     response
 }

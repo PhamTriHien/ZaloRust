@@ -8,7 +8,9 @@ use egui::{
     Stroke, TextEdit, TextureOptions, Vec2,
     text::{CCursor, CCursorRange},
 };
-use zalo_proto::models::{MuteDuration, OutgoingMention, OutgoingStyle, TextStyle, ThreadType};
+use zalo_proto::models::{
+    FullAvatarInfo, MuteDuration, OutgoingMention, OutgoingStyle, TextStyle, ThreadType,
+};
 use zalo_store::{DbMessage, DbUser, ZaloDb, thread_type};
 
 use crate::platform::{self, ToastAction, TrayEvent, WindowGeometry};
@@ -301,6 +303,78 @@ fn apply_incoming_message_arrived(
             *state.thread_pending_unreads.entry(key).or_insert(0) += cnt;
         }
     }
+}
+
+fn apply_users_updated(state: &mut AppState, users: Vec<DbUser>) {
+    for u in users {
+        if let Some(prev) = state.users.get(&u.uid).cloned() {
+            if prev.avatar != u.avatar {
+                ZaloApp::evict_profile_media_urls(
+                    state,
+                    &["avt", "scan_avt"],
+                    &[&prev.avatar, &u.avatar],
+                );
+                if !crate::state::avatar_urls_same_photo(&prev.avatar, &u.avatar) {
+                    ZaloApp::evict_profile_media_urls(
+                        state,
+                        &["profile_avt", "msg_hd"],
+                        &[&prev.avatar, &u.avatar],
+                    );
+                    if let Some(old_full) = state.full_avatar_by_uid.remove(&u.uid) {
+                        ZaloApp::evict_profile_media_urls(
+                            state,
+                            &["profile_avt", "msg_hd"],
+                            &[&old_full.full_avatar, &old_full.bk_full_avatar],
+                        );
+                    }
+                }
+            }
+            if prev.cover != u.cover {
+                ZaloApp::evict_profile_media_urls(
+                    state,
+                    &["cov", "msg_hd"],
+                    &[&prev.cover, &u.cover],
+                );
+            }
+        }
+        if u.biz_pkg_json.trim().is_empty() {
+            state.biz_profile_by_uid.remove(&u.uid);
+        } else if let Some(biz) = zalo_proto::extract_biz_profile_from_pkg_json(&u.biz_pkg_json) {
+            state.biz_profile_by_uid.insert(u.uid.clone(), biz);
+        }
+        state.users.insert(u.uid.clone(), u);
+    }
+}
+
+fn apply_full_avatar_loaded(state: &mut AppState, uid: String, info: FullAvatarInfo) -> bool {
+    let prev_avt = state
+        .users
+        .get(&uid)
+        .map(|u| u.avatar.trim().to_string())
+        .or_else(|| {
+            (uid == state.self_uid)
+                .then(|| state.self_user.as_ref().map(|m| m.avatar.trim().to_string()))
+                .flatten()
+        })
+        .unwrap_or_default();
+    let best_full = if !info.full_avatar.trim().is_empty() {
+        info.full_avatar.trim().to_string()
+    } else {
+        info.bk_full_avatar.trim().to_string()
+    };
+    state.full_avatar_by_uid.insert(uid, info);
+    if !best_full.is_empty()
+        && let ModalKind::ImageLightbox { url, image_key, .. } = &mut state.modal
+        && !prev_avt.is_empty()
+        && url.trim() != best_full
+        && (url.trim() == prev_avt
+            || image_key == &format!("avt:{prev_avt}")
+            || image_key == &format!("profile_avt:{prev_avt}"))
+    {
+        *url = best_full;
+        return true;
+    }
+    false
 }
 
 fn is_thread_locked_hidden_in_state(state: &AppState, thread: &ThreadKey, now_ms: i64) -> bool {
@@ -1371,33 +1445,7 @@ impl ZaloApp {
                     }
                 }
                 AppEvent::UsersUpdated(users) => {
-                    for u in users {
-                        if let Some(prev) = self.state.users.get(&u.uid).cloned() {
-                            if prev.avatar != u.avatar {
-                                Self::evict_profile_media_urls(
-                                    &mut self.state,
-                                    &["avt", "scan_avt", "msg_hd"],
-                                    &[&prev.avatar, &u.avatar],
-                                );
-                                self.state.full_avatar_by_uid.remove(&u.uid);
-                            }
-                            if prev.cover != u.cover {
-                                Self::evict_profile_media_urls(
-                                    &mut self.state,
-                                    &["cov", "msg_hd"],
-                                    &[&prev.cover, &u.cover],
-                                );
-                            }
-                        }
-                        if u.biz_pkg_json.trim().is_empty() {
-                            self.state.biz_profile_by_uid.remove(&u.uid);
-                        } else if let Some(biz) =
-                            zalo_proto::extract_biz_profile_from_pkg_json(&u.biz_pkg_json)
-                        {
-                            self.state.biz_profile_by_uid.insert(u.uid.clone(), biz);
-                        }
-                        self.state.users.insert(u.uid.clone(), u);
-                    }
+                    apply_users_updated(&mut self.state, users);
                 }
                 AppEvent::LabelsLoaded(labels) => {
                     if let Some(sel_lid) = &self.state.selected_label_filter
@@ -1936,6 +1984,7 @@ impl ZaloApp {
                     }
                 }
                 AppEvent::CommonGroupsLoaded { uid, group_ids } => {
+                    self.state.common_groups_loading_uids.remove(&uid);
                     self.state.common_groups_loaded_uids.insert(uid.clone());
                     self.state.common_groups_by_uid.insert(uid, group_ids);
                 }
@@ -2135,7 +2184,15 @@ impl ZaloApp {
                     self.state.biz_profile_by_uid.insert(uid, info);
                 }
                 AppEvent::FullAvatarLoaded { uid, info } => {
-                    self.state.full_avatar_by_uid.insert(uid, info);
+                    if apply_full_avatar_loaded(&mut self.state, uid, info) {
+                        ctx.request_repaint();
+                    }
+                }
+                AppEvent::FriendRequestStatusLoaded { uid, status } => {
+                    self.state.friend_req_status_by_uid.insert(uid, status);
+                }
+                AppEvent::ProfileRankLoaded { uid, rank_type } => {
+                    self.state.profile_rank_by_uid.insert(uid, rank_type);
                 }
                 AppEvent::AccountSettingsLoaded(settings) => {
                     self.state.settings.archived_chat_status = settings.archived_chat_status != 0;
@@ -2173,6 +2230,7 @@ impl ZaloApp {
                         if !self.state.cached_media_file_paths.is_empty() {
                             let raw_url = key
                                 .strip_prefix("avt:")
+                                .or_else(|| key.strip_prefix("profile_avt:"))
                                 .or_else(|| key.strip_prefix("scan_avt:"))
                                 .or_else(|| key.strip_prefix("cov:"))
                                 .or_else(|| key.strip_prefix("msg_hd:"))
@@ -8609,5 +8667,233 @@ mod tests {
             Some(hidden_th)
         );
         assert!(!dirty);
+    }
+
+    #[test]
+    fn users_updated_same_photo_size_change_preserves_full_avatar_and_different_photo_evicts_it() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new(ThemeMode::Light);
+        let tex = ctx.load_texture(
+            "avatar_evict_test",
+            egui::ColorImage::new([2, 2], vec![Color32::WHITE; 4]),
+            TextureOptions::LINEAR,
+        );
+
+        let s120 = "https://s120-ava-talk.zadn.vn/a/b/c.jpg";
+        let s240 = "https://s240-ava-talk.zadn.vn/a/b/c.jpg";
+        let full_url = "https://ava-talk.zadn.vn/a/b/full.jpg";
+        let bk_full_url = "https://ava-talk.zadn.vn/a/b/bk_full.jpg";
+        let new_photo = "https://s240-ava-talk.zadn.vn/a/b/new_photo.jpg";
+        let cov1 = "https://cov-talk.zadn.vn/a/b/cov1.jpg";
+        let cov2 = "https://cov-talk.zadn.vn/a/b/cov2.jpg";
+
+        state.users.insert(
+            "u1".to_string(),
+            DbUser {
+                uid: "u1".to_string(),
+                avatar: s120.to_string(),
+                cover: cov1.to_string(),
+                ..Default::default()
+            },
+        );
+        state.full_avatar_by_uid.insert(
+            "u1".to_string(),
+            FullAvatarInfo {
+                full_avatar: full_url.to_string(),
+                bk_full_avatar: bk_full_url.to_string(),
+            },
+        );
+        for key in [
+            format!("avt:{s120}"),
+            format!("scan_avt:{s120}"),
+            format!("profile_avt:{s120}"),
+            format!("msg_hd:{s120}"),
+            format!("profile_avt:{full_url}"),
+            format!("msg_hd:{full_url}"),
+            format!("profile_avt:{bk_full_url}"),
+            format!("msg_hd:{bk_full_url}"),
+            format!("cov:{cov1}"),
+            format!("msg_hd:{cov1}"),
+        ] {
+            state.insert_texture(key, tex.clone());
+        }
+
+        apply_users_updated(
+            &mut state,
+            vec![DbUser {
+                uid: "u1".to_string(),
+                avatar: s240.to_string(),
+                cover: cov1.to_string(),
+                ..Default::default()
+            }],
+        );
+
+        assert!(state.full_avatar_by_uid.contains_key("u1"));
+        assert!(!state.textures.contains_key(&format!("avt:{s120}")));
+        assert!(!state.textures.contains_key(&format!("scan_avt:{s120}")));
+        assert!(state.textures.contains_key(&format!("profile_avt:{s120}")));
+        assert!(state.textures.contains_key(&format!("msg_hd:{s120}")));
+        assert!(state.textures.contains_key(&format!("profile_avt:{full_url}")));
+        assert!(state.textures.contains_key(&format!("msg_hd:{full_url}")));
+        assert!(state.textures.contains_key(&format!("profile_avt:{bk_full_url}")));
+        assert!(state.textures.contains_key(&format!("msg_hd:{bk_full_url}")));
+        assert!(state.textures.contains_key(&format!("cov:{cov1}")));
+
+        for key in [
+            format!("avt:{s240}"),
+            format!("scan_avt:{s240}"),
+            format!("profile_avt:{s240}"),
+            format!("msg_hd:{s240}"),
+        ] {
+            state.insert_texture(key, tex.clone());
+        }
+
+        apply_users_updated(
+            &mut state,
+            vec![DbUser {
+                uid: "u1".to_string(),
+                avatar: new_photo.to_string(),
+                cover: cov2.to_string(),
+                ..Default::default()
+            }],
+        );
+
+        assert!(!state.full_avatar_by_uid.contains_key("u1"));
+        assert!(!state.textures.contains_key(&format!("avt:{s240}")));
+        assert!(!state.textures.contains_key(&format!("scan_avt:{s240}")));
+        assert!(!state.textures.contains_key(&format!("profile_avt:{s240}")));
+        assert!(!state.textures.contains_key(&format!("msg_hd:{s240}")));
+        assert!(!state.textures.contains_key(&format!("profile_avt:{full_url}")));
+        assert!(!state.textures.contains_key(&format!("msg_hd:{full_url}")));
+        assert!(!state.textures.contains_key(&format!("profile_avt:{bk_full_url}")));
+        assert!(!state.textures.contains_key(&format!("msg_hd:{bk_full_url}")));
+        assert!(!state.textures.contains_key(&format!("cov:{cov1}")));
+        assert!(!state.textures.contains_key(&format!("msg_hd:{cov1}")));
+    }
+
+    #[test]
+    fn full_avatar_loaded_upgrades_open_image_lightbox_url() {
+        let mut state = AppState::new(ThemeMode::Light);
+        let u1_s120 = "https://s120-ava-talk.zadn.vn/a/b/c.jpg";
+        let u1_full = "https://ava-talk.zadn.vn/a/b/full_c.jpg";
+        state.users.insert(
+            "u1".to_string(),
+            DbUser {
+                uid: "u1".to_string(),
+                avatar: u1_s120.to_string(),
+                ..Default::default()
+            },
+        );
+        state.modal = ModalKind::ImageLightbox {
+            title: "User 1".to_string(),
+            url: u1_s120.to_string(),
+            image_key: format!("avt:{u1_s120}"),
+            thread: None,
+            msg_id: None,
+            zoom: 1.0,
+            rotation_quarter_turns: 0,
+            fullscreen: false,
+            gallery_items: Vec::new(),
+        };
+
+        assert!(apply_full_avatar_loaded(
+            &mut state,
+            "u1".to_string(),
+            FullAvatarInfo {
+                full_avatar: u1_full.to_string(),
+                bk_full_avatar: String::new(),
+            },
+        ));
+        assert_eq!(
+            state
+                .full_avatar_by_uid
+                .get("u1")
+                .map(|i| i.full_avatar.as_str()),
+            Some(u1_full)
+        );
+        assert!(matches!(
+            &state.modal,
+            ModalKind::ImageLightbox { url, .. } if url == u1_full
+        ));
+
+        let u2_s120 = "https://s120-ava-talk.zadn.vn/u2/x.jpg";
+        let u2_s240 = "https://s240-ava-talk.zadn.vn/u2/x.jpg";
+        let u2_bk = "https://ava-talk.zadn.vn/u2/bk_x.jpg";
+        state.users.insert(
+            "u2".to_string(),
+            DbUser {
+                uid: "u2".to_string(),
+                avatar: u2_s120.to_string(),
+                ..Default::default()
+            },
+        );
+        state.modal = ModalKind::ImageLightbox {
+            title: "User 2".to_string(),
+            url: u2_s240.to_string(),
+            image_key: format!("profile_avt:{u2_s120}"),
+            thread: None,
+            msg_id: None,
+            zoom: 1.0,
+            rotation_quarter_turns: 0,
+            fullscreen: false,
+            gallery_items: Vec::new(),
+        };
+        assert!(apply_full_avatar_loaded(
+            &mut state,
+            "u2".to_string(),
+            FullAvatarInfo {
+                full_avatar: String::new(),
+                bk_full_avatar: u2_bk.to_string(),
+            },
+        ));
+        assert!(matches!(
+            &state.modal,
+            ModalKind::ImageLightbox { url, .. } if url == u2_bk
+        ));
+
+        assert!(!apply_full_avatar_loaded(
+            &mut state,
+            "u1".to_string(),
+            FullAvatarInfo {
+                full_avatar: "https://ava-talk.zadn.vn/a/b/other.jpg".to_string(),
+                bk_full_avatar: String::new(),
+            },
+        ));
+        assert!(matches!(
+            &state.modal,
+            ModalKind::ImageLightbox { url, .. } if url == u2_bk
+        ));
+
+        let me_s240 = "https://s240-ava-talk.zadn.vn/me/p.jpg";
+        let me_full = "https://ava-talk.zadn.vn/me/full_p.jpg";
+        state.self_uid = "me".to_string();
+        state.self_user = Some(zalo_proto::models::User {
+            user_id: "me".to_string(),
+            avatar: me_s240.to_string(),
+            ..Default::default()
+        });
+        state.modal = ModalKind::ImageLightbox {
+            title: "Me".to_string(),
+            url: me_s240.to_string(),
+            image_key: format!("msg_hd:{me_s240}"),
+            thread: None,
+            msg_id: None,
+            zoom: 1.0,
+            rotation_quarter_turns: 0,
+            fullscreen: false,
+            gallery_items: Vec::new(),
+        };
+        assert!(apply_full_avatar_loaded(
+            &mut state,
+            "me".to_string(),
+            FullAvatarInfo {
+                full_avatar: me_full.to_string(),
+                bk_full_avatar: String::new(),
+            },
+        ));
+        assert!(matches!(
+            &state.modal,
+            ModalKind::ImageLightbox { url, .. } if url == me_full
+        ));
     }
 }

@@ -9,9 +9,10 @@ use crate::error::{Result, ZaloError};
 use crate::models::{
     AccountSettings, AliasListResponse, AvatarListResponse, AvatarSize, BizProfileInfo,
     BlockedUsersResponse, ClientUpdateInfo, CommonGroupsEntry, EmojiStatusConfigItem,
-    EmojiStatusFriendsResponse, FindUserResult, FriendOnlinesResponse, FullAvatarInfo,
-    LastOnlineResponse, LinkedDevicesResponse, ProfileExtraInfo, RecommendedFriendItem,
-    SentFriendRequestItem, StatusResponse, User, UserInfoResponse, ZpwServiceMap,
+    EmojiStatusFriendsResponse, FindUserResult, FriendOnlinesResponse, FriendRequestStatus,
+    FullAvatarInfo, LastOnlineResponse, LinkedDevicesResponse, ProfileExtraInfo, ProfileRankInfo,
+    RecommendedFriendItem, SentFriendRequestItem, StatusResponse, User, UserInfoResponse,
+    ZpwServiceMap,
 };
 
 impl ZaloClient {
@@ -963,6 +964,38 @@ impl ZaloClient {
         parse_profile_extra(val)
     }
 
+    /// Fetches bidirectional friend request state with `fid` (`/api/friend/reqstatus`).
+    pub async fn get_friend_request_status(&self, fid: &str) -> Result<FriendRequestStatus> {
+        let clean_fid = fid.trim();
+        if clean_fid.is_empty() {
+            return Err(ZaloError::InvalidArgument("Missing fid".into()));
+        }
+        let base = ZpwServiceMap::pick(&self.service_map().friend, "friend")?;
+        let url_str = format!("{base}/api/friend/reqstatus");
+        let params = serde_json::json!({
+            "fid": clean_fid,
+            "imei": self.imei(),
+        });
+        let val = self.get_encrypted_value(&url_str, &params, &[]).await?;
+        parse_friend_request_status(val)
+    }
+
+    /// Fetches account trust/safety rank for `profile_id` (`/api/social/profile/getrank`).
+    pub async fn get_profile_rank(&self, profile_id: &str) -> Result<ProfileRankInfo> {
+        let clean_id = profile_id.trim();
+        if clean_id.is_empty() {
+            return Err(ZaloError::InvalidArgument("Missing profile_id".into()));
+        }
+        let base = ZpwServiceMap::pick(&self.service_map().profile, "profile")?;
+        let url_str = format!("{base}/api/social/profile/getrank");
+        let params = serde_json::json!({
+            "profile_id": clean_id,
+            "imei": self.imei(),
+        });
+        let val = self.get_encrypted_value(&url_str, &params, &[]).await?;
+        parse_profile_rank(val)
+    }
+
     /// Fetches business profile details for user ID `fid` (`POST /api/social/friend/get-bizacc`).
     pub async fn get_biz_profile_info(&self, fid: &str) -> Result<Option<BizProfileInfo>> {
         let params = build_biz_profile_params(fid)?;
@@ -1706,6 +1739,28 @@ fn parse_profile_extra(val: serde_json::Value) -> Result<ProfileExtraInfo> {
     info.photos.retain(|s| !s.trim().is_empty());
     info.bk_photos.retain(|s| !s.trim().is_empty());
     info.group_ids.retain(|s| !s.trim().is_empty());
+    Ok(info)
+}
+
+fn parse_friend_request_status(val: serde_json::Value) -> Result<FriendRequestStatus> {
+    let Some(parsed) = unwrap_optional_data_wrapper(val)? else {
+        return Ok(FriendRequestStatus::default());
+    };
+    if parsed.as_array().is_some_and(Vec::is_empty) {
+        return Ok(FriendRequestStatus::default());
+    }
+    Ok(serde_json::from_value(parsed)?)
+}
+
+fn parse_profile_rank(val: serde_json::Value) -> Result<ProfileRankInfo> {
+    let Some(parsed) = unwrap_optional_data_wrapper(val)? else {
+        return Ok(ProfileRankInfo::default());
+    };
+    if parsed.as_array().is_some_and(Vec::is_empty) {
+        return Ok(ProfileRankInfo::default());
+    }
+    let mut info: ProfileRankInfo = serde_json::from_value(parsed)?;
+    info.rank_type = info.rank_type.trim().to_ascii_uppercase();
     Ok(info)
 }
 
@@ -3298,5 +3353,105 @@ mod tests {
         assert_eq!(payload, serde_json::json!({ "fid": "20002" }));
 
         let _ = srv.await;
+    }
+
+    #[test]
+    fn parses_friend_request_status_profile_rank_and_find_user_default_gender() {
+        assert_eq!(
+            parse_friend_request_status(serde_json::json!({
+                "is_requested": true,
+                "is_requesting": false
+            }))
+            .unwrap(),
+            FriendRequestStatus {
+                is_requested: true,
+                is_requesting: false,
+            }
+        );
+        assert_eq!(
+            parse_friend_request_status(serde_json::json!({
+                "isRequested": 1,
+                "isRequesting": 0
+            }))
+            .unwrap(),
+            FriendRequestStatus {
+                is_requested: true,
+                is_requesting: false,
+            }
+        );
+        assert_eq!(
+            parse_friend_request_status(serde_json::json!({
+                "data": {
+                    "isRequested": 0,
+                    "isRequesting": 1
+                }
+            }))
+            .unwrap(),
+            FriendRequestStatus {
+                is_requested: false,
+                is_requesting: true,
+            }
+        );
+        assert_eq!(
+            parse_friend_request_status(serde_json::json!([])).unwrap(),
+            FriendRequestStatus::default()
+        );
+        assert_eq!(
+            parse_friend_request_status(serde_json::json!({ "data": [] })).unwrap(),
+            FriendRequestStatus::default()
+        );
+        assert_eq!(
+            parse_friend_request_status(serde_json::Value::Null).unwrap(),
+            FriendRequestStatus::default()
+        );
+        assert_eq!(
+            parse_friend_request_status(serde_json::json!({ "data": null })).unwrap(),
+            FriendRequestStatus::default()
+        );
+
+        assert_eq!(
+            parse_profile_rank(serde_json::json!({ "rankType": "WHITE" })).unwrap(),
+            ProfileRankInfo {
+                rank_type: "WHITE".into(),
+            }
+        );
+        assert_eq!(
+            parse_profile_rank(serde_json::json!({ "data": { "rankType": "GRAY" } })).unwrap(),
+            ProfileRankInfo {
+                rank_type: "GRAY".into(),
+            }
+        );
+        assert_eq!(
+            parse_profile_rank(serde_json::json!({ "rank_type": " black " })).unwrap(),
+            ProfileRankInfo {
+                rank_type: "BLACK".into(),
+            }
+        );
+        assert_eq!(
+            parse_profile_rank(serde_json::json!([])).unwrap(),
+            ProfileRankInfo::default()
+        );
+        assert_eq!(
+            parse_profile_rank(serde_json::Value::Null).unwrap(),
+            ProfileRankInfo::default()
+        );
+        assert_eq!(
+            parse_profile_rank(serde_json::json!({ "data": null })).unwrap(),
+            ProfileRankInfo::default()
+        );
+
+        let missing_gender: FindUserResult = serde_json::from_value(serde_json::json!({
+            "userId": "99002",
+            "displayName": "No Gender"
+        }))
+        .unwrap();
+        assert_eq!(missing_gender.gender, -1);
+
+        let male: FindUserResult = serde_json::from_value(serde_json::json!({
+            "userId": "99003",
+            "gender": 0
+        }))
+        .unwrap();
+        assert_eq!(male.gender, 0);
     }
 }

@@ -2014,6 +2014,11 @@ pub fn tr<'a>(lang: &str, vi: &'a str) -> &'a str {
         "Nhập tên hiển thị" => "Enter display name",
         "Gửi lời mời" => "Send request",
         "Tham gia cộng đồng" => "Join community",
+        "Cẩn trọng khi kết bạn với người lạ" => "Be cautious when adding strangers",
+        "Tài khoản này có hoạt động bất thường, hãy cẩn trọng khi kết bạn" => "This account has unusual activity. Be cautious when adding as a friend",
+        "Đang tải nhóm chung..." => "Loading mutual groups...",
+        "Tải lại ảnh gốc" => "Reload original image",
+        "Đang tải ảnh chất lượng cao..." => "Loading full resolution...",
 
         // Desktop Notifications
         "Bạn có tin nhắn mới" => "You have a new message",
@@ -2240,6 +2245,31 @@ mod tests {
     fn join_community_phrase_translates_cleanly() {
         assert_eq!(tr("en", "Tham gia cộng đồng"), "Join community");
         assert_eq!(tr("vi", "Tham gia cộng đồng"), "Tham gia cộng đồng");
+    }
+
+    #[test]
+    fn profile_warning_and_loading_phrases_translate_cleanly() {
+        let cases = [
+            (
+                "Cẩn trọng khi kết bạn với người lạ",
+                "Be cautious when adding strangers",
+            ),
+            (
+                "Tài khoản này có hoạt động bất thường, hãy cẩn trọng khi kết bạn",
+                "This account has unusual activity. Be cautious when adding as a friend",
+            ),
+            ("Đang tải nhóm chung...", "Loading mutual groups..."),
+            ("Tải lại ảnh gốc", "Reload original image"),
+            (
+                "Đang tải ảnh chất lượng cao...",
+                "Loading full resolution...",
+            ),
+        ];
+
+        for (vi, en) in cases {
+            assert_eq!(tr("en", vi), en);
+            assert_eq!(tr("vi", vi), vi);
+        }
     }
 
     #[test]

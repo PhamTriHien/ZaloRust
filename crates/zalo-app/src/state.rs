@@ -17,9 +17,9 @@ use zalo_proto::auth::default_support_countries;
 use zalo_proto::models::{
     AccountSettings, AutoReplyItem, AvatarHistoryItem, BackupMsgMetadata, BoardTopic,
     BoardTopicRef, CatalogItem, ClientUpdateInfo, CommunityQuotaInfo, ConversationLabel,
-    CreatePollOptions, CreateTodoInput, FindUserResult, FriendOnlineItem, FullAvatarInfo, GifItem,
-    GroupInvitationItem, GroupLinkDetail, GroupLinkInfo, GroupMember, GroupSetting,
-    LinkedDevicesResponse, MuteDuration, OutgoingMention, OutgoingStyle, ParsedLink,
+    CreatePollOptions, CreateTodoInput, FindUserResult, FriendOnlineItem, FriendRequestStatus,
+    FullAvatarInfo, GifItem, GroupInvitationItem, GroupLinkDetail, GroupLinkInfo, GroupMember,
+    GroupSetting, LinkedDevicesResponse, MuteDuration, OutgoingMention, OutgoingStyle, ParsedLink,
     PendingGroupMember, PinnedTopicItem, PollDetail, ProductItem, ProfileExtraInfo,
     RecommendedFriendItem, ReminderItem, SentFriendRequestItem, StickerBasic, StickerCategory,
     StickerDetail, ThreadType, TodoItem, TranslateSetting, UpdateTodoInput, User, VoipCallDetail,
@@ -2194,6 +2194,9 @@ pub struct AppState {
     pub profile_fetched_uids: HashSet<String>,
     pub profile_fetch_errors: HashMap<String, String>,
     pub common_groups_loaded_uids: HashSet<String>,
+    pub common_groups_loading_uids: HashSet<String>,
+    pub friend_req_status_by_uid: HashMap<String, FriendRequestStatus>,
+    pub profile_rank_by_uid: HashMap<String, String>,
     pub avatar_history_loading: bool,
     pub avatar_history_error: Option<String>,
     pub avatar_history_busy: bool,
@@ -2481,6 +2484,9 @@ impl AppState {
             profile_fetched_uids: HashSet::new(),
             profile_fetch_errors: HashMap::new(),
             common_groups_loaded_uids: HashSet::new(),
+            common_groups_loading_uids: HashSet::new(),
+            friend_req_status_by_uid: HashMap::new(),
+            profile_rank_by_uid: HashMap::new(),
             avatar_history_loading: false,
             avatar_history_error: None,
             avatar_history_busy: false,
@@ -3803,6 +3809,11 @@ impl AppState {
         self.profile_fetched_uids.clear();
         self.profile_fetch_errors.clear();
         self.common_groups_loaded_uids.clear();
+        self.common_groups_loading_uids.clear();
+        self.friend_req_status_by_uid.clear();
+        self.friend_req_status_by_uid.shrink_to_fit();
+        self.profile_rank_by_uid.clear();
+        self.profile_rank_by_uid.shrink_to_fit();
         self.avatar_history_loading = false;
         self.avatar_history_error = None;
         self.avatar_history_busy = false;
@@ -3860,6 +3871,10 @@ impl AppState {
         self.full_avatar_by_uid.shrink_to_fit();
         self.biz_profile_by_uid.clear();
         self.biz_profile_by_uid.shrink_to_fit();
+        self.friend_req_status_by_uid.clear();
+        self.friend_req_status_by_uid.shrink_to_fit();
+        self.profile_rank_by_uid.clear();
+        self.profile_rank_by_uid.shrink_to_fit();
 
         ctx.data_mut(|d| {
             d.remove_temp::<(String, Option<TextureHandle>)>(egui::Id::unique(
@@ -5230,6 +5245,14 @@ pub enum AppEvent {
         uid: String,
         info: FullAvatarInfo,
     },
+    FriendRequestStatusLoaded {
+        uid: String,
+        status: FriendRequestStatus,
+    },
+    ProfileRankLoaded {
+        uid: String,
+        rank_type: String,
+    },
     AccountSettingsLoaded(AccountSettings),
     AccountSettingUpdateFailed {
         key: String,
@@ -6160,7 +6183,7 @@ pub fn decode_rgba_image(bytes: &[u8], max_dim: u32) -> Option<(usize, usize, Ve
         image::load_from_memory(bytes).ok()?
     };
     if img.width() > max_dim || img.height() > max_dim {
-        img = img.thumbnail(max_dim, max_dim);
+        img = img.resize(max_dim, max_dim, image::imageops::FilterType::CatmullRom);
     }
     let rgba = img.to_rgba8();
     let w = rgba.width() as usize;
@@ -6212,7 +6235,7 @@ pub fn decode_animated_image(
             .max(MIN_FRAME_DELAY_MS);
         let dyn_img = DynamicImage::ImageRgba8(frame.into_buffer());
         let resized = if dyn_img.width() > max_dim || dyn_img.height() > max_dim {
-            dyn_img.thumbnail(max_dim, max_dim)
+            dyn_img.resize(max_dim, max_dim, image::imageops::FilterType::CatmullRom)
         } else {
             dyn_img
         };
@@ -6262,6 +6285,70 @@ pub fn is_image_filename(name: &str) -> bool {
         || lower.ends_with(".webp")
         || lower.ends_with(".gif")
         || lower.ends_with(".bmp")
+}
+
+fn strip_http_scheme(url: &str) -> &str {
+    url.strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url)
+}
+
+fn split_avatar_cdn_size_prefix(s: &str) -> Option<(&str, &str)> {
+    let rest = s.strip_prefix('s')?;
+    let (digits, tail) = rest.split_once('-')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((digits, tail))
+}
+
+fn normalize_avatar_url(url: &str) -> (&str, Option<&str>) {
+    let without_scheme = strip_http_scheme(url);
+    let without_query = without_scheme.split(['?', '#']).next().unwrap_or("");
+    let (host, path) = match without_query.split_once('/') {
+        Some((h, p)) => (h, Some(p)),
+        None => (without_query, None),
+    };
+    let norm_host = split_avatar_cdn_size_prefix(host)
+        .map(|(_, tail)| tail)
+        .unwrap_or(host);
+    (norm_host, path)
+}
+
+/// Extracts the CDN size prefix (`s<digits>-...`) from an avatar host label.
+pub fn avatar_cdn_size(url: &str) -> Option<u32> {
+    let trimmed = url.trim();
+    let without_scheme = strip_http_scheme(trimmed);
+    let host = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let first_label = host.split('.').next().unwrap_or("");
+    let (digits, _) = split_avatar_cdn_size_prefix(first_label)?;
+    digits.parse::<u32>().ok()
+}
+
+/// Returns `true` when two avatar URLs reference the same underlying photo across CDN size prefixes or query parameters.
+pub fn avatar_urls_same_photo(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    normalize_avatar_url(a) == normalize_avatar_url(b)
+}
+
+/// Returns `existing` when both URLs point to the same photo and `existing` has a strictly larger CDN size; otherwise returns `incoming`.
+pub fn prefer_higher_res_avatar(existing: &str, incoming: &str) -> String {
+    let existing = existing.trim();
+    let incoming = incoming.trim();
+    if incoming.is_empty() {
+        return existing.to_string();
+    }
+    if avatar_urls_same_photo(existing, incoming)
+        && avatar_cdn_size(existing).unwrap_or(0) > avatar_cdn_size(incoming).unwrap_or(0)
+    {
+        existing.to_string()
+    } else {
+        incoming.to_string()
+    }
 }
 
 pub fn format_file_size(bytes: u64) -> String {
@@ -9954,6 +10041,10 @@ mod tests {
         st.profile_fetched_uids.insert("u2".into());
         st.profile_fetch_errors.insert("u3".into(), "err".into());
         st.common_groups_loaded_uids.insert("u2".into());
+        st.common_groups_loading_uids.insert("u2".into());
+        st.friend_req_status_by_uid
+            .insert("u2".into(), FriendRequestStatus::default());
+        st.profile_rank_by_uid.insert("u2".into(), "gold".into());
         st.avatar_history_loading = true;
         st.avatar_history_error = Some("err".into());
         st.avatar_history_busy = true;
@@ -10011,6 +10102,9 @@ mod tests {
         assert!(st.profile_fetched_uids.is_empty());
         assert!(st.profile_fetch_errors.is_empty());
         assert!(st.common_groups_loaded_uids.is_empty());
+        assert!(st.common_groups_loading_uids.is_empty());
+        assert!(st.friend_req_status_by_uid.is_empty());
+        assert!(st.profile_rank_by_uid.is_empty());
         assert!(!st.avatar_history_loading);
         assert!(st.avatar_history_error.is_none());
         assert!(!st.avatar_history_busy);
@@ -11562,6 +11656,10 @@ mod tests {
                 ..Default::default()
             },
         );
+        st.friend_req_status_by_uid
+            .insert("u_drop".into(), FriendRequestStatus::default());
+        st.profile_rank_by_uid
+            .insert("u_drop".into(), "gold".into());
 
         st.messages_by_thread
             .insert(tmap_key.clone(), vec![DbMessage::default()]);
@@ -11643,6 +11741,8 @@ mod tests {
         assert!(st.profile_extra_by_uid.is_empty());
         assert!(st.full_avatar_by_uid.is_empty());
         assert!(st.biz_profile_by_uid.is_empty());
+        assert!(st.friend_req_status_by_uid.is_empty());
+        assert!(st.profile_rank_by_uid.is_empty());
         assert_eq!(st.mobile_sync.phase, MobileSyncPhase::WaitingMobileConfirm);
         assert_eq!(st.mobile_sync.sync_id.as_deref(), Some("sync_keep"));
         assert!(st.profile_loading_uids.contains("u_keep"));
@@ -12232,5 +12332,56 @@ mod tests {
         assert!(rgba[0] > 200 && rgba[2] < 60);
         let last_row_off = 3 * 2 * 4;
         assert!(rgba[last_row_off + 2] > 200 && rgba[last_row_off] < 60);
+    }
+
+    #[test]
+    fn avatar_cdn_size_extracts_valid_host_prefixes() {
+        assert_eq!(
+            avatar_cdn_size("https://s120-ava-talk.zadn.vn/1/2/abc.jpg"),
+            Some(120)
+        );
+        assert_eq!(
+            avatar_cdn_size("  http://s240-ava-talk.zadn.vn/1/2/abc.jpg?key=1  "),
+            Some(240)
+        );
+        assert_eq!(avatar_cdn_size("https://ava-talk.zadn.vn/1/2/abc.jpg"), None);
+        assert_eq!(avatar_cdn_size("https://example.com/s120-avatar.jpg"), None);
+        assert_eq!(avatar_cdn_size("https://s-ava-talk.zadn.vn/abc.jpg"), None);
+        assert_eq!(avatar_cdn_size(""), None);
+    }
+
+    #[test]
+    fn avatar_urls_same_photo_matches_across_sizes_and_queries() {
+        assert!(avatar_urls_same_photo(
+            "https://s120-ava-talk.zadn.vn/a/b/c.jpg?key=first",
+            "http://s240-ava-talk.zadn.vn/a/b/c.jpg?key=second#frag",
+        ));
+        assert!(!avatar_urls_same_photo(
+            "https://s120-ava-talk.zadn.vn/a/b/c.jpg",
+            "https://s240-ava-talk.zadn.vn/a/b/other.jpg",
+        ));
+        assert!(!avatar_urls_same_photo(
+            "https://s120-ava-talk.zadn.vn/a/b/c.jpg",
+            "https://s240-ava-talk.zadn.vn/x/b/c.jpg",
+        ));
+        assert!(!avatar_urls_same_photo("", "https://s120-ava-talk.zadn.vn/a/b/c.jpg"));
+        assert!(!avatar_urls_same_photo("   ", ""));
+    }
+
+    #[test]
+    fn prefer_higher_res_avatar_keeps_larger_same_photo_and_updates_otherwise() {
+        let s240 = "https://s240-ava-talk.zadn.vn/a/b/c.jpg?key=old";
+        let s120 = "https://s120-ava-talk.zadn.vn/a/b/c.jpg?key=new";
+        assert_eq!(prefer_higher_res_avatar(s240, s120), s240);
+
+        assert_eq!(prefer_higher_res_avatar(s120, s240), s240);
+
+        let s240_new = "https://s240-ava-talk.zadn.vn/a/b/c.jpg?key=newer";
+        assert_eq!(prefer_higher_res_avatar(s240, s240_new), s240_new);
+
+        let different = "https://s120-ava-talk.zadn.vn/a/b/other.jpg";
+        assert_eq!(prefer_higher_res_avatar(s240, different), different);
+
+        assert_eq!(prefer_higher_res_avatar(&format!("  {s240}  "), "  "), s240);
     }
 }

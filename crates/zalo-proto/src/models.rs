@@ -1225,7 +1225,7 @@ pub struct FindUserResult {
     pub cover: String,
     #[serde(default, deserialize_with = "de_string_from_any")]
     pub status: String,
-    #[serde(default, deserialize_with = "de_i32_from_any")]
+    #[serde(default = "default_unknown_gender", deserialize_with = "de_i32_from_any")]
     pub gender: i32,
     #[serde(default, deserialize_with = "de_i64_from_any")]
     pub dob: i64,
@@ -1293,6 +1293,22 @@ pub struct ProfileExtraInfo {
     pub bk_photos: Vec<String>,
     #[serde(default, alias = "groupIds", deserialize_with = "de_string_vec_default")]
     pub group_ids: Vec<String>,
+}
+
+/// Bidirectional friend request state returned by `/api/friend/reqstatus`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FriendRequestStatus {
+    #[serde(default, alias = "isRequested", deserialize_with = "de_bool_from_any")]
+    pub is_requested: bool,
+    #[serde(default, alias = "isRequesting", deserialize_with = "de_bool_from_any")]
+    pub is_requesting: bool,
+}
+
+/// Account trust/safety rank returned by `/api/social/profile/getrank`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProfileRankInfo {
+    #[serde(default, alias = "rankType", deserialize_with = "de_string_from_any")]
+    pub rank_type: String,
 }
 
 /// Metadata for a sent friend request.
