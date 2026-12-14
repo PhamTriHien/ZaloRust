@@ -320,9 +320,17 @@ pub enum LoginMethod {
     Register,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QrSessionMode {
+    #[default]
+    Desktop,
+    Web,
+}
+
 #[derive(Clone)]
 pub struct PasswordLoginState {
     pub method: LoginMethod,
+    pub qr_session_mode: QrSessionMode,
     pub country_iso: String,
     pub country_code: String,
     pub country_dropdown_open: bool,
@@ -358,6 +366,7 @@ impl Default for PasswordLoginState {
         let countries = default_support_countries();
         Self {
             method: LoginMethod::Qr,
+            qr_session_mode: QrSessionMode::Desktop,
             country_iso: "VN".to_string(),
             country_code: "84".to_string(),
             country_dropdown_open: false,
@@ -2223,6 +2232,7 @@ pub struct AppState {
     pub voip: VoipUiState,
     pub e2ee: E2eeUiState,
     pub zcloud: ZCloudUiState,
+    pub active_api_type: u32,
 }
 
 impl AppState {
@@ -2518,7 +2528,12 @@ impl AppState {
             voip: VoipUiState::default(),
             e2ee: E2eeUiState::default(),
             zcloud: ZCloudUiState::default(),
+            active_api_type: 0,
         }
+    }
+
+    pub fn is_web_session(&self) -> bool {
+        self.active_api_type != 0 && self.active_api_type != zalo_proto::DESKTOP_WIN_API_TYPE
     }
 
     pub fn thread_map_key(thread_id: &str, thread_type: ThreadType) -> String {
@@ -3878,6 +3893,7 @@ impl AppState {
         self.voip = VoipUiState::default();
         self.e2ee = E2eeUiState::default();
         self.zcloud = ZCloudUiState::default();
+        self.active_api_type = 0;
         self.app_lock = AppLockState::default();
         self.modal = ModalKind::None;
         self.ws_status = WsConnectionStatus::Disconnected;
@@ -3999,6 +4015,7 @@ impl AppState {
 #[derive(Debug, Clone)]
 pub enum UiCommand {
     RestartQrLogin,
+    SetQrSessionMode(QrSessionMode),
     SelectConversation(ThreadKey),
     LoadOlderMessages(ThreadKey),
     SendMessage {
@@ -5077,6 +5094,7 @@ pub enum AppEvent {
         timeout_secs: u64,
     },
     SettingsLoaded(AppSettings),
+    SessionApiTypeChanged(u32),
     SessionHydrated {
         self_uid: String,
         self_user: Option<User>,

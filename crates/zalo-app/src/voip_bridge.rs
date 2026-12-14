@@ -147,8 +147,210 @@ pub enum VoipBridgeEvent {
     Exited(String),
 }
 
-fn parse_version_tuple(name: &str) -> Option<Vec<u32>> {
-    let ver = name.strip_prefix("Zalo-")?;
+const VOIP_RUNTIME_MANIFEST_FILE: &str = "voip_runtime.json";
+
+/// Core binaries and plugins strictly required for `ZaloCall.exe` to boot and attach Qt.
+pub const VOIP_CORE_REQUIRED_FILES: &[&str] = &[
+    "ZaloCall.exe",
+    "Qt5Core.dll",
+    "Qt5Gui.dll",
+    "Qt5Widgets.dll",
+    "Qt5Multimedia.dll",
+    "Qt5Network.dll",
+    "Qt5WinExtras.dll",
+    "msvcp140.dll",
+    "vcruntime140.dll",
+    "platforms/qwindows.dll",
+];
+
+/// Full 27-file minimal VoIP sidecar runtime manifest staged into `%LOCALAPPDATA%\ZaloRust\voip`.
+pub const VOIP_RUNTIME_FILES: &[&str] = &[
+    "ZaloCall.exe",
+    "Qt5Core.dll",
+    "Qt5Gui.dll",
+    "Qt5Widgets.dll",
+    "Qt5Multimedia.dll",
+    "Qt5Network.dll",
+    "Qt5WinExtras.dll",
+    "Qt5Svg.dll",
+    "msvcp140.dll",
+    "vcruntime140.dll",
+    "libEGL.dll",
+    "libGLESV2.dll",
+    "D3Dcompiler_47.dll",
+    "opengl32sw.dll",
+    "platforms/qwindows.dll",
+    "styles/qwindowsvistastyle.dll",
+    "audio/qtaudio_wasapi.dll",
+    "audio/qtaudio_windows.dll",
+    "mediaservice/dsengine.dll",
+    "mediaservice/wmfengine.dll",
+    "mediaservice/qtmedia_audioengine.dll",
+    "iconengines/qsvgicon.dll",
+    "imageformats/qsvg.dll",
+    "imageformats/qico.dll",
+    "imageformats/qjpeg.dll",
+    "imageformats/qwebp.dll",
+    "imageformats/qgif.dll",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct VoipRuntimeManifest {
+    source_version: Option<String>,
+    zalo_call_size: u64,
+    zalo_call_modified_ms: i64,
+    staged_files: usize,
+}
+
+fn join_rel_path(base: &Path, rel: &str) -> PathBuf {
+    let mut path = base.to_path_buf();
+    for segment in rel.split('/') {
+        if !segment.is_empty() {
+            path.push(segment);
+        }
+    }
+    path
+}
+
+fn system_time_to_millis(t: std::time::SystemTime) -> i64 {
+    match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_millis()).unwrap_or(i64::MAX),
+        Err(e) => -i64::try_from(e.duration().as_millis()).unwrap_or(i64::MAX),
+    }
+}
+
+fn file_size_and_modified_ms(path: &Path) -> std::io::Result<(u64, i64)> {
+    let meta = std::fs::metadata(path)?;
+    let modified_ms = meta.modified().map(system_time_to_millis).unwrap_or(0);
+    Ok((meta.len(), modified_ms))
+}
+
+fn tmp_staging_path(dest: &Path) -> PathBuf {
+    let mut os = dest.as_os_str().to_os_string();
+    os.push(".tmp");
+    PathBuf::from(os)
+}
+
+fn replace_from_tmp(tmp_path: &Path, dst_path: &Path) -> anyhow::Result<()> {
+    if std::fs::rename(tmp_path, dst_path).is_err() {
+        let _ = std::fs::remove_file(dst_path);
+        if std::fs::rename(tmp_path, dst_path).is_err() {
+            let copy_res = std::fs::copy(tmp_path, dst_path);
+            let _ = std::fs::remove_file(tmp_path);
+            copy_res?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_file_via_tmp(src_path: &Path, dst_path: &Path) -> anyhow::Result<()> {
+    if let Some(parent) = dst_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp_path = tmp_staging_path(dst_path);
+    let _ = std::fs::remove_file(&tmp_path);
+    if let Err(err) = std::fs::copy(src_path, &tmp_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    replace_from_tmp(&tmp_path, dst_path)
+}
+
+fn write_bytes_via_tmp(dst_path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    if let Some(parent) = dst_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp_path = tmp_staging_path(dst_path);
+    let _ = std::fs::remove_file(&tmp_path);
+    if let Err(err) = std::fs::write(&tmp_path, bytes) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    replace_from_tmp(&tmp_path, dst_path)
+}
+
+fn should_skip_stage_copy(src: &Path, dst: &Path) -> bool {
+    let Ok(src_meta) = std::fs::metadata(src) else {
+        return false;
+    };
+    let Ok(dst_meta) = std::fs::metadata(dst) else {
+        return false;
+    };
+    if !dst_meta.is_file() || dst_meta.len() != src_meta.len() {
+        return false;
+    }
+    match (src_meta.modified(), dst_meta.modified()) {
+        (Ok(src_t), Ok(dst_t)) => dst_t >= src_t,
+        _ => false,
+    }
+}
+
+/// Returns `true` when every core runtime file in `VOIP_CORE_REQUIRED_FILES` exists under `dir`.
+pub fn is_voip_runtime_complete(dir: &Path) -> bool {
+    dir.is_dir()
+        && VOIP_CORE_REQUIRED_FILES
+            .iter()
+            .all(|rel| join_rel_path(dir, rel).is_file())
+}
+
+/// Stages the minimal 27-file VoIP sidecar runtime from `source_dir` into `target_dir`.
+pub fn stage_private_voip_runtime_from_dir(
+    source_dir: &Path,
+    target_dir: &Path,
+    source_version: Option<&str>,
+) -> anyhow::Result<PathBuf> {
+    if !is_voip_runtime_complete(source_dir) {
+        anyhow::bail!(
+            "VoIP runtime source directory is incomplete: {}",
+            source_dir.display()
+        );
+    }
+    std::fs::create_dir_all(target_dir)?;
+
+    let source_exe = source_dir.join("ZaloCall.exe");
+    let (zalo_call_size, zalo_call_modified_ms) = file_size_and_modified_ms(&source_exe)?;
+
+    let mut staged_files = 0usize;
+    for rel in VOIP_RUNTIME_FILES {
+        let src_path = join_rel_path(source_dir, rel);
+        if !src_path.is_file() {
+            continue;
+        }
+        let dst_path = join_rel_path(target_dir, rel);
+        if !should_skip_stage_copy(&src_path, &dst_path) {
+            copy_file_via_tmp(&src_path, &dst_path)?;
+        }
+        staged_files += 1;
+    }
+
+    if !is_voip_runtime_complete(target_dir) {
+        anyhow::bail!(
+            "Staged VoIP runtime directory is incomplete: {}",
+            target_dir.display()
+        );
+    }
+
+    let manifest = VoipRuntimeManifest {
+        source_version: source_version
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        zalo_call_size,
+        zalo_call_modified_ms,
+        staged_files,
+    };
+    let manifest_json = serde_json::to_vec_pretty(&manifest)?;
+    write_bytes_via_tmp(&target_dir.join(VOIP_RUNTIME_MANIFEST_FILE), &manifest_json)?;
+
+    Ok(target_dir.join("ZaloCall.exe"))
+}
+
+#[cfg(any(windows, test))]
+fn parse_dot_version_tuple(ver: &str) -> Option<Vec<u32>> {
     let mut parts = Vec::new();
     for seg in ver.split('.') {
         let num = seg.parse::<u32>().ok()?;
@@ -157,8 +359,62 @@ fn parse_version_tuple(name: &str) -> Option<Vec<u32>> {
     (!parts.is_empty()).then_some(parts)
 }
 
-/// Discovers an installed `ZaloCall.exe` under Zalo Desktop directories (newest version first).
-pub fn discover_zalo_call_exe() -> Option<PathBuf> {
+#[cfg(any(windows, test))]
+fn parse_version_tuple(name: &str) -> Option<Vec<u32>> {
+    let ver = name.strip_prefix("Zalo-")?;
+    parse_dot_version_tuple(ver)
+}
+
+#[cfg(any(windows, test))]
+fn extract_zalo_version_from_path(exe_path: &Path) -> Option<String> {
+    exe_path.ancestors().find_map(|anc| {
+        let fname = anc.file_name()?.to_str()?;
+        parse_version_tuple(fname)?;
+        Some(fname.strip_prefix("Zalo-").unwrap_or(fname).to_string())
+    })
+}
+
+#[cfg(any(windows, test))]
+fn versions_differ(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (None, None) => false,
+        (Some(x), Some(y)) => {
+            let tx = parse_dot_version_tuple(x.trim().strip_prefix("Zalo-").unwrap_or(x.trim()));
+            let ty = parse_dot_version_tuple(y.trim().strip_prefix("Zalo-").unwrap_or(y.trim()));
+            match (tx, ty) {
+                (Some(vx), Some(vy)) => vx != vy,
+                _ => x.trim() != y.trim(),
+            }
+        }
+        _ => true,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn read_voip_runtime_manifest(dir: &Path) -> Option<VoipRuntimeManifest> {
+    let bytes = std::fs::read(dir.join(VOIP_RUNTIME_MANIFEST_FILE)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+#[cfg(any(windows, test))]
+fn voip_runtime_needs_refresh(
+    target_dir: &Path,
+    official_exe: &Path,
+    source_version: Option<&str>,
+) -> bool {
+    let Some(manifest) = read_voip_runtime_manifest(target_dir) else {
+        return true;
+    };
+    let Ok((official_size, official_modified_ms)) = file_size_and_modified_ms(official_exe) else {
+        return false;
+    };
+    versions_differ(source_version, manifest.source_version.as_deref())
+        || official_size != manifest.zalo_call_size
+        || official_modified_ms > manifest.zalo_call_modified_ms
+}
+
+#[cfg(windows)]
+fn discover_official_zalo_call_exe() -> Option<PathBuf> {
     let mut bases = Vec::new();
     if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
         bases.push(PathBuf::from(local).join("Programs").join("Zalo"));
@@ -198,10 +454,120 @@ pub fn discover_zalo_call_exe() -> Option<PathBuf> {
         .next()
 }
 
+#[cfg(windows)]
+fn discover_portable_voip_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?.join("voip");
+    is_voip_runtime_complete(&dir).then(|| dir.join("ZaloCall.exe"))
+}
+
+#[cfg(windows)]
+fn discover_private_voip_exe() -> Option<PathBuf> {
+    let dir = zalo_store::paths::peek_voip_dir()?;
+    is_voip_runtime_complete(&dir).then(|| dir.join("ZaloCall.exe"))
+}
+
+/// Ensures a private staged VoIP runtime is available when possible, syncing updates from official Zalo.
+pub fn ensure_private_voip_runtime() -> Option<PathBuf> {
+    #[cfg(not(windows))]
+    {
+        None
+    }
+    #[cfg(windows)]
+    {
+        use std::sync::OnceLock;
+        static STAGE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+        let _guard = STAGE_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        if let Some(p) = discover_portable_voip_exe() {
+            return Some(p);
+        }
+
+        let target_dir = zalo_store::paths::voip_dir().ok()?;
+        let official_opt = discover_official_zalo_call_exe();
+
+        if is_voip_runtime_complete(&target_dir) {
+            if let Some(ref official_exe) = official_opt
+                && let Some(official_dir) = official_exe.parent()
+            {
+                let src_ver = extract_zalo_version_from_path(official_exe);
+                if voip_runtime_needs_refresh(&target_dir, official_exe, src_ver.as_deref()) {
+                    match stage_private_voip_runtime_from_dir(
+                        official_dir,
+                        &target_dir,
+                        src_ver.as_deref(),
+                    ) {
+                        Ok(p) => {
+                            tracing::info!(path = %p.display(), "Refreshed private VoIP runtime");
+                            return Some(p);
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "Failed to refresh private VoIP runtime; using existing staged copy"
+                            );
+                        }
+                    }
+                }
+            }
+            return Some(target_dir.join("ZaloCall.exe"));
+        }
+
+        if let Some(official_exe) = official_opt {
+            if let Some(official_dir) = official_exe.parent() {
+                let src_ver = extract_zalo_version_from_path(&official_exe);
+                match stage_private_voip_runtime_from_dir(
+                    official_dir,
+                    &target_dir,
+                    src_ver.as_deref(),
+                ) {
+                    Ok(p) => {
+                        tracing::info!(path = %p.display(), "Staged private VoIP runtime");
+                        return Some(p);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            official = %official_exe.display(),
+                            "Failed to stage private VoIP runtime; falling back to official path"
+                        );
+                    }
+                }
+            }
+            return Some(official_exe);
+        }
+
+        None
+    }
+}
+
+/// Discovers an installed `ZaloCall.exe` across portable, private staged, and official Zalo directories.
+pub fn discover_zalo_call_exe() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        discover_portable_voip_exe()
+            .or_else(discover_private_voip_exe)
+            .or_else(discover_official_zalo_call_exe)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 pub fn default_voip_dump_dir() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
-        .filter(|v| !v.is_empty())
-        .map(|local| PathBuf::from(local).join("ZaloRust").join("voip_dumps"))
+    zalo_store::paths::app_data_dir()
+        .ok()
+        .map(|d| d.join("voip_dumps"))
+        .or_else(|| {
+            std::env::var_os("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .map(|local| PathBuf::from(local).join("ZaloRust").join("voip_dumps"))
+        })
 }
 
 fn resolve_dump_dir(cfg: &VoipInitConfig) -> PathBuf {
@@ -426,13 +792,58 @@ pub fn build_make_call_payload(
     })
 }
 
+fn extract_non_empty_json_id(val: Option<&serde_json::Value>) -> Option<String> {
+    match val {
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Some(serde_json::Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn normalize_callee_entry(entry: serde_json::Value) -> Option<serde_json::Value> {
+    match entry {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| {
+                serde_json::json!({
+                    "userId": trimmed,
+                    "avatar": "",
+                })
+            })
+        }
+        serde_json::Value::Number(n) => Some(serde_json::json!({
+            "userId": n.to_string(),
+            "avatar": "",
+        })),
+        serde_json::Value::Object(mut obj) => {
+            let user_id = extract_non_empty_json_id(obj.get("userId"))
+                .or_else(|| extract_non_empty_json_id(obj.get("uid")))
+                .or_else(|| extract_non_empty_json_id(obj.get("id")))?;
+            obj.remove("uid");
+            obj.remove("id");
+            obj.insert("userId".into(), serde_json::Value::String(user_id));
+            let avatar = obj
+                .get("avatar")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            obj.insert("avatar".into(), serde_json::Value::String(avatar));
+            Some(serde_json::Value::Object(obj))
+        }
+        _ => None,
+    }
+}
+
 /// Builds an IPC `"response"` frame aligned to `ZaloCall.exe` command & field names.
 pub fn build_response_payload(command: &str, mut data: serde_json::Value) -> serde_json::Value {
     let canonical_cmd = match command {
         "res_alias_name" | "getAliasName" => "getAliasName",
         "res_server_time" | "serverTime" => "serverTime",
-        "res_add_user" | "addUser" => "addUser",
-        "res_add_friend" | "addFriend" => "addFriend",
+        "res_add_user" | "addUser" | "res_add_friend" | "addFriend" => "addUser",
         other => other,
     };
 
@@ -448,22 +859,43 @@ pub fn build_response_payload(command: &str, mut data: serde_json::Value) -> ser
                     obj.remove("userId");
                 }
             }
-            "addUser" | "addFriend" => {
+            "addUser" => {
                 if !obj.contains_key("groupId") {
+                    if let Some(gid) = obj.remove("gid") {
+                        let normalized = extract_non_empty_json_id(Some(&gid)).unwrap_or_default();
+                        obj.insert("groupId".into(), serde_json::Value::String(normalized));
+                    } else {
+                        obj.insert("groupId".into(), serde_json::Value::String(String::new()));
+                    }
+                } else if obj.get("groupId").is_some_and(serde_json::Value::is_null) {
                     obj.insert("groupId".into(), serde_json::Value::String(String::new()));
                 }
-                if !obj.contains_key("calleeIds") {
-                    let mut ids = Vec::new();
-                    if let Some(uid) = obj
-                        .remove("uid")
-                        .or_else(|| obj.remove("userId"))
-                        .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
-                        .filter(|s| !s.is_empty())
-                    {
-                        ids.push(uid);
-                    }
-                    obj.insert("calleeIds".into(), serde_json::json!(ids));
-                }
+
+                let normalized_entries: Vec<serde_json::Value> =
+                    if let Some(serde_json::Value::Array(arr)) = obj.remove("calleeIds") {
+                        arr.into_iter().filter_map(normalize_callee_entry).collect()
+                    } else {
+                        let avatar = obj
+                            .remove("avatar")
+                            .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
+                            .unwrap_or_default();
+                        let uid = extract_non_empty_json_id(obj.get("userId"))
+                            .or_else(|| extract_non_empty_json_id(obj.get("uid")));
+                        obj.remove("uid");
+                        obj.remove("userId");
+                        uid.map(|id| {
+                            serde_json::json!({
+                                "userId": id,
+                                "avatar": avatar,
+                            })
+                        })
+                        .into_iter()
+                        .collect()
+                    };
+                obj.insert(
+                    "calleeIds".into(),
+                    serde_json::Value::Array(normalized_entries),
+                );
             }
             _ => {}
         }
@@ -779,20 +1211,40 @@ impl VoipBridge {
         );
     }
 
+    pub fn send_add_user_entries_response(
+        &self,
+        group_id: Option<&str>,
+        callee_entries: Vec<serde_json::Value>,
+    ) {
+        self.send_response(
+            "addUser",
+            serde_json::json!({
+                "groupId": group_id.map(str::trim).unwrap_or(""),
+                "calleeIds": callee_entries,
+            }),
+        );
+    }
+
     pub fn send_add_user_response(
         &self,
-        is_friend: bool,
+        _is_friend: bool,
         group_id: &str,
         callee_ids: Vec<String>,
     ) {
-        let cmd = if is_friend { "addFriend" } else { "addUser" };
-        self.send_response(
-            cmd,
-            serde_json::json!({
-                "groupId": group_id,
-                "calleeIds": callee_ids,
-            }),
-        );
+        let entries: Vec<serde_json::Value> = callee_ids
+            .into_iter()
+            .filter_map(|uid| {
+                let trimmed = uid.trim();
+                (!trimmed.is_empty()).then(|| {
+                    serde_json::json!({
+                        "userId": trimmed,
+                        "avatar": "",
+                    })
+                })
+            })
+            .collect();
+        let gid = group_id.trim();
+        self.send_add_user_entries_response((!gid.is_empty()).then_some(gid), entries);
     }
 
     pub fn send_end_call(&self) {
@@ -1746,18 +2198,41 @@ mod tests {
         );
         assert_eq!(add_user["command"], "addUser");
         assert_eq!(add_user["data"]["groupId"], "g-1");
-        assert_eq!(add_user["data"]["calleeIds"], serde_json::json!(["u-2", "u-3"]));
+        assert_eq!(
+            add_user["data"]["calleeIds"],
+            serde_json::json!([
+                {"userId": "u-2", "avatar": ""},
+                {"userId": "u-3", "avatar": ""}
+            ])
+        );
 
         let add_friend = build_response_payload(
             "addFriend",
             serde_json::json!({
                 "groupId": "g-2",
-                "calleeIds": ["u-4"],
+                "calleeIds": [{"userId": "u-4", "avatar": "https://ava/4.jpg"}],
             }),
         );
-        assert_eq!(add_friend["command"], "addFriend");
+        assert_eq!(add_friend["command"], "addUser");
         assert_eq!(add_friend["data"]["groupId"], "g-2");
-        assert_eq!(add_friend["data"]["calleeIds"], serde_json::json!(["u-4"]));
+        assert_eq!(
+            add_friend["data"]["calleeIds"],
+            serde_json::json!([{"userId": "u-4", "avatar": "https://ava/4.jpg"}])
+        );
+
+        let legacy_friend_single = build_response_payload(
+            "res_add_friend",
+            serde_json::json!({
+                "uid": "u-5",
+                "avatar": "https://ava/5.jpg",
+            }),
+        );
+        assert_eq!(legacy_friend_single["command"], "addUser");
+        assert_eq!(legacy_friend_single["data"]["groupId"], "");
+        assert_eq!(
+            legacy_friend_single["data"]["calleeIds"],
+            serde_json::json!([{"userId": "u-5", "avatar": "https://ava/5.jpg"}])
+        );
     }
 
     #[test]
@@ -2164,5 +2639,173 @@ mod tests {
         );
         assert!(child_res.is_err());
         assert!(started_child.elapsed() < std::time::Duration::from_secs(3));
+    }
+
+    fn make_unique_temp_dir(label: &str) -> PathBuf {
+        static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "zalorust_voip_test_{label}_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn voip_runtime_completeness_checks_all_core_files() {
+        let dir = make_unique_temp_dir("complete");
+        assert!(!is_voip_runtime_complete(&dir));
+
+        for rel in &VOIP_CORE_REQUIRED_FILES[..VOIP_CORE_REQUIRED_FILES.len() - 1] {
+            let p = join_rel_path(&dir, rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"test-core").unwrap();
+        }
+        assert!(!is_voip_runtime_complete(&dir));
+
+        let last = join_rel_path(
+            &dir,
+            VOIP_CORE_REQUIRED_FILES[VOIP_CORE_REQUIRED_FILES.len() - 1],
+        );
+        std::fs::create_dir_all(last.parent().unwrap()).unwrap();
+        std::fs::write(&last, b"test-qwindows").unwrap();
+        assert!(is_voip_runtime_complete(&dir));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage_private_voip_runtime_copies_manifest_and_detects_refresh() {
+        let src_dir = make_unique_temp_dir("stage_src");
+        let dst_dir = make_unique_temp_dir("stage_dst");
+
+        assert!(stage_private_voip_runtime_from_dir(&src_dir, &dst_dir, Some("26.11.12")).is_err());
+
+        for (idx, rel) in VOIP_RUNTIME_FILES.iter().enumerate() {
+            let p = join_rel_path(&src_dir, rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, format!("file-{idx}-{rel}").as_bytes()).unwrap();
+        }
+
+        let staged_exe =
+            stage_private_voip_runtime_from_dir(&src_dir, &dst_dir, Some("26.11.12")).unwrap();
+        assert_eq!(staged_exe, dst_dir.join("ZaloCall.exe"));
+        assert!(is_voip_runtime_complete(&dst_dir));
+
+        for (idx, rel) in VOIP_RUNTIME_FILES.iter().enumerate() {
+            let staged_file = join_rel_path(&dst_dir, rel);
+            assert!(staged_file.is_file(), "missing staged file {rel}");
+            assert_eq!(
+                std::fs::read(&staged_file).unwrap(),
+                format!("file-{idx}-{rel}").as_bytes()
+            );
+        }
+
+        let manifest = read_voip_runtime_manifest(&dst_dir).expect("manifest");
+        assert_eq!(manifest.source_version.as_deref(), Some("26.11.12"));
+        assert_eq!(manifest.staged_files, VOIP_RUNTIME_FILES.len());
+        assert!(!voip_runtime_needs_refresh(
+            &dst_dir,
+            &src_dir.join("ZaloCall.exe"),
+            Some("26.11.12")
+        ));
+        assert!(voip_runtime_needs_refresh(
+            &dst_dir,
+            &src_dir.join("ZaloCall.exe"),
+            Some("26.12.0")
+        ));
+
+        // Second pass with identical source skips unnecessary overwrite and keeps manifest valid.
+        let staged_exe_again =
+            stage_private_voip_runtime_from_dir(&src_dir, &dst_dir, Some("26.11.12")).unwrap();
+        assert_eq!(staged_exe_again, dst_dir.join("ZaloCall.exe"));
+
+        // Changing ZaloCall.exe size triggers refresh detection.
+        std::fs::write(src_dir.join("ZaloCall.exe"), b"updated-larger-zalocall-binary").unwrap();
+        assert!(voip_runtime_needs_refresh(
+            &dst_dir,
+            &src_dir.join("ZaloCall.exe"),
+            Some("26.11.12")
+        ));
+
+        // Missing manifest triggers refresh detection.
+        std::fs::remove_file(dst_dir.join(VOIP_RUNTIME_MANIFEST_FILE)).unwrap();
+        assert!(voip_runtime_needs_refresh(
+            &dst_dir,
+            &src_dir.join("ZaloCall.exe"),
+            Some("26.11.12")
+        ));
+
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&dst_dir);
+    }
+
+    #[test]
+    fn extract_zalo_version_from_path_parses_versioned_ancestor() {
+        let versioned = PathBuf::from("Programs")
+            .join("Zalo")
+            .join("Zalo-26.11.12")
+            .join("plugins")
+            .join("capture")
+            .join("ZaloCall.exe");
+        assert_eq!(
+            extract_zalo_version_from_path(&versioned).as_deref(),
+            Some("26.11.12")
+        );
+
+        let direct = PathBuf::from("Zalo")
+            .join("plugins")
+            .join("capture")
+            .join("ZaloCall.exe");
+        assert!(extract_zalo_version_from_path(&direct).is_none());
+    }
+
+    #[test]
+    fn add_user_response_helpers_emit_add_user_with_entries() {
+        let (bridge, out_rx, _weak) = new_test_bridge_with_rx(true);
+        bridge
+            .inner
+            .on_native_ready(serde_json::json!({"type": "update", "command": "init"}));
+        let _ = out_rx.try_recv();
+
+        bridge.send_add_user_response(true, "g-10", vec!["u-1".into(), "  ".into()]);
+        bridge.send_add_user_entries_response(
+            Some("g-20"),
+            vec![serde_json::json!({"userId": "u-2", "avatar": "https://ava/2.png"})],
+        );
+        bridge.send_add_user_entries_response(
+            None,
+            vec![serde_json::json!({"userId": "u-3", "avatar": ""})],
+        );
+
+        let mut frames = Vec::new();
+        while let Ok(WriterCmd::Frame(v)) = out_rx.try_recv() {
+            frames.push(v);
+        }
+        assert_eq!(frames.len(), 3);
+
+        assert_eq!(frames[0]["type"], "response");
+        assert_eq!(frames[0]["command"], "addUser");
+        assert_eq!(frames[0]["data"]["groupId"], "g-10");
+        assert_eq!(
+            frames[0]["data"]["calleeIds"],
+            serde_json::json!([{"userId": "u-1", "avatar": ""}])
+        );
+
+        assert_eq!(frames[1]["command"], "addUser");
+        assert_eq!(frames[1]["data"]["groupId"], "g-20");
+        assert_eq!(
+            frames[1]["data"]["calleeIds"],
+            serde_json::json!([{"userId": "u-2", "avatar": "https://ava/2.png"}])
+        );
+
+        assert_eq!(frames[2]["command"], "addUser");
+        assert_eq!(frames[2]["data"]["groupId"], "");
+        assert_eq!(
+            frames[2]["data"]["calleeIds"],
+            serde_json::json!([{"userId": "u-3", "avatar": ""}])
+        );
     }
 }

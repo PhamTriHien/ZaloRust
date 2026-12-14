@@ -767,6 +767,14 @@ pub fn tr<'a>(lang: &str, vi: &'a str) -> &'a str {
         "Đang chờ đối phương xác nhận mã hóa đầu cuối" => "Waiting for recipient to confirm end-to-end encryption",
         "Cuộc trò chuyện này đang được bảo vệ bằng mã hóa đầu cuối" => "This conversation is protected with end-to-end encryption",
         "Tính năng gọi chưa sẵn sàng trên thiết bị này" => "Calling is not ready on this device",
+        "Chỉ hỗ trợ ở chế độ Máy tính" => "Only supported in Desktop mode",
+        "Web (song song)" => "Web (side-by-side)",
+        "Đầy đủ tính năng gồm sao lưu sang điện thoại" => {
+            "Full features including backup to phone"
+        }
+        "Dùng song song với Zalo PC mà không bị đăng xuất" => {
+            "Use alongside Zalo PC without being signed out"
+        }
         "Đang gọi..." => "Calling...",
         "Đang gọi nhóm..." => "Group calling...",
         "Đang kết nối cuộc gọi..." => "Connecting call...",

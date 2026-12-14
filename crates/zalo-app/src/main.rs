@@ -62,6 +62,11 @@ fn load_saved_window_geometry() -> WindowGeometry {
 }
 
 fn main() -> eframe::Result {
+    if std::env::args_os().any(|arg| arg == "--unregister-uri") {
+        let _ = zalo_app::platform::set_zalo_uri_protocol_registered(false);
+        return Ok(());
+    }
+
     let Some(_single_instance) = zalo_app::platform::acquire_single_instance() else {
         return Ok(());
     };

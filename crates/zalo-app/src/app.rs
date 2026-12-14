@@ -1335,6 +1335,9 @@ impl ZaloApp {
                     self.apply_theme_if_changed(ctx);
                     self.sync_window_glass_backdrop();
                 }
+                AppEvent::SessionApiTypeChanged(api_type) => {
+                    self.state.active_api_type = api_type;
+                }
                 AppEvent::SessionHydrated {
                     self_uid,
                     self_user,

@@ -60,3 +60,10 @@ Name: "{autodesktop}\ZaloRust"; Filename: "{app}\ZaloRust.exe"; Tasks: desktopic
 
 [Run]
 Filename: "{app}\ZaloRust.exe"; Description: "{cm:LaunchProgram,ZaloRust}"; Flags: nowait postinstall skipifsilent
+
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\CLSID\{{A7D94B2E-6F31-4C8B-9E12-5D4A8C3F210B}"; Flags: uninsdeletekey dontcreatekey
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "ZaloRust"; Flags: uninsdeletevalue dontcreatekey
+
+[UninstallRun]
+Filename: "{app}\ZaloRust.exe"; Parameters: "--unregister-uri"; Flags: runhidden; RunOnceId: "UnregisterZaloUri"

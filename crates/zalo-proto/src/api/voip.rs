@@ -188,6 +188,25 @@ fn default_if_missing_or_null(
     }
 }
 
+fn has_truthy_extend_data(val: Option<&serde_json::Value>) -> bool {
+    match val {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::Number(n)) => {
+            if let Some(i) = n.as_i64() {
+                i != 0
+            } else if let Some(u) = n.as_u64() {
+                u != 0
+            } else {
+                n.as_f64().is_some_and(|f| f != 0.0)
+            }
+        }
+        Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+        Some(serde_json::Value::Array(arr)) => !arr.is_empty(),
+        Some(serde_json::Value::Object(map)) => !map.is_empty(),
+    }
+}
+
 fn build_voip_ipc_payload(
     spec: VoipEndpointSpec,
     data: &serde_json::Value,
@@ -213,7 +232,9 @@ fn build_voip_ipc_payload(
                 if is_missing_or_empty_str(obj.get("codec")) {
                     obj.insert("codec".to_string(), serde_json::json!(""));
                 }
-                default_if_missing_or_null(obj, "subCommand", serde_json::json!(3));
+                if has_truthy_extend_data(obj.get("extendData")) {
+                    default_if_missing_or_null(obj, "subCommand", serde_json::json!(3));
+                }
             }
             405 => {
                 rename_json_field(obj, "toId", "callerId");
@@ -232,7 +253,9 @@ fn build_voip_ipc_payload(
                 default_if_missing_or_null(obj, "status", serde_json::json!(3));
             }
             416 => {
-                default_if_missing_or_null(obj, "subCommand", serde_json::json!(3));
+                if has_truthy_extend_data(obj.get("extendData")) {
+                    default_if_missing_or_null(obj, "subCommand", serde_json::json!(3));
+                }
             }
             12043 | 12044 => {
                 rename_json_field(obj, "audioState", "audiostate");
@@ -611,7 +634,8 @@ mod tests {
         assert_eq!(p401_custom["codec"], "[\"opus\"]");
         assert_eq!(p401_custom["typeRequest"], 2);
 
-        // 402 maps session -> session_id, defaults codec: "" and subCommand: 3, and does not inject imei.
+        // 402 maps session -> session_id, defaults codec: "", does not inject imei,
+        // and omits subCommand unless extendData is truthy/non-empty.
         let p402 = build_voip_ipc_payload(
             voip_endpoint_for_ipc_cmd(402).unwrap(),
             &serde_json::json!({"callerId": "111", "callId": "c1", "status": 1, "session": "sess-9"}),
@@ -622,7 +646,59 @@ mod tests {
         assert!(p402.get("session").is_none());
         assert_eq!(p402["session_id"], "sess-9");
         assert_eq!(p402["codec"], "");
-        assert_eq!(p402["subCommand"], 3);
+        assert!(p402.get("subCommand").is_none());
+
+        for falsy_ext in [
+            serde_json::json!(null),
+            serde_json::json!(false),
+            serde_json::json!(""),
+            serde_json::json!("   "),
+            serde_json::json!(0),
+            serde_json::json!(0.0),
+            serde_json::json!({}),
+            serde_json::json!([]),
+        ] {
+            let p402_falsy = build_voip_ipc_payload(
+                voip_endpoint_for_ipc_cmd(402).unwrap(),
+                &serde_json::json!({
+                    "callerId": "111",
+                    "callId": "c1",
+                    "status": 1,
+                    "session": "sess-9",
+                    "extendData": falsy_ext,
+                }),
+                "imei-abc",
+            )
+            .unwrap();
+            assert!(p402_falsy.get("subCommand").is_none());
+        }
+
+        let p402_ext = build_voip_ipc_payload(
+            voip_endpoint_for_ipc_cmd(402).unwrap(),
+            &serde_json::json!({
+                "callerId": "111",
+                "callId": "c1",
+                "status": 1,
+                "session": "sess-9",
+                "extendData": "{\"k\":1}"
+            }),
+            "imei-abc",
+        )
+        .unwrap();
+        assert_eq!(p402_ext["subCommand"], 3);
+
+        let p402_explicit = build_voip_ipc_payload(
+            voip_endpoint_for_ipc_cmd(402).unwrap(),
+            &serde_json::json!({
+                "callerId": "111",
+                "callId": "c1",
+                "extendData": true,
+                "subCommand": 7
+            }),
+            "imei-abc",
+        )
+        .unwrap();
+        assert_eq!(p402_explicit["subCommand"], 7);
 
         // 405 maps toId -> callerId, injects imei, and defaults status: 0.
         let p405 = build_voip_ipc_payload(
@@ -683,7 +759,7 @@ mod tests {
         assert!(p409.get("toId").is_none());
         assert_eq!(p409["status"], 3);
 
-        // 416 injects imei and defaults subCommand: 3.
+        // 416 injects imei and omits subCommand unless extendData is truthy/non-empty.
         let p416 = build_voip_ipc_payload(
             voip_endpoint_for_ipc_cmd(416).unwrap(),
             &serde_json::json!({"calleeId": "222", "callId": "c1", "session": "s1"}),
@@ -691,8 +767,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(p416["imei"], "imei-abc");
-        assert_eq!(p416["subCommand"], 3);
+        assert!(p416.get("subCommand").is_none());
         assert_eq!(p416["session"], "s1");
+
+        let p416_falsy = build_voip_ipc_payload(
+            voip_endpoint_for_ipc_cmd(416).unwrap(),
+            &serde_json::json!({"calleeId": "222", "callId": "c1", "session": "s1", "extendData": ""}),
+            "imei-abc",
+        )
+        .unwrap();
+        assert!(p416_falsy.get("subCommand").is_none());
+
+        let p416_ext = build_voip_ipc_payload(
+            voip_endpoint_for_ipc_cmd(416).unwrap(),
+            &serde_json::json!({"calleeId": "222", "callId": "c1", "session": "s1", "extendData": {"mode": 1}}),
+            "imei-abc",
+        )
+        .unwrap();
+        assert_eq!(p416_ext["imei"], "imei-abc");
+        assert_eq!(p416_ext["subCommand"], 3);
+        assert_eq!(p416_ext["session"], "s1");
+
+        let p416_explicit = build_voip_ipc_payload(
+            voip_endpoint_for_ipc_cmd(416).unwrap(),
+            &serde_json::json!({"calleeId": "222", "callId": "c1", "extendData": 1, "subCommand": 9}),
+            "imei-abc",
+        )
+        .unwrap();
+        assert_eq!(p416_explicit["subCommand"], 9);
 
         // 12043 and 12044 map audioState/videoState -> audiostate/videostate, preserving all other fields.
         let p12043 = build_voip_ipc_payload(

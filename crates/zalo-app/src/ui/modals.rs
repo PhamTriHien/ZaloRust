@@ -6139,17 +6139,20 @@ fn draw_settings_modal(
                                 {
                                     settings_changed = true;
                                 }
-                                ui.add_space(6.0);
-                                if ui
-                                    .checkbox(
-                                        &mut state.settings.zalo_uri_registered,
-                                        tr(&lang, "Mở liên kết zalo:// bằng ứng dụng này"),
-                                    )
-                                    .changed()
+                                #[cfg(windows)]
                                 {
-                                    runtime.send(UiCommand::SetZaloUriProtocol(
-                                        state.settings.zalo_uri_registered,
-                                    ));
+                                    ui.add_space(6.0);
+                                    if ui
+                                        .checkbox(
+                                            &mut state.settings.zalo_uri_registered,
+                                            tr(&lang, "Mở liên kết zalo:// bằng ứng dụng này"),
+                                        )
+                                        .changed()
+                                    {
+                                        runtime.send(UiCommand::SetZaloUriProtocol(
+                                            state.settings.zalo_uri_registered,
+                                        ));
+                                    }
                                 }
                                 ui.add_space(12.0);
                                 ui.label(theme::semibold(
@@ -28782,6 +28785,11 @@ fn draw_account_switcher_modal(
                                                                 tr(&lang, "Đang dùng"),
                                                             );
                                                         }
+                                                        if acc.api_type
+                                                            == zalo_proto::version::DEFAULT_API_TYPE
+                                                        {
+                                                            draw_status_badge(ui, pal, "Web");
+                                                        }
                                                     });
                                                     let sub = if acc.last_active_ms > 0 {
                                                         format!(
@@ -32509,21 +32517,23 @@ fn draw_zcloud_backup_tab(
 
             ui.add_space(10.0);
             let uploading = state.zcloud.pc2mb_uploading;
+            let web_session = state.is_web_session();
+            let can_backup = !uploading && !web_session;
             let mut start_pc2mb = false;
             ui.horizontal_wrapped(|ui| {
-                let pc2mb_text_color = if uploading {
-                    pal.text_muted
-                } else {
+                let pc2mb_text_color = if can_backup {
                     Color32::WHITE
-                };
-                let pc2mb_fill = if uploading {
-                    pal.hover_bg
                 } else {
-                    pal.primary_btn_bg
+                    pal.text_muted
                 };
-                if ui
+                let pc2mb_fill = if can_backup {
+                    pal.primary_btn_bg
+                } else {
+                    pal.hover_bg
+                };
+                let backup_btn = ui
                     .add_enabled(
-                        !uploading,
+                        can_backup,
                         Button::new(theme::semibold(
                             tr(&lang, "Sao lưu sang điện thoại"),
                             12.5,
@@ -32531,18 +32541,23 @@ fn draw_zcloud_backup_tab(
                         ))
                         .fill(pc2mb_fill),
                     )
-                    .on_hover_cursor(if uploading {
-                        CursorIcon::Default
-                    } else {
+                    .on_hover_cursor(if can_backup {
                         CursorIcon::PointingHand
-                    })
-                    .clicked()
-                {
+                    } else {
+                        CursorIcon::Default
+                    });
+                let backup_btn = if web_session {
+                    backup_btn.on_disabled_hover_text(tr(&lang, "Chỉ hỗ trợ ở chế độ Máy tính"))
+                } else {
+                    backup_btn
+                };
+                if backup_btn.clicked() {
                     start_pc2mb = true;
                 }
 
-                let can_restore = state.zcloud.backup_metadata.is_some() && !uploading;
-                if ui
+                let can_restore =
+                    !web_session && state.zcloud.backup_metadata.is_some() && !uploading;
+                let restore_btn = ui
                     .add_enabled(
                         can_restore,
                         Button::new(theme::semibold(
@@ -32565,9 +32580,13 @@ fn draw_zcloud_backup_tab(
                         CursorIcon::PointingHand
                     } else {
                         CursorIcon::Default
-                    })
-                    .clicked()
-                {
+                    });
+                let restore_btn = if web_session {
+                    restore_btn.on_disabled_hover_text(tr(&lang, "Chỉ hỗ trợ ở chế độ Máy tính"))
+                } else {
+                    restore_btn
+                };
+                if restore_btn.clicked() {
                     runtime.send(UiCommand::TriggerZCloudBackupRestore);
                 }
             });

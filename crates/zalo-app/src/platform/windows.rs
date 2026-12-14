@@ -66,9 +66,9 @@ use windows::Win32::System::Ole::{
     DoDragDrop, IDropSource, IDropSource_Impl, OleInitialize, OleUninitialize,
 };
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
-    REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegOpenKeyExW, RegQueryValueExW,
-    RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ,
+    REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW,
+    RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::System::Threading::{
@@ -94,9 +94,9 @@ use windows::Win32::UI::Shell::{
     ILFindLastID, ILFree, IShellFolder, IShellLinkW, ITaskbarList3, KF_FLAG_DEFAULT, NIF_ICON,
     NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NIN_BALLOONHIDE, NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, SHBindToParent,
-    SHGetKnownFolderPath, SHGetPathFromIDListEx, SHParseDisplayName,
-    SetCurrentProcessExplicitAppUserModelID, Shell_NotifyIconW, ShellLink, TBPF_NOPROGRESS,
-    TBPF_NORMAL, TBPF_PAUSED, TaskbarList,
+    SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify, SHGetKnownFolderPath, SHGetPathFromIDListEx,
+    SHParseDisplayName, SetCurrentProcessExplicitAppUserModelID, Shell_NotifyIconW, ShellLink,
+    TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED, TaskbarList,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, BringWindowToTop, CreateIconFromResourceEx,
@@ -909,7 +909,21 @@ impl Drop for RegKeyGuard {
     }
 }
 
-fn reg_read_sz(hkey: HKEY, value_name: PCWSTR) -> Option<String> {
+fn reg_sz_is_expand(val_type: REG_VALUE_TYPE) -> Option<bool> {
+    match val_type {
+        REG_SZ => Some(false),
+        REG_EXPAND_SZ => Some(true),
+        _ => None,
+    }
+}
+
+fn reg_open_hkcu_read(subkey: PCWSTR) -> Option<RegKeyGuard> {
+    let mut hkey = HKEY::default();
+    let res = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey, Some(0), KEY_READ, &mut hkey) };
+    (res == ERROR_SUCCESS).then_some(RegKeyGuard(hkey))
+}
+
+fn reg_read_sz_with_type(hkey: HKEY, value_name: PCWSTR) -> Option<(String, bool)> {
     let mut val_type = REG_VALUE_TYPE::default();
     let mut cb_data = 0u32;
     let query_len = unsafe {
@@ -922,8 +936,12 @@ fn reg_read_sz(hkey: HKEY, value_name: PCWSTR) -> Option<String> {
             Some(&mut cb_data),
         )
     };
-    if query_len != ERROR_SUCCESS || val_type != REG_SZ || cb_data < 2 {
+    if query_len != ERROR_SUCCESS {
         return None;
+    }
+    let is_expand = reg_sz_is_expand(val_type)?;
+    if cb_data == 0 {
+        return Some((String::new(), is_expand));
     }
 
     let mut buf = vec![0u8; cb_data as usize];
@@ -937,9 +955,10 @@ fn reg_read_sz(hkey: HKEY, value_name: PCWSTR) -> Option<String> {
             Some(&mut cb_data),
         )
     };
-    if query_val != ERROR_SUCCESS || val_type != REG_SZ {
+    if query_val != ERROR_SUCCESS {
         return None;
     }
+    let is_expand = reg_sz_is_expand(val_type)?;
 
     let wide_len = (cb_data as usize / 2).min(buf.len() / 2);
     let words: Vec<u16> = buf[..wide_len * 2]
@@ -949,10 +968,19 @@ fn reg_read_sz(hkey: HKEY, value_name: PCWSTR) -> Option<String> {
         .map(|c| u16::from_le_bytes(*c))
         .take_while(|&ch| ch != 0)
         .collect();
-    Some(String::from_utf16_lossy(&words))
+    Some((String::from_utf16_lossy(&words), is_expand))
 }
 
-fn reg_write_sz(subkey: PCWSTR, value_name: PCWSTR, value: &str) -> Result<()> {
+fn reg_read_sz(hkey: HKEY, value_name: PCWSTR) -> Option<String> {
+    reg_read_sz_with_type(hkey, value_name).map(|(s, _)| s)
+}
+
+fn reg_write_sz_typed(
+    subkey: PCWSTR,
+    value_name: PCWSTR,
+    value: &str,
+    expand_sz: bool,
+) -> Result<()> {
     let wide = to_wide_null(value);
     let bytes = unsafe {
         std::slice::from_raw_parts(
@@ -982,7 +1010,8 @@ fn reg_write_sz(subkey: PCWSTR, value_name: PCWSTR, value: &str) -> Result<()> {
     }
     let _guard = RegKeyGuard(hkey);
 
-    let set_res = unsafe { RegSetValueExW(hkey, value_name, Some(0), REG_SZ, Some(bytes)) };
+    let reg_type = if expand_sz { REG_EXPAND_SZ } else { REG_SZ };
+    let set_res = unsafe { RegSetValueExW(hkey, value_name, Some(0), reg_type, Some(bytes)) };
     if set_res != ERROR_SUCCESS {
         return Err(anyhow!(
             "Không ghi được giá trị Registry (mã lỗi {})",
@@ -990,6 +1019,73 @@ fn reg_write_sz(subkey: PCWSTR, value_name: PCWSTR, value: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn reg_write_sz(subkey: PCWSTR, value_name: PCWSTR, value: &str) -> Result<()> {
+    reg_write_sz_typed(subkey, value_name, value, false)
+}
+
+fn reg_delete_value(subkey: PCWSTR, value_name: PCWSTR) -> Result<()> {
+    let mut hkey = HKEY::default();
+    let open_res = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey,
+            Some(0),
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+    };
+    if open_res == ERROR_FILE_NOT_FOUND {
+        return Ok(());
+    }
+    if open_res != ERROR_SUCCESS {
+        return Err(anyhow!(
+            "Không mở được khóa Registry (mã lỗi {})",
+            open_res.0
+        ));
+    }
+    let _guard = RegKeyGuard(hkey);
+
+    let del_res = unsafe { RegDeleteValueW(hkey, value_name) };
+    if del_res != ERROR_SUCCESS && del_res != ERROR_FILE_NOT_FOUND {
+        return Err(anyhow!(
+            "Không xóa được giá trị Registry (mã lỗi {})",
+            del_res.0
+        ));
+    }
+    Ok(())
+}
+
+fn reg_delete_tree_hkcu(subkey: PCWSTR, err_context: &str) -> Result<()> {
+    let res = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, subkey) };
+    if res != ERROR_SUCCESS && res != ERROR_FILE_NOT_FOUND {
+        return Err(anyhow!("{err_context} (mã lỗi {})", res.0));
+    }
+    Ok(())
+}
+
+fn notify_shell_assoc_changed() {
+    unsafe {
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ZaloUriBackup {
+    root_default: Option<String>,
+    root_default_expand: bool,
+    url_protocol: Option<String>,
+    default_icon: Option<String>,
+    default_icon_expand: bool,
+    command: String,
+    command_expand: bool,
+}
+
+fn zalo_uri_backup_path() -> Option<PathBuf> {
+    zalo_store::paths::app_data_dir()
+        .ok()
+        .map(|d| d.join("zalo_uri_backup.json"))
 }
 
 fn current_exe_clean_path() -> Result<String> {
@@ -1010,6 +1106,49 @@ fn format_zalo_uri_default_icon(exe_clean: &str) -> String {
     format!("\"{exe_clean}\",0")
 }
 
+fn extract_exe_from_uri_command(cmd: &str) -> Option<String> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        let exe = rest[..end].trim();
+        return (!exe.is_empty()).then(|| exe.to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let mut search_from = 0;
+    while let Some(rel_idx) = lower[search_from..].find(".exe") {
+        let end = search_from + rel_idx + 4;
+        let at_token_boundary = trimmed[end..]
+            .chars()
+            .next()
+            .is_none_or(char::is_whitespace);
+        if at_token_boundary {
+            let exe = trimmed[..end].trim();
+            if !exe.is_empty() {
+                return Some(exe.to_string());
+            }
+        }
+        search_from = end;
+    }
+    trimmed
+        .split_whitespace()
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn is_zalo_rust_uri_command(cmd: &str) -> bool {
+    let Some(exe) = extract_exe_from_uri_command(cmd) else {
+        return false;
+    };
+    Path::new(&exe)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("zalorust.exe"))
+}
+
 fn is_zalo_uri_command_for_exe(cmd: &str, exe_clean: &str) -> bool {
     let trimmed = cmd.trim();
     let exe_trimmed = exe_clean.trim();
@@ -1021,44 +1160,113 @@ fn is_zalo_uri_command_for_exe(cmd: &str, exe_clean: &str) -> bool {
     trimmed.eq_ignore_ascii_case(&expected_new) || trimmed.eq_ignore_ascii_case(&expected_legacy)
 }
 
-pub fn is_zalo_uri_protocol_registered() -> bool {
-    let mut root_key = HKEY::default();
-    if unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            ZALO_URI_SCHEME_KEY,
-            Some(0),
-            KEY_READ,
-            &mut root_key,
-        )
-    } != ERROR_SUCCESS
+fn read_current_zalo_uri_snapshot() -> Option<ZaloUriBackup> {
+    let root_key = reg_open_hkcu_read(ZALO_URI_SCHEME_KEY)?;
+    let (root_default, root_default_expand) =
+        match reg_read_sz_with_type(root_key.0, PCWSTR::null()) {
+            Some((val, expand)) => (Some(val), expand),
+            None => (None, false),
+        };
+    let url_protocol = reg_read_sz(root_key.0, w!("URL Protocol"));
+
+    let (default_icon, default_icon_expand) = match reg_open_hkcu_read(ZALO_URI_DEFAULT_ICON_KEY)
+        .and_then(|icon_key| reg_read_sz_with_type(icon_key.0, PCWSTR::null()))
     {
-        return false;
-    }
-    let _root_guard = RegKeyGuard(root_key);
-    if reg_read_sz(root_key, w!("URL Protocol")).is_none() {
-        return false;
+        Some((val, expand)) => (Some(val), expand),
+        None => (None, false),
+    };
+
+    let cmd_key = reg_open_hkcu_read(ZALO_URI_COMMAND_KEY)?;
+    let (command, command_expand) = reg_read_sz_with_type(cmd_key.0, PCWSTR::null())?;
+    if command.trim().is_empty() {
+        return None;
     }
 
-    let mut cmd_key = HKEY::default();
-    if unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            ZALO_URI_COMMAND_KEY,
-            Some(0),
-            KEY_READ,
-            &mut cmd_key,
-        )
-    } != ERROR_SUCCESS
-    {
+    Some(ZaloUriBackup {
+        root_default,
+        root_default_expand,
+        url_protocol,
+        default_icon,
+        default_icon_expand,
+        command,
+        command_expand,
+    })
+}
+
+fn read_current_zalo_uri_command() -> Option<String> {
+    let cmd_key = reg_open_hkcu_read(ZALO_URI_COMMAND_KEY)?;
+    reg_read_sz(cmd_key.0, PCWSTR::null())
+}
+
+fn load_valid_zalo_uri_backup(path: &Path) -> Option<ZaloUriBackup> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let backup: ZaloUriBackup = serde_json::from_str(&raw).ok()?;
+    if is_zalo_rust_uri_command(&backup.command) {
+        return None;
+    }
+    let exe = extract_exe_from_uri_command(&backup.command)?;
+    Path::new(&exe).is_file().then_some(backup)
+}
+
+fn restore_zalo_uri_backup(backup: &ZaloUriBackup) -> Result<()> {
+    match backup.root_default.as_deref() {
+        Some(val) => {
+            reg_write_sz_typed(
+                ZALO_URI_SCHEME_KEY,
+                PCWSTR::null(),
+                val,
+                backup.root_default_expand,
+            )?;
+        }
+        None => {
+            reg_delete_value(ZALO_URI_SCHEME_KEY, PCWSTR::null())?;
+        }
+    }
+    reg_write_sz(
+        ZALO_URI_SCHEME_KEY,
+        w!("URL Protocol"),
+        backup.url_protocol.as_deref().unwrap_or(""),
+    )?;
+    match backup.default_icon.as_deref() {
+        Some(icon) => {
+            reg_write_sz_typed(
+                ZALO_URI_DEFAULT_ICON_KEY,
+                PCWSTR::null(),
+                icon,
+                backup.default_icon_expand,
+            )?;
+        }
+        None => {
+            reg_delete_tree_hkcu(
+                ZALO_URI_DEFAULT_ICON_KEY,
+                "Không xóa được DefaultIcon của giao thức zalo://",
+            )?;
+        }
+    }
+    reg_write_sz_typed(
+        ZALO_URI_COMMAND_KEY,
+        PCWSTR::null(),
+        &backup.command,
+        backup.command_expand,
+    )?;
+    Ok(())
+}
+
+pub fn is_zalo_uri_protocol_registered() -> bool {
+    let Some(root_key) = reg_open_hkcu_read(ZALO_URI_SCHEME_KEY) else {
+        return false;
+    };
+    if reg_read_sz(root_key.0, w!("URL Protocol")).is_none() {
         return false;
     }
-    let _cmd_guard = RegKeyGuard(cmd_key);
-    let Some(cmd) = reg_read_sz(cmd_key, PCWSTR::null()) else {
+    let Some(cmd_key) = reg_open_hkcu_read(ZALO_URI_COMMAND_KEY) else {
+        return false;
+    };
+    let Some(cmd) = reg_read_sz(cmd_key.0, PCWSTR::null()) else {
         return false;
     };
     let Ok(exe_clean) = current_exe_clean_path() else {
-        return !cmd.trim().is_empty();
+        return false;
     };
     is_zalo_uri_command_for_exe(&cmd, &exe_clean)
 }
@@ -1066,21 +1274,55 @@ pub fn is_zalo_uri_protocol_registered() -> bool {
 pub fn set_zalo_uri_protocol_registered(enabled: bool) -> Result<()> {
     if enabled {
         let exe_clean = current_exe_clean_path()?;
+        if let Some(snap) = read_current_zalo_uri_snapshot()
+            && !is_zalo_uri_command_for_exe(&snap.command, &exe_clean)
+            && !is_zalo_rust_uri_command(&snap.command)
+            && let Some(backup_path) = zalo_uri_backup_path()
+        {
+            match serde_json::to_string_pretty(&snap) {
+                Ok(json) => {
+                    if let Err(err) = std::fs::write(&backup_path, json) {
+                        tracing::warn!(
+                            "Không thể lưu sao lưu giao thức zalo:// tại {}: {err}",
+                            backup_path.display()
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!("Không thể tuần tự hóa sao lưu giao thức zalo://: {err}");
+                }
+            }
+        }
+
         let command = format_zalo_uri_command(&exe_clean);
         let icon_val = format_zalo_uri_default_icon(&exe_clean);
         reg_write_sz(ZALO_URI_SCHEME_KEY, PCWSTR::null(), "URL:Zalo Protocol")?;
         reg_write_sz(ZALO_URI_SCHEME_KEY, w!("URL Protocol"), "")?;
         reg_write_sz(ZALO_URI_DEFAULT_ICON_KEY, PCWSTR::null(), &icon_val)?;
         reg_write_sz(ZALO_URI_COMMAND_KEY, PCWSTR::null(), &command)?;
+        notify_shell_assoc_changed();
         Ok(())
     } else {
-        let res = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, ZALO_URI_SCHEME_KEY) };
-        if res != ERROR_SUCCESS && res != ERROR_FILE_NOT_FOUND {
-            return Err(anyhow!(
-                "Không xóa được đăng ký giao thức zalo:// (mã lỗi {})",
-                res.0
-            ));
+        let current_cmd = read_current_zalo_uri_command();
+        if !is_zalo_uri_protocol_registered()
+            && !current_cmd.as_deref().is_some_and(is_zalo_rust_uri_command)
+        {
+            return Ok(());
         }
+
+        let backup_path = zalo_uri_backup_path();
+        if let Some(backup) = backup_path.as_deref().and_then(load_valid_zalo_uri_backup) {
+            restore_zalo_uri_backup(&backup)?;
+        } else {
+            reg_delete_tree_hkcu(
+                ZALO_URI_SCHEME_KEY,
+                "Không xóa được đăng ký giao thức zalo://",
+            )?;
+        }
+        if let Some(path) = backup_path {
+            let _ = std::fs::remove_file(path);
+        }
+        notify_shell_assoc_changed();
         Ok(())
     }
 }
@@ -6420,5 +6662,80 @@ mod tests {
         ));
         assert!(!is_zalo_uri_command_for_exe("", exe));
         assert!(!is_zalo_uri_command_for_exe(r#""C:\Program Files\ZaloRust\ZaloRust.exe" "--" "%1""#, ""));
+    }
+
+    #[test]
+    fn extract_exe_from_uri_command_parses_quoted_and_unquoted_paths() {
+        assert_eq!(
+            extract_exe_from_uri_command(r#""C:\Program Files\ZaloRust\ZaloRust.exe" "--" "%1""#),
+            Some(r"C:\Program Files\ZaloRust\ZaloRust.exe".to_string())
+        );
+        assert_eq!(
+            extract_exe_from_uri_command(r#"  "C:\Users\Demo\Zalo.exe" "%1"  "#),
+            Some(r"C:\Users\Demo\Zalo.exe".to_string())
+        );
+        assert_eq!(
+            extract_exe_from_uri_command(r#"C:\Program Files\Zalo\Zalo.EXE %1"#),
+            Some(r"C:\Program Files\Zalo\Zalo.EXE".to_string())
+        );
+        assert_eq!(
+            extract_exe_from_uri_command(r#"C:\dir.exe\Zalo.exe "%1""#),
+            Some(r"C:\dir.exe\Zalo.exe".to_string())
+        );
+        assert_eq!(
+            extract_exe_from_uri_command(r"my-launcher --open %1"),
+            Some("my-launcher".to_string())
+        );
+        assert_eq!(extract_exe_from_uri_command(""), None);
+        assert_eq!(extract_exe_from_uri_command("   "), None);
+        assert_eq!(extract_exe_from_uri_command(r#""   " "%1""#), None);
+        assert_eq!(extract_exe_from_uri_command(r#""C:\unclosed.exe"#), None);
+    }
+
+    #[test]
+    fn is_zalo_rust_uri_command_matches_only_zalorust_executable() {
+        assert!(is_zalo_rust_uri_command(
+            r#""C:\Program Files\ZaloRust\ZaloRust.exe" "--" "%1""#
+        ));
+        assert!(is_zalo_rust_uri_command(
+            r"C:\Portable Tools\ZALORUST.EXE %1"
+        ));
+        assert!(!is_zalo_rust_uri_command(
+            r#""C:\Users\Demo\AppData\Local\Programs\Zalo\Zalo.exe" "%1""#
+        ));
+        assert!(!is_zalo_rust_uri_command(
+            r#""C:\ZaloRust\Helper.exe" "%1""#
+        ));
+        assert!(!is_zalo_rust_uri_command(""));
+    }
+
+    #[test]
+    fn zalo_uri_backup_json_roundtrip_preserves_fields() {
+        let with_values = ZaloUriBackup {
+            root_default: Some("URL:Zalo Protocol".to_string()),
+            root_default_expand: false,
+            url_protocol: Some(String::new()),
+            default_icon: Some(r"%LOCALAPPDATA%\Programs\Zalo\Zalo.exe,0".to_string()),
+            default_icon_expand: true,
+            command: r#""%LOCALAPPDATA%\Programs\Zalo\Zalo.exe" "%1""#.to_string(),
+            command_expand: true,
+        };
+        let encoded = serde_json::to_string_pretty(&with_values).expect("serialize backup");
+        let decoded: ZaloUriBackup = serde_json::from_str(&encoded).expect("deserialize backup");
+        assert_eq!(decoded, with_values);
+
+        let minimal = ZaloUriBackup {
+            root_default: None,
+            root_default_expand: false,
+            url_protocol: None,
+            default_icon: None,
+            default_icon_expand: false,
+            command: r#""C:\Apps\Zalo\Zalo.exe" "%1""#.to_string(),
+            command_expand: false,
+        };
+        let min_encoded = serde_json::to_string(&minimal).expect("serialize minimal backup");
+        let min_decoded: ZaloUriBackup =
+            serde_json::from_str(&min_encoded).expect("deserialize minimal backup");
+        assert_eq!(min_decoded, minimal);
     }
 }

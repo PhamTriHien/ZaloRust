@@ -11,7 +11,7 @@ use zalo_proto::SupportCountry;
 
 use crate::i18n::tr;
 use crate::runtime::RuntimeHandle;
-use crate::state::{AppState, AuthPhase, LoginMethod, UiCommand};
+use crate::state::{AppState, AuthPhase, LoginMethod, QrSessionMode, UiCommand};
 use crate::theme::{self, ThemeMode, ZaloPalette};
 use crate::ui::avatar;
 use crate::ui::icons::{self, IconKind};
@@ -475,7 +475,13 @@ fn draw_saved_accounts_strip(
                                 acc.display_name.clone()
                             };
                             let is_active = active_uid.as_deref() == Some(acc.uid.as_str());
-                            let pill_w = 154.0_f32.min((inner_w - 8.0).max(112.0));
+                            let is_web = acc.api_type == zalo_proto::version::DEFAULT_API_TYPE;
+                            let pill_w = if is_web {
+                                178.0_f32
+                            } else {
+                                154.0_f32
+                            }
+                            .min((inner_w - 8.0).max(112.0));
                             let pill_h = 34.0_f32;
                             let (rect, resp) = ui.allocate_exact_size(
                                 Vec2::new(pill_w, pill_h),
@@ -563,6 +569,19 @@ fn draw_saved_accounts_strip(
                                 false,
                                 bg,
                             );
+                            if is_web {
+                                Frame::new()
+                                    .fill(if is_active {
+                                        pal.card_bg
+                                    } else {
+                                        pal.selected_bg
+                                    })
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::symmetric(5, 1))
+                                    .show(&mut pill_ui, |ui| {
+                                        ui.label(theme::semibold("Web", 10.0, pal.accent_blue));
+                                    });
+                            }
                             pill_ui.add(
                                 Label::new(
                                     RichText::new(&label_name)
@@ -851,6 +870,102 @@ fn draw_method_tabs(
         });
 }
 
+fn draw_qr_session_mode_selector(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    runtime: &RuntimeHandle,
+    pal: &ZaloPalette,
+    inner_w: f32,
+    lang: &str,
+) {
+    let dark_surface = theme::resolve_dark_mode(state.theme);
+    let scale = theme::current_font_scale().max(1.0);
+    let row_h = (28.0 * scale).round();
+    let modes = [
+        (
+            QrSessionMode::Desktop,
+            tr(lang, "Máy tính"),
+            tr(lang, "Đầy đủ tính năng gồm sao lưu sang điện thoại"),
+        ),
+        (
+            QrSessionMode::Web,
+            tr(lang, "Web (song song)"),
+            tr(lang, "Dùng song song với Zalo PC mà không bị đăng xuất"),
+        ),
+    ];
+    Frame::new()
+        .fill(pal.input_bg)
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::same(3))
+        .stroke(Stroke::new(1.0, pal.border))
+        .show(ui, |ui| {
+            let container_w = (inner_w - 6.0).max(160.0);
+            let gap = 4.0;
+            let btn_w = ((container_w - gap) / 2.0).max(60.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(container_w, row_h),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::splat(gap);
+                    let pill_idx = ui.painter().add(egui::Shape::Noop);
+                    let mut active_rect: Option<Rect> = None;
+                    for (mode, label, tooltip) in modes {
+                        let active = state.password_login.qr_session_mode == mode;
+                        let text = if active {
+                            theme::semibold(label, 11.5, pal.accent_blue)
+                        } else {
+                            theme::regular(label, 11.5, pal.text_secondary)
+                        };
+                        let resp = ui
+                            .add(
+                                egui::Button::new(text)
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(Vec2::new(btn_w, row_h)),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(tooltip);
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, label)
+                        });
+                        motion::paint_press_feedback(ui, &resp, 6.0, dark_surface);
+                        if resp.clicked() && !active {
+                            state.password_login.qr_session_mode = mode;
+                            runtime.send(UiCommand::SetQrSessionMode(mode));
+                        }
+                        if state.password_login.qr_session_mode == mode {
+                            active_rect = Some(resp.rect);
+                        }
+                    }
+                    if let Some(target_rect) = active_rect {
+                        let (pill_left, pill_right) = motion::slide_range(
+                            ui.ctx(),
+                            Id::unique("qr_session_mode_slide"),
+                            target_rect.left(),
+                            target_rect.right(),
+                            motion::DUR_TAB_SLIDE,
+                        );
+                        let pill_rect = Rect::from_min_max(
+                            pos2(pill_left, target_rect.top()),
+                            pos2(pill_right, target_rect.bottom()),
+                        );
+                        ui.painter().set(
+                            pill_idx,
+                            egui::Shape::Rect(egui::epaint::RectShape::new(
+                                pill_rect,
+                                CornerRadius::same(6),
+                                pal.card_bg,
+                                Stroke::new(1.0, pal.border),
+                                StrokeKind::Inside,
+                            )),
+                        );
+                    }
+                },
+            );
+        });
+}
+
 fn draw_qr_phase(
     ui: &mut egui::Ui,
     state: &mut AppState,
@@ -861,6 +976,10 @@ fn draw_qr_phase(
     inner_w: f32,
 ) {
     let lang = state.settings.ui_language.clone();
+    if !matches!(phase, AuthPhase::QrScanned { .. }) {
+        draw_qr_session_mode_selector(ui, state, runtime, pal, inner_w, &lang);
+        ui.add_space(12.0);
+    }
     match phase {
         AuthPhase::QrGenerating => {
             Frame::new()

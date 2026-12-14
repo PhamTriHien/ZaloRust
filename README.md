@@ -11,7 +11,7 @@ The workspace (`edition = "2024"`, `rust-version = "1.95"`) is organized into th
 Pure-Rust implementation of the Zalo Web / Desktop wire protocol, cryptography, and REST/WebSocket APIs:
 
 - **HTTP & Version Discovery**: `ZaloClient` with multi-domain `CookieJar`, `ParamsEncryptor` (`zcid`, `zcid_ext`, `signkey`), AES-CBC payload encryption, and dynamic `chat.zalo.me` `zpw_ver` / `zpw_type` bundle detection with active-session and cached bundle fallback (`version.rs`).
-- **Authentication**: QR login, saved-session restoration, and password/OTP/captcha/security-question login flows (`auth.rs`).
+- **Authentication**: QR login supporting both Desktop mode (`zpw_type = 24`, default with full features including PC2MB backup) and optional Web mode (`zpw_type = 30`, runs alongside Official Zalo PC without session kickout), saved-session restoration, and password/OTP/captcha/security-question login flows (`auth.rs`).
 - **Real-Time WebSocket**: AES-GCM + zlib frame decoding and automatic reconnect/endpoint rotation handling messages, typing, reactions, delivered/seen receipts, recalls, group/friend events, and upload `file_done` callbacks (`ws.rs`).
 - **End-to-End Encryption (`signal.rs`, `api/e2ee.rs`)**:
   - 1-1 Signal E2EE using X3DH and Double Ratchet (`PreKeyWhisperMessage`, `WhisperMessage`) plus linear/block-CTR media encryption.
@@ -32,10 +32,10 @@ Local storage, encryption vaults, and media cache layer:
 
 Native desktop client (`ZaloRust`) built with `eframe` / `egui 0.37` and `wgpu`:
 
-- **Cross-Platform Graphics & OS Integration**: DX12 / Vulkan / DWM Glass & WinRT desktop features on Windows, Metal on macOS, Vulkan / GL on Linux, and cross-platform clipboard support.
+- **Cross-Platform Graphics & OS Integration**: DX12 / Vulkan / DWM Glass, WinRT desktop features, and ownership-safe `zalo://` URI backup/restore on Windows, Metal on macOS, Vulkan / GL on Linux, and cross-platform clipboard support.
 - **Messaging & E2EE (`e2ee_service.rs`, `runtime.rs`)**: Live WebSocket reconnect/recovery, 1-1 and Group E2EE session management, replies, reactions, recall/delete, forwarding, rich text/mentions, stickers, polls, and attachments.
 - **ZCloud (`zcloud_service.rs`)**: Personal Cloud sync, RSA key setup/unlock, ZFamily usage views, conversation/item pinning, and backup workflows.
-- **VoIP Bridge (`voip_bridge.rs`)**: Communicates with an installed official `ZaloCall.exe` sidecar over encrypted Named Pipes on Windows.
+- **VoIP Bridge (`voip_bridge.rs`)**: Communicates with `ZaloCall.exe` over encrypted Named Pipes on Windows using a private isolated runtime directory (`%LOCALAPPDATA%\ZaloRust\voip\` or portable `<exe_dir>\voip\`, staged automatically on first run from an existing Zalo installation when available) so calling continues working independently if Official Zalo PC is removed.
 
 ## Releases & Verification
 
@@ -63,6 +63,6 @@ cargo build --release --workspace
 
 ## Excluded / External Scopes
 
-- **VoIP Binaries**: Voice and video calls delegate directly to an installed official `ZaloCall.exe` rather than reimplementing proprietary WebRTC media engines (`ZaviMeet.exe` is excluded).
+- **VoIP Binaries**: Zero proprietary binaries are bundled in the repository; on Windows, voice and video calls delegate to `ZaloCall.exe` staged from an existing Zalo installation into ZaloRust's private isolated runtime directory (`%LOCALAPPDATA%\ZaloRust\voip\` or `<exe_dir>\voip\`) rather than reimplementing proprietary WebRTC media engines (`ZaviMeet.exe` is excluded).
 - **LAN Peer Discovery**: `/api/lan/*` endpoints are omitted because LAN peer discovery is disabled upstream by Zalo (`isOffLanFriends: true`).
 - **Close Friends ("Bạn thân")**: Interactive close-friend toggles are omitted because the feature is disabled upstream by Zalo (`isOffCloseFriendFeature: true`); use conversation labels ("Phân loại") instead.

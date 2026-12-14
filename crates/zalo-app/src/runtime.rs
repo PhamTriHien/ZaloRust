@@ -24,7 +24,9 @@ use zalo_proto::signal::{
     attach_e2esession_to_url, decrypt_media_by_url, extract_e2esession_params,
     strip_e2esession_from_url,
 };
-use zalo_proto::version::{DESKTOP_USER_AGENT, DESKTOP_WIN_API_VERSION, desktop_computer_name};
+use zalo_proto::version::{
+    DESKTOP_USER_AGENT, DESKTOP_WIN_API_TYPE, DESKTOP_WIN_API_VERSION, desktop_computer_name,
+};
 use zalo_proto::models::{
     AccountSettings, ArchivedChatItem, AttachmentInput, AutoReplyItem, AvatarSize, BoardTopic,
     CLOUD_MSG_SRC_BACKGROUND, CLOUD_MSG_SRC_LOADMORE, CLOUD_MSG_SRC_OVERFLOW,
@@ -64,18 +66,18 @@ use crate::state::{
     ActiveMessageEffect, AppEvent, AppSettings, AppState, AuthPhase, CallSignalingAction,
     ConvListBannerState, CustomStickerItem, DELIVERY_FAILED, DocumentPreviewMeta,
     IncomingFriendRequest, LoadedImage, LoginMethod, MobileSyncPhase, ProfileExtraCache,
-    RightDrawerMediaTab, SearchDateFilter, SearchTypeFilter, ThreadKey, ThreadStorageEntry,
-    TodoFilterTab, TransferItem, UiCommand, WsConnectionStatus, ZCloudMediaFilter,
-    account_setting_value, apply_account_setting_value, bake_annotations_onto_rgba,
-    best_sticker_detail_url, crop_rgba_bytes, db_msg_key, decode_animated_image,
-    decode_rgba_image, is_image_filename, normalize_epoch_ms, parse_message_attachment,
-    sticker_animation_meta,
+    QrSessionMode, RightDrawerMediaTab, SearchDateFilter, SearchTypeFilter, ThreadKey,
+    ThreadStorageEntry, TodoFilterTab, TransferItem, UiCommand, WsConnectionStatus,
+    ZCloudMediaFilter, account_setting_value, apply_account_setting_value,
+    bake_annotations_onto_rgba, best_sticker_detail_url, crop_rgba_bytes, db_msg_key,
+    decode_animated_image, decode_rgba_image, is_image_filename, normalize_epoch_ms,
+    parse_message_attachment, sticker_animation_meta,
 };
 use crate::theme::ThemeMode;
 use crate::ui::emoticons::slice_sprite_sheet_frames;
 use crate::voip_bridge::{
     VoipBridge, VoipBridgeEvent, VoipCalConfig, VoipCallType, VoipInitConfig,
-    default_voip_dump_dir, discover_zalo_call_exe,
+    default_voip_dump_dir, discover_zalo_call_exe, ensure_private_voip_runtime,
 };
 use crate::zcloud_service::ZCloudService;
 
@@ -848,7 +850,8 @@ fn ensure_voip_bridge_raw(
     {
         return Ok(existing.clone());
     }
-    let exe_path = discover_zalo_call_exe()
+    let exe_path = ensure_private_voip_runtime()
+        .or_else(discover_zalo_call_exe)
         .ok_or_else(|| anyhow::anyhow!("Chưa tìm thấy thành phần gọi thoại trên máy."))?;
     let uid = client.uid().to_string();
     let name = self_user
@@ -1089,35 +1092,122 @@ fn handle_voip_bridge_event(
                 bridge.send_server_time_response(Utc::now().timestamp_millis());
             }
         }
-        VoipBridgeEvent::RequestAddUser { is_friend, data } => {
+        VoipBridgeEvent::RequestAddUser {
+            is_friend: _is_friend,
+            data,
+        } => {
             let Some(bridge) = active_bridge else {
                 return;
             };
             let client = sess.client.clone();
+            let db_clone = db.clone();
             tokio::spawn(async move {
-                let fid = json_id_str(data.get("uid").or_else(|| data.get("userId")));
-                let gid = json_id_str(data.get("groupId").or_else(|| data.get("gid")))
-                    .unwrap_or_default();
-                let mut callee_ids: Vec<String> = data
-                    .get("calleeIds")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|it| json_id_str(Some(it)))
-                            .collect()
+                let extract_entry_id = |it: &serde_json::Value| -> Option<String> {
+                    json_id_str(Some(it)).or_else(|| {
+                        it.as_object().and_then(|obj| {
+                            json_id_str(
+                                obj.get("userId")
+                                    .or_else(|| obj.get("uid"))
+                                    .or_else(|| obj.get("id")),
+                            )
+                        })
                     })
-                    .unwrap_or_default();
-                if let Some(ref f) = fid
-                    && !callee_ids.contains(f)
+                };
+                let mut fids: Vec<String> = Vec::new();
+                let mut seen = HashSet::new();
+                let mut push_unique = |id: String| {
+                    if seen.insert(id.clone()) {
+                        fids.push(id);
+                    }
+                };
+                let mut from_partners = false;
+                if let Some(arr) = data.get("partners").and_then(|v| v.as_array()) {
+                    for it in arr {
+                        if let Some(id) = extract_entry_id(it) {
+                            from_partners = true;
+                            push_unique(id);
+                        }
+                    }
+                }
+                if let Some(arr) = data.get("calleeIds").and_then(|v| v.as_array()) {
+                    for it in arr {
+                        if let Some(id) = extract_entry_id(it) {
+                            push_unique(id);
+                        }
+                    }
+                }
+                if let Some(fid) =
+                    json_id_str(data.get("uid")).or_else(|| json_id_str(data.get("userId")))
                 {
-                    callee_ids.push(f.clone());
+                    push_unique(fid);
                 }
-                if !callee_ids.is_empty() || !gid.is_empty() {
-                    let fids: Vec<String> = callee_ids.clone();
-                    let gids = (!gid.is_empty()).then_some(gid.clone()).into_iter().collect::<Vec<_>>();
-                    let _ = client.resolve_znoise(&fids, &gids).await;
-                }
-                bridge.send_add_user_response(is_friend, &gid, callee_ids);
+                let gid = json_id_str(data.get("groupId"))
+                    .or_else(|| json_id_str(data.get("gid")))
+                    .unwrap_or_default();
+
+                let resolved = if !fids.is_empty() || !gid.is_empty() {
+                    let gids: Vec<String> = (!gid.is_empty())
+                        .then_some(gid.clone())
+                        .into_iter()
+                        .collect();
+                    client.resolve_znoise(&fids, &gids).await.ok()
+                } else {
+                    None
+                };
+
+                let resolved_uids: Vec<String> = match resolved
+                    .as_ref()
+                    .and_then(|res| res.get("fids"))
+                    .and_then(|v| v.as_array())
+                {
+                    Some(arr) => {
+                        let mut out = Vec::new();
+                        let mut seen_out = HashSet::new();
+                        for it in arr {
+                            if let Some(uid) = json_id_str(Some(it))
+                                && seen_out.insert(uid.clone())
+                            {
+                                out.push(uid);
+                            }
+                        }
+                        out
+                    }
+                    None => {
+                        if from_partners {
+                            Vec::new()
+                        } else {
+                            fids
+                        }
+                    }
+                };
+
+                let resolved_gid = resolved
+                    .as_ref()
+                    .and_then(|res| res.get("gids"))
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| json_id_str(arr.first()))
+                    .unwrap_or(gid);
+
+                let callee_entries: Vec<serde_json::Value> = resolved_uids
+                    .into_iter()
+                    .map(|uid| {
+                        let avatar = db_clone
+                            .get_user(&uid)
+                            .ok()
+                            .flatten()
+                            .map(|u| u.avatar)
+                            .unwrap_or_default();
+                        serde_json::json!({
+                            "userId": uid,
+                            "avatar": avatar,
+                        })
+                    })
+                    .collect();
+
+                bridge.send_add_user_entries_response(
+                    (!resolved_gid.is_empty()).then_some(resolved_gid.as_str()),
+                    callee_entries,
+                );
             });
         }
         VoipBridgeEvent::RequestUploadLog { is_group, data } => {
@@ -5946,6 +6036,19 @@ async fn run_coordinator(
     let mut active: Option<ActiveSession> = None;
     let mut bg_trim_ticks: u32 = 0;
 
+    {
+        let boot_voip_tx = event_tx.clone();
+        let boot_voip_ctx = egui_ctx.clone();
+        tokio::task::spawn_blocking(move || {
+            let staged = ensure_private_voip_runtime();
+            let _ = boot_voip_tx.send(AppEvent::VoipAvailability {
+                available: staged.is_some(),
+                exe_path: staged.map(|p| p.display().to_string()),
+            });
+            boot_voip_ctx.request_repaint();
+        });
+    }
+
     start_session_restore(
         &db,
         &vault,
@@ -10204,6 +10307,21 @@ async fn run_coordinator(
                             );
                         }
                     }
+                    UiCommand::SetQrSessionMode(mode) => {
+                        if auth_state.qr_session_mode != mode {
+                            auth_state.qr_session_mode = mode;
+                            if active.is_none() && !auth_state.restore_in_flight {
+                                start_qr_login(
+                                    &db,
+                                    &vault,
+                                    pending_add_new_account,
+                                    &mut auth_state,
+                                    &auth_deps,
+                                    &emit,
+                                );
+                            }
+                        }
+                    }
                     UiCommand::SwitchLoginMethod(method) => match method {
                         LoginMethod::PhonePassword => {
                             auth_state.cancel_qr();
@@ -11737,6 +11855,7 @@ enum InternalEvent {
 
 struct AuthFlowState {
     qr_session: Option<QrLoginSession>,
+    qr_session_mode: QrSessionMode,
     qr_generation: u64,
     restore_generation: u64,
     restore_in_flight: bool,
@@ -11753,6 +11872,7 @@ impl AuthFlowState {
         known_countries.extend(defaults.countries);
         Self {
             qr_session: None,
+            qr_session_mode: QrSessionMode::Desktop,
             qr_generation: 0,
             restore_generation: 0,
             restore_in_flight: false,
@@ -12290,6 +12410,7 @@ fn start_session_restore(
                     groups,
                 });
             }
+            emit(AppEvent::SessionApiTypeChanged(creds.api_type));
             record_saved_account_and_emit(
                 &creds.uid,
                 &creds.display_name,
@@ -12689,18 +12810,25 @@ fn start_qr_login(
     auth_state.cancel_qr();
     let gen_id = auth_state.qr_generation;
     emit(AppEvent::AuthPhaseChanged(AuthPhase::QrGenerating));
-    let (handle, mut rx) = QrLoginSession::start_desktop(DesktopQrLoginConfig {
-        user_agent: Some(DESKTOP_USER_AGENT.to_string()),
-        language: Some("vi".to_string()),
-        imei: Some(load_or_create_desktop_imei(db)),
-        computer_name: Some(desktop_computer_name()),
-        logged_uids: if is_adding_new {
-            Vec::new()
-        } else {
-            resolve_logged_uids(vault)
-        },
-        proxy_url: non_empty_proxy(&auth_state.current_proxy),
-    });
+    let (handle, mut rx) = match auth_state.qr_session_mode {
+        QrSessionMode::Desktop => QrLoginSession::start_desktop(DesktopQrLoginConfig {
+            user_agent: Some(DESKTOP_USER_AGENT.to_string()),
+            language: Some("vi".to_string()),
+            imei: Some(load_or_create_desktop_imei(db)),
+            computer_name: Some(desktop_computer_name()),
+            logged_uids: if is_adding_new {
+                Vec::new()
+            } else {
+                resolve_logged_uids(vault)
+            },
+            proxy_url: non_empty_proxy(&auth_state.current_proxy),
+        }),
+        QrSessionMode::Web => QrLoginSession::start_with_proxy(
+            None,
+            Some("vi".to_string()),
+            non_empty_proxy(&auth_state.current_proxy).as_deref(),
+        ),
+    };
     let tx = deps.internal_tx.clone();
     tokio::spawn(async move {
         while let Some(ev) = rx.recv().await {
@@ -15698,6 +15826,9 @@ async fn activate_client(
         users,
         groups,
     });
+    emit(AppEvent::SessionApiTypeChanged(
+        client.session().api_version.api_type,
+    ));
     record_saved_account_and_emit(
         &self_uid,
         self_user_proto.as_ref().map(best_user_name).as_deref().unwrap_or(""),
@@ -15913,6 +16044,16 @@ async fn activate_client(
     emit(AppEvent::VoipAvailability {
         available: voip_exe.is_some(),
         exe_path: voip_exe.map(|p| p.display().to_string()),
+    });
+    let stage_tx = session_event_tx.clone();
+    let stage_ctx = egui_ctx.clone();
+    tokio::task::spawn_blocking(move || {
+        let staged = ensure_private_voip_runtime();
+        let _ = stage_tx.send(AppEvent::VoipAvailability {
+            available: staged.is_some(),
+            exe_path: staged.map(|p| p.display().to_string()),
+        });
+        stage_ctx.request_repaint();
     });
     let voip_bridge = Arc::new(std::sync::Mutex::new(None));
     let voip_active_call = Arc::new(std::sync::Mutex::new(None));
@@ -40595,6 +40736,22 @@ async fn handle_authenticated_cmd(
             });
         }
         UiCommand::StartZCloudPc2MbBackup => {
+            if sess.client.session().api_version.api_type != DESKTOP_WIN_API_TYPE {
+                emit(AppEvent::ZCloudBackupStatusUpdated(None));
+                emit(AppEvent::ZCloudPc2MbFinished {
+                    metadata: None,
+                    error: Some(
+                        "Sao lưu sang điện thoại chỉ hỗ trợ khi đăng nhập chế độ Máy tính."
+                            .to_string(),
+                    ),
+                });
+                emit(AppEvent::Toast {
+                    text: "Sao lưu sang điện thoại chỉ hỗ trợ khi đăng nhập chế độ Máy tính."
+                        .into(),
+                    is_error: true,
+                });
+                return;
+            }
             let zc = sess.zcloud.clone();
             let tx_clone = event_tx.clone();
             let ctx_clone = egui_ctx.clone();
@@ -40639,6 +40796,18 @@ async fn handle_authenticated_cmd(
             });
         }
         UiCommand::TriggerZCloudBackupRestore => {
+            if sess.client.session().api_version.api_type != DESKTOP_WIN_API_TYPE {
+                emit(AppEvent::ZCloudError(
+                    "Khôi phục sao lưu trên điện thoại chỉ hỗ trợ khi đăng nhập chế độ Máy tính."
+                        .to_string(),
+                ));
+                emit(AppEvent::Toast {
+                    text: "Khôi phục sao lưu trên điện thoại chỉ hỗ trợ khi đăng nhập chế độ Máy tính."
+                        .into(),
+                    is_error: true,
+                });
+                return;
+            }
             let zc = sess.zcloud.clone();
             let tx_clone = event_tx.clone();
             let ctx_clone = egui_ctx.clone();
@@ -40664,6 +40833,7 @@ async fn handle_authenticated_cmd(
             });
         }
         UiCommand::RestartQrLogin
+        | UiCommand::SetQrSessionMode(_)
         | UiCommand::SwitchLoginMethod(_)
         | UiCommand::LoadSupportCountries
         | UiCommand::RefreshLoginCaptcha
