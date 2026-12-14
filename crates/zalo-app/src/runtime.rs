@@ -5320,6 +5320,101 @@ fn collect_watched_threads_with_active(
     keys
 }
 
+fn maybe_spawn_ws_media_auto_download(
+    msg: &DbMessage,
+    settings: &AppSettings,
+    cache: &MediaCache,
+    write_cnt: &Arc<AtomicU64>,
+    last_prune: &Arc<AtomicI64>,
+    event_tx: &mpsc::UnboundedSender<AppEvent>,
+    egui_ctx: &egui::Context,
+) {
+    if settings.auto_download_max_mb == 0
+        || msg.is_recalled
+        || !matches!(
+            msg.msg_type.as_str(),
+            "chat.photo" | "chat.video.msg" | "share.file" | "chat.voice"
+        )
+    {
+        return;
+    }
+    let att = parse_message_attachment(msg);
+    let max_bytes = u64::from(settings.auto_download_max_mb) * 1024 * 1024;
+    let within_limit = (att.file_size > 0 && att.file_size <= max_bytes)
+        || (att.file_size == 0 && matches!(msg.msg_type.as_str(), "chat.photo" | "chat.voice"));
+    if !within_limit {
+        return;
+    }
+    let is_photo = msg.msg_type == "chat.photo";
+    let mut urls = Vec::new();
+    let mut push_url = |raw: String, normalize_jxl: bool| {
+        if raw.trim().is_empty() {
+            return;
+        }
+        let resolved = if normalize_jxl && extract_e2esession_params(&raw).is_none() {
+            crate::state::normalize_jxl_photo_url_to_jpg(&raw).unwrap_or(raw)
+        } else {
+            raw
+        };
+        if !urls.contains(&resolved) && !cache.is_cached(&resolved) {
+            urls.push(resolved);
+        }
+    };
+    push_url(att.url, is_photo);
+    push_url(att.thumb_url, is_photo || msg.msg_type == "chat.video.msg");
+    if urls.is_empty() {
+        return;
+    }
+    let cache_dl = cache.clone();
+    let max_cache_mb = settings.max_cache_mb;
+    let write_cnt = Arc::clone(write_cnt);
+    let last_prune = Arc::clone(last_prune);
+    let prune_tx = event_tx.clone();
+    let prune_ctx = egui_ctx.clone();
+    tokio::spawn(async move {
+        let mut any_cached = false;
+        for url in urls {
+            let mut ok = false;
+            for attempt in 0..2 {
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                }
+                let res = if extract_e2esession_params(&url).is_some() {
+                    fetch_e2ee_decrypted_to_cache(&cache_dl, &url)
+                        .await
+                        .map(|_| ())
+                } else {
+                    cache_dl.fetch_to_path_or_cached(&url).await.map(|_| ())
+                };
+                match res {
+                    Ok(()) => {
+                        ok = true;
+                        break;
+                    }
+                    Err(StoreError::HttpStatus {
+                        status: 204 | 404 | 503,
+                        ..
+                    }) if attempt == 0 => {}
+                    Err(_) => break,
+                }
+            }
+            if ok {
+                any_cached = true;
+            }
+        }
+        if any_cached {
+            maybe_spawn_cache_prune(
+                &cache_dl,
+                max_cache_mb,
+                &write_cnt,
+                &last_prune,
+                &prune_tx,
+                &prune_ctx,
+            );
+        }
+    });
+}
+
 fn maybe_spawn_cache_prune(
     cache: &MediaCache,
     max_cache_mb: u32,
@@ -6552,7 +6647,29 @@ async fn run_coordinator(
                             ctx.request_repaint();
                         });
                     }
-                    UiCommand::LoadImage { key, url } => {
+                    cmd @ (UiCommand::LoadImage { .. } | UiCommand::LoadMediaImage { .. }) => {
+                        let (key, url, fallback_urls, force_refresh, msg_ts, is_self_cloud) =
+                            match cmd {
+                                UiCommand::LoadImage { key, url } => {
+                                    (key, url, Vec::new(), false, 0, false)
+                                }
+                                UiCommand::LoadMediaImage {
+                                    key,
+                                    url,
+                                    fallback_urls,
+                                    force_refresh,
+                                    msg_ts,
+                                    is_self_cloud,
+                                } => (
+                                    key,
+                                    url,
+                                    fallback_urls,
+                                    force_refresh,
+                                    msg_ts,
+                                    is_self_cloud,
+                                ),
+                                _ => unreachable!(),
+                            };
                         let max_dl_mb = settings_state.lock().await.auto_download_max_mb;
                         let renew_ctx = active.as_ref().map(|s| {
                             (
@@ -6563,9 +6680,13 @@ async fn run_coordinator(
                                 Some(s.e2ee.clone()),
                             )
                         });
-                        spawn_load_image(
+                        spawn_load_image_with_options(
                             key,
                             url,
+                            fallback_urls,
+                            force_refresh,
+                            msg_ts,
+                            is_self_cloud,
                             max_dl_mb,
                             renew_ctx,
                             media_cache.clone(),
@@ -19181,57 +19302,15 @@ async fn handle_ws_event(
                 }
             }
 
-            if current_settings_msg.auto_download_max_mb > 0
-                && !db_msg.is_recalled
-                && matches!(
-                    db_msg.msg_type.as_str(),
-                    "chat.photo" | "chat.video.msg" | "share.file" | "chat.voice"
-                )
-            {
-                let att = parse_message_attachment(&db_msg);
-                let max_bytes = u64::from(current_settings_msg.auto_download_max_mb) * 1024 * 1024;
-                let within_limit = (att.file_size > 0 && att.file_size <= max_bytes)
-                    || (att.file_size == 0
-                        && matches!(db_msg.msg_type.as_str(), "chat.photo" | "chat.voice"));
-                if within_limit {
-                    let mut urls = Vec::new();
-                    if !att.url.trim().is_empty() && !media_cache.is_cached(&att.url) {
-                        urls.push(att.url);
-                    }
-                    if !att.thumb_url.trim().is_empty()
-                        && !urls.contains(&att.thumb_url)
-                        && !media_cache.is_cached(&att.thumb_url)
-                    {
-                        urls.push(att.thumb_url);
-                    }
-                    if !urls.is_empty() {
-                        let cache_dl = media_cache.clone();
-                        let max_cache_mb = current_settings_msg.max_cache_mb;
-                        let write_cnt = Arc::clone(cache_write_counter);
-                        let last_prune = Arc::clone(last_cache_prune_ms);
-                        let prune_tx = event_tx.clone();
-                        let prune_ctx = egui_ctx.clone();
-                        tokio::spawn(async move {
-                            let mut any_cached = false;
-                            for url in urls {
-                                if cache_dl.fetch_to_path_or_cached(&url).await.is_ok() {
-                                    any_cached = true;
-                                }
-                            }
-                            if any_cached {
-                                maybe_spawn_cache_prune(
-                                    &cache_dl,
-                                    max_cache_mb,
-                                    &write_cnt,
-                                    &last_prune,
-                                    &prune_tx,
-                                    &prune_ctx,
-                                );
-                            }
-                        });
-                    }
-                }
-            }
+            maybe_spawn_ws_media_auto_download(
+                &db_msg,
+                &current_settings_msg,
+                media_cache,
+                cache_write_counter,
+                last_cache_prune_ms,
+                event_tx,
+                egui_ctx,
+            );
 
             let win_active = sess.window_visible_and_focused.load(Ordering::Relaxed);
             let focused_popout = sess.focused_popout.lock().ok().and_then(|g| g.clone());
@@ -23153,73 +23232,15 @@ async fn handle_ws_event(
                                     },
                                 );
                             }
-                            if current_settings.auto_download_max_mb > 0
-                                && matches!(
-                                    msg.msg_type.as_str(),
-                                    "chat.photo" | "chat.video.msg" | "share.file" | "chat.voice"
-                                )
-                            {
-                                let att = parse_message_attachment(&msg);
-                                let max_bytes =
-                                    u64::from(current_settings.auto_download_max_mb) * 1024 * 1024;
-                                let within_limit = (att.file_size > 0
-                                    && att.file_size <= max_bytes)
-                                    || (att.file_size == 0
-                                        && matches!(
-                                            msg.msg_type.as_str(),
-                                            "chat.photo" | "chat.voice"
-                                        ));
-                                if within_limit {
-                                    let mut urls = Vec::new();
-                                    if !att.url.trim().is_empty() && !cache_bg.is_cached(&att.url)
-                                    {
-                                        urls.push(att.url);
-                                    }
-                                    if !att.thumb_url.trim().is_empty()
-                                        && !urls.contains(&att.thumb_url)
-                                        && !cache_bg.is_cached(&att.thumb_url)
-                                    {
-                                        urls.push(att.thumb_url);
-                                    }
-                                    if !urls.is_empty() {
-                                        let cache_dl = cache_bg.clone();
-                                        let max_cache_mb = current_settings.max_cache_mb;
-                                        let write_cnt = Arc::clone(&write_cnt_bg);
-                                        let last_prune = Arc::clone(&last_prune_bg);
-                                        let prune_tx = ev_tx_bg.clone();
-                                        let prune_ctx = ctx_bg.clone();
-                                        tokio::spawn(async move {
-                                            let mut any_cached = false;
-                                            for url in urls {
-                                                let ok = if extract_e2esession_params(&url).is_some()
-                                                {
-                                                    fetch_e2ee_decrypted_to_cache(&cache_dl, &url)
-                                                        .await
-                                                        .is_ok()
-                                                } else {
-                                                    cache_dl
-                                                        .fetch_or_cached(&url, Some(ZALO_REFERER))
-                                                        .await
-                                                        .is_ok()
-                                                };
-                                                if ok {
-                                                    any_cached = true;
-                                                }
-                                            }
-                                            if any_cached {
-                                                maybe_spawn_cache_prune(
-                                                    &cache_dl,
-                                                    max_cache_mb,
-                                                    &write_cnt,
-                                                    &last_prune,
-                                                    &prune_tx,
-                                                    &prune_ctx,
-                                                );
-                                            }
-                                        });
-                                    }
-                                }
-                            }
+                            maybe_spawn_ws_media_auto_download(
+                                &msg,
+                                &current_settings,
+                                &cache_bg,
+                                &write_cnt_bg,
+                                &last_prune_bg,
+                                &ev_tx_bg,
+                                &ctx_bg,
+                            );
                         }
                         if msg.is_self {
                             highest_self_ts_by_thread
@@ -40657,6 +40678,7 @@ async fn handle_authenticated_cmd(
         | UiCommand::Logout
         | UiCommand::ReconnectWs
         | UiCommand::LoadImage { .. }
+        | UiCommand::LoadMediaImage { .. }
         | UiCommand::LoadLocalImage { .. }
         | UiCommand::DownloadAndOpenFile { .. }
         | UiCommand::PickImagesForComposer(_)
@@ -42766,6 +42788,9 @@ type MediaRenewContext = (
 
 /// Selects the maximum decode dimension for a texture cache key prefix to bound RAM/VRAM usage.
 fn max_decode_dim_for_image_key(key: &str) -> u32 {
+    if key == crate::ui::zalo_emoji_data::ZALO_EMOJI_SHEET_KEY {
+        return 4096;
+    }
     match key.split_once(':') {
         Some(("msg_hd", _)) => 2048,
         Some(("cov", _)) => 1600,
@@ -42807,10 +42832,56 @@ fn decode_image_bytes_to_event(key: String, bytes: &[u8], max_dim: u32) -> Optio
     })
 }
 
+async fn decode_fetched_image_bytes(
+    key: String,
+    bytes: Vec<u8>,
+    max_dim: u32,
+    sprite_info: Option<(u32, u32)>,
+) -> Option<AppEvent> {
+    tokio::task::spawn_blocking(move || {
+        if let Some((total_frames, duration_ms)) = sprite_info
+            && total_frames > 1
+            && let Ok(img) = image::load_from_memory(&bytes)
+        {
+            let rgba = img.to_rgba8();
+            let (w, h) = (rgba.width(), rgba.height());
+            let raw = rgba.into_raw();
+            if let Some(sliced) =
+                slice_sprite_sheet_frames(&raw, w, h, total_frames, duration_ms)
+                && let Some((first, _)) = sliced.first()
+            {
+                let fw = first.size[0];
+                let fh = first.size[1];
+                let frames: Vec<(Vec<u8>, u64)> = sliced
+                    .into_iter()
+                    .map(|(fimg, delay)| (fimg.as_raw().to_vec(), u64::from(delay.max(20))))
+                    .collect();
+                if frames.len() > 1 {
+                    return Some(AppEvent::AnimatedImageDecoded {
+                        key,
+                        width: fw,
+                        height: fh,
+                        frames,
+                    });
+                }
+            }
+        }
+
+        decode_image_bytes_to_event(key, &bytes, max_dim)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 #[allow(clippy::too_many_arguments)]
-fn spawn_load_image(
+fn spawn_load_image_with_options(
     key: String,
     url: String,
+    fallback_urls: Vec<String>,
+    force_refresh: bool,
+    msg_ts: i64,
+    is_self_cloud: bool,
     auto_download_max_mb: u32,
     renew_ctx: Option<MediaRenewContext>,
     cache: MediaCache,
@@ -42818,74 +42889,179 @@ fn spawn_load_image(
     event_tx: mpsc::UnboundedSender<AppEvent>,
     egui_ctx: egui::Context,
 ) {
-    let sprite_info = sticker_meta
-        .lock()
-        .ok()
-        .and_then(|guard| guard.get(&url).copied());
     tokio::spawn(async move {
+        let mut candidates = Vec::new();
+        let mut seen = HashSet::new();
+        for raw in std::iter::once(url.as_str()).chain(fallback_urls.iter().map(String::as_str)) {
+            for expanded in crate::state::expand_photo_url_variants(raw) {
+                if seen.insert(expanded.clone()) {
+                    candidates.push(expanded);
+                }
+            }
+        }
+
+        if candidates.is_empty() {
+            tracing::warn!(key = %key, primary_url = %url, "no valid image URL candidates");
+            let _ = event_tx.send(AppEvent::ImageFailed {
+                key,
+                expired: false,
+            });
+            egui_ctx.request_repaint();
+            return;
+        }
+
+        if force_refresh {
+            for c in &candidates {
+                cache.invalidate(c).await;
+            }
+        }
+
         let max_dim = max_decode_dim_for_image_key(&key);
-        match fetch_or_cached_with_renew(
-            &cache,
-            &url,
-            None,
-            auto_download_max_mb,
-            renew_ctx.as_ref(),
-            Some(&event_tx),
-        )
-        .await
-        {
-            Ok(bytes) => {
-                let key_c = key.clone();
-                let ev = tokio::task::spawn_blocking(move || {
-                    if let Some((total_frames, duration_ms)) = sprite_info
-                        && total_frames > 1
-                        && let Ok(img) = image::load_from_memory(&bytes)
-                    {
-                        let rgba = img.to_rgba8();
-                        let (w, h) = (rgba.width(), rgba.height());
-                        let raw = rgba.into_raw();
-                        if let Some(sliced) =
-                            slice_sprite_sheet_frames(&raw, w, h, total_frames, duration_ms)
-                            && let Some((first, _)) = sliced.first()
-                        {
-                            let fw = first.size[0];
-                            let fh = first.size[1];
-                            let frames: Vec<(Vec<u8>, u64)> = sliced
-                                .into_iter()
-                                .map(|(fimg, delay)| {
-                                    (fimg.as_raw().to_vec(), u64::from(delay.max(20)))
-                                })
-                                .collect();
-                            if frames.len() > 1 {
-                                return Some(AppEvent::AnimatedImageDecoded {
-                                    key: key_c,
-                                    width: fw,
-                                    height: fh,
-                                    frames,
-                                });
-                            }
-                        }
-                    }
-
-                    decode_image_bytes_to_event(key_c, &bytes, max_dim)
-                })
-                .await
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let is_fresh_photo = msg_ts > 0 && now_ms.saturating_sub(msg_ts) < 120_000;
+        let max_attempts = if is_fresh_photo { 3 } else { 1 };
+        let mut saw_404 = false;
+        let mut saw_non_404_err = false;
+        let mut last_err: Option<StoreError> = None;
+        let lookup_sprite = |target_url: &str| {
+            sticker_meta
+                .lock()
                 .ok()
-                .flatten();
+                .and_then(|guard| guard.get(target_url).or_else(|| guard.get(&url)).copied())
+        };
+        let mut record_fetch_err = |err: StoreError| {
+            match &err {
+                StoreError::HttpStatus { status: 404, .. } => saw_404 = true,
+                StoreError::HttpStatus { status: 204, .. } => {}
+                _ => saw_non_404_err = true,
+            }
+            last_err = Some(err);
+        };
 
-                match ev {
-                    Some(app_ev) => {
-                        let _ = event_tx.send(app_ev);
+        for candidate in &candidates {
+            let was_cached = cache.is_cached(candidate);
+            let mut fetched: Option<(Vec<u8>, String)> = None;
+            for attempt in 0..max_attempts {
+                if attempt == 1 {
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                } else if attempt == 2 {
+                    tokio::time::sleep(Duration::from_millis(2500)).await;
+                }
+                let res = match fetch_or_cached_with_renew_url(
+                    &cache,
+                    candidate,
+                    None,
+                    auto_download_max_mb,
+                    renew_ctx.as_ref(),
+                    Some(&event_tx),
+                )
+                .await
+                {
+                    Ok((bytes, active_url)) if bytes.is_empty() => Err(StoreError::HttpStatus {
+                        url: active_url,
+                        status: 204,
+                    }),
+                    other => other,
+                };
+                match res {
+                    Ok((bytes, active_url)) => {
+                        fetched = Some((bytes, active_url));
+                        break;
                     }
-                    None => {
-                        let _ = event_tx.send(AppEvent::ImageFailed { key });
+                    Err(err) => {
+                        let is_not_ready = matches!(
+                            err,
+                            StoreError::HttpStatus {
+                                status: 204 | 404 | 503,
+                                ..
+                            }
+                        );
+                        record_fetch_err(err);
+                        if !is_not_ready || attempt + 1 >= max_attempts {
+                            break;
+                        }
                     }
                 }
             }
-            Err(_) => {
-                let _ = event_tx.send(AppEvent::ImageFailed { key });
+
+            let Some((bytes, active_url)) = fetched else {
+                continue;
+            };
+
+            let sprite_info = lookup_sprite(&active_url);
+            if let Some(app_ev) =
+                decode_fetched_image_bytes(key.clone(), bytes, max_dim, sprite_info).await
+            {
+                let _ = event_tx.send(app_ev);
+                egui_ctx.request_repaint();
+                return;
+            }
+
+            cache.invalidate(&active_url).await;
+            tracing::warn!(key = %key, url = %active_url, "image decode failed; cache invalidated");
+
+            if was_cached {
+                match fetch_or_cached_with_renew_url(
+                    &cache,
+                    &active_url,
+                    None,
+                    auto_download_max_mb,
+                    renew_ctx.as_ref(),
+                    Some(&event_tx),
+                )
+                .await
+                {
+                    Ok((fresh_bytes, fresh_url)) if !fresh_bytes.is_empty() => {
+                        let fresh_sprite = lookup_sprite(&fresh_url);
+                        if let Some(app_ev) = decode_fetched_image_bytes(
+                            key.clone(),
+                            fresh_bytes,
+                            max_dim,
+                            fresh_sprite,
+                        )
+                        .await
+                        {
+                            let _ = event_tx.send(app_ev);
+                            egui_ctx.request_repaint();
+                            return;
+                        }
+                        cache.invalidate(&fresh_url).await;
+                        tracing::warn!(
+                            key = %key,
+                            url = %fresh_url,
+                            "image decode failed; cache invalidated"
+                        );
+                        record_fetch_err(StoreError::InvalidInput("image decode failed".into()));
+                    }
+                    Ok((_, empty_url)) => {
+                        record_fetch_err(StoreError::HttpStatus {
+                            url: empty_url,
+                            status: 204,
+                        });
+                    }
+                    Err(err) => record_fetch_err(err),
+                }
+            } else {
+                record_fetch_err(StoreError::InvalidInput("image decode failed".into()));
             }
         }
+
+        tracing::warn!(
+            key = %key,
+            primary_url = %url,
+            candidates = candidates.len(),
+            last_err = ?last_err,
+            "all image candidates failed"
+        );
+        let expired = saw_404
+            && !saw_non_404_err
+            && !is_self_cloud
+            && msg_ts > 0
+            && chrono::Utc::now()
+                .timestamp_millis()
+                .saturating_sub(msg_ts)
+                >= 7 * 24 * 60 * 60 * 1000;
+        let _ = event_tx.send(AppEvent::ImageFailed { key, expired });
         egui_ctx.request_repaint();
     });
 }
@@ -42923,7 +43099,10 @@ fn spawn_load_local_image(
                 let _ = event_tx.send(app_ev);
             }
             None => {
-                let _ = event_tx.send(AppEvent::ImageFailed { key });
+                let _ = event_tx.send(AppEvent::ImageFailed {
+                    key,
+                    expired: false,
+                });
             }
         }
         egui_ctx.request_repaint();
@@ -49897,6 +50076,7 @@ mod tests {
     #[test]
     fn max_decode_dim_for_image_key_maps_prefixes() {
         let cases = [
+            (crate::ui::zalo_emoji_data::ZALO_EMOJI_SHEET_KEY, 4096),
             ("msg_hd:https://example.com/a.jpg", 2048),
             ("cov:https://example.com/c.jpg", 1600),
             ("profile_avt:https://example.com/p.jpg", 512),
@@ -50188,8 +50368,9 @@ mod tests {
             egui_ctx,
         );
         match rx.recv().await.expect("failed event") {
-            AppEvent::ImageFailed { key } => {
+            AppEvent::ImageFailed { key, expired } => {
                 assert_eq!(key, "custom_sticker:missing");
+                assert!(!expired);
             }
             other => panic!("expected ImageFailed, got {:?}", std::mem::discriminant(&other)),
         }

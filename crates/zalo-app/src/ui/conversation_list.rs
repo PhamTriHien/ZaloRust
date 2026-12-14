@@ -5302,6 +5302,123 @@ fn ensure_group_collage_textures(state: &mut AppState, runtime: &RuntimeHandle, 
     }
 }
 
+fn draw_single_line_preview_with_emojis(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    pal: &ZaloPalette,
+    preview: &str,
+    size: Vec2,
+    unread: bool,
+    parse_ascii: bool,
+) {
+    let (row_rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    if !ui.is_rect_visible(row_rect) {
+        return;
+    }
+
+    let color = if unread {
+        pal.text_primary
+    } else {
+        pal.text_secondary
+    };
+    let font_id = if unread {
+        FontId::new(
+            theme::scaled_size(12.5),
+            FontFamily::Name(FONT_SEMIBOLD.into()),
+        )
+    } else {
+        FontId::proportional(theme::scaled_size(12.5))
+    };
+    let icon_sz = theme::scaled_size(16.0);
+    let cy = row_rect.center().y;
+    let spans = crate::ui::zalo_emoji_data::find_zalo_emoji_spans(preview, parse_ascii);
+
+    let mut clipped_ui = ui.new_child(UiBuilder::new().max_rect(row_rect));
+    clipped_ui.set_clip_rect(row_rect);
+
+    let mut x = row_rect.left();
+    let mut cursor = 0usize;
+
+    let paint_plain = |cui: &egui::Ui, cur_x: &mut f32, seg: &str| -> bool {
+        if seg.is_empty() {
+            return true;
+        }
+        let avail = row_rect.right() - *cur_x;
+        if avail <= 1.0 {
+            return false;
+        }
+        let galley = cui
+            .painter()
+            .layout_no_wrap(seg.to_string(), font_id.clone(), color);
+        let g_w = galley.size().x;
+        let g_h = galley.size().y;
+        if *cur_x + g_w <= row_rect.right() {
+            cui.painter()
+                .galley(Pos2::new(*cur_x, cy - g_h * 0.5), galley, color);
+            *cur_x += g_w;
+            true
+        } else {
+            let mut job = LayoutJob::single_section(
+                seg.to_string(),
+                TextFormat {
+                    font_id: font_id.clone(),
+                    color,
+                    ..Default::default()
+                },
+            );
+            job.wrap = egui::text::TextWrapping {
+                max_width: avail.max(1.0),
+                max_rows: 1,
+                break_anywhere: true,
+                overflow_character: Some('…'),
+            };
+            let trunc = cui.fonts_mut(|f| f.layout_job(job));
+            cui.painter().galley(
+                Pos2::new(*cur_x, cy - trunc.size().y * 0.5),
+                trunc,
+                color,
+            );
+            false
+        }
+    };
+
+    for span in &spans {
+        if span.start > cursor && !paint_plain(&clipped_ui, &mut x, &preview[cursor..span.start]) {
+            return;
+        }
+        if x + icon_sz + 1.0 <= row_rect.right() {
+            crate::ui::chat_view::paint_zalo_emoji_or_fallback(
+                &clipped_ui,
+                state,
+                Pos2::new(x + icon_sz * 0.5, cy),
+                16.0,
+                &preview[span.start..span.end],
+                color,
+            );
+            x += icon_sz + 2.0;
+            cursor = span.end;
+        } else {
+            if x + 2.0 < row_rect.right() {
+                let ell = clipped_ui.painter().layout_no_wrap(
+                    "…".to_string(),
+                    font_id.clone(),
+                    color,
+                );
+                clipped_ui.painter().galley(
+                    Pos2::new(x, cy - ell.size().y * 0.5),
+                    ell,
+                    color,
+                );
+            }
+            return;
+        }
+    }
+
+    if cursor < preview.len() {
+        let _ = paint_plain(&clipped_ui, &mut x, &preview[cursor..]);
+    }
+}
+
 fn draw_conversation_row(
     ui: &mut egui::Ui,
     state: &mut AppState,
@@ -5932,12 +6049,32 @@ fn draw_conversation_row_inner(
                             ui.add(Label::new(job).selectable(false).truncate());
                         } else {
                             let preview = plain_preview.unwrap_or_default();
-                            let preview_rt = if conv.unread_count > 0 {
-                                theme::semibold(preview, 12.5, pal.text_primary)
+                            let parse_ascii = state.settings.convert_emoticons;
+                            let search_highlight_active =
+                                highlight_query.is_some_and(|q| !q.trim().is_empty());
+                            if !search_highlight_active
+                                && crate::ui::zalo_emoji_data::contains_zalo_emoji_or_emoticon(
+                                    &preview,
+                                    parse_ascii,
+                                )
+                            {
+                                draw_single_line_preview_with_emojis(
+                                    ui,
+                                    state,
+                                    pal,
+                                    &preview,
+                                    Vec2::new(rem_w, bot_h),
+                                    conv.unread_count > 0,
+                                    parse_ascii,
+                                );
                             } else {
-                                theme::regular(preview, 12.5, pal.text_secondary)
-                            };
-                            ui.add(Label::new(preview_rt).selectable(false).truncate());
+                                let preview_rt = if conv.unread_count > 0 {
+                                    theme::semibold(preview, 12.5, pal.text_primary)
+                                } else {
+                                    theme::regular(preview, 12.5, pal.text_secondary)
+                                };
+                                ui.add(Label::new(preview_rt).selectable(false).truncate());
+                            }
                         }
                     },
                 );

@@ -705,6 +705,26 @@ impl ZaloApp {
         self.runtime.send(UiCommand::SendPingActive(status));
     }
 
+    fn ensure_zalo_emoji_atlas_requested(&mut self) {
+        let sheet_key = crate::ui::zalo_emoji_data::ZALO_EMOJI_SHEET_KEY;
+        if self.state.zalo_emoji_atlas.is_none()
+            && !self.state.zalo_emoji_atlas_requested
+            && !self.state.pending_image_requests.contains(sheet_key)
+            && !self
+                .state
+                .is_image_failed(sheet_key, Utc::now().timestamp_millis())
+        {
+            self.state.zalo_emoji_atlas_requested = true;
+            self.state
+                .pending_image_requests
+                .insert(sheet_key.to_string());
+            self.runtime.send(UiCommand::LoadImage {
+                key: sheet_key.to_string(),
+                url: crate::ui::zalo_emoji_data::ZALO_EMOJI_SHEET_URL.to_string(),
+            });
+        }
+    }
+
     fn save_current_geometry(&mut self, ctx: &egui::Context) {
         let (inner_rect, outer_rect, minimized, maximized) = ctx.input(|i| {
             (
@@ -1273,13 +1293,20 @@ impl ZaloApp {
                             avatar_url,
                         );
                     }
-                    if phase == AuthPhase::Authenticated {
+                    let became_authenticated = phase == AuthPhase::Authenticated;
+                    if became_authenticated {
                         self.state.password_login.clear_sensitive();
                         self.state.login_proxy_open = false;
                         self.state.qr_texture = None;
                         self.state.password_login.captcha_texture = None;
                     }
                     self.state.auth_phase = phase;
+                    if became_authenticated
+                        && !self.state.app_lock.locked
+                        && !(self.hidden_to_tray && self.state.popout_threads.is_empty())
+                    {
+                        self.ensure_zalo_emoji_atlas_requested();
+                    }
                 }
                 AppEvent::QrImageReady {
                     png_bytes,
@@ -1783,13 +1810,20 @@ impl ZaloApp {
                 AppEvent::ImageDecoded(img) => {
                     self.state.pending_image_requests.remove(&img.key);
                     self.state.failed_image_timestamps.remove(&img.key);
+                    self.state.expired_image_keys.remove(&img.key);
                     if !self.state.cached_media_file_paths.is_empty() {
                         self.state.invalidate_negative_cached_media_paths();
                     }
                     if !(self.hidden_to_tray && self.state.popout_threads.is_empty()) {
                         let color_img = color_image_from_rgba(img.width, img.height, &img.rgba);
                         let handle = ctx.load_texture(&img.key, color_img, TextureOptions::LINEAR);
-                        self.state.insert_texture(img.key, handle);
+                        if img.key == crate::ui::zalo_emoji_data::ZALO_EMOJI_SHEET_KEY {
+                            self.state.zalo_emoji_atlas = Some(handle);
+                        } else {
+                            self.state.insert_texture(img.key, handle);
+                        }
+                    } else if img.key == crate::ui::zalo_emoji_data::ZALO_EMOJI_SHEET_KEY {
+                        self.state.zalo_emoji_atlas_requested = false;
                     }
                 }
                 AppEvent::AnimatedImageDecoded {
@@ -1800,6 +1834,7 @@ impl ZaloApp {
                 } => {
                     self.state.pending_image_requests.remove(&key);
                     self.state.failed_image_timestamps.remove(&key);
+                    self.state.expired_image_keys.remove(&key);
                     if !self.state.cached_media_file_paths.is_empty() {
                         self.state.invalidate_negative_cached_media_paths();
                     }
@@ -1814,11 +1849,21 @@ impl ZaloApp {
                         );
                     }
                 }
-                AppEvent::ImageFailed { key } => {
+                AppEvent::ImageFailed { key, expired } => {
                     self.state.pending_image_requests.remove(&key);
-                    self.state
-                        .failed_image_timestamps
-                        .insert(key, Utc::now().timestamp_millis());
+                    if key == crate::ui::zalo_emoji_data::ZALO_EMOJI_SHEET_KEY {
+                        self.state.zalo_emoji_atlas_requested = false;
+                        self.state
+                            .failed_image_timestamps
+                            .insert(key, Utc::now().timestamp_millis());
+                    } else if expired {
+                        self.state.failed_image_timestamps.remove(&key);
+                        self.state.expired_image_keys.insert(key);
+                    } else {
+                        self.state
+                            .failed_image_timestamps
+                            .insert(key, Utc::now().timestamp_millis());
+                    }
                 }
                 AppEvent::Toast { text, is_error } => {
                     self.state.show_toast(text, is_error);
@@ -2672,6 +2717,19 @@ impl ZaloApp {
                 } => {
                     self.state.media_renewing_ids.remove(&msg_id);
                     if !old_url.is_empty() && !new_url.is_empty() {
+                        for prefix in ["msg_img", "msg_hd", "vid_th", "q_img"] {
+                            let old_k = crate::ui::avatar::image_key_for_url(prefix, &old_url);
+                            let new_k = crate::ui::avatar::image_key_for_url(prefix, &new_url);
+                            self.state.failed_image_timestamps.remove(&old_k);
+                            self.state.failed_image_timestamps.remove(&new_k);
+                            self.state.expired_image_keys.remove(&old_k);
+                            self.state.expired_image_keys.remove(&new_k);
+                            if old_k != new_k
+                                && let Some(tex) = self.state.textures.get(&old_k).cloned()
+                            {
+                                self.state.insert_texture(new_k, tex);
+                            }
+                        }
                         let mut modified_keys = Vec::new();
                         for (key, msgs) in &mut self.state.messages_by_thread {
                             let mut thread_modified = false;
@@ -7674,6 +7732,7 @@ impl eframe::App for ZaloApp {
             ui::login_view::draw(ui, &mut self.state, &self.runtime);
             ui.set_opacity(prev_opacity);
         } else {
+            self.ensure_zalo_emoji_atlas_requested();
             self.handle_authenticated_shortcuts(ui);
 
             let (dropped, hovered_files) = ui.ctx().input(|i| {

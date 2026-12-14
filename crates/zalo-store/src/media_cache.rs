@@ -215,9 +215,9 @@ impl MediaCache {
         self.base_dir.join(url_cache_key(url))
     }
 
-    /// Returns `true` if `url` already has a cached file on disk.
+    /// Returns `true` if `url` already has a non-empty cached file on disk.
     pub fn is_cached(&self, url: &str) -> bool {
-        std::fs::metadata(self.cached_path(url)).is_ok_and(|m| m.is_file())
+        std::fs::metadata(self.cached_path(url)).is_ok_and(|m| m.is_file() && m.len() > 0)
     }
 
     /// Atomically writes `bytes` into the cache entry for `url` and returns the cached path.
@@ -239,10 +239,35 @@ impl MediaCache {
         Ok(dest)
     }
 
-    /// Reads cached bytes for `url` if present on disk, refreshing mtime for LRU tracking.
+    /// Removes any cached disk entry for `url` under its per-key lock, ignoring missing files.
+    pub async fn invalidate(&self, url: &str) {
+        if url.trim().is_empty() {
+            return;
+        }
+        let key = url_cache_key(url);
+        let key_lock = self.acquire_key_lock(&key).await;
+        let _guard = key_lock.lock().await;
+        let path = self.cached_path(url);
+        if let Err(err) = tokio::fs::remove_file(&path).await
+            && err.kind() != ErrorKind::NotFound
+        {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to remove invalidated cache entry"
+            );
+        }
+    }
+
+    /// Reads non-empty cached bytes for `url` if present on disk, refreshing mtime for LRU tracking.
+    /// Deletes poisoned 0-byte files instead of serving empty cache hits.
     pub async fn get_cached_bytes(&self, url: &str) -> Option<Vec<u8>> {
         let path = self.cached_path(url);
         let bytes = tokio::fs::read(&path).await.ok()?;
+        if bytes.is_empty() {
+            let _ = tokio::fs::remove_file(&path).await;
+            return None;
+        }
         touch_mtime(&path);
         Some(bytes)
     }
@@ -279,6 +304,12 @@ impl MediaCache {
         }
 
         let bytes = response.bytes().await?.to_vec();
+        if bytes.is_empty() {
+            return Err(StoreError::HttpStatus {
+                url: url.to_string(),
+                status: 204,
+            });
+        }
         let dest = self.cached_path(url);
         self.write_atomic_async(&dest, &bytes).await?;
         Ok(bytes)
@@ -289,10 +320,7 @@ impl MediaCache {
         validate_http_url(url)?;
 
         let dest = self.cached_path(url);
-        if tokio::fs::metadata(&dest)
-            .await
-            .is_ok_and(|m| m.is_file())
-        {
+        if cached_non_empty_len(&dest).await.is_some() {
             touch_mtime(&dest);
             return Ok(dest);
         }
@@ -301,10 +329,7 @@ impl MediaCache {
         let key_lock = self.acquire_key_lock(&key).await;
         let _guard = key_lock.lock().await;
 
-        if tokio::fs::metadata(&dest)
-            .await
-            .is_ok_and(|m| m.is_file())
-        {
+        if cached_non_empty_len(&dest).await.is_some() {
             touch_mtime(&dest);
             return Ok(dest);
         }
@@ -355,14 +380,11 @@ impl MediaCache {
         ensure_parent_dir(dest_path)?;
 
         let cached = self.cached_path(url);
-        if let Ok(meta) = tokio::fs::metadata(&cached).await
-            && meta.is_file()
-        {
+        if let Some(len) = cached_non_empty_len(&cached).await {
             if is_cancelled(cancel.as_deref()) {
                 return Err(StoreError::Cancelled);
             }
             touch_mtime(&cached);
-            let len = meta.len();
             let tmp_path = self.prepare_temp_path(dest_path).await?;
             if let Err(err) = tokio::fs::copy(&cached, &tmp_path).await {
                 let _ = tokio::fs::remove_file(&tmp_path).await;
@@ -407,10 +429,7 @@ impl MediaCache {
         ensure_parent_dir(dest_path)?;
 
         let cached = self.cached_path(url);
-        if let Ok(meta) = tokio::fs::metadata(&cached).await
-            && meta.is_file()
-        {
-            let len = meta.len();
+        if let Some(len) = cached_non_empty_len(&cached).await {
             if control.pause.load(Ordering::Acquire) {
                 on_progress(DownloadProgressInfo {
                     downloaded_bytes: 0,
@@ -1198,9 +1217,26 @@ where
     file.flush().await?;
     drop(file.into_std().await);
     if downloaded == 0 {
-        on_progress(0, total);
+        let _ = tokio::fs::remove_file(tmp_path).await;
+        return Err(StoreError::HttpStatus {
+            url: response.url().to_string(),
+            status: 204,
+        });
     }
     Ok(())
+}
+
+async fn cached_non_empty_len(path: &Path) -> Option<u64> {
+    let meta = tokio::fs::metadata(path).await.ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let len = meta.len();
+    if len == 0 {
+        let _ = tokio::fs::remove_file(path).await;
+        return None;
+    }
+    Some(len)
 }
 
 fn touch_mtime(path: &Path) {
@@ -2647,6 +2683,123 @@ mod tests {
         );
 
         server.await.expect("server task");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn empty_200_response_is_not_cached_and_zero_byte_cache_self_heals() {
+        use tokio::io::AsyncReadExt;
+
+        let dir = temp_dir_for("empty_200_and_zero_byte");
+        let cache = MediaCache::new(&dir).expect("init media cache");
+
+        // 1. Pre-existing 0-byte cache file is rejected by is_cached and cleaned by get_cached_bytes.
+        let poisoned_url = "https://cdn.example/poisoned.jpg";
+        let poisoned_path = cache.cached_path(poisoned_url);
+        std::fs::write(&poisoned_path, b"").expect("seed 0-byte cache file");
+        assert!(poisoned_path.exists());
+        assert!(!cache.is_cached(poisoned_url));
+        assert_eq!(cache.get_cached_bytes(poisoned_url).await, None);
+        assert!(!poisoned_path.exists());
+
+        // 2. Empty HTTP 200 responses must fail without writing to disk, and 0-byte files self-heal.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let real_payload = b"REAL-IMAGE-BYTES".to_vec();
+        let real_payload_srv = real_payload.clone();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = Vec::with_capacity(1024);
+                let mut tmp = [0u8; 512];
+                while req_buf.len() < 4096 {
+                    match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&tmp[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_text = String::from_utf8_lossy(&req_buf);
+                let first_line = req_text.lines().next().unwrap_or("");
+                if first_line.contains("/healed.jpg") {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        real_payload_srv.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(&real_payload_srv).await;
+                } else {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                }
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let empty_fetch_url = format!("http://{addr}/empty_fetch.jpg");
+        let err_fetch = cache
+            .fetch_or_cached(&empty_fetch_url, None)
+            .await
+            .expect_err("empty 200 response must error in fetch_or_cached");
+        assert!(matches!(err_fetch, StoreError::HttpStatus { status: 204, .. }));
+        assert!(!cache.cached_path(&empty_fetch_url).exists());
+        assert!(!cache.is_cached(&empty_fetch_url));
+
+        let empty_stream_url = format!("http://{addr}/empty_stream.jpg");
+        let err_stream = cache
+            .fetch_to_path_or_cached(&empty_stream_url)
+            .await
+            .expect_err("empty 200 response must error in fetch_to_path_or_cached");
+        assert!(matches!(err_stream, StoreError::HttpStatus { status: 204, .. }));
+        assert!(!cache.cached_path(&empty_stream_url).exists());
+        assert!(!cache.is_cached(&empty_stream_url));
+
+        let healed_url = format!("http://{addr}/healed.jpg");
+        let healed_path = cache.cached_path(&healed_url);
+        std::fs::write(&healed_path, b"").expect("seed 0-byte file before fetch_to_path_or_cached");
+        assert!(!cache.is_cached(&healed_url));
+        let fetched_path = cache
+            .fetch_to_path_or_cached(&healed_url)
+            .await
+            .expect("0-byte cache file should self-heal via re-fetch");
+        assert_eq!(fetched_path, healed_path);
+        assert_eq!(
+            std::fs::read(&fetched_path).expect("read healed file"),
+            real_payload
+        );
+        assert!(cache.is_cached(&healed_url));
+
+        server.await.expect("server task");
+
+        // 3. put_bytes + invalidate removes cached entry and handles missing/empty/invalid URLs safely.
+        let inv_url = "https://cdn.example/invalidate_target.jpg";
+        let inv_path = cache
+            .put_bytes(inv_url, b"VALID-CACHED-DATA")
+            .expect("put bytes");
+        assert!(inv_path.exists());
+        assert!(cache.is_cached(inv_url));
+
+        cache.invalidate(inv_url).await;
+        assert!(!inv_path.exists());
+        assert!(!cache.is_cached(inv_url));
+        assert_eq!(cache.get_cached_bytes(inv_url).await, None);
+
+        cache.invalidate(inv_url).await;
+        cache.invalidate("").await;
+        cache.invalidate("not-a-valid-url").await;
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

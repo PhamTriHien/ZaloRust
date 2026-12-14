@@ -9,6 +9,7 @@ pub mod modals;
 pub mod motion;
 pub mod nav_rail;
 pub mod right_drawer;
+pub mod zalo_emoji_data;
 
 pub(crate) fn request_local_texture_if_needed(
     state: &mut crate::state::AppState,

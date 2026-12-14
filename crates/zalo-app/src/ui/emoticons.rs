@@ -397,7 +397,7 @@ pub fn strip_vietnamese_diacritics(input: &str) -> String {
     out
 }
 
-fn split_keyword_tokens(normalized: &str) -> Vec<&str> {
+pub(crate) fn split_keyword_tokens(normalized: &str) -> Vec<&str> {
     normalized
         .split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())

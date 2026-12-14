@@ -4381,6 +4381,107 @@ fn find_local_image_path_for_url(state: &AppState, url: &str) -> Option<PathBuf>
     None
 }
 
+struct LightboxMediaRequest<'a> {
+    hd_key: &'a str,
+    image_key: &'a str,
+    primary_url: &'a str,
+    fallback_urls: &'a [String],
+    msg_ts: i64,
+    is_self_cloud: bool,
+}
+
+fn build_lightbox_fallback_urls(
+    state: &AppState,
+    raw_url: &str,
+    primary_url: &str,
+    thumb_url: &str,
+    matched_msg: Option<&DbMessage>,
+) -> Vec<String> {
+    let primary_trimmed = primary_url.trim();
+    let mut out = Vec::new();
+    let mut push_unique = |cand: &str| {
+        let c = cand.trim();
+        if !c.is_empty()
+            && c != primary_trimmed
+            && !out.iter().any(|existing: &String| existing == c)
+        {
+            out.push(c.to_string());
+        }
+    };
+    for v in crate::state::expand_photo_url_variants(raw_url) {
+        push_unique(&v);
+    }
+    if let Some(m) = matched_msg {
+        let att = parse_message_attachment(m);
+        for v in crate::state::collect_photo_fallback_urls(&att, primary_trimmed) {
+            push_unique(&v);
+        }
+    }
+    if !thumb_url.trim().is_empty() {
+        for v in crate::state::expand_photo_url_variants(thumb_url) {
+            push_unique(&v);
+        }
+    }
+    let raw_trimmed = raw_url.trim();
+    if !raw_trimmed.is_empty() {
+        for info in state.full_avatar_by_uid.values() {
+            if info.full_avatar.trim() == raw_trimmed {
+                push_unique(&info.bk_full_avatar);
+            }
+        }
+    }
+    out
+}
+
+fn request_lightbox_media_image(
+    state: &mut AppState,
+    runtime: &RuntimeHandle,
+    req: &LightboxMediaRequest<'_>,
+    now_ms: i64,
+) {
+    if req.primary_url.trim().is_empty() {
+        return;
+    }
+    if state.textures.contains_key(req.hd_key) {
+        state.touch_texture(req.hd_key);
+        return;
+    }
+    if state.claim_image_request(req.hd_key, now_ms) {
+        runtime.send(UiCommand::LoadMediaImage {
+            key: req.hd_key.to_string(),
+            url: req.primary_url.to_string(),
+            fallback_urls: req.fallback_urls.to_vec(),
+            force_refresh: false,
+            msg_ts: req.msg_ts,
+            is_self_cloud: req.is_self_cloud,
+        });
+    }
+}
+
+fn retry_lightbox_media_image(
+    state: &mut AppState,
+    runtime: &RuntimeHandle,
+    req: &LightboxMediaRequest<'_>,
+) {
+    state.failed_image_timestamps.remove(req.hd_key);
+    state.failed_image_timestamps.remove(req.image_key);
+    state.expired_image_keys.remove(req.hd_key);
+    state.expired_image_keys.remove(req.image_key);
+    state.pending_image_requests.remove(req.hd_key);
+    state.pending_image_requests.remove(req.image_key);
+    if !req.primary_url.trim().is_empty() {
+        state.pending_image_requests.insert(req.hd_key.to_string());
+        runtime.send(UiCommand::LoadMediaImage {
+            key: req.hd_key.to_string(),
+            url: req.primary_url.to_string(),
+            fallback_urls: req.fallback_urls.to_vec(),
+            force_refresh: true,
+            msg_ts: req.msg_ts,
+            is_self_cloud: req.is_self_cloud,
+        });
+    }
+}
+
 fn draw_image_lightbox_modal(
     ui: &mut egui::Ui,
     state: &mut AppState,
@@ -4425,12 +4526,6 @@ fn draw_image_lightbox_modal(
         }) {
             *url = bk_url;
             hd_key = avatar::image_key_for_url("msg_hd", url);
-        }
-    }
-    if !url.is_empty() {
-        let _ = avatar::ensure_image_texture(state, runtime, &hd_key, url);
-        if image_key.is_empty() {
-            *image_key = hd_key.clone();
         }
     }
 
@@ -4505,6 +4600,45 @@ fn draw_image_lightbox_modal(
         .filter(|&ts| ts > 0)
         .or_else(|| matched_msg.as_ref().map(|(_, m)| m.ts))
         .unwrap_or(0);
+    let is_self_cloud = thread.as_ref().is_some_and(|t| {
+        (t.thread_type == ThreadType::User
+            && !state.send2me_id.is_empty()
+            && t.thread_id == state.send2me_id)
+            || (t.thread_type == ThreadType::User
+                && state.send2me_id.is_empty()
+                && !state.self_uid.is_empty()
+                && t.thread_id == state.self_uid)
+            || state.conversations.iter().any(|c| {
+                c.is_cloud && c.thread_id == t.thread_id && c.thread_type == t.db_type()
+            })
+    });
+    let thumb_url = current_item
+        .as_ref()
+        .map(|it| resolve_gallery_thumb_url(state, thread.as_ref(), it))
+        .unwrap_or_default();
+    let primary_url = crate::state::normalize_jxl_photo_url_to_jpg(url)
+        .unwrap_or_else(|| url.trim().to_string());
+    let fallback_urls = build_lightbox_fallback_urls(
+        state,
+        url,
+        &primary_url,
+        &thumb_url,
+        matched_msg.as_ref().map(|(_, m)| m),
+    );
+    if !primary_url.is_empty() {
+        let req = LightboxMediaRequest {
+            hd_key: &hd_key,
+            image_key: image_key.as_str(),
+            primary_url: &primary_url,
+            fallback_urls: &fallback_urls,
+            msg_ts: info_ts,
+            is_self_cloud,
+        };
+        request_lightbox_media_image(state, runtime, &req, now_ms);
+        if image_key.is_empty() {
+            *image_key = hd_key.clone();
+        }
+    }
     let info_caption = current_item
         .as_ref()
         .map(|it| it.caption.trim().to_string())
@@ -5100,17 +5234,13 @@ fn draw_image_lightbox_modal(
             });
 
             let is_animated_tex = animated_tex.is_some();
+            let thumb_key = (!thumb_url.trim().is_empty())
+                .then(|| avatar::image_key_for_url("msg_img", &thumb_url));
             let tex_opt = animated_tex
                 .or_else(|| state.get_texture_touch(&hd_key))
                 .or_else(|| state.get_texture_touch(image_key.as_str()))
                 .or_else(|| state.get_texture_touch(&fallback_key))
-                .or_else(|| {
-                    let thumb_key = current_item.as_ref().map(|it| {
-                        let thumb_u = resolve_gallery_thumb_url(state, thread.as_ref(), it);
-                        avatar::image_key_for_url("msg_img", &thumb_u)
-                    })?;
-                    state.get_texture_touch(&thumb_key)
-                });
+                .or_else(|| thumb_key.as_deref().and_then(|k| state.get_texture_touch(k)));
 
             let (view_rect, view_resp) =
                 ui.allocate_exact_size(Vec2::new(view_w, view_h), Sense::click_and_drag());
@@ -5232,15 +5362,28 @@ fn draw_image_lightbox_modal(
                             .on_hover_cursor(CursorIcon::PointingHand)
                             .clicked()
                         {
-                            state.failed_image_timestamps.remove(&hd_key);
-                            state.pending_image_requests.remove(&hd_key);
-                            let _ = avatar::ensure_image_texture(state, runtime, &hd_key, url);
+                            let req = LightboxMediaRequest {
+                                hd_key: &hd_key,
+                                image_key: image_key.as_str(),
+                                primary_url: &primary_url,
+                                fallback_urls: &fallback_urls,
+                                msg_ts: info_ts,
+                                is_self_cloud,
+                            };
+                            retry_lightbox_media_image(state, runtime, &req);
                         }
                     }
                 }
             } else if state.is_image_failed(&hd_key, now_ms)
                 || state.is_image_failed(image_key.as_str(), now_ms)
             {
+                let is_expired = state.expired_image_keys.contains(&hd_key)
+                    || state.expired_image_keys.contains(image_key.as_str());
+                let err_msg = if is_expired {
+                    tr(&lang, "Ảnh đã hết hạn.")
+                } else {
+                    tr(&lang, "Không thể tải hình ảnh.")
+                };
                 let mut err_ui = ui.new_child(
                     UiBuilder::new()
                         .max_rect(view_rect)
@@ -5249,7 +5392,7 @@ fn draw_image_lightbox_modal(
                 err_ui.vertical_centered(|ui| {
                     ui.add_space((view_h * 0.42).max(20.0));
                     ui.label(
-                        RichText::new(tr(&lang, "Không thể tải hình ảnh."))
+                        RichText::new(err_msg)
                             .size(theme::scaled_size(14.0))
                             .color(pal.danger_red),
                     );
@@ -5266,13 +5409,15 @@ fn draw_image_lightbox_modal(
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .clicked()
                     {
-                        state.failed_image_timestamps.remove(&hd_key);
-                        state.failed_image_timestamps.remove(image_key.as_str());
-                        state.pending_image_requests.remove(&hd_key);
-                        state.pending_image_requests.remove(image_key.as_str());
-                        if !url.is_empty() {
-                            let _ = avatar::ensure_image_texture(state, runtime, &hd_key, url);
-                        }
+                        let req = LightboxMediaRequest {
+                            hd_key: &hd_key,
+                            image_key: image_key.as_str(),
+                            primary_url: &primary_url,
+                            fallback_urls: &fallback_urls,
+                            msg_ts: info_ts,
+                            is_self_cloud,
+                        };
+                        retry_lightbox_media_image(state, runtime, &req);
                     }
                 });
             } else {
@@ -16704,6 +16849,100 @@ fn draw_alias_edit_modal(
 }
 
 
+fn reaction_icon_token<'a>(emoji: &'a str, wire_icon: &'a str) -> &'a str {
+    let wire = wire_icon.trim();
+    if !wire.is_empty() && crate::ui::zalo_emoji_data::lookup_zalo_emoji(wire).is_some() {
+        wire
+    } else {
+        emoji
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ReactionCountPillMode {
+    ReadOnly,
+    FilterTab { selected: bool },
+}
+
+fn draw_reaction_count_pill(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    pal: &ZaloPalette,
+    icon_token: &str,
+    count: usize,
+    mode: ReactionCountPillMode,
+) -> egui::Response {
+    let (interactive, is_selected) = match mode {
+        ReactionCountPillMode::ReadOnly => (false, false),
+        ReactionCountPillMode::FilterTab { selected } => (true, selected),
+    };
+    let text_color = if is_selected {
+        pal.accent_blue
+    } else {
+        pal.text_primary
+    };
+    let font = if is_selected {
+        egui::FontId::new(
+            theme::scaled_size(12.5),
+            egui::FontFamily::Name(theme::FONT_SEMIBOLD.into()),
+        )
+    } else {
+        egui::FontId::proportional(theme::scaled_size(12.5))
+    };
+    let icon_sz = theme::scaled_size(18.0);
+    let galley = ui.painter().layout_no_wrap(count.to_string(), font, text_color);
+    let pad_x = 9.0;
+    let gap = 5.0;
+    let pill_w = pad_x + icon_sz + gap + galley.size().x + pad_x;
+    let pill_h = (icon_sz + 8.0).max(galley.size().y + 8.0).max(26.0);
+    let sense = if interactive {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(pill_w, pill_h), sense);
+    if interactive {
+        resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        let fill = if is_selected {
+            pal.selected_bg
+        } else if interactive && resp.hovered() {
+            pal.hover_bg
+        } else {
+            pal.input_bg
+        };
+        let stroke = Stroke::new(
+            1.0,
+            if is_selected {
+                pal.accent_blue
+            } else {
+                pal.border
+            },
+        );
+        ui.painter()
+            .rect(rect, CornerRadius::same(12), fill, stroke, StrokeKind::Inside);
+        let icon_center = egui::pos2(rect.left() + pad_x + icon_sz * 0.5, rect.center().y);
+        crate::ui::chat_view::paint_zalo_emoji_or_fallback(
+            ui,
+            state,
+            icon_center,
+            18.0,
+            icon_token,
+            text_color,
+        );
+        let text_pos = egui::pos2(
+            rect.left() + pad_x + icon_sz + gap,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter().galley(text_pos, galley, text_color);
+    }
+    if interactive {
+        motion::paint_press_feedback(ui, &resp, 12.0, modal_is_dark(pal));
+    }
+    resp
+}
+
 fn draw_reaction_details_modal(
     ui: &mut egui::Ui,
     state: &mut AppState,
@@ -16727,9 +16966,18 @@ fn draw_reaction_details_modal(
         .ctx()
         .data(|d| d.get_temp::<Option<String>>(filter_id).unwrap_or(None));
 
-    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut counts: BTreeMap<String, (usize, String)> = BTreeMap::new();
     for entry in entries.iter() {
-        *counts.entry(entry.emoji.clone()).or_insert(0) += 1;
+        let token = reaction_icon_token(&entry.emoji, &entry.wire_icon).to_string();
+        let slot = counts
+            .entry(entry.emoji.clone())
+            .or_insert_with(|| (0, token.clone()));
+        slot.0 += 1;
+        if crate::ui::zalo_emoji_data::lookup_zalo_emoji(&slot.1).is_none()
+            && crate::ui::zalo_emoji_data::lookup_zalo_emoji(&token).is_some()
+        {
+            slot.1 = token;
+        }
     }
     if let Some(ref f) = active_filter
         && !counts.contains_key(f)
@@ -16771,77 +17019,72 @@ fn draw_reaction_details_modal(
             }
             ui.add_space(8.0);
 
-            if counts.len() > 1 {
-                ui.horizontal_wrapped(|ui| {
-                    let all_active = active_filter.is_none();
-                    let all_lbl = format!("{} ({})", tr(&lang, "Tất cả"), entries_snapshot.len());
-                    if ui
-                        .add(
-                            Button::new(if all_active {
-                                theme::semibold(&all_lbl, 12.5, pal.accent_blue)
-                            } else {
-                                RichText::new(&all_lbl)
-                                    .size(theme::scaled_size(12.5))
-                                    .color(pal.text_secondary)
-                            })
-                            .fill(if all_active { pal.selected_bg } else { pal.input_bg })
-                            .stroke(Stroke::new(
-                                1.0,
-                                if all_active { pal.accent_blue } else { pal.border },
-                            ))
-                            .corner_radius(CornerRadius::same(12)),
-                        )
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        active_filter = None;
-                    }
-                    for (emoji, cnt) in &counts {
-                        let is_sel = active_filter.as_deref() == Some(emoji.as_str());
+            if !is_seen_list {
+                if counts.len() > 1 {
+                    ui.horizontal_wrapped(|ui| {
+                        let all_active = active_filter.is_none();
+                        let all_lbl =
+                            format!("{} ({})", tr(&lang, "Tất cả"), entries_snapshot.len());
                         if ui
                             .add(
-                                Button::new(if is_sel {
-                                    theme::semibold(
-                                        format!("{emoji} {cnt}"),
-                                        12.5,
-                                        pal.accent_blue,
-                                    )
+                                Button::new(if all_active {
+                                    theme::semibold(&all_lbl, 12.5, pal.accent_blue)
                                 } else {
-                                    RichText::new(format!("{emoji} {cnt}"))
+                                    RichText::new(&all_lbl)
                                         .size(theme::scaled_size(12.5))
-                                        .color(pal.text_primary)
+                                        .color(pal.text_secondary)
                                 })
-                                .fill(if is_sel { pal.selected_bg } else { pal.input_bg })
+                                .fill(if all_active {
+                                    pal.selected_bg
+                                } else {
+                                    pal.input_bg
+                                })
                                 .stroke(Stroke::new(
                                     1.0,
-                                    if is_sel { pal.accent_blue } else { pal.border },
+                                    if all_active {
+                                        pal.accent_blue
+                                    } else {
+                                        pal.border
+                                    },
                                 ))
-                                .corner_radius(CornerRadius::same(12)),
+                                .corner_radius(CornerRadius::same(12))
+                                .min_size(Vec2::new(0.0, 26.0)),
                             )
                             .on_hover_cursor(CursorIcon::PointingHand)
                             .clicked()
                         {
-                            active_filter = Some(emoji.clone());
+                            active_filter = None;
                         }
-                    }
-                });
-            } else {
-                ui.horizontal_wrapped(|ui| {
-                    for (emoji, cnt) in &counts {
-                        Frame::new()
-                            .fill(pal.input_bg)
-                            .corner_radius(CornerRadius::same(12))
-                            .inner_margin(Margin::symmetric(8, 3))
-                            .stroke(Stroke::new(1.0, pal.border))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(format!("{emoji} {cnt}"))
-                                        .size(theme::scaled_size(12.5))
-                                        .color(pal.text_primary),
-                                );
-                            });
-                    }
-                });
+                        for (emoji, (cnt, icon_token)) in &counts {
+                            let is_sel = active_filter.as_deref() == Some(emoji.as_str());
+                            if draw_reaction_count_pill(
+                                ui,
+                                state,
+                                pal,
+                                icon_token,
+                                *cnt,
+                                ReactionCountPillMode::FilterTab { selected: is_sel },
+                            )
+                            .clicked()
+                            {
+                                active_filter = Some(emoji.clone());
+                            }
+                        }
+                    });
+                } else if !counts.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        for (cnt, icon_token) in counts.values() {
+                            let _ = draw_reaction_count_pill(
+                                ui,
+                                state,
+                                pal,
+                                icon_token,
+                                *cnt,
+                                ReactionCountPillMode::ReadOnly,
+                            );
+                        }
+                    });
+                }
             }
 
             ui.add_space(10.0);
@@ -16944,9 +17187,21 @@ fn draw_reaction_details_modal(
                                 }
                                 ui.add_space(6.0);
                                 if !is_seen_list {
-                                    ui.label(
-                                        RichText::new(&entry.emoji).size(theme::scaled_size(15.0)),
-                                    );
+                                    let icon_sz = theme::scaled_size(16.0);
+                                    let (icon_rect, _) = ui
+                                        .allocate_exact_size(Vec2::splat(icon_sz), Sense::hover());
+                                    if ui.is_rect_visible(icon_rect) {
+                                        let icon_token =
+                                            reaction_icon_token(&entry.emoji, &entry.wire_icon);
+                                        crate::ui::chat_view::paint_zalo_emoji_or_fallback(
+                                            ui,
+                                            state,
+                                            icon_rect.center(),
+                                            16.0,
+                                            icon_token,
+                                            pal.text_primary,
+                                        );
+                                    }
                                     ui.add_space(4.0);
                                 }
                                 let name_lbl = Label::new(
@@ -32480,5 +32735,54 @@ mod tests {
         assert_eq!(clamp_dob_day(31, 2, 2001), 28);
         assert_eq!(clamp_dob_day(31, 4, 2024), 30);
         assert_eq!(clamp_dob_day(15, 8, 1998), 15);
+    }
+
+    #[test]
+    fn build_lightbox_fallback_urls_combines_variants_and_thumb_without_primary_dup() {
+        let mut state = AppState::new(ThemeMode::Light);
+        state.full_avatar_by_uid.insert(
+            "u_1".to_string(),
+            zalo_proto::models::FullAvatarInfo {
+                full_avatar: "https://f20-zpc.zdn.vn/jxl/123/abc.jxl".to_string(),
+                bk_full_avatar: "https://b20-zpc.zdn.vn/jpg/123/abc_bk.jpg".to_string(),
+            },
+        );
+        let raw_url = "https://f20-zpc.zdn.vn/jxl/123/abc.jxl";
+        let primary_url =
+            crate::state::normalize_jxl_photo_url_to_jpg(raw_url).unwrap_or_default();
+        let thumb_url = "https://f20-zpc.zdn.vn/jxl/123/thumb.jxl";
+        let msg = DbMessage {
+            msg_type: "chat.photo".to_string(),
+            content_json: serde_json::json!({
+                "href": "https://f20-zpc.zdn.vn/jpg/123/abc.jpg",
+                "thumb": "https://f20-zpc.zdn.vn/jxl/123/thumb.jxl",
+                "params": r#"{"hd":"https://f20-zpc.zdn.vn/jpg/123/hd.jpg"}"#
+            })
+            .to_string(),
+            ..Default::default()
+        };
+
+        let fallbacks = build_lightbox_fallback_urls(
+            &state,
+            raw_url,
+            &primary_url,
+            thumb_url,
+            Some(&msg),
+        );
+        assert!(!fallbacks.iter().any(|u| u == &primary_url));
+        assert!(fallbacks.iter().any(|u| u == "https://f20-zpc.zdn.vn/123/abc.jpg"));
+        assert!(fallbacks.iter().any(|u| u == raw_url));
+        assert!(fallbacks.iter().any(|u| u == "https://f20-zpc.zdn.vn/jpg/123/thumb.jpg"));
+        assert!(fallbacks.iter().any(|u| u == "https://f20-zpc.zdn.vn/jpg/123/hd.jpg"));
+        assert!(fallbacks.iter().any(|u| u == thumb_url));
+        assert!(fallbacks.iter().any(|u| u == "https://b20-zpc.zdn.vn/jpg/123/abc_bk.jpg"));
+    }
+
+    #[test]
+    fn reaction_icon_token_prefers_known_wire_icon_and_falls_back_to_emoji() {
+        assert_eq!(reaction_icon_token("❤️", "/-heart"), "/-heart");
+        assert_eq!(reaction_icon_token("😂", ":>"), ":>");
+        assert_eq!(reaction_icon_token("❤️", ""), "❤️");
+        assert_eq!(reaction_icon_token("😢", "unknown_wire"), "😢");
     }
 }

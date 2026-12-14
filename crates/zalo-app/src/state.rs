@@ -70,7 +70,7 @@ const MAX_ANIMATED_IMAGE_CACHE_EMERGENCY_ENTRIES: usize =
     MAX_ANIMATED_IMAGE_CACHE_ENTRIES * EMERGENCY_CACHE_MULTIPLIER;
 const MAX_ANIMATED_IMAGE_CACHE_EMERGENCY_BYTES: usize =
     MAX_ANIMATED_IMAGE_CACHE_BYTES * EMERGENCY_CACHE_MULTIPLIER;
-pub const MAX_EMOJI_TEXTURE_ENTRIES: usize = 256;
+pub const MAX_EMOJI_TEXTURE_ENTRIES: usize = 512;
 const MAX_PARSED_ATTACHMENT_CACHE: usize = 4096;
 const IMAGE_RETRY_COOLDOWN_MS: i64 = 30_000;
 
@@ -2019,6 +2019,7 @@ pub struct AppState {
     pub texture_last_used: HashMap<String, (u64, u64)>,
     pub pending_image_requests: HashSet<String>,
     pub failed_image_timestamps: HashMap<String, i64>,
+    pub expired_image_keys: HashSet<String>,
 
     pub cloud_media_filter: CloudMediaFilter,
     pub cloud_search: String,
@@ -2123,6 +2124,8 @@ pub struct AppState {
     pub color_emoji_textures: HashMap<(String, u32), TextureHandle>,
     pub color_emoji_lru: VecDeque<(String, u32)>,
     pub failed_color_emoji_keys: HashSet<(String, u32)>,
+    pub zalo_emoji_atlas: Option<TextureHandle>,
+    pub zalo_emoji_atlas_requested: bool,
     pub cached_media_dirs: Option<(String, Option<PathBuf>, Option<PathBuf>)>,
     pub cached_media_file_paths: HashMap<String, Option<PathBuf>>,
     pub app_lock: AppLockState,
@@ -2312,6 +2315,7 @@ impl AppState {
             texture_last_used: HashMap::new(),
             pending_image_requests: HashSet::new(),
             failed_image_timestamps: HashMap::new(),
+            expired_image_keys: HashSet::new(),
             cloud_media_filter: CloudMediaFilter::All,
             cloud_search: String::new(),
             multi_select_mode: false,
@@ -2415,6 +2419,8 @@ impl AppState {
             color_emoji_textures: HashMap::new(),
             color_emoji_lru: VecDeque::new(),
             failed_color_emoji_keys: HashSet::new(),
+            zalo_emoji_atlas: None,
+            zalo_emoji_atlas_requested: false,
             cached_media_dirs: None,
             cached_media_file_paths: HashMap::new(),
             app_lock: AppLockState::default(),
@@ -2594,6 +2600,9 @@ impl AppState {
     }
 
     pub fn is_image_failed(&self, key: &str, now_ms: i64) -> bool {
+        if self.expired_image_keys.contains(key) {
+            return true;
+        }
         self.failed_image_timestamps
             .get(key)
             .is_some_and(|&ts| now_ms.saturating_sub(ts) < IMAGE_RETRY_COOLDOWN_MS)
@@ -2765,6 +2774,8 @@ impl AppState {
         }
         self.failed_image_timestamps
             .retain(|k, _| !k.starts_with("custom_sticker:"));
+        self.expired_image_keys
+            .retain(|k| !k.starts_with("custom_sticker:"));
         self.custom_stickers = items;
     }
 
@@ -3637,6 +3648,8 @@ impl AppState {
         self.pending_image_requests.shrink_to_fit();
         self.failed_image_timestamps.clear();
         self.failed_image_timestamps.shrink_to_fit();
+        self.expired_image_keys.clear();
+        self.expired_image_keys.shrink_to_fit();
         self.cloud_media_filter = CloudMediaFilter::All;
         self.cloud_search.clear();
         self.multi_select_mode = false;
@@ -3777,6 +3790,8 @@ impl AppState {
         self.color_emoji_lru.shrink_to_fit();
         self.failed_color_emoji_keys.clear();
         self.failed_color_emoji_keys.shrink_to_fit();
+        self.zalo_emoji_atlas = None;
+        self.zalo_emoji_atlas_requested = false;
         self.cached_media_dirs = None;
         self.cached_media_file_paths.clear();
         self.cached_media_file_paths.shrink_to_fit();
@@ -3891,6 +3906,8 @@ impl AppState {
         self.color_emoji_lru.shrink_to_fit();
         self.failed_color_emoji_keys.clear();
         self.failed_color_emoji_keys.shrink_to_fit();
+        self.zalo_emoji_atlas = None;
+        self.zalo_emoji_atlas_requested = false;
         self.cached_media_dirs = None;
         self.cached_media_file_paths.clear();
         self.cached_media_file_paths.shrink_to_fit();
@@ -4124,6 +4141,14 @@ pub enum UiCommand {
     LoadImage {
         key: String,
         url: String,
+    },
+    LoadMediaImage {
+        key: String,
+        url: String,
+        fallback_urls: Vec<String>,
+        force_refresh: bool,
+        msg_ts: i64,
+        is_self_cloud: bool,
     },
     LoadLocalImage {
         key: String,
@@ -5155,6 +5180,7 @@ pub enum AppEvent {
     },
     ImageFailed {
         key: String,
+        expired: bool,
     },
     Toast {
         text: String,
@@ -6382,6 +6408,185 @@ pub fn prefer_higher_res_avatar(existing: &str, incoming: &str) -> String {
         existing.to_string()
     } else {
         incoming.to_string()
+    }
+}
+
+fn split_http_url_parts(url: &str) -> Option<(&str, &str, &str, &str)> {
+    let trimmed = url.trim();
+    let scheme_len = if trimmed
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+    {
+        8
+    } else if trimmed
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+    {
+        7
+    } else {
+        return None;
+    };
+    let (base, suffix) = match trimmed.find(['?', '#']) {
+        Some(idx) => (&trimmed[..idx], &trimmed[idx..]),
+        None => (trimmed, ""),
+    };
+    if base.len() <= scheme_len {
+        return None;
+    }
+    let after_scheme = &base[scheme_len..];
+    let (authority, path) = match after_scheme.find('/') {
+        Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+        None => (after_scheme, ""),
+    };
+    if authority.is_empty() {
+        return None;
+    }
+    let host = authority
+        .rsplit('@')
+        .next()
+        .unwrap_or(authority)
+        .split(':')
+        .next()
+        .unwrap_or(authority);
+    let prefix = &base[..scheme_len + authority.len()];
+    Some((prefix, host, path, suffix))
+}
+
+fn is_zpc_zdn_host(host: &str) -> bool {
+    const SUFFIX: &[u8] = b"zpc.zdn.vn";
+    let bytes = host.as_bytes();
+    if bytes.len() == SUFFIX.len() {
+        return bytes.eq_ignore_ascii_case(SUFFIX);
+    }
+    bytes.len() > SUFFIX.len()
+        && bytes[bytes.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX)
+        && matches!(bytes[bytes.len() - SUFFIX.len() - 1], b'.' | b'-')
+}
+
+/// Normalizes a Zalo `.jxl` photo URL (`/jxl/...` or `*.jxl`) to `.jpg` while preserving any query or fragment.
+pub fn normalize_jxl_photo_url_to_jpg(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let (prefix, _host, path, suffix) = split_http_url_parts(trimmed)?;
+    let has_jxl_dir = path.contains("/jxl/");
+    let path_bytes = path.as_bytes();
+    let ends_with_jxl = path_bytes.len() >= 4
+        && path_bytes[path_bytes.len() - 4..].eq_ignore_ascii_case(b".jxl");
+    if !has_jxl_dir && !ends_with_jxl {
+        return None;
+    }
+    let mut new_path = if has_jxl_dir {
+        path.replace("/jxl/", "/jpg/")
+    } else {
+        path.to_string()
+    };
+    let new_bytes = new_path.as_bytes();
+    if new_bytes.len() >= 4 && new_bytes[new_bytes.len() - 4..].eq_ignore_ascii_case(b".jxl") {
+        let cut = new_bytes.len() - 4;
+        new_path.replace_range(cut.., ".jpg");
+    }
+    let normalized = format!("{prefix}{new_path}{suffix}");
+    (normalized != trimmed).then_some(normalized)
+}
+
+/// Strips the `/jpg/` segment from `*-zpc.zdn.vn/jpg/<id>/<hash>.jpg` URLs when present.
+pub fn strip_zpc_jpg_segment(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let (prefix, host, path, suffix) = split_http_url_parts(trimmed)?;
+    if !is_zpc_zdn_host(host) || !path.contains("/jpg/") {
+        return None;
+    }
+    let stripped_path = path.replacen("/jpg/", "/", 1);
+    let candidate = format!("{prefix}{stripped_path}{suffix}");
+    (candidate != trimmed).then_some(candidate)
+}
+
+fn zpc_jpg_to_jxl_variant(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let (prefix, host, path, suffix) = split_http_url_parts(trimmed)?;
+    if !is_zpc_zdn_host(host) || !path.contains("/jpg/") {
+        return None;
+    }
+    let mut new_path = path.replacen("/jpg/", "/jxl/", 1);
+    let new_bytes = new_path.as_bytes();
+    if new_bytes.len() >= 4 && new_bytes[new_bytes.len() - 4..].eq_ignore_ascii_case(b".jpg") {
+        let cut = new_bytes.len() - 4;
+        new_path.replace_range(cut.., ".jxl");
+    }
+    let candidate = format!("{prefix}{new_path}{suffix}");
+    (candidate != trimmed).then_some(candidate)
+}
+
+/// Returns an ordered, deduplicated list of candidate CDN URLs to try when fetching a photo.
+pub fn expand_photo_url_variants(url: &str) -> Vec<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let push_unique = |list: &mut Vec<String>, candidate: String| {
+        let c = candidate.trim();
+        if !c.is_empty() && !list.iter().any(|existing| existing == c) {
+            list.push(c.to_string());
+        }
+    };
+
+    if let Some(jpg_url) = normalize_jxl_photo_url_to_jpg(trimmed) {
+        let is_zpc = split_http_url_parts(trimmed)
+            .is_some_and(|(_, host, _, _)| is_zpc_zdn_host(host));
+        let stripped = is_zpc
+            .then(|| strip_zpc_jpg_segment(&jpg_url))
+            .flatten();
+        push_unique(&mut out, jpg_url);
+        if let Some(stripped_url) = stripped {
+            push_unique(&mut out, stripped_url);
+        }
+        push_unique(&mut out, trimmed.to_string());
+    } else if let Some(stripped_url) = strip_zpc_jpg_segment(trimmed) {
+        push_unique(&mut out, trimmed.to_string());
+        push_unique(&mut out, stripped_url);
+        if let Some(jxl_url) = zpc_jpg_to_jxl_variant(trimmed) {
+            push_unique(&mut out, jxl_url);
+        }
+    } else {
+        push_unique(&mut out, trimmed.to_string());
+    }
+
+    out
+}
+
+/// Collects unique non-empty fallback photo URLs across attachment fields, normalized from `.jxl` when applicable and excluding `primary`.
+pub fn collect_photo_fallback_urls(att: &ParsedMessageAttachment, primary: &str) -> Vec<String> {
+    let primary_trimmed = primary.trim();
+    let mut out = Vec::new();
+    let mut push_candidate = |candidate: &str| {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty()
+            && trimmed != primary_trimmed
+            && !out.iter().any(|existing: &String| existing == trimmed)
+        {
+            out.push(trimmed.to_string());
+        }
+    };
+    for raw in [
+        att.thumb_url.as_str(),
+        att.url.as_str(),
+        att.hd_url.as_str(),
+    ] {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(normalized) = normalize_jxl_photo_url_to_jpg(trimmed) {
+            push_candidate(&normalized);
+        }
+        push_candidate(trimmed);
+    }
+    out
+}
+
+fn normalize_photo_url_in_place(url: &mut String) {
+    if let Some(normalized) = normalize_jxl_photo_url_to_jpg(url) {
+        *url = normalized;
     }
 }
 
@@ -7875,7 +8080,10 @@ pub fn parse_message_attachment(msg: &DbMessage) -> ParsedMessageAttachment {
         .and_then(|m| json_val_str(m.get("description").or_else(|| m.get("desc"))))
         .unwrap_or("")
         .to_string();
-    let href = obj
+    let is_photo_msg_type = msg.msg_type == "chat.photo"
+        || msg.msg_type == "chat.doodle"
+        || msg.msg_type.contains("photo");
+    let mut href = obj
         .and_then(|m| json_val_str(m.get("href")))
         .or_else(|| {
             json_pick_str(
@@ -7895,16 +8103,22 @@ pub fn parse_message_attachment(msg: &DbMessage) -> ParsedMessageAttachment {
         })
         .unwrap_or("")
         .to_string();
-    let thumb = obj
+    let mut thumb = obj
         .and_then(|m| json_val_str(m.get("thumb")).or_else(|| json_val_str(m.get("thumbUrl"))))
         .or_else(|| json_val_str(params_val.get("thumb")))
         .or_else(|| json_val_str(params_val.get("thumbUrl")))
         .unwrap_or("")
         .to_string();
 
-    let hd_url = json_pick_str(&params_val, obj, &["hd", "hdUrl", "oriUrl", "rawUrl"])
+    let mut hd_url = json_pick_str(&params_val, obj, &["hd", "hdUrl", "oriUrl", "rawUrl"])
         .unwrap_or(&href)
         .to_string();
+
+    if is_photo_msg_type {
+        normalize_photo_url_in_place(&mut href);
+        normalize_photo_url_in_place(&mut thumb);
+        normalize_photo_url_in_place(&mut hd_url);
+    }
 
     let file_size = [
         params_val.get("fileSize"),
@@ -8594,6 +8808,12 @@ pub fn parse_message_attachment(msg: &DbMessage) -> ParsedMessageAttachment {
             }
         }
     };
+
+    if att.kind == AttachmentRenderKind::Image {
+        normalize_photo_url_in_place(&mut att.url);
+        normalize_photo_url_in_place(&mut att.thumb_url);
+        normalize_photo_url_in_place(&mut att.hd_url);
+    }
 
     att.is_bank_transfer_card = has_bank_transfer_card_data(&msg.msg_type, obj, &params_val);
     att.is_zinstant_card = has_zinstant_card_data(&msg.msg_type, &val, obj, &params_val);
@@ -11803,7 +12023,7 @@ mod tests {
         assert_eq!(MAX_ANIMATED_IMAGE_CACHE_BYTES, 48 * 1024 * 1024);
         assert_eq!(MAX_ANIMATION_FRAMES, 60);
         assert_eq!(MAX_ANIMATION_RGBA_BYTES, 6 * 1024 * 1024);
-        assert_eq!(MAX_EMOJI_TEXTURE_ENTRIES, 256);
+        assert_eq!(MAX_EMOJI_TEXTURE_ENTRIES, 512);
 
         let ctx = egui::Context::default();
         let mut st = AppState::new(ThemeMode::Light);
@@ -12884,5 +13104,184 @@ mod tests {
         assert!(!parsed.sender_zalo_bot);
         assert!(!parsed.is_bank_transfer_card);
         assert!(!parsed.is_zinstant_card);
+    }
+
+    #[test]
+    fn normalize_jxl_photo_url_to_jpg_handles_jxl_paths_queries_and_non_jxl() {
+        assert_eq!(
+            normalize_jxl_photo_url_to_jpg("https://photo-stal-1.zdn.vn/gr/jxl/2026/abc.jxl")
+                .as_deref(),
+            Some("https://photo-stal-1.zdn.vn/gr/jpg/2026/abc.jpg")
+        );
+        assert_eq!(
+            normalize_jxl_photo_url_to_jpg(
+                "  https://photo-stal-1.zdn.vn/gr/jxl/2026/abc.JXL?w=800#frag  "
+            )
+            .as_deref(),
+            Some("https://photo-stal-1.zdn.vn/gr/jpg/2026/abc.jpg?w=800#frag")
+        );
+        assert_eq!(
+            normalize_jxl_photo_url_to_jpg("http://cdn.example.com/imgs/photo.jxl?sig=1")
+                .as_deref(),
+            Some("http://cdn.example.com/imgs/photo.jpg?sig=1")
+        );
+        assert_eq!(
+            normalize_jxl_photo_url_to_jpg("https://cdn.example.com/jxl/photo.png").as_deref(),
+            Some("https://cdn.example.com/jpg/photo.png")
+        );
+        assert_eq!(
+            normalize_jxl_photo_url_to_jpg("https://photo-stal-1.zdn.vn/gr/jpg/2026/abc.jpg"),
+            None
+        );
+        assert_eq!(
+            normalize_jxl_photo_url_to_jpg("https://cdn.example.com/photo.jpg?hint=.jxl"),
+            None
+        );
+        assert_eq!(
+            normalize_jxl_photo_url_to_jpg("/local/jxl/photo.jxl"),
+            None
+        );
+        assert_eq!(normalize_jxl_photo_url_to_jpg(""), None);
+    }
+
+    #[test]
+    fn expand_photo_url_variants_covers_photo_stal_and_zpc_patterns() {
+        assert_eq!(
+            expand_photo_url_variants("https://photo-stal-1.zdn.vn/gr/jxl/2026/abc.jxl"),
+            vec![
+                "https://photo-stal-1.zdn.vn/gr/jpg/2026/abc.jpg".to_string(),
+                "https://photo-stal-1.zdn.vn/gr/jxl/2026/abc.jxl".to_string(),
+            ]
+        );
+        assert_eq!(
+            expand_photo_url_variants("https://f20-zpc.zdn.vn/jxl/123/abc.jxl?a=1"),
+            vec![
+                "https://f20-zpc.zdn.vn/jpg/123/abc.jpg?a=1".to_string(),
+                "https://f20-zpc.zdn.vn/123/abc.jpg?a=1".to_string(),
+                "https://f20-zpc.zdn.vn/jxl/123/abc.jxl?a=1".to_string(),
+            ]
+        );
+        assert_eq!(
+            expand_photo_url_variants("https://f20-zpc.zdn.vn/jpg/123/abc.jpg?a=1"),
+            vec![
+                "https://f20-zpc.zdn.vn/jpg/123/abc.jpg?a=1".to_string(),
+                "https://f20-zpc.zdn.vn/123/abc.jpg?a=1".to_string(),
+                "https://f20-zpc.zdn.vn/jxl/123/abc.jxl?a=1".to_string(),
+            ]
+        );
+        assert_eq!(
+            expand_photo_url_variants("https://cdn.example.com/plain.png"),
+            vec!["https://cdn.example.com/plain.png".to_string()]
+        );
+        assert!(expand_photo_url_variants("   ").is_empty());
+        assert_eq!(
+            strip_zpc_jpg_segment("https://photo-stal-1.zdn.vn/gr/jpg/123/abc.jpg"),
+            None
+        );
+    }
+
+    #[test]
+    fn collect_photo_fallback_urls_deduplicates_and_omits_primary() {
+        let att = ParsedMessageAttachment {
+            thumb_url: "https://photo-stal-1.zdn.vn/gr/jxl/1/t.jxl".into(),
+            url: "https://photo-stal-1.zdn.vn/gr/jpg/1/t.jpg".into(),
+            hd_url: "https://photo-stal-1.zdn.vn/gr/jpg/1/hd.jpg".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            collect_photo_fallback_urls(&att, " https://photo-stal-1.zdn.vn/gr/jpg/1/t.jpg "),
+            vec![
+                "https://photo-stal-1.zdn.vn/gr/jxl/1/t.jxl".to_string(),
+                "https://photo-stal-1.zdn.vn/gr/jpg/1/hd.jpg".to_string(),
+            ]
+        );
+
+        let dup_att = ParsedMessageAttachment {
+            thumb_url: "https://cdn/a.jpg".into(),
+            url: "https://cdn/a.jpg".into(),
+            hd_url: "".into(),
+            ..Default::default()
+        };
+        assert!(collect_photo_fallback_urls(&dup_att, "https://cdn/a.jpg").is_empty());
+    }
+
+    #[test]
+    fn parse_message_attachment_normalizes_jxl_only_for_photos() {
+        let photo_msg = DbMessage {
+            msg_type: "chat.photo".into(),
+            content_json: serde_json::json!({
+                "href": "https://photo-stal-1.zdn.vn/gr/jxl/1/img.jxl?k=1",
+                "thumb": "https://photo-stal-1.zdn.vn/gr/jxl/1/th.jxl",
+                "params": serde_json::json!({
+                    "hd": "https://photo-stal-1.zdn.vn/gr/jxl/1/hd.jxl"
+                })
+                .to_string()
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let parsed_photo = parse_message_attachment(&photo_msg);
+        assert_eq!(parsed_photo.kind, AttachmentRenderKind::Image);
+        assert_eq!(
+            parsed_photo.url,
+            "https://photo-stal-1.zdn.vn/gr/jpg/1/img.jpg?k=1"
+        );
+        assert_eq!(
+            parsed_photo.thumb_url,
+            "https://photo-stal-1.zdn.vn/gr/jpg/1/th.jpg"
+        );
+        assert_eq!(
+            parsed_photo.hd_url,
+            "https://photo-stal-1.zdn.vn/gr/jpg/1/hd.jpg"
+        );
+
+        let file_msg = DbMessage {
+            msg_type: "share.file".into(),
+            content_json: serde_json::json!({
+                "href": "https://f20-zpc.zdn.vn/jxl/123/raw_file.jxl",
+                "title": "raw_file.jxl",
+                "params": serde_json::json!({
+                    "fileName": "raw_file.jxl",
+                    "fileExt": "jxl"
+                })
+                .to_string()
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let parsed_file = parse_message_attachment(&file_msg);
+        assert_eq!(parsed_file.kind, AttachmentRenderKind::File);
+        assert_eq!(
+            parsed_file.url,
+            "https://f20-zpc.zdn.vn/jxl/123/raw_file.jxl"
+        );
+    }
+
+    #[test]
+    fn expired_image_keys_and_zalo_emoji_atlas_lifecycle() {
+        let ctx = egui::Context::default();
+        let mut st = AppState::new(ThemeMode::Light);
+        let key = "msg_img:dead_404";
+
+        assert!(!st.is_image_failed(key, 1_000));
+        st.expired_image_keys.insert(key.to_string());
+        assert!(st.is_image_failed(key, 1_000));
+        assert!(st.is_image_failed(key, i64::MAX / 2));
+        assert!(!st.claim_image_request(key, i64::MAX / 2));
+
+        st.zalo_emoji_atlas = Some(make_test_texture(&ctx, "emoji_atlas", 16, 16));
+        st.zalo_emoji_atlas_requested = true;
+        st.enter_background_low_ram_mode(&ctx);
+        assert!(st.zalo_emoji_atlas.is_none());
+        assert!(!st.zalo_emoji_atlas_requested);
+        assert!(st.is_image_failed(key, 9_999_999));
+
+        st.zalo_emoji_atlas = Some(make_test_texture(&ctx, "emoji_atlas_2", 16, 16));
+        st.zalo_emoji_atlas_requested = true;
+        st.reset_for_logout();
+        assert!(st.expired_image_keys.is_empty());
+        assert!(!st.is_image_failed(key, 1_000));
+        assert!(st.zalo_emoji_atlas.is_none());
+        assert!(!st.zalo_emoji_atlas_requested);
     }
 }

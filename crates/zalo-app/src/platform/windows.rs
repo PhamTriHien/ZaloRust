@@ -2696,6 +2696,27 @@ pub fn load_vietnamese_fonts(ctx: &egui::Context) -> Result<()> {
         .push("Segoe UI".into());
 
     let mut fallback_names: Vec<String> = Vec::new();
+    let (emoji_name, emoji_file) = ("Segoe UI Emoji", "seguiemj.ttf");
+    let emoji_path = dir.join(emoji_file);
+    if let Ok(bytes) = std::fs::read(&emoji_path) {
+        fonts.font_data.insert(
+            emoji_name.into(),
+            Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        let prop = fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default();
+        let insert_idx = usize::from(!prop.is_empty());
+        prop.insert(insert_idx, emoji_name.into());
+        fonts
+            .families
+            .entry(egui::FontFamily::Monospace)
+            .or_default()
+            .push(emoji_name.into());
+        fallback_names.push(emoji_name.into());
+    }
+
     let (symbol_name, symbol_file) = ("Segoe UI Symbol", "seguisym.ttf");
     let symbol_path = dir.join(symbol_file);
     if let Ok(bytes) = std::fs::read(&symbol_path) {
@@ -5534,6 +5555,62 @@ mod tests {
                         "Missing semibold glyph for '{ch}'"
                     );
                     assert!(fonts.has_glyph(&bold, ch), "Missing bold glyph for '{ch}'");
+                }
+            });
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn windows_fonts_register_segoe_ui_emoji_before_symbol() {
+        let ctx = egui::Context::default();
+        load_vietnamese_fonts(&ctx).expect("Windows Segoe UI fonts must load");
+        let dir = fonts_dir().expect("Windows fonts dir");
+        let has_emoji_font = dir.join("seguiemj.ttf").is_file();
+        let has_symbol_font = dir.join("seguisym.ttf").is_file();
+
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.ctx().fonts_mut(|fonts| {
+                let defs = fonts.definitions();
+                assert!(defs.font_data.contains_key("Segoe UI"));
+                if has_emoji_font {
+                    assert!(defs.font_data.contains_key("Segoe UI Emoji"));
+                }
+
+                let prop = defs
+                    .families
+                    .get(&egui::FontFamily::Proportional)
+                    .expect("Proportional font family");
+                assert_eq!(prop.first().map(String::as_str), Some("Segoe UI"));
+                if has_emoji_font {
+                    assert_eq!(prop.get(1).map(String::as_str), Some("Segoe UI Emoji"));
+                    if has_symbol_font {
+                        let emoji_idx = prop.iter().position(|n| n == "Segoe UI Emoji").unwrap();
+                        let sym_idx = prop.iter().position(|n| n == "Segoe UI Symbol").unwrap();
+                        assert!(emoji_idx < sym_idx);
+                    }
+                }
+
+                if has_emoji_font && has_symbol_font {
+                    let mono = defs
+                        .families
+                        .get(&egui::FontFamily::Monospace)
+                        .expect("Monospace font family");
+                    let emoji_idx = mono.iter().position(|n| n == "Segoe UI Emoji").unwrap();
+                    let sym_idx = mono.iter().position(|n| n == "Segoe UI Symbol").unwrap();
+                    assert!(emoji_idx < sym_idx);
+                }
+
+                for family_key in [FONT_SEMIBOLD, FONT_BOLD] {
+                    let chain = defs
+                        .families
+                        .get(&egui::FontFamily::Name(family_key.into()))
+                        .expect("Named font family");
+                    if has_emoji_font && has_symbol_font {
+                        let emoji_idx = chain.iter().position(|n| n == "Segoe UI Emoji").unwrap();
+                        let sym_idx = chain.iter().position(|n| n == "Segoe UI Symbol").unwrap();
+                        assert!(emoji_idx < sym_idx);
+                    }
                 }
             });
         });

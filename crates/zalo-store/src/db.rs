@@ -4210,21 +4210,31 @@ impl ZaloDb {
         collect_rows(rows)
     }
 
-    /// Finds the newest non-deleted message across all threads whose `content_json` contains `url`.
+    /// Finds the newest non-deleted message across all threads whose `content_json` contains `url`
+    /// (including JSON-escaped `\/` and nested `\\/` forms).
     pub fn find_message_by_url_global(&self, url: &str) -> Result<Option<DbMessage>> {
         let trimmed = url.trim();
         if trimmed.is_empty() {
             return Ok(None);
         }
         let pattern = escape_like_pattern(trimmed);
+        let slash_escaped_pattern = escape_like_pattern(&trimmed.replace('/', r"\/"));
+        let nested_slash_escaped_pattern = escape_like_pattern(&trimmed.replace('/', r"\\/"));
         let conn = self.lock()?;
         let sql = format!(
             "SELECT {MESSAGE_COLUMNS} FROM messages \
-             WHERE is_deleted = 0 AND content_json LIKE ?1 ESCAPE '\\' \
+             WHERE is_deleted = 0 \
+               AND (content_json LIKE ?1 ESCAPE '\\' \
+                    OR content_json LIKE ?2 ESCAPE '\\' \
+                    OR content_json LIKE ?3 ESCAPE '\\') \
              ORDER BY ts DESC, id DESC LIMIT 1"
         );
         let msg = conn
-            .query_row(&sql, [pattern], map_message_row)
+            .query_row(
+                &sql,
+                params![pattern, slash_escaped_pattern, nested_slash_escaped_pattern],
+                map_message_row,
+            )
             .optional()?;
         Ok(msg)
     }
@@ -20951,5 +20961,54 @@ mod tests {
         assert_eq!(stored_sticker.msg_type, "chat.sticker");
         assert_eq!(stored_sticker.content_text, "");
         assert_eq!(stored_sticker.content_json, r#"{"id":42,"catId":7}"#);
+    }
+
+    #[test]
+    fn find_message_by_url_global_matches_json_escaped_slashes_and_escapes_wildcards() {
+        let db = ZaloDb::open_in_memory().expect("open memory db");
+
+        let mut escaped_hd_msg = sample_msg("cli_esc_1", "msg_esc_1", 1_000, "[Hình ảnh]");
+        escaped_hd_msg.msg_type = "chat.photo".to_string();
+        escaped_hd_msg.content_json =
+            r#"{"hd":"https:\/\/f20-zpc.zdn.vn\/abc\/photo_1_hd.jpg","rawUrl":"https:\/\/f20-zpc.zdn.vn\/abc\/raw_1.jpg"}"#
+                .to_string();
+
+        let mut nested_params_msg = sample_msg("cli_esc_2", "msg_esc_2", 2_000, "[Hình ảnh]");
+        nested_params_msg.msg_type = "chat.photo".to_string();
+        nested_params_msg.content_json =
+            r#"{"params":"{\"hd\":\"https:\\/\\/f20-zpc.zdn.vn\\/nested\\/img_100%_test.jpg\"}"}"#
+                .to_string();
+
+        let mut wildcard_decoy = sample_msg("cli_esc_3", "msg_esc_3", 3_000, "[Hình ảnh]");
+        wildcard_decoy.msg_type = "chat.photo".to_string();
+        wildcard_decoy.content_json =
+            r#"{"hd":"https:\/\/f20-zpc.zdn.vn\/nested\/imgX100ABCXtest.jpg"}"#.to_string();
+
+        db.upsert_messages_batch(&[escaped_hd_msg, nested_params_msg, wildcard_decoy])
+            .unwrap();
+
+        let found_hd = db
+            .find_message_by_url_global("https://f20-zpc.zdn.vn/abc/photo_1_hd.jpg")
+            .unwrap()
+            .expect("escaped hd URL found");
+        assert_eq!(found_hd.msg_id, "msg_esc_1");
+
+        let found_raw = db
+            .find_message_by_url_global("https://f20-zpc.zdn.vn/abc/raw_1.jpg")
+            .unwrap()
+            .expect("escaped rawUrl found");
+        assert_eq!(found_raw.msg_id, "msg_esc_1");
+
+        let found_nested = db
+            .find_message_by_url_global("https://f20-zpc.zdn.vn/nested/img_100%_test.jpg")
+            .unwrap()
+            .expect("nested escaped params URL with % and _ found");
+        assert_eq!(found_nested.msg_id, "msg_esc_2");
+
+        assert!(
+            db.find_message_by_url_global("https://f20-zpc.zdn.vn/nested/img_999%_test.jpg")
+                .unwrap()
+                .is_none()
+        );
     }
 }

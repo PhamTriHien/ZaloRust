@@ -1,7 +1,8 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use chrono::{Local, NaiveDate, TimeZone, Utc};
@@ -33,12 +34,14 @@ use crate::state::{
 };
 use crate::theme::{self, ThemeMode, ZaloPalette};
 use crate::ui::avatar;
-use crate::ui::emoticons::{
-    EMOJI_CATALOG, EMOJI_CATEGORY_ORDER, replace_zalo_emoticons, search_emojis,
-    strip_vietnamese_diacritics,
-};
+#[cfg(test)]
+use crate::ui::emoticons::{EMOJI_CATALOG, replace_zalo_emoticons};
+use crate::ui::emoticons::strip_vietnamese_diacritics;
 use crate::ui::icons::{self, IconKind};
 use crate::ui::motion;
+use crate::ui::zalo_emoji_data::{
+    self, ZALO_EMOJI_CATEGORIES, ZALO_EMOJI_KEYWORDS, ZALO_PICKER_ITEMS, ZaloEmojiItem,
+};
 
 fn stable_hash<T: Hash + ?Sized>(val: &T) -> u64 {
     let mut h = DefaultHasher::new();
@@ -132,6 +135,7 @@ fn rich_text_style_color(style: ZaloTextStyle, dark_mode: bool) -> Option<Color3
     }
 }
 
+#[cfg(test)]
 const FITZPATRICK_MODIFIERS: &[(&str, &str)] = &[
     ("", "Màu da mặc định"),
     ("\u{1F3FB}", "Sáng"),
@@ -141,6 +145,7 @@ const FITZPATRICK_MODIFIERS: &[(&str, &str)] = &[
     ("\u{1F3FF}", "Đậm"),
 ];
 
+#[cfg(test)]
 fn supports_skin_tone(base_emoji: &str) -> bool {
     matches!(
         base_emoji,
@@ -182,6 +187,7 @@ fn supports_skin_tone(base_emoji: &str) -> bool {
     )
 }
 
+#[cfg(test)]
 fn apply_skin_tone(emoji: &str, tone_idx: u8) -> String {
     let idx = usize::from(tone_idx);
     if idx == 0 || idx >= FITZPATRICK_MODIFIERS.len() || !supports_skin_tone(emoji) {
@@ -192,34 +198,300 @@ fn apply_skin_tone(emoji: &str, tone_idx: u8) -> String {
     format!("{stripped}{modifier}")
 }
 
-fn paint_emoji_texture_or_text(
+pub(crate) fn paint_zalo_emoji_or_fallback(
     ui: &egui::Ui,
     state: &mut AppState,
     center: Pos2,
     side: f32,
-    emoji: &str,
+    token: &str,
     fallback_color: Color32,
 ) {
     let scaled_side = theme::scaled_size(side);
+    let rect = Rect::from_center_size(center, Vec2::splat(scaled_side));
+    let fallback_token = if let Some((col, row, wire, is_ascii)) =
+        zalo_emoji_data::lookup_zalo_emoji(token)
+    {
+        if let Some(atlas) = state.zalo_emoji_atlas.as_ref() {
+            ui.painter().image(
+                atlas.id(),
+                rect,
+                zalo_emoji_data::zalo_emoji_uv(col, row),
+                Color32::WHITE,
+            );
+            return;
+        }
+        if is_ascii {
+            ui.painter().text(
+                center,
+                Align2::CENTER_CENTER,
+                token,
+                FontId::proportional((scaled_side * 0.72).max(11.0)),
+                fallback_color,
+            );
+            return;
+        }
+        wire
+    } else {
+        token
+    };
+
     let px = (scaled_side * ui.ctx().pixels_per_point())
         .round()
-        .clamp(14.0, 72.0) as u32;
-    if let Some(tex) = state.ensure_color_emoji_texture(ui.ctx(), emoji, px) {
-        let img_rect = Rect::from_center_size(center, Vec2::splat(scaled_side));
+        .clamp(14.0, 96.0) as u32;
+    if let Some(tex) = state.ensure_color_emoji_texture(ui.ctx(), fallback_token, px) {
         egui::Image::new(tex)
             .fit_to_exact_size(Vec2::splat(scaled_side))
-            .paint_at(ui, img_rect);
+            .paint_at(ui, rect);
     } else {
         ui.painter().text(
             center,
             Align2::CENTER_CENTER,
-            emoji,
+            fallback_token,
             FontId::proportional(scaled_side),
             fallback_color,
         );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn append_emoji_segment_to_job(
+    ui: &egui::Ui,
+    job: &mut LayoutJob,
+    seg: &str,
+    base_size: f32,
+    sprite_pt: f32,
+    background: Color32,
+    job_char_len: usize,
+    emoji_char_ranges: &mut Vec<(usize, usize, String, f32)>,
+) -> usize {
+    let seg_chars = seg.chars().count();
+    let base_font_sz = theme::scaled_size(base_size);
+    let target_advance = theme::scaled_size(sprite_pt + 1.5);
+    let natural_w = ui.fonts_mut(|f| {
+        f.layout_no_wrap(
+            seg.to_string(),
+            FontId::proportional(base_font_sz),
+            Color32::TRANSPARENT,
+        )
+        .size()
+        .x
+    });
+    let mut fmt = TextFormat {
+        font_id: FontId::proportional(base_font_sz),
+        color: Color32::TRANSPARENT,
+        background,
+        valign: Align::Center,
+        ..Default::default()
+    };
+    if natural_w > target_advance && natural_w > 0.1 {
+        let shrink_sz = (base_font_sz * (target_advance / natural_w)).clamp(2.5, base_font_sz);
+        fmt.font_id = FontId::proportional(shrink_sz);
+    } else if natural_w < target_advance && seg_chars > 0 {
+        fmt.extra_letter_spacing = (target_advance - natural_w) / (seg_chars as f32);
+    }
+    emoji_char_ranges.push((
+        job_char_len,
+        job_char_len + seg_chars,
+        seg.to_string(),
+        sprite_pt,
+    ));
+    job.append(seg, 0.0, fmt);
+    job_char_len + seg_chars
+}
+
+fn sanitize_single_line_text(text: &str) -> Cow<'_, str> {
+    if text.contains(['\n', '\r']) {
+        Cow::Owned(
+            text.chars()
+                .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+struct SingleLineJobStyle {
+    font_size: f32,
+    font_family: FontFamily,
+    color: Color32,
+    italics: bool,
+}
+
+fn build_single_line_emoji_job(
+    ui: &egui::Ui,
+    text: &str,
+    style: SingleLineJobStyle,
+    parse_ascii_emoticons: bool,
+    max_width: f32,
+) -> (LayoutJob, Vec<(usize, usize, String, f32)>) {
+    let spans = zalo_emoji_data::find_zalo_emoji_spans(text, parse_ascii_emoticons);
+    let base_font_sz = theme::scaled_size(style.font_size);
+    let sprite_pt = (style.font_size + 2.0).clamp(13.0, 22.0);
+    let mut job = LayoutJob::default();
+    let mut emoji_char_ranges = Vec::new();
+    let mut char_len = 0usize;
+    let mut cursor = 0usize;
+
+    let normal_fmt = TextFormat {
+        font_id: FontId::new(base_font_sz, style.font_family),
+        color: style.color,
+        italics: style.italics,
+        ..Default::default()
+    };
+
+    for sp in spans {
+        if sp.start > cursor {
+            let plain = &text[cursor..sp.start];
+            char_len += plain.chars().count();
+            job.append(plain, 0.0, normal_fmt.clone());
+        }
+        let seg = &text[sp.start..sp.end];
+        char_len = append_emoji_segment_to_job(
+            ui,
+            &mut job,
+            seg,
+            style.font_size,
+            sprite_pt,
+            Color32::TRANSPARENT,
+            char_len,
+            &mut emoji_char_ranges,
+        );
+        cursor = sp.end;
+    }
+    if cursor < text.len() {
+        let tail = &text[cursor..];
+        job.append(tail, 0.0, normal_fmt);
+    }
+
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_width.max(1.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    (job, emoji_char_ranges)
+}
+
+fn measure_single_line_emoji_width(
+    ui: &egui::Ui,
+    text: &str,
+    font_size: f32,
+    font_family: FontFamily,
+    color: Color32,
+    parse_ascii_emoticons: bool,
+) -> f32 {
+    let single = sanitize_single_line_text(text);
+    if !zalo_emoji_data::contains_zalo_emoji_or_emoticon(&single, parse_ascii_emoticons) {
+        return measure_rich_text_width(
+            ui,
+            egui::RichText::new(single.as_ref())
+                .font(FontId::new(theme::scaled_size(font_size), font_family))
+                .color(color),
+        );
+    }
+    let (job, _) = build_single_line_emoji_job(
+        ui,
+        &single,
+        SingleLineJobStyle {
+            font_size,
+            font_family,
+            color,
+            italics: false,
+        },
+        parse_ascii_emoticons,
+        f32::INFINITY,
+    );
+    ui.fonts_mut(|f| f.layout_job(job)).size().x
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_single_line_emoji_text(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    text: &str,
+    font_size: f32,
+    font_family: FontFamily,
+    color: Color32,
+    italics: bool,
+    max_width: f32,
+    sense: Sense,
+) -> egui::Response {
+    let single = sanitize_single_line_text(text);
+    let parse_ascii = state.settings.convert_emoticons;
+    if !zalo_emoji_data::contains_zalo_emoji_or_emoticon(&single, parse_ascii) {
+        let mut rt = egui::RichText::new(single.as_ref())
+            .font(FontId::new(theme::scaled_size(font_size), font_family))
+            .color(color);
+        if italics {
+            rt = rt.italics();
+        }
+        return ui.add(Label::new(rt).selectable(false).truncate().sense(sense));
+    }
+
+    let (job, emoji_char_ranges) = build_single_line_emoji_job(
+        ui,
+        &single,
+        SingleLineJobStyle {
+            font_size,
+            font_family,
+            color,
+            italics,
+        },
+        parse_ascii,
+        max_width,
+    );
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let alloc_w = galley.size().x.min(max_width.max(1.0));
+    let alloc_h = galley.size().y.max(theme::scaled_size(font_size + 2.0));
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(alloc_w, alloc_h), sense);
+
+    if !ui.is_sizing_pass() && ui.is_rect_visible(rect) {
+        let visible_chars = if galley.elided {
+            galley
+                .rows
+                .first()
+                .map_or(0, |r| r.glyphs.len().saturating_sub(1))
+        } else {
+            usize::MAX
+        };
+        ui.painter().galley(rect.min, galley.clone(), color);
+        for (cs, ce, tok, sprite_pt) in emoji_char_ranges {
+            if ce > visible_chars {
+                continue;
+            }
+            let start_r = galley.pos_from_cursor(CCursor::new(cs));
+            let end_r = galley.pos_from_cursor(CCursor::new(ce));
+            if end_r.left() > start_r.left() && (start_r.top() - end_r.top()).abs() < 2.0 {
+                let cx = rect.min.x + (start_r.left() + end_r.left()) * 0.5;
+                let cy = rect.min.y + start_r.center().y;
+                paint_zalo_emoji_or_fallback(ui, state, pos2(cx, cy), sprite_pt, &tok, color);
+            }
+        }
+    }
+    resp
+}
+
+fn reaction_sprite_token<'a>(
+    kind: &ReactionKind,
+    wire_icon: &'a str,
+    display_emoji: &'a str,
+) -> Option<&'a str> {
+    if zalo_emoji_data::lookup_zalo_emoji(wire_icon).is_some() {
+        return Some(wire_icon);
+    }
+    match kind {
+        ReactionKind::Like => Some("/-strong"),
+        ReactionKind::Heart => Some("/-heart"),
+        ReactionKind::Haha => Some(":>"),
+        ReactionKind::Wow => Some(":o"),
+        ReactionKind::Cry => Some(":-(("),
+        ReactionKind::Angry => Some(":-h"),
+        _ => zalo_emoji_data::lookup_zalo_emoji(display_emoji).map(|_| display_emoji),
+    }
+}
+
+#[cfg(test)]
 fn is_emoji_codepoint(ch: char) -> bool {
     let cp = u32::from(ch);
     matches!(
@@ -231,15 +503,18 @@ fn is_emoji_codepoint(ch: char) -> bool {
     )
 }
 
+#[cfg(test)]
 fn is_emoji_continuation(ch: char) -> bool {
     let cp = u32::from(ch);
     matches!(cp, 0xFE0F | 0x200D | 0x20E3 | 0x1F3FB..=0x1F3FF)
 }
 
+#[cfg(test)]
 fn contains_emoji_candidate(text: &str) -> bool {
     text.chars().any(is_emoji_codepoint)
 }
 
+#[cfg(test)]
 fn find_inline_emoji_spans(text: &str) -> Vec<(usize, usize)> {
     if !contains_emoji_candidate(text) {
         return Vec::new();
@@ -2431,8 +2706,14 @@ fn draw_header(
                 let plus_reserve = if !is_cloud { 26.0 } else { 0.0 };
                 let mute_reserve = if is_muted { 21.0 } else { 0.0 };
                 let reserved_tail = plus_reserve + mute_reserve;
-                let natural_title_w =
-                    measure_rich_text_width(ui, theme::semibold(&title, 15.5, pal.text_primary));
+                let natural_title_w = measure_single_line_emoji_width(
+                    ui,
+                    &title,
+                    15.5,
+                    FontFamily::Name(theme::FONT_SEMIBOLD.into()),
+                    pal.text_primary,
+                    state.settings.convert_emoticons,
+                );
                 let title_max_w = (layout.title_block_w - reserved_tail).max(28.0);
                 let title_w = natural_title_w.min(title_max_w);
                 let mut resp = ui
@@ -2440,15 +2721,20 @@ fn draw_header(
                         Vec2::new(title_w, row1_h),
                         Layout::left_to_right(Align::Center),
                         |ui| {
-                            ui.add(
-                                Label::new(theme::semibold(&title, 15.5, pal.text_primary))
-                                    .selectable(false)
-                                    .truncate()
-                                    .sense(if profile_clickable {
-                                        Sense::click()
-                                    } else {
-                                        Sense::hover()
-                                    }),
+                            draw_single_line_emoji_text(
+                                ui,
+                                state,
+                                &title,
+                                15.5,
+                                FontFamily::Name(theme::FONT_SEMIBOLD.into()),
+                                pal.text_primary,
+                                false,
+                                title_w,
+                                if profile_clickable {
+                                    Sense::click()
+                                } else {
+                                    Sense::hover()
+                                },
                             )
                         },
                     )
@@ -4150,10 +4436,16 @@ fn draw_pinned_topic_row(
                             .selectable(false),
                     );
                     ui.add_space(4.0);
-                    ui.add(
-                        Label::new(theme::regular(&preview, 12.5, pal.text_secondary))
-                            .selectable(false)
-                            .truncate(),
+                    draw_single_line_emoji_text(
+                        ui,
+                        state,
+                        &preview,
+                        12.5,
+                        FontFamily::Proportional,
+                        pal.text_secondary,
+                        false,
+                        ui.available_width(),
+                        Sense::hover(),
                     );
                 },
             )
@@ -9119,7 +9411,29 @@ fn draw_album_tile(
         }
     } else {
         let key = avatar::image_key_for_url("msg_img", thumb_url);
-        request_media_texture_if_needed(state, runtime, &key, thumb_url, now_ms, !near_vp);
+        let is_self_cloud = item.thread.thread_id == state.self_uid;
+        let fallback_urls = if near_vp
+            && !thumb_url.trim().is_empty()
+            && !state.textures.contains_key(&key)
+            && !state.animated_images.contains_key(&key)
+            && !state.pending_image_requests.contains(&key)
+            && !state.is_image_failed(&key, now_ms)
+        {
+            crate::state::collect_photo_fallback_urls(att, thumb_url)
+        } else {
+            Vec::new()
+        };
+        request_photo_texture_if_needed(
+            state,
+            runtime,
+            &key,
+            thumb_url,
+            fallback_urls,
+            item.msg.ts,
+            is_self_cloud,
+            now_ms,
+            !near_vp,
+        );
 
         if on_screen {
             if let Some(tex) = current_animated_or_static_tex(ui.ctx(), state, &key, now_ms, true)
@@ -9139,6 +9453,8 @@ fn draw_album_tile(
                     }
                 }
             } else if state.is_image_failed(&key, now_ms) {
+                let is_expired = state.expired_image_keys.contains(&key);
+                let lang = state.settings.ui_language.clone();
                 ui.painter()
                     .rect_filled(rect, CornerRadius::same(8), pal.hover_bg);
                 icons::paint_icon(
@@ -9148,12 +9464,36 @@ fn draw_album_tile(
                     IconKind::Image,
                     pal.text_muted,
                 );
-                resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                let tip = if is_expired {
+                    format!(
+                        "{} · {}",
+                        crate::i18n::tr(&lang, "Ảnh đã hết hạn"),
+                        crate::i18n::tr(&lang, "Nhấn để thử lại")
+                    )
+                } else {
+                    format!(
+                        "{} · {}",
+                        crate::i18n::tr(&lang, "Không tải được ảnh"),
+                        crate::i18n::tr(&lang, "Nhấn để tải lại")
+                    )
+                };
+                resp = resp
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(tip);
                 if resp.clicked() {
                     if state.multi_select_mode {
                         clicked_multi = true;
                     } else {
-                        retry_media_texture(state, runtime, &key, thumb_url);
+                        let fallbacks = crate::state::collect_photo_fallback_urls(att, thumb_url);
+                        retry_photo_texture(
+                            state,
+                            runtime,
+                            &key,
+                            thumb_url,
+                            fallbacks,
+                            item.msg.ts,
+                            is_self_cloud,
+                        );
                     }
                 }
             } else {
@@ -9801,12 +10141,25 @@ fn draw_floating_hover_bar_and_reactions(
                                         .circle_filled(r_rect.center(), 15.0, pal.hover_bg);
                                 }
                                 let icon_r = if r_resp.hovered() { 12.5 } else { 10.5 };
-                                icons::paint_reaction_icon(
-                                    ui.painter(),
-                                    r_rect.center(),
-                                    icon_r,
-                                    kind.clone(),
-                                );
+                                if state.zalo_emoji_atlas.is_some()
+                                    && zalo_emoji_data::lookup_zalo_emoji(wire).is_some()
+                                {
+                                    paint_zalo_emoji_or_fallback(
+                                        ui,
+                                        state,
+                                        r_rect.center(),
+                                        if r_resp.hovered() { 24.0 } else { 20.0 },
+                                        wire,
+                                        pal.text_primary,
+                                    );
+                                } else {
+                                    icons::paint_reaction_icon(
+                                        ui.painter(),
+                                        r_rect.center(),
+                                        icon_r,
+                                        kind.clone(),
+                                    );
+                                }
                                 if r_resp.clicked() {
                                     runtime.send(UiCommand::AddReaction {
                                         thread: thread.clone(),
@@ -9872,13 +10225,24 @@ fn draw_floating_hover_bar_and_reactions(
                                         );
                                     }
                                     let icon_r = if e_resp.hovered() { 11.5 } else { 9.5 };
-                                    if !icons::paint_extended_reaction_icon(
+                                    if state.zalo_emoji_atlas.is_some()
+                                        && zalo_emoji_data::lookup_zalo_emoji(wire).is_some()
+                                    {
+                                        paint_zalo_emoji_or_fallback(
+                                            ui,
+                                            state,
+                                            e_rect.center(),
+                                            if e_resp.hovered() { 22.0 } else { 19.0 },
+                                            wire,
+                                            pal.text_primary,
+                                        );
+                                    } else if !icons::paint_extended_reaction_icon(
                                         ui.painter(),
                                         e_rect.center(),
                                         icon_r,
                                         wire,
                                     ) {
-                                        paint_emoji_texture_or_text(
+                                        paint_zalo_emoji_or_fallback(
                                             ui,
                                             state,
                                             e_rect.center(),
@@ -10083,7 +10447,19 @@ fn draw_reaction_pills(
                     Stroke::new(1.0, pal.border),
                 );
                 let icon_center = pos2(pill_rect.left() + icon_zone_w * 0.5, pill_rect.center().y);
-                if is_vector_reaction_kind(&kind) {
+                if state.zalo_emoji_atlas.is_some()
+                    && let Some(sprite_tok) =
+                        reaction_sprite_token(&kind, &wire_icon, &display_emoji)
+                {
+                    paint_zalo_emoji_or_fallback(
+                        ui,
+                        state,
+                        icon_center,
+                        15.0,
+                        sprite_tok,
+                        pal.text_primary,
+                    );
+                } else if is_vector_reaction_kind(&kind) {
                     icons::paint_reaction_icon(ui.painter(), icon_center, 7.0, kind);
                 } else if !icons::paint_extended_reaction_icon(
                     ui.painter(),
@@ -10096,7 +10472,7 @@ fn draw_reaction_pills(
                     7.5,
                     &display_emoji,
                 ) {
-                    paint_emoji_texture_or_text(
+                    paint_zalo_emoji_or_fallback(
                         ui,
                         state,
                         icon_center,
@@ -10505,6 +10881,13 @@ fn measure_self_bubble_width(
     msg.quote.is_some().hash(&mut hasher);
     style.max_bubble_w.to_bits().hash(&mut hasher);
     state.multi_select_mode.hash(&mut hasher);
+    state.settings.convert_emoticons.hash(&mut hasher);
+    let search_active =
+        state.in_chat_search_open || state.popout_search_open.contains(ctx.thread);
+    search_active.hash(&mut hasher);
+    if search_active {
+        state.in_chat_search_query.hash(&mut hasher);
+    }
     crate::theme::current_font_scale().to_bits().hash(&mut hasher);
     hash_attachment_media_dims_if_needed(state, msg, att, ctx.now_ms, &mut hasher);
     if att.kind == AttachmentRenderKind::Voice {
@@ -11476,6 +11859,15 @@ fn draw_reply_quote(
                         } else {
                             ui.painter()
                                 .rect_filled(t_rect, CornerRadius::same(4), pal.hover_bg);
+                            if state.is_image_failed(&q_key, now_ms) {
+                                icons::paint_icon(
+                                    ui.painter(),
+                                    t_rect.center(),
+                                    14.0,
+                                    IconKind::Image,
+                                    pal.text_muted,
+                                );
+                            }
                         }
                     } else if near_vp {
                         state.touch_texture(&q_key);
@@ -11489,19 +11881,22 @@ fn draw_reply_quote(
                             .selectable(false)
                             .truncate(),
                     );
-                    let mut sum_rt = theme::regular(
-                        q_summary,
+                    let sum_color = if is_quote_recalled || is_quote_deleted {
+                        pal.text_muted
+                    } else {
+                        pal.text_quote
+                    };
+                    draw_single_line_emoji_text(
+                        ui,
+                        state,
+                        &q_summary,
                         12.0,
-                        if is_quote_recalled || is_quote_deleted {
-                            pal.text_muted
-                        } else {
-                            pal.text_quote
-                        },
+                        FontFamily::Proportional,
+                        sum_color,
+                        is_quote_recalled || is_quote_deleted,
+                        ui.available_width(),
+                        Sense::hover(),
                     );
-                    if is_quote_recalled || is_quote_deleted {
-                        sum_rt = sum_rt.italics();
-                    }
-                    ui.add(Label::new(sum_rt).selectable(false).truncate());
                 });
             });
             content_resp.response.rect
@@ -11729,7 +12124,29 @@ fn draw_photo_content(
     let (rect, mut resp) = ui.allocate_exact_size(box_size, sense);
     let near_vp = is_media_near_viewport(ui, rect);
     let on_screen = !ui.is_sizing_pass() && ui.is_rect_visible(rect);
-    request_media_texture_if_needed(state, runtime, &key, thumb_url, now_ms, !near_vp);
+    let is_self_cloud = item.thread.thread_id == state.self_uid;
+    let fallback_urls = if near_vp
+        && !thumb_url.trim().is_empty()
+        && !state.textures.contains_key(&key)
+        && !state.animated_images.contains_key(&key)
+        && !state.pending_image_requests.contains(&key)
+        && !state.is_image_failed(&key, now_ms)
+    {
+        crate::state::collect_photo_fallback_urls(att, thumb_url)
+    } else {
+        Vec::new()
+    };
+    request_photo_texture_if_needed(
+        state,
+        runtime,
+        &key,
+        thumb_url,
+        fallback_urls,
+        msg.ts,
+        is_self_cloud,
+        now_ms,
+        !near_vp,
+    );
 
     if on_screen {
         if let Some(tex) = current_animated_or_static_tex(ui.ctx(), state, &key, now_ms, true) {
@@ -11753,9 +12170,19 @@ fn draw_photo_content(
                 }
             }
         } else if state.is_image_failed(&key, now_ms) {
-            draw_failed_image_box(ui, pal, &lang, rect, resp, || {
+            let is_expired = state.expired_image_keys.contains(&key);
+            draw_failed_image_box(ui, pal, &lang, rect, resp, is_expired, || {
                 if !state.multi_select_mode {
-                    retry_media_texture(state, runtime, &key, thumb_url);
+                    let fallbacks = crate::state::collect_photo_fallback_urls(att, thumb_url);
+                    retry_photo_texture(
+                        state,
+                        runtime,
+                        &key,
+                        thumb_url,
+                        fallbacks,
+                        msg.ts,
+                        is_self_cloud,
+                    );
                 }
             });
         } else {
@@ -11893,7 +12320,8 @@ fn draw_gif_content(
                 }
             }
         } else if state.is_image_failed(&key, now_ms) {
-            draw_failed_image_box(ui, pal, &lang, rect, resp, || {
+            let is_expired = state.expired_image_keys.contains(&key);
+            draw_failed_image_box(ui, pal, &lang, rect, resp, is_expired, || {
                 if !state.multi_select_mode {
                     retry_media_texture(state, runtime, &key, gif_url);
                 }
@@ -16150,7 +16578,46 @@ fn draw_text_with_mentions_and_links(
     thread: &ThreadKey,
     msg: &DbMessage,
 ) {
-    draw_styled_text_block(ui, state, runtime, pal, thread, msg, &msg.content_text);
+    let display_text = msg.content_text.as_str();
+    let parse_ascii = state.settings.convert_emoticons;
+    let search_active = state.in_chat_search_open || state.popout_search_open.contains(thread);
+    let has_search_hit = search_active
+        && !find_search_highlight_ranges(display_text, &state.in_chat_search_query).is_empty();
+    let is_plain_emoji_candidate = !msg.is_recalled
+        && !msg.is_deleted
+        && msg.msg_type != "chat.undo"
+        && !display_text.contains("```")
+        && !display_text.contains('`')
+        && !has_search_hit
+        && extract_first_url(display_text).is_none()
+        && collect_inline_spans_in_segment(state, thread, msg, display_text, 0).is_empty()
+        && parse_message_text_styles(&msg.extra_json, display_text).is_empty();
+    if is_plain_emoji_candidate
+        && zalo_emoji_data::count_emoji_only_message(display_text, parse_ascii) > 0
+    {
+        let spans = zalo_emoji_data::find_zalo_emoji_spans(display_text, parse_ascii);
+        let cell_side = theme::scaled_size(40.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(4.0);
+            for sp in &spans {
+                let token = &display_text[sp.start..sp.end];
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(cell_side), Sense::hover());
+                if !ui.is_sizing_pass() && ui.is_rect_visible(rect) {
+                    paint_zalo_emoji_or_fallback(
+                        ui,
+                        state,
+                        rect.center(),
+                        38.0,
+                        token,
+                        pal.text_primary,
+                    );
+                }
+            }
+        });
+        return;
+    }
+
+    draw_styled_text_block(ui, state, runtime, pal, thread, msg, display_text);
 
     if !state.settings.link_preview_enabled || msg.is_recalled || msg.is_deleted {
         return;
@@ -16777,6 +17244,7 @@ fn draw_styled_prose_segment(
 
     let dark_mode = crate::theme::resolve_dark_mode(state.theme);
     let font_scale = theme::current_font_scale();
+    let parse_ascii = state.settings.convert_emoticons;
     let search_active = state.in_chat_search_open || state.popout_search_open.contains(thread);
     let search_q = if search_active {
         state.in_chat_search_query.as_str()
@@ -16794,6 +17262,7 @@ fn draw_styled_prose_segment(
     thread.thread_type.hash(&mut sig_hasher);
     dark_mode.hash(&mut sig_hasher);
     font_scale.to_bits().hash(&mut sig_hasher);
+    parse_ascii.hash(&mut sig_hasher);
     search_q.hash(&mut sig_hasher);
     text.hash(&mut sig_hasher);
     pal.text_primary.hash(&mut sig_hasher);
@@ -16828,7 +17297,7 @@ fn draw_styled_prose_segment(
         }
         hit
     } else {
-        let has_emoji_tokens = contains_emoji_candidate(text);
+        let has_emoji_tokens = zalo_emoji_data::contains_zalo_emoji_or_emoticon(text, parse_ascii);
         let spans = collect_inline_spans_in_segment(state, thread, msg, text, start_utf16);
         let style_spans =
             parse_message_text_styles_in_segment(&msg.extra_json, text, start_utf16);
@@ -16837,12 +17306,17 @@ fn draw_styled_prose_segment(
         } else {
             Vec::new()
         };
-        let emoji_spans = if has_emoji_tokens {
-            find_inline_emoji_spans(text)
+        let code_spans = find_inline_code_spans(text);
+        let mut emoji_spans = if has_emoji_tokens {
+            zalo_emoji_data::find_zalo_emoji_spans(text, parse_ascii)
         } else {
             Vec::new()
         };
-        let code_spans = find_inline_code_spans(text);
+        emoji_spans.retain(|sp| {
+            !code_spans
+                .iter()
+                .any(|&(cs, ce)| !(sp.end <= cs || sp.start >= ce))
+        });
 
         if spans.is_empty()
             && style_spans.is_empty()
@@ -16908,19 +17382,32 @@ fn draw_styled_prose_segment(
             }
         }
         for &(sb, eb) in &search_ranges {
-            boundaries.push(sb);
-            boundaries.push(eb);
+            if sb <= text.len() && text.is_char_boundary(sb) {
+                boundaries.push(sb);
+            }
+            if eb <= text.len() && text.is_char_boundary(eb) {
+                boundaries.push(eb);
+            }
         }
-        for &(sb, eb) in &emoji_spans {
-            boundaries.push(sb);
-            boundaries.push(eb);
+        for sp in &emoji_spans {
+            if sp.start <= text.len() && text.is_char_boundary(sp.start) {
+                boundaries.push(sp.start);
+            }
+            if sp.end <= text.len() && text.is_char_boundary(sp.end) {
+                boundaries.push(sp.end);
+            }
         }
         for &(sb, eb) in &code_spans {
-            boundaries.push(sb);
-            boundaries.push(eb);
+            if sb <= text.len() && text.is_char_boundary(sb) {
+                boundaries.push(sb);
+            }
+            if eb <= text.len() && text.is_char_boundary(eb) {
+                boundaries.push(eb);
+            }
         }
         boundaries.sort_unstable();
         boundaries.dedup();
+        boundaries.retain(|&b| !emoji_spans.iter().any(|sp| sp.start < b && b < sp.end));
 
         let mut job = LayoutJob::default();
         let mut job_char_len = 0usize;
@@ -17080,25 +17567,14 @@ fn draw_styled_prose_segment(
                     fmt.strikethrough.color = fmt.color;
                 }
 
-                if search_ranges.iter().any(|&(sb, eb)| sb <= s && e <= eb) {
+                if search_ranges.iter().any(|&(sb, eb)| !(eb <= s || sb >= e)) {
                     fmt.background = Color32::from_rgb(0xFE, 0xF0, 0x8A);
                     fmt.color = Color32::from_rgb(0x11, 0x18, 0x27);
                 }
 
                 let seg = &text[s..e];
                 let seg_chars = seg.chars().count();
-                let is_emoji_seg = emoji_spans
-                    .iter()
-                    .any(|&(es, ee)| es <= s && e <= ee);
-                if is_emoji_seg {
-                    emoji_char_ranges.push((
-                        job_char_len,
-                        job_char_len + seg_chars,
-                        seg.to_string(),
-                        base_size,
-                    ));
-                    fmt.color = Color32::TRANSPARENT;
-                }
+                let is_emoji_seg = emoji_spans.iter().any(|sp| sp.start == s && sp.end == e);
                 if let Some(inline) = inline_hit {
                     span_char_ranges.push((
                         job_char_len,
@@ -17106,8 +17582,22 @@ fn draw_styled_prose_segment(
                         inline.kind.clone(),
                     ));
                 }
-                job_char_len += seg_chars;
-                job.append(seg, 0.0, fmt);
+                if is_emoji_seg {
+                    let sprite_pt = (base_size + 4.0).clamp(16.0, 26.0);
+                    job_char_len = append_emoji_segment_to_job(
+                        ui,
+                        &mut job,
+                        seg,
+                        base_size,
+                        sprite_pt,
+                        fmt.background,
+                        job_char_len,
+                        &mut emoji_char_ranges,
+                    );
+                } else {
+                    job_char_len += seg_chars;
+                    job.append(seg, 0.0, fmt);
+                }
             }
 
             line_start = line_end;
@@ -17148,21 +17638,21 @@ fn draw_styled_prose_segment(
         let galley = ui.fonts_mut(|f| f.layout_job(hit_job));
 
         if need_galley_for_emoji {
-            for (cs, ce, emoji_str, base_pt) in &emoji_char_ranges {
+            for (cs, ce, emoji_str, sprite_pt) in &emoji_char_ranges {
                 let start_r = galley.pos_from_cursor(CCursor::new(*cs));
                 let end_r = galley.pos_from_cursor(CCursor::new(*ce));
                 let cx = if (start_r.top() - end_r.top()).abs() < 2.0 && end_r.left() > start_r.left()
                 {
                     resp.rect.min.x + (start_r.left() + end_r.left()) * 0.5
                 } else {
-                    resp.rect.min.x + start_r.center().x + theme::scaled_size(*base_pt) * 0.45
+                    resp.rect.min.x + start_r.center().x + theme::scaled_size(*sprite_pt) * 0.45
                 };
                 let cy = resp.rect.min.y + start_r.center().y;
-                paint_emoji_texture_or_text(
+                paint_zalo_emoji_or_fallback(
                     ui,
                     state,
                     pos2(cx, cy),
-                    base_pt + 2.0,
+                    *sprite_pt,
                     emoji_str,
                     pal.text_primary,
                 );
@@ -18670,13 +19160,27 @@ fn apply_emoji_shortcode_selection(
     cursor_byte: usize,
     emoji: &str,
 ) {
-    let replacement = format!("{emoji} ");
+    let is_zalo_custom =
+        zalo_emoji_data::lookup_zalo_emoji(emoji).is_some_and(|(_, _, _, is_ascii)| is_ascii);
     let Some(draft) = state.active_draft_mut() else {
         return;
     };
     if colon_byte > cursor_byte || cursor_byte > draft.text.len() {
         return;
     }
+    let mut replacement = String::with_capacity(emoji.len() + 2);
+    if is_zalo_custom
+        && colon_byte > 0
+        && draft.text[..colon_byte]
+            .chars()
+            .next_back()
+            .is_some_and(|c| !c.is_whitespace())
+    {
+        replacement.push(' ');
+    }
+    replacement.push_str(emoji);
+    replacement.push(' ');
+
     let pos_u16 = draft.text[..colon_byte].encode_utf16().count();
     let old_span_u16 = draft.text[colon_byte..cursor_byte].encode_utf16().count();
     let rep_len_u16 = replacement.encode_utf16().count();
@@ -18704,6 +19208,14 @@ fn apply_emoji_shortcode_selection(
     runtime.send(UiCommand::RecordRecentEmoji(emoji.to_string()));
 }
 
+fn zalo_keyword_first_phrase(key: &str) -> &'static str {
+    ZALO_EMOJI_KEYWORDS
+        .iter()
+        .find(|&&(k, _)| k == key)
+        .and_then(|&(_, kw)| kw.split(',').next().map(str::trim))
+        .unwrap_or("")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_emoji_shortcode_popover(
     ctx: &egui::Context,
@@ -18717,7 +19229,7 @@ fn draw_emoji_shortcode_popover(
     cursor_byte: usize,
     query: &str,
 ) -> bool {
-    let mut matches = search_emojis(query);
+    let mut matches = zalo_emoji_data::search_zalo_picker_items(query);
     matches.truncate(12);
     if matches.is_empty() {
         return false;
@@ -18727,10 +19239,6 @@ fn draw_emoji_shortcode_popover(
     let selected_idx = ctx
         .data(|d| d.get_temp::<usize>(idx_id).unwrap_or(0))
         .min(matches.len() - 1);
-    let skin_tone = ctx.data(|d| {
-        d.get_temp::<u8>(Id::unique("emoji_picker_skin_tone"))
-            .unwrap_or(0)
-    });
     let dark = theme::resolve_dark_mode(state.theme);
     let mut chosen: Option<String> = None;
     let anchor = pos2(composer_rect.left() + 14.0, composer_rect.top() - 6.0);
@@ -18755,10 +19263,9 @@ fn draw_emoji_shortcode_popover(
                         .max_height(190.0)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            for (idx, entry) in matches.iter().enumerate() {
-                                let glyph = apply_skin_tone(entry.glyph, skin_tone);
+                            for (idx, item) in matches.iter().enumerate() {
                                 let row_id =
-                                    ui.make_persistent_id(("emoji_sc_opt", idx, entry.glyph));
+                                    ui.make_persistent_id(("emoji_sc_opt", idx, item.key));
                                 let hovered = ui
                                     .ctx()
                                     .data(|d| d.get_temp::<bool>(row_id).unwrap_or(false));
@@ -18782,33 +19289,20 @@ fn draw_emoji_shortcode_popover(
                                                 Sense::hover(),
                                             );
                                             if ui.is_rect_visible(e_rect) {
-                                                paint_emoji_texture_or_text(
+                                                paint_zalo_emoji_or_fallback(
                                                     ui,
                                                     state,
                                                     e_rect.center(),
                                                     18.0,
-                                                    &glyph,
+                                                    item.key,
                                                     pal.text_primary,
                                                 );
                                             }
-                                            let en = entry
-                                                .keywords_en
-                                                .split(',')
-                                                .next()
-                                                .map(str::trim)
-                                                .unwrap_or("");
-                                            let vi = entry
-                                                .keywords_vi
-                                                .split(',')
-                                                .next()
-                                                .map(str::trim)
-                                                .unwrap_or("");
-                                            let label = if !en.is_empty() && !vi.is_empty() {
-                                                format!(":{en} — {vi}")
-                                            } else if !en.is_empty() {
-                                                format!(":{en}")
+                                            let phrase = zalo_keyword_first_phrase(item.key);
+                                            let label = if phrase.is_empty() {
+                                                item.key.to_string()
                                             } else {
-                                                vi.to_string()
+                                                format!("{} — {phrase}", item.key)
                                             };
                                             ui.add(
                                                 Label::new(theme::regular(
@@ -18832,7 +19326,7 @@ fn draw_emoji_shortcode_popover(
                                 ui.ctx()
                                     .data_mut(|d| d.insert_temp(row_id, click_resp.hovered()));
                                 if click_resp.clicked() {
-                                    chosen = Some(glyph);
+                                    chosen = Some(item.wire.to_string());
                                 }
                             }
                         });
@@ -19901,7 +20395,7 @@ fn draw_composer(
         && qm_matches_count == 0
         && let Some((_, _, ref sc_q)) = pre_emoji_sc_query
     {
-        let mut sc_matches = search_emojis(sc_q);
+        let mut sc_matches = zalo_emoji_data::search_zalo_picker_items(sc_q);
         sc_matches.truncate(12);
         emoji_sc_matches_count = sc_matches.len();
         if !sc_matches.is_empty() {
@@ -19924,12 +20418,7 @@ fn draw_composer(
                 } else if up {
                     idx = (idx + sc_matches.len() - 1) % sc_matches.len();
                 } else if accept {
-                    let skin_tone = ui.ctx().data(|d| {
-                        d.get_temp::<u8>(Id::unique("emoji_picker_skin_tone"))
-                            .unwrap_or(0)
-                    });
-                    emoji_sc_chosen_by_key =
-                        Some(apply_skin_tone(sc_matches[idx].glyph, skin_tone));
+                    emoji_sc_chosen_by_key = Some(sc_matches[idx].wire.to_string());
                 }
             }
             ui.ctx().data_mut(|d| d.insert_temp(emoji_sc_idx_id, idx));
@@ -21815,10 +22304,16 @@ fn draw_composer_reply_bar(
                                     .selectable(false)
                                     .truncate(),
                                 );
-                                ui.add(
-                                    Label::new(theme::regular(preview, 12.0, pal.text_secondary))
-                                        .selectable(false)
-                                        .truncate(),
+                                draw_single_line_emoji_text(
+                                    ui,
+                                    state,
+                                    &preview,
+                                    12.0,
+                                    FontFamily::Proportional,
+                                    pal.text_secondary,
+                                    false,
+                                    ui.available_width(),
+                                    Sense::hover(),
                                 );
                             },
                         )
@@ -23787,7 +24282,7 @@ fn draw_composer_picker_popover(
     composer_rect: Rect,
 ) {
     let anchor = pos2(composer_rect.left() + 14.0, composer_rect.top() - 8.0);
-    let pop_w = (composer_rect.width() - 28.0).clamp(300.0, 400.0);
+    let pop_w = (composer_rect.width() - 24.0).clamp(328.0, 356.0);
     let now_ms = Utc::now().timestamp_millis();
 
     let dark = theme::resolve_dark_mode(state.theme);
@@ -24082,7 +24577,18 @@ fn draw_zalo_reaction_grid_popover(
                                         );
                                     }
                                     let icon_r = if resp.hovered() { 13.0 } else { 11.0 };
-                                    if is_vector_reaction_kind(kind) {
+                                    if state.zalo_emoji_atlas.is_some()
+                                        && zalo_emoji_data::lookup_zalo_emoji(wire).is_some()
+                                    {
+                                        paint_zalo_emoji_or_fallback(
+                                            ui,
+                                            state,
+                                            rect.center(),
+                                            if resp.hovered() { 24.0 } else { 20.0 },
+                                            wire,
+                                            pal.text_primary,
+                                        );
+                                    } else if is_vector_reaction_kind(kind) {
                                         icons::paint_reaction_icon(
                                             ui.painter(),
                                             rect.center(),
@@ -24095,7 +24601,7 @@ fn draw_zalo_reaction_grid_popover(
                                         icon_r,
                                         wire,
                                     ) {
-                                        paint_emoji_texture_or_text(
+                                        paint_zalo_emoji_or_fallback(
                                             ui,
                                             state,
                                             rect.center(),
@@ -24145,6 +24651,55 @@ fn draw_zalo_reaction_grid_popover(
     }
 }
 
+#[derive(Clone, Copy)]
+enum ZaloPickerRow {
+    Header {
+        title: &'static str,
+        cat_idx: isize,
+    },
+    StaticItems {
+        indices: [u16; 8],
+        len: u8,
+    },
+}
+
+fn zalo_picker_base_rows() -> &'static [ZaloPickerRow] {
+    static BASE_ROWS: OnceLock<Vec<ZaloPickerRow>> = OnceLock::new();
+    BASE_ROWS.get_or_init(|| {
+        let mut rows = Vec::with_capacity(200);
+        for (cat_idx, &(vi_name, _, _, _)) in ZALO_EMOJI_CATEGORIES.iter().enumerate() {
+            rows.push(ZaloPickerRow::Header {
+                title: vi_name,
+                cat_idx: cat_idx as isize,
+            });
+            let mut chunk = [0u16; 8];
+            let mut len = 0usize;
+            for (item_idx, item) in ZALO_PICKER_ITEMS.iter().enumerate() {
+                if item.category as usize != cat_idx {
+                    continue;
+                }
+                chunk[len] = item_idx as u16;
+                len += 1;
+                if len == 8 {
+                    rows.push(ZaloPickerRow::StaticItems {
+                        indices: chunk,
+                        len: 8,
+                    });
+                    chunk = [0u16; 8];
+                    len = 0;
+                }
+            }
+            if len > 0 {
+                rows.push(ZaloPickerRow::StaticItems {
+                    indices: chunk,
+                    len: len as u8,
+                });
+            }
+        }
+        rows
+    })
+}
+
 fn draw_picker_emoji_tab(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
@@ -24153,181 +24708,438 @@ fn draw_picker_emoji_tab(
     pal: &ZaloPalette,
     editor_id: Id,
 ) {
+    const HEADER_H: f32 = 26.0;
+    const ITEM_ROW_H: f32 = 38.0;
+    const SCROLL_H: f32 = 260.0;
+    const FALLBACK_LABELS: [&str; 9] = ["ZL", "Ng", "TN", "Ăn", "HĐ", "DL", "ĐV", "BT", "QG"];
 
     let search_id = Id::unique("emoji_picker_search");
-    let cat_id = Id::unique("emoji_picker_cat_idx");
-    let tone_id = Id::unique("emoji_picker_skin_tone");
+    let jump_cat_id = Id::unique("zalo_emoji_jump_cat");
+    let active_cat_id = Id::unique("zalo_emoji_active_cat");
     let mut query = ctx
         .data(|d| d.get_temp::<String>(search_id))
         .unwrap_or_default();
-    let mut selected_cat = ctx.data(|d| d.get_temp::<usize>(cat_id).unwrap_or(0));
-    let mut skin_tone = ctx.data(|d| d.get_temp::<u8>(tone_id).unwrap_or(0));
 
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let tone_bar_w = 168.0;
-        let search_w = (ui.available_width() - tone_bar_w - 4.0).max(100.0);
-        ui.add(
-            TextEdit::singleline(&mut query)
-                .hint_text("Tìm biểu cảm...")
-                .desired_width(search_w),
-        );
-        for (idx, &(modifier, tip)) in FITZPATRICK_MODIFIERS.iter().enumerate() {
-            let tone_u8 = idx as u8;
-            let sample = if idx == 0 {
-                "✋".to_string()
-            } else {
-                format!("✋{modifier}")
-            };
-            let is_sel = skin_tone == tone_u8;
-            let (t_rect, t_resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
-            if ui.is_rect_visible(t_rect) {
-                if is_sel || t_resp.hovered() {
-                    ui.painter().rect(
-                        t_rect,
-                        CornerRadius::same(5),
-                        if is_sel {
-                            pal.selected_bg
-                        } else {
-                            pal.hover_bg
-                        },
-                        if is_sel {
-                            Stroke::new(1.0, pal.accent_blue)
-                        } else {
-                            Stroke::NONE
-                        },
-                        StrokeKind::Inside,
-                    );
-                }
-                paint_emoji_texture_or_text(
-                    ui,
-                    state,
-                    t_rect.center(),
-                    15.0,
-                    &sample,
-                    pal.text_primary,
-                );
-            }
-            if t_resp
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text(tip)
-                .clicked()
-            {
-                skin_tone = tone_u8;
-            }
-        }
-    });
-
-    let q_trimmed = query.trim();
-    if q_trimmed.is_empty() {
-        ui.add_space(6.0);
-        ScrollArea::horizontal()
-            .id_salt("emoji_cat_tabs")
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    if ui
-                        .add(Button::selectable(selected_cat == 0, "Tất cả").small())
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        selected_cat = 0;
-                    }
-                    for (idx, cat_name) in EMOJI_CATEGORY_ORDER.iter().enumerate() {
-                        let tab_idx = idx + 1;
-                        if ui
-                            .add(Button::selectable(selected_cat == tab_idx, *cat_name).small())
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            selected_cat = tab_idx;
-                        }
-                    }
-                });
-            });
-    }
-
+    ui.add(
+        TextEdit::singleline(&mut query)
+            .hint_text("Tìm biểu cảm...")
+            .desired_width(ui.available_width()),
+    );
     ui.add_space(6.0);
-    let mut chosen_emoji: Option<String> = None;
 
-    ScrollArea::vertical()
-        .id_salt("emoji_grid_scroll")
-        .max_height(215.0)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            if !q_trimmed.is_empty() {
-                let results = search_emojis(q_trimmed);
+    let q_trimmed = query.trim().to_string();
+    let mut chosen: Option<(String, bool)> = None;
+
+    if !q_trimmed.is_empty() {
+        let results = zalo_emoji_data::search_zalo_picker_items(&q_trimmed);
+        ScrollArea::vertical()
+            .id_salt("emoji_search_scroll")
+            .max_height(SCROLL_H)
+            .auto_shrink([false, false])
+            .show_viewport(ui, |ui, viewport| {
                 if results.is_empty() {
                     ui.label(theme::regular(
                         "Không tìm thấy biểu cảm phù hợp",
                         12.5,
                         pal.text_muted,
                     ));
-                } else {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::splat(3.0);
-                        for entry in results {
-                            let toned = apply_skin_tone(entry.glyph, skin_tone);
-                            if draw_emoji_cell(ui, state, pal, &toned, entry.glyph) {
-                                chosen_emoji = Some(toned);
-                            }
+                    return;
+                }
+                let chunks: Vec<&[&ZaloEmojiItem]> = results.chunks(8).collect();
+                let total_rows = chunks.len();
+                let total_h = total_rows as f32 * ITEM_ROW_H;
+                ui.set_height(total_h);
+                let r0 = ((viewport.min.y - ITEM_ROW_H).max(0.0) / ITEM_ROW_H).floor() as usize;
+                let r1 = ((viewport.max.y + ITEM_ROW_H).max(0.0) / ITEM_ROW_H)
+                    .ceil()
+                    .min(total_rows as f32) as usize;
+                if r0 < r1 {
+                    let base_rect = ui.max_rect();
+                    let slice_rect = Rect::from_x_y_ranges(
+                        base_rect.x_range(),
+                        (base_rect.top() + r0 as f32 * ITEM_ROW_H)
+                            ..=(base_rect.top() + r1 as f32 * ITEM_ROW_H),
+                    );
+                    ui.scope_builder(UiBuilder::new().max_rect(slice_rect), |vui| {
+                        vui.spacing_mut().item_spacing = Vec2::ZERO;
+                        let row_w = vui.available_width().max(1.0);
+                        let cell_gap = ((row_w - 8.0 * 36.0) / 7.0).clamp(1.0, 4.0);
+                        for (r, chunk) in chunks.iter().enumerate().take(r1).skip(r0) {
+                            vui.push_id(("z_srch", r), |vui| {
+                                vui.allocate_ui_with_layout(
+                                    Vec2::new(row_w, ITEM_ROW_H),
+                                    Layout::left_to_right(Align::Center),
+                                    |row_ui| {
+                                        row_ui.spacing_mut().item_spacing.x = cell_gap;
+                                        for item in *chunk {
+                                            if draw_zalo_emoji_cell(row_ui, state, pal, item.key, || {
+                                                Some(zalo_picker_item_tooltip(item))
+                                            }) {
+                                                chosen = Some((
+                                                    item.wire.to_string(),
+                                                    item.is_zalo_custom,
+                                                ));
+                                            }
+                                        }
+                                    },
+                                );
+                            });
                         }
                     });
                 }
-            } else {
-                if selected_cat == 0 && !state.recent_emojis.is_empty() {
-                    ui.label(theme::regular("Gần đây", 11.5, pal.text_muted));
-                    ui.add_space(2.0);
-                    let recent_list = state.recent_emojis.clone();
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::splat(3.0);
-                        for e in &recent_list {
-                            if draw_emoji_cell(ui, state, pal, e, e) {
-                                chosen_emoji = Some(e.clone());
-                            }
-                        }
-                    });
-                    ui.add_space(6.0);
-                }
+            });
+    } else {
+        let base_rows = zalo_picker_base_rows();
+        let recent_items: Vec<String> = state.recent_emojis.iter().take(24).cloned().collect();
+        let recent_chunks: Vec<&[String]> = recent_items.chunks(8).collect();
+        let has_recent = !recent_items.is_empty();
+        let recent_row_count = if has_recent {
+            1 + recent_chunks.len()
+        } else {
+            0
+        };
+        let total_rows = recent_row_count + base_rows.len();
 
-                for (idx, cat_name) in EMOJI_CATEGORY_ORDER.iter().enumerate() {
-                    if selected_cat != 0 && selected_cat != idx + 1 {
-                        continue;
-                    }
-                    let entries: Vec<_> = EMOJI_CATALOG
-                        .iter()
-                        .filter(|e| e.category == *cat_name)
-                        .collect();
-                    if entries.is_empty() {
-                        continue;
-                    }
-                    ui.label(theme::regular(*cat_name, 11.5, pal.text_muted));
-                    ui.add_space(2.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::splat(3.0);
-                        for entry in entries {
-                            let toned = apply_skin_tone(entry.glyph, skin_tone);
-                            if draw_emoji_cell(ui, state, pal, &toned, entry.glyph) {
-                                chosen_emoji = Some(toned);
-                            }
-                        }
-                    });
-                    ui.add_space(6.0);
+        let mut row_y_offsets = Vec::with_capacity(total_rows + 1);
+        let mut cat_start_y: Vec<(isize, f32)> = Vec::with_capacity(10);
+        let mut cur_y = 0.0f32;
+        row_y_offsets.push(0.0);
+        if has_recent {
+            cat_start_y.push((-1, cur_y));
+            cur_y += HEADER_H;
+            row_y_offsets.push(cur_y);
+            for _ in &recent_chunks {
+                cur_y += ITEM_ROW_H;
+                row_y_offsets.push(cur_y);
+            }
+        }
+        for row in base_rows {
+            match row {
+                ZaloPickerRow::Header { cat_idx, .. } => {
+                    cat_start_y.push((*cat_idx, cur_y));
+                    cur_y += HEADER_H;
+                }
+                ZaloPickerRow::StaticItems { .. } => {
+                    cur_y += ITEM_ROW_H;
                 }
             }
-        });
+            row_y_offsets.push(cur_y);
+        }
+        let total_h = cur_y;
 
-    if let Some(emoji) = chosen_emoji {
-        state.record_recent_emoji(&emoji);
-        runtime.send(UiCommand::RecordRecentEmoji(emoji.clone()));
-        insert_into_composer_at_cursor(ctx, editor_id, state, &emoji);
+        let mut scroll_area = ScrollArea::vertical()
+            .id_salt("emoji_grid_scroll")
+            .max_height(SCROLL_H)
+            .auto_shrink([false, false]);
+        if let Some(target_cat) = ctx.data(|d| d.get_temp::<Option<isize>>(jump_cat_id)).flatten() {
+            ctx.data_mut(|d| d.insert_temp(jump_cat_id, None::<isize>));
+            if let Some(&(_, target_y)) = cat_start_y.iter().find(|&&(c, _)| c == target_cat) {
+                scroll_area =
+                    scroll_area.vertical_scroll_offset(target_y.min((total_h - SCROLL_H).max(0.0)));
+            }
+        }
+
+        scroll_area.show_viewport(ui, |ui, viewport| {
+            let visible_cat = cat_start_y
+                .iter()
+                .rev()
+                .find(|&&(_, y)| y <= viewport.min.y + 14.0)
+                .map_or_else(
+                    || cat_start_y.first().map_or(0, |&(c, _)| c),
+                    |&(c, _)| c,
+                );
+            ctx.data_mut(|d| d.insert_temp(active_cat_id, visible_cat));
+
+            ui.set_height(total_h);
+            let r0 = row_y_offsets[..total_rows]
+                .partition_point(|&y| y < viewport.min.y - ITEM_ROW_H)
+                .saturating_sub(1);
+            let r1 = row_y_offsets[..total_rows]
+                .partition_point(|&y| y <= viewport.max.y + ITEM_ROW_H)
+                .min(total_rows);
+            if r0 < r1 {
+                let base_rect = ui.max_rect();
+                let slice_rect = Rect::from_x_y_ranges(
+                    base_rect.x_range(),
+                    (base_rect.top() + row_y_offsets[r0])
+                        ..=(base_rect.top() + row_y_offsets[r1]),
+                );
+                ui.scope_builder(UiBuilder::new().max_rect(slice_rect), |vui| {
+                    vui.spacing_mut().item_spacing = Vec2::ZERO;
+                    let row_w = vui.available_width().max(1.0);
+                    let cell_gap = ((row_w - 8.0 * 36.0) / 7.0).clamp(1.0, 4.0);
+                    for r in r0..r1 {
+                        if r < recent_row_count {
+                            if r == 0 {
+                                let (h_rect, _) = vui.allocate_exact_size(
+                                    Vec2::new(row_w, HEADER_H),
+                                    Sense::hover(),
+                                );
+                                if vui.is_rect_visible(h_rect) {
+                                    vui.painter().text(
+                                        pos2(h_rect.left() + 4.0, h_rect.center().y),
+                                        Align2::LEFT_CENTER,
+                                        "Gần đây",
+                                        FontId::new(
+                                            theme::scaled_size(11.5),
+                                            FontFamily::Name(theme::FONT_SEMIBOLD.into()),
+                                        ),
+                                        pal.text_muted,
+                                    );
+                                }
+                            } else {
+                                let chunk = recent_chunks[r - 1];
+                                vui.push_id(("z_rec", r), |vui| {
+                                    vui.allocate_ui_with_layout(
+                                        Vec2::new(row_w, ITEM_ROW_H),
+                                        Layout::left_to_right(Align::Center),
+                                        |row_ui| {
+                                            row_ui.spacing_mut().item_spacing.x = cell_gap;
+                                            for tok in chunk {
+                                                if draw_zalo_emoji_cell(
+                                                    row_ui,
+                                                    state,
+                                                    pal,
+                                                    tok,
+                                                    || zalo_recent_token_tooltip(tok),
+                                                ) {
+                                                    if let Some((_, _, wire, is_custom)) =
+                                                        zalo_emoji_data::lookup_zalo_emoji(tok)
+                                                    {
+                                                        chosen =
+                                                            Some((wire.to_string(), is_custom));
+                                                    } else {
+                                                        chosen = Some((tok.clone(), false));
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+                        } else {
+                            let base_idx = r - recent_row_count;
+                            match &base_rows[base_idx] {
+                                ZaloPickerRow::Header { title, .. } => {
+                                    let (h_rect, _) = vui.allocate_exact_size(
+                                        Vec2::new(row_w, HEADER_H),
+                                        Sense::hover(),
+                                    );
+                                    if vui.is_rect_visible(h_rect) {
+                                        vui.painter().text(
+                                            pos2(h_rect.left() + 4.0, h_rect.center().y),
+                                            Align2::LEFT_CENTER,
+                                            *title,
+                                            FontId::new(
+                                                theme::scaled_size(11.5),
+                                                FontFamily::Name(theme::FONT_SEMIBOLD.into()),
+                                            ),
+                                            pal.text_muted,
+                                        );
+                                    }
+                                }
+                                ZaloPickerRow::StaticItems { indices, len, .. } => {
+                                    vui.push_id(("z_base", base_idx), |vui| {
+                                        vui.allocate_ui_with_layout(
+                                            Vec2::new(row_w, ITEM_ROW_H),
+                                            Layout::left_to_right(Align::Center),
+                                            |row_ui| {
+                                                row_ui.spacing_mut().item_spacing.x = cell_gap;
+                                                for &item_idx in &indices[..usize::from(*len)] {
+                                                    let item =
+                                                        &ZALO_PICKER_ITEMS[usize::from(item_idx)];
+                                                    if draw_zalo_emoji_cell(
+                                                        row_ui,
+                                                        state,
+                                                        pal,
+                                                        item.key,
+                                                        || Some(zalo_picker_item_tooltip(item)),
+                                                    ) {
+                                                        chosen = Some((
+                                                            item.wire.to_string(),
+                                                            item.is_zalo_custom,
+                                                        ));
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    });
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    let has_recent = !state.recent_emojis.is_empty();
+    let active_cat = ctx.data(|d| {
+        d.get_temp::<isize>(active_cat_id)
+            .unwrap_or(if has_recent { -1 } else { 0 })
+    });
+    let tab_count = usize::from(has_recent) + ZALO_EMOJI_CATEGORIES.len();
+    ui.add_space(4.0);
+    let bar_sep_y = ui.cursor().min.y;
+    ui.painter().hline(
+        ui.available_rect_before_wrap().x_range(),
+        bar_sep_y,
+        Stroke::new(1.0, pal.border.gamma_multiply(0.7)),
+    );
+    ui.add_space(2.0);
+    let bar_w = ui.available_width().max(1.0);
+    let tab_gap = 2.0f32;
+    let tab_w = ((bar_w - tab_gap * (tab_count.saturating_sub(1) as f32)) / tab_count as f32)
+        .clamp(24.0, 34.0);
+    let mut active_tab_rect: Option<Rect> = None;
+    let mut clicked_tab_cat: Option<isize> = None;
+
+    ui.allocate_ui_with_layout(
+        Vec2::new(bar_w, 36.0),
+        Layout::left_to_right(Align::Center),
+        |bar_ui| {
+            bar_ui.spacing_mut().item_spacing.x = tab_gap;
+            if has_recent {
+                let is_active = q_trimmed.is_empty() && active_cat == -1;
+                let (rect, mut resp) =
+                    bar_ui.allocate_exact_size(Vec2::new(tab_w, 34.0), Sense::click());
+                if bar_ui.is_rect_visible(rect) {
+                    let hov = motion::hover_t(bar_ui.ctx(), resp.id, resp.hovered());
+                    let prs = motion::press_t(
+                        bar_ui.ctx(),
+                        resp.id,
+                        resp.is_pointer_button_down_on(),
+                    );
+                    if is_active || hov > 0.005 {
+                        let bg = if is_active {
+                            pal.selected_bg
+                        } else {
+                            pal.hover_bg.gamma_multiply(hov)
+                        };
+                        bar_ui
+                            .painter()
+                            .rect_filled(rect, CornerRadius::same(6), bg);
+                    }
+                    let c = rect.center();
+                    let r = 6.8 * (1.0 - prs * 0.08);
+                    let stroke = Stroke::new(
+                        1.4,
+                        if is_active {
+                            pal.accent_blue
+                        } else {
+                            pal.text_secondary
+                        },
+                    );
+                    bar_ui.painter().circle_stroke(c, r, stroke);
+                    bar_ui
+                        .painter()
+                        .line_segment([c, pos2(c.x, c.y - r * 0.55)], stroke);
+                    bar_ui
+                        .painter()
+                        .line_segment([c, pos2(c.x + r * 0.45, c.y)], stroke);
+                }
+                if is_active {
+                    active_tab_rect = Some(rect);
+                }
+                resp = resp
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("Gần đây");
+                if resp.clicked() {
+                    clicked_tab_cat = Some(-1);
+                }
+            }
+
+            for (idx, &(vi_name, _, rep_col, rep_row)) in ZALO_EMOJI_CATEGORIES.iter().enumerate() {
+                let cat_i = idx as isize;
+                let is_active = q_trimmed.is_empty() && active_cat == cat_i;
+                let (rect, mut resp) =
+                    bar_ui.allocate_exact_size(Vec2::new(tab_w, 34.0), Sense::click());
+                if bar_ui.is_rect_visible(rect) {
+                    let hov = motion::hover_t(bar_ui.ctx(), resp.id, resp.hovered());
+                    let prs = motion::press_t(
+                        bar_ui.ctx(),
+                        resp.id,
+                        resp.is_pointer_button_down_on(),
+                    );
+                    if is_active || hov > 0.005 {
+                        let bg = if is_active {
+                            pal.selected_bg
+                        } else {
+                            pal.hover_bg.gamma_multiply(hov)
+                        };
+                        bar_ui
+                            .painter()
+                            .rect_filled(rect, CornerRadius::same(6), bg);
+                    }
+                    if let Some(atlas) = state.zalo_emoji_atlas.as_ref() {
+                        let icon_side = theme::scaled_size(20.0 * (1.0 - prs * 0.08));
+                        let icon_rect =
+                            Rect::from_center_size(rect.center(), Vec2::splat(icon_side));
+                        bar_ui.painter().image(
+                            atlas.id(),
+                            icon_rect,
+                            zalo_emoji_data::zalo_emoji_uv(rep_col, rep_row),
+                            Color32::WHITE,
+                        );
+                    } else {
+                        bar_ui.painter().text(
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            FALLBACK_LABELS[idx],
+                            FontId::proportional(theme::scaled_size(11.0)),
+                            if is_active {
+                                pal.accent_blue
+                            } else {
+                                pal.text_secondary
+                            },
+                        );
+                    }
+                }
+                if is_active {
+                    active_tab_rect = Some(rect);
+                }
+                resp = resp
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(vi_name);
+                if resp.clicked() {
+                    clicked_tab_cat = Some(cat_i);
+                }
+            }
+        },
+    );
+
+    if let Some(tab_r) = active_tab_rect {
+        let (ul_left, ul_right) = motion::slide_range(
+            ctx,
+            Id::unique("zalo_emoji_tab_line"),
+            tab_r.left() + 4.0,
+            tab_r.right() - 4.0,
+            motion::DUR_TAB_SLIDE,
+        );
+        ui.painter().rect_filled(
+            Rect::from_min_max(
+                pos2(ul_left, tab_r.bottom() - 2.0),
+                pos2(ul_right, tab_r.bottom()),
+            ),
+            CornerRadius::same(1),
+            pal.accent_blue,
+        );
+    }
+
+    if let Some(target_cat) = clicked_tab_cat {
+        query.clear();
+        ctx.data_mut(|d| d.insert_temp(jump_cat_id, Some(target_cat)));
+        ctx.request_repaint();
+    }
+
+    if let Some((wire, is_zalo_custom)) = chosen {
+        state.record_recent_emoji(&wire);
+        runtime.send(UiCommand::RecordRecentEmoji(wire.clone()));
+        insert_into_composer_at_cursor(ctx, editor_id, state, &wire, is_zalo_custom);
     }
 
     ctx.data_mut(|d| {
         d.insert_temp(search_id, query);
-        d.insert_temp(cat_id, selected_cat);
-        d.insert_temp(tone_id, skin_tone);
     });
 }
 
@@ -25181,6 +25993,7 @@ fn draw_picker_gif_tab(
     ctx.data_mut(|d| d.insert_temp(sub_tab_id, sub_tab));
 }
 
+#[cfg(test)]
 fn format_emoji_tooltip(emoji: &str) -> Option<String> {
     let entry = EMOJI_CATALOG.iter().find(|e| e.glyph == emoji)?;
     let vi = entry.keywords_vi.split(',').next().map(str::trim).unwrap_or("");
@@ -25193,23 +26006,52 @@ fn format_emoji_tooltip(emoji: &str) -> Option<String> {
     }
 }
 
-fn draw_emoji_cell(
+fn zalo_picker_item_tooltip(item: &ZaloEmojiItem) -> String {
+    let phrase = zalo_keyword_first_phrase(item.key);
+    if phrase.is_empty() {
+        item.key.to_string()
+    } else {
+        format!("{phrase} ({})", item.key)
+    }
+}
+
+fn zalo_recent_token_tooltip(token: &str) -> Option<String> {
+    if let Some(item) = ZALO_PICKER_ITEMS
+        .iter()
+        .find(|it| it.wire == token || it.key.eq_ignore_ascii_case(token))
+    {
+        return Some(zalo_picker_item_tooltip(item));
+    }
+    (!token.trim().is_empty()).then(|| token.to_string())
+}
+
+fn draw_zalo_emoji_cell(
     ui: &mut egui::Ui,
     state: &mut AppState,
     pal: &ZaloPalette,
-    emoji: &str,
-    base_emoji: &str,
+    token: &str,
+    tooltip_fn: impl FnOnce() -> Option<String>,
 ) -> bool {
-    let (rect, mut resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
     if ui.is_rect_visible(rect) {
-        if resp.hovered() {
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(6), pal.hover_bg);
+        let ctx = ui.ctx();
+        let hov = motion::hover_t(ctx, resp.id, resp.hovered());
+        let prs = motion::press_t(ctx, resp.id, resp.is_pointer_button_down_on());
+        if hov > 0.005 {
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::same(5),
+                pal.hover_bg.gamma_multiply(hov),
+            );
         }
-        paint_emoji_texture_or_text(ui, state, rect.center(), 20.0, emoji, pal.text_primary);
+        motion::paint_click_ripple(ui, &resp, rect, 5.0, pal.accent_blue);
+        let side = 26.0 * (1.0 - prs * 0.08);
+        paint_zalo_emoji_or_fallback(ui, state, rect.center(), side, token, pal.text_primary);
     }
     resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-    if let Some(tip) = format_emoji_tooltip(base_emoji) {
+    if resp.hovered()
+        && let Some(tip) = tooltip_fn()
+    {
         resp = resp.on_hover_text(tip);
     }
     resp.clicked()
@@ -25398,11 +26240,32 @@ fn draw_contact_card_popover(
     ctx.data_mut(|d| d.insert_temp(search_id, search));
 }
 
+fn format_composer_emoji_insertion(
+    prev_char: Option<char>,
+    next_char: Option<char>,
+    inserted: &str,
+    is_zalo_custom: bool,
+) -> String {
+    if !is_zalo_custom {
+        return inserted.to_string();
+    }
+    let mut out = String::with_capacity(inserted.len() + 2);
+    if prev_char.is_some_and(|c| !c.is_whitespace()) {
+        out.push(' ');
+    }
+    out.push_str(inserted);
+    if !next_char.is_some_and(char::is_whitespace) {
+        out.push(' ');
+    }
+    out
+}
+
 fn insert_into_composer_at_cursor(
     ctx: &egui::Context,
     editor_id: Id,
     state: &mut AppState,
     inserted: &str,
+    is_zalo_custom: bool,
 ) {
     let Some(draft) = state.active_draft_mut() else {
         return;
@@ -25413,10 +26276,16 @@ fn insert_into_composer_at_cursor(
         .map(|r| r.primary.index.0.min(total_chars))
         .unwrap_or(total_chars);
     let byte_idx = char_idx_to_byte_idx(&draft.text, char_idx);
+    let payload = format_composer_emoji_insertion(
+        draft.text[..byte_idx].chars().next_back(),
+        draft.text[byte_idx..].chars().next(),
+        inserted,
+        is_zalo_custom,
+    );
     let cursor_utf16 = draft.text[..byte_idx].encode_utf16().count();
-    let delta_utf16 = inserted.encode_utf16().count();
+    let delta_utf16 = payload.encode_utf16().count();
 
-    draft.text.insert_str(byte_idx, inserted);
+    draft.text.insert_str(byte_idx, &payload);
     for m in &mut draft.mentions {
         if m.pos >= cursor_utf16 {
             m.pos += delta_utf16;
@@ -25430,7 +26299,7 @@ fn insert_into_composer_at_cursor(
         }
     }
 
-    let new_char_idx = char_idx + inserted.chars().count();
+    let new_char_idx = char_idx + payload.chars().count();
     let mut te_state = TextEdit::load_state(ctx, editor_id).unwrap_or_default();
     te_state
         .cursor
@@ -25554,6 +26423,7 @@ fn map_u16_offset_after_replace(
     segments.last().map_or(pos, |&(_, _, _, new_e)| new_e)
 }
 
+#[cfg(test)]
 fn push_emoticon_gap_segments(
     gap: &str,
     out: &mut String,
@@ -25593,6 +26463,7 @@ fn push_emoticon_gap_segments(
     }
 }
 
+#[cfg(test)]
 fn apply_emoticon_conversion_with_spans(
     text: &str,
     mentions: &mut [OutgoingMention],
@@ -25907,7 +26778,6 @@ fn dispatch_composer_message(
     }
 
     let mut mentions = validate_composer_mentions(state, thread, &raw_text, &raw_mentions);
-    let convert_emoticons = state.settings.convert_emoticons;
     let Some(draft) = state.active_draft_mut() else {
         return;
     };
@@ -25922,12 +26792,7 @@ fn dispatch_composer_message(
     draft.last_parsed_url.clear();
     draft.urgency = 0;
 
-    let md_text = apply_markdown_styles_with_spans(&raw_text, &mut mentions, &mut styles);
-    let text = if convert_emoticons {
-        apply_emoticon_conversion_with_spans(&md_text, &mut mentions, &mut styles)
-    } else {
-        md_text
-    };
+    let text = apply_markdown_styles_with_spans(&raw_text, &mut mentions, &mut styles);
 
     state.emoji_picker_open = false;
     state.sticker_picker.open = false;
@@ -26297,6 +27162,63 @@ fn current_sticker_tex(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn request_photo_texture_if_needed(
+    state: &mut AppState,
+    runtime: &RuntimeHandle,
+    key: &str,
+    url: &str,
+    fallback_urls: Vec<String>,
+    msg_ts: i64,
+    is_self_cloud: bool,
+    now_ms: i64,
+    skip_request: bool,
+) {
+    if skip_request
+        || url.trim().is_empty()
+        || state.textures.contains_key(key)
+        || state.animated_images.contains_key(key)
+        || state.pending_image_requests.contains(key)
+        || state.is_image_failed(key, now_ms)
+    {
+        return;
+    }
+    state.pending_image_requests.insert(key.to_string());
+    runtime.send(UiCommand::LoadMediaImage {
+        key: key.to_string(),
+        url: url.to_string(),
+        fallback_urls,
+        force_refresh: false,
+        msg_ts,
+        is_self_cloud,
+    });
+}
+
+fn retry_photo_texture(
+    state: &mut AppState,
+    runtime: &RuntimeHandle,
+    key: &str,
+    url: &str,
+    fallback_urls: Vec<String>,
+    msg_ts: i64,
+    is_self_cloud: bool,
+) {
+    if url.trim().is_empty() || state.pending_image_requests.contains(key) {
+        return;
+    }
+    state.failed_image_timestamps.remove(key);
+    state.expired_image_keys.remove(key);
+    state.pending_image_requests.insert(key.to_string());
+    runtime.send(UiCommand::LoadMediaImage {
+        key: key.to_string(),
+        url: url.to_string(),
+        fallback_urls,
+        force_refresh: true,
+        msg_ts,
+        is_self_cloud,
+    });
+}
+
 fn request_media_texture_if_needed(
     state: &mut AppState,
     runtime: &RuntimeHandle,
@@ -26325,10 +27247,16 @@ fn retry_media_texture(state: &mut AppState, runtime: &RuntimeHandle, key: &str,
     if url.trim().is_empty() || state.pending_image_requests.contains(key) {
         return;
     }
+    state.failed_image_timestamps.remove(key);
+    state.expired_image_keys.remove(key);
     state.pending_image_requests.insert(key.to_string());
-    runtime.send(UiCommand::LoadImage {
+    runtime.send(UiCommand::LoadMediaImage {
         key: key.to_string(),
         url: url.to_string(),
+        fallback_urls: Vec::new(),
+        force_refresh: true,
+        msg_ts: 0,
+        is_self_cloud: false,
     });
 }
 
@@ -26338,8 +27266,14 @@ fn draw_failed_image_box(
     lang: &str,
     rect: Rect,
     resp: egui::Response,
+    is_expired: bool,
     on_retry: impl FnOnce(),
 ) {
+    let (title, hint) = if is_expired {
+        ("Ảnh đã hết hạn", "Nhấn để thử lại")
+    } else {
+        ("Không tải được ảnh", "Nhấn để tải lại")
+    };
     ui.painter()
         .rect_filled(rect, CornerRadius::same(10), pal.hover_bg);
     icons::paint_icon(
@@ -26352,14 +27286,14 @@ fn draw_failed_image_box(
     ui.painter().text(
         pos2(rect.center().x, rect.center().y + 10.0),
         Align2::CENTER_CENTER,
-        crate::i18n::tr(lang, "Không tải được ảnh"),
+        crate::i18n::tr(lang, title),
         FontId::proportional(theme::scaled_size(12.0)),
         pal.text_secondary,
     );
     ui.painter().text(
         pos2(rect.center().x, rect.center().y + 28.0),
         Align2::CENTER_CENTER,
-        crate::i18n::tr(lang, "Nhấn để tải lại"),
+        crate::i18n::tr(lang, hint),
         FontId::proportional(theme::scaled_size(11.5)),
         pal.accent_blue,
     );
@@ -26551,7 +27485,9 @@ fn extract_quote_thumb_url(quote: &zalo_store::DbQuote) -> Option<String> {
             .map(str::trim)
             .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
         {
-            return Some(s.to_string());
+            return Some(
+                crate::state::normalize_jxl_photo_url_to_jpg(s).unwrap_or_else(|| s.to_string()),
+            );
         }
     }
     None
@@ -30413,5 +31349,70 @@ mod tests {
         assert!(active_ttl_drawer.overflow.contains(&HeaderActionKind::AutoDelete));
         assert!(active_ttl_drawer.title_block_w >= 140.0);
         assert!(active_ttl_drawer.right_strip_w + 10.0 + active_ttl_drawer.title_block_w <= 404.5);
+    }
+
+    #[test]
+    fn extract_quote_thumb_url_normalizes_jxl_to_jpg() {
+        let q = zalo_store::DbQuote {
+            attach_json: Some(
+                r#"{"thumbUrl":"https://photo-stal-1.zdn.vn/gr/jxl/2026/sample.jxl?sig=1"}"#
+                    .to_string(),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(
+            extract_quote_thumb_url(&q).as_deref(),
+            Some("https://photo-stal-1.zdn.vn/gr/jpg/2026/sample.jpg?sig=1")
+        );
+
+        let png_q = zalo_store::DbQuote {
+            attach_json: Some(r#"{"thumb":"https://cdn.example.com/a.png"}"#.to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            extract_quote_thumb_url(&png_q).as_deref(),
+            Some("https://cdn.example.com/a.png")
+        );
+    }
+
+    #[test]
+    fn format_composer_emoji_insertion_pads_custom_emoticons_for_xp5p_boundaries() {
+        assert_eq!(
+            format_composer_emoji_insertion(Some('i'), None, ":)", true),
+            " :) "
+        );
+        assert_eq!(
+            format_composer_emoji_insertion(Some(' '), Some(' '), "/-heart", true),
+            "/-heart"
+        );
+        assert_eq!(
+            format_composer_emoji_insertion(None, Some('a'), ":))", true),
+            ":)) "
+        );
+        assert_eq!(
+            format_composer_emoji_insertion(Some('i'), Some('a'), "😀", false),
+            "😀"
+        );
+    }
+
+    #[test]
+    fn zalo_picker_base_rows_groups_all_categories_and_items_into_8_column_rows() {
+        let rows = zalo_picker_base_rows();
+        let mut header_count = 0usize;
+        let mut item_count = 0usize;
+        for row in rows {
+            match row {
+                ZaloPickerRow::Header { cat_idx, .. } => {
+                    assert_eq!(*cat_idx as usize, header_count);
+                    header_count += 1;
+                }
+                ZaloPickerRow::StaticItems { len, .. } => {
+                    assert!(*len >= 1 && *len <= 8);
+                    item_count += usize::from(*len);
+                }
+            }
+        }
+        assert_eq!(header_count, ZALO_EMOJI_CATEGORIES.len());
+        assert_eq!(item_count, ZALO_PICKER_ITEMS.len());
     }
 }
