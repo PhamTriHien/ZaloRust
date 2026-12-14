@@ -1850,6 +1850,12 @@ pub struct ParsedMessageAttachment {
     pub poll_is_anonymous: bool,
     pub poll_msg_vi: String,
     pub poll_msg_en: String,
+    pub is_bank_transfer_card: bool,
+    pub is_zinstant_card: bool,
+    pub is_forwarded: bool,
+    pub urgency: i32,
+    pub sender_oa_verified: bool,
+    pub sender_zalo_bot: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1948,8 +1954,10 @@ pub struct AppState {
     pub contacts_search: String,
 
     pub conversations: Vec<DbConversation>,
+    pub conversations_rev: u64,
     pub selected_thread: Option<ThreadKey>,
     pub messages_by_thread: HashMap<String, Vec<DbMessage>>,
+    pub thread_msg_revs: HashMap<String, u64>,
     pub background_messages_evicted: bool,
     pub thread_has_more: HashMap<String, bool>,
     pub thread_pending_unreads: HashMap<String, i32>,
@@ -2245,8 +2253,10 @@ impl AppState {
             contacts_tab: ContactsSubTab::Friends,
             contacts_search: String::new(),
             conversations: Vec::new(),
+            conversations_rev: 0,
             selected_thread: None,
             messages_by_thread: HashMap::new(),
+            thread_msg_revs: HashMap::new(),
             background_messages_evicted: false,
             thread_has_more: HashMap::new(),
             thread_pending_unreads: HashMap::new(),
@@ -2507,6 +2517,22 @@ impl AppState {
 
     pub fn thread_map_key(thread_id: &str, thread_type: ThreadType) -> String {
         format!("{}:{}", thread_type.as_i32(), thread_id)
+    }
+
+    pub fn bump_conversations_rev(&mut self) {
+        self.conversations_rev = self.conversations_rev.wrapping_add(1).max(1);
+    }
+
+    pub fn bump_thread_msg_rev(&mut self, thread_map_key: &str) {
+        let entry = self
+            .thread_msg_revs
+            .entry(thread_map_key.to_string())
+            .or_insert(0);
+        *entry = entry.wrapping_add(1).max(1);
+    }
+
+    pub fn thread_msg_rev(&self, thread_map_key: &str) -> u64 {
+        self.thread_msg_revs.get(thread_map_key).copied().unwrap_or(0)
     }
 
     pub fn total_unread(&self) -> i32 {
@@ -3176,20 +3202,28 @@ impl AppState {
         };
 
         let mut seen = HashSet::new();
-        let mut ordered_uids = Vec::new();
+        let mut ordered_uids = Vec::with_capacity(4);
         for member in &grp.members {
-            if !member.uid.is_empty() && seen.insert(member.uid.clone()) {
+            if !member.uid.is_empty() && seen.insert(member.uid.as_str()) {
                 ordered_uids.push(member.uid.clone());
+                if ordered_uids.len() >= 4 {
+                    break;
+                }
             }
         }
-        for uid in &grp.member_ids {
-            if !uid.is_empty() && seen.insert(uid.clone()) {
-                ordered_uids.push(uid.clone());
+        if ordered_uids.len() < 4 {
+            for uid in &grp.member_ids {
+                if !uid.is_empty() && seen.insert(uid.as_str()) {
+                    ordered_uids.push(uid.clone());
+                    if ordered_uids.len() >= 4 {
+                        break;
+                    }
+                }
             }
         }
 
         let mut tiles = Vec::with_capacity(4);
-        for uid in ordered_uids.into_iter().take(4) {
+        for uid in ordered_uids {
             let member = grp.members.iter().find(|m| m.uid == uid);
             let name = member
                 .map(|m| m.display_name.as_str())
@@ -7364,44 +7398,465 @@ fn parse_recommended_attachment(
     }
 }
 
+fn json_has_forward_flag(val: &serde_json::Value) -> bool {
+    if val
+        .get("isForward")
+        .or_else(|| val.get("forwarded"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if val.get("fw").is_some_and(|v| !v.is_null())
+        || val.get("fwLvl").is_some_and(|v| !v.is_null())
+    {
+        return true;
+    }
+    if let Some(r) = val.get("reference") {
+        let parsed = match r {
+            serde_json::Value::String(s) => serde_json::from_str::<serde_json::Value>(s).ok(),
+            other if !other.is_null() => Some(other.clone()),
+            _ => None,
+        };
+        if let Some(rv) = parsed
+            && (rv.get("type").and_then(|v| v.as_i64()) == Some(3)
+                || rv.get("fwLvl").is_some_and(|v| !v.is_null())
+                || rv
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.is_empty()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn extra_json_has_forward_flag(extra_val: &serde_json::Value) -> bool {
+    if json_has_forward_flag(extra_val) {
+        return true;
+    }
+    for key in ["propertyExt", "paramsExt", "decorLog"] {
+        if let Some(sub) = extra_val.get(key) {
+            if json_has_forward_flag(sub) {
+                return true;
+            }
+            if let Some(meta) = sub.get("metaData")
+                && json_has_forward_flag(meta)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn account_badges_from_value(val: &serde_json::Value) -> (bool, bool) {
+    let mut oa_verified = false;
+    let mut is_bot = false;
+    let oa = val
+        .get("oaInfo")
+        .or_else(|| val.get("propertyExt").and_then(|p| p.get("oaInfo")));
+    if let Some(o) = oa {
+        if o.get("isVerified").and_then(|v| v.as_bool()).unwrap_or(false)
+            || o.get("verified").and_then(|v| v.as_bool()).unwrap_or(false)
+        {
+            oa_verified = true;
+        }
+        if let Some(t) = o
+            .get("accountType")
+            .or_else(|| o.get("account_type"))
+            .and_then(|v| v.as_i64())
+        {
+            if zalo_proto::models::is_oa_verified_type(t as i32) {
+                oa_verified = true;
+            }
+            if zalo_proto::models::is_zalo_bot_type(t as i32) {
+                is_bot = true;
+            }
+        }
+    }
+    if let Some(t) = val
+        .get("accountType")
+        .or_else(|| val.get("account_type"))
+        .or_else(|| val.get("propertyExt").and_then(|p| p.get("accountType")))
+        .and_then(|v| v.as_i64())
+    {
+        if zalo_proto::models::is_oa_verified_type(t as i32) {
+            oa_verified = true;
+        }
+        if zalo_proto::models::is_zalo_bot_type(t as i32) {
+            is_bot = true;
+        }
+    }
+    (oa_verified, is_bot)
+}
+
+fn has_non_empty_json_display(val: &serde_json::Value, keys: &[&str]) -> bool {
+    keys.iter().any(|k| {
+        val.get(*k).is_some_and(|x| {
+            x.as_str()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty() && !is_bubble_placeholder(s))
+                || x.as_i64().is_some()
+        })
+    })
+}
+
+fn has_bank_transfer_card_data(
+    msg_type: &str,
+    obj: Option<&serde_json::Map<String, serde_json::Value>>,
+    params_val: &serde_json::Value,
+) -> bool {
+    let Some(obj_map) = obj else {
+        return false;
+    };
+    let has_in = |keys: &[&str]| -> bool {
+        keys.iter().any(|k| {
+            params_val
+                .get(*k)
+                .or_else(|| obj_map.get(*k))
+                .is_some_and(|v| {
+                    v.as_str().map(str::trim).is_some_and(|s| !s.is_empty())
+                        || v.as_i64().is_some()
+                })
+        })
+    };
+    let has_account = has_in(&["numAccBank", "bankNumber", "bank_number", "accountNumber"]);
+    let has_bin = has_in(&["binBank", "bin"]);
+    has_account || (has_bin && msg_type.contains("transfer"))
+}
+
+fn zinstant_item_has_action(item: &serde_json::Value, check_child_prefix: bool) -> bool {
+    let has_label = has_non_empty_json_display(item, &["title", "text", "label", "name"]);
+    if !has_label {
+        return false;
+    }
+    let has_href = has_non_empty_json_display(item, &["href", "url", "link"]);
+    let has_qd = has_non_empty_json_display(item, &["queryData", "query_data", "data"]);
+    let has_phone = has_non_empty_json_display(item, &["phone", "tel", "phoneNumber"]);
+    let action_type = item
+        .get("action")
+        .or_else(|| item.get("type"))
+        .or_else(|| item.get("actionType"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if check_child_prefix {
+        has_href || has_qd || has_phone || action_type.starts_with("l.a.child.")
+    } else {
+        has_href
+            || has_qd
+            || has_phone
+            || !action_type.is_empty()
+            || (action_type == "oa.open.phone"
+                && has_non_empty_json_display(item, &["payload", "value"]))
+    }
+}
+
+fn zinstant_kv_non_empty(src: &serde_json::Value) -> bool {
+    ["rows", "fields", "detail", "table"].iter().any(|key| {
+        src.get(*key).and_then(|v| v.as_array()).is_some_and(|arr| {
+            arr.iter().any(|item| {
+                has_non_empty_json_display(item, &["key", "label", "title", "name"])
+                    || has_non_empty_json_display(item, &["value", "val", "text", "content"])
+            })
+        })
+    })
+}
+
+fn has_zinstant_card_data(
+    msg_type: &str,
+    val: &serde_json::Value,
+    obj: Option<&serde_json::Map<String, serde_json::Value>>,
+    params_val: &serde_json::Value,
+) -> bool {
+    if msg_type == "chat.ecard" {
+        return false;
+    }
+    let is_zinstant_type = matches!(
+        msg_type,
+        "chat.list.action" | "chat.webcontent" | "chat.webcontent.v2" | "webcontent" | "zinstant"
+            | "chat.zinstant"
+    ) || msg_type.starts_with("oa.");
+
+    if let Some(arr) = val.as_array() {
+        if msg_type != "chat.list.action" && !is_zinstant_type {
+            return false;
+        }
+        let item_type_lower = |item: &serde_json::Value| -> String {
+            item.get("type")
+                .or_else(|| item.get("action"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default()
+        };
+        let header_idx = arr
+            .iter()
+            .position(|item| {
+                let t = item_type_lower(item);
+                t == "l.a.header" || t.starts_with("l.a.header.")
+            })
+            .or_else(|| {
+                arr.iter().position(|item| {
+                    let t = item_type_lower(item);
+                    !t.starts_with("l.a.child.")
+                        && has_non_empty_json_display(
+                            item,
+                            &["title", "description", "desc", "thumb", "thumbUrl", "href", "url"],
+                        )
+                })
+            });
+        let has_header_content = header_idx.is_some_and(|idx| {
+            let h_item = &arr[idx];
+            let h_params = h_item
+                .get("params")
+                .and_then(|v| match v {
+                    serde_json::Value::String(s) => serde_json::from_str::<serde_json::Value>(s).ok(),
+                    other => Some(other.clone()),
+                })
+                .unwrap_or(serde_json::Value::Null);
+            let keys = [
+                "title",
+                "mediaTitle",
+                "header",
+                "description",
+                "desc",
+                "body",
+                "subtitle",
+                "thumb",
+                "thumbUrl",
+                "banner",
+                "image",
+                "href",
+                "url",
+                "link",
+            ];
+            has_non_empty_json_display(&h_params, &keys) || has_non_empty_json_display(h_item, &keys)
+        });
+        let has_actions = arr.iter().enumerate().any(|(idx, item)| {
+            if Some(idx) == header_idx {
+                return false;
+            }
+            let item_params = item
+                .get("params")
+                .and_then(|v| match v {
+                    serde_json::Value::String(s) => serde_json::from_str::<serde_json::Value>(s).ok(),
+                    other => Some(other.clone()),
+                })
+                .unwrap_or(serde_json::Value::Null);
+            zinstant_item_has_action(&item_params, true) || zinstant_item_has_action(item, true)
+        });
+        return has_header_content || has_actions;
+    }
+
+    let Some(obj_map) = obj else {
+        return false;
+    };
+    let has_action_fields = params_val.get("buttons").is_some()
+        || params_val.get("actions").is_some()
+        || params_val.get("actionList").is_some()
+        || params_val.get("queryData").is_some()
+        || params_val.get("rows").is_some()
+        || params_val.get("fields").is_some()
+        || params_val.get("elements").is_some()
+        || params_val.get("cards").is_some()
+        || params_val.get("customMsg").is_some()
+        || obj_map.get("buttons").is_some()
+        || obj_map.get("actions").is_some();
+    if !is_zinstant_type && !has_action_fields {
+        return false;
+    }
+
+    let custom_msg_non_empty = params_val
+        .pointer("/customMsg/msg")
+        .or_else(|| val.pointer("/customMsg/msg"))
+        .and_then(|m| {
+            let hl = params_val
+                .pointer("/customMsg/highLightsV2")
+                .or_else(|| val.pointer("/customMsg/highLightsV2"))
+                .or_else(|| params_val.get("highLightsV2"));
+            expand_highlights_msg(m, hl)
+        })
+        .is_some();
+    let has_basic = custom_msg_non_empty
+        || has_non_empty_json_display(
+            params_val,
+            &[
+                "title",
+                "mediaTitle",
+                "header",
+                "description",
+                "desc",
+                "body",
+                "thumb",
+                "thumbUrl",
+                "banner",
+                "image",
+                "href",
+                "url",
+                "link",
+            ],
+        )
+        || has_non_empty_json_display(
+            val,
+            &["title", "description", "desc", "thumb", "thumbUrl", "href", "url"],
+        )
+        || ["pcItem", "item"].iter().any(|k| {
+            params_val.get(*k).is_some_and(|p| {
+                has_non_empty_json_display(
+                    p,
+                    &[
+                        "title",
+                        "mediaTitle",
+                        "name",
+                        "description",
+                        "desc",
+                        "subtitle",
+                        "thumb",
+                        "thumbUrl",
+                        "image",
+                        "banner",
+                        "data_url",
+                    ],
+                )
+            })
+        })
+        || params_val
+            .pointer("/pcItem/data_url")
+            .or_else(|| params_val.pointer("/item/data_url"))
+            .or_else(|| val.pointer("/pcItem/data_url"))
+            .or_else(|| val.pointer("/item/data_url"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+
+    let has_actions = ["buttons", "actions", "actionList"].iter().any(|key| {
+        params_val
+            .get(*key)
+            .or_else(|| val.get(*key))
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| arr.iter().any(|it| zinstant_item_has_action(it, false)))
+    }) || params_val
+        .get("queryData")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty())
+        || params_val
+            .get("items")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| arr.iter().any(|it| zinstant_item_has_action(it, false)));
+
+    let has_kv = zinstant_kv_non_empty(params_val) || zinstant_kv_non_empty(val);
+    let has_carousel = ["elements", "cards", "items"].iter().any(|key| {
+        params_val
+            .get(*key)
+            .or_else(|| obj_map.get(*key))
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| {
+                arr.iter().any(|entry| {
+                    has_non_empty_json_display(
+                        entry,
+                        &[
+                            "title",
+                            "mediaTitle",
+                            "name",
+                            "header",
+                            "description",
+                            "desc",
+                            "subtitle",
+                            "body",
+                            "thumb",
+                            "thumbUrl",
+                            "banner",
+                            "image",
+                        ],
+                    ) || zinstant_kv_non_empty(entry)
+                        || ["buttons", "actions", "actionList"].iter().any(|ak| {
+                            entry
+                                .get(*ak)
+                                .and_then(|v| v.as_array())
+                                .is_some_and(|a| a.iter().any(|it| zinstant_item_has_action(it, false)))
+                        })
+                })
+            })
+    });
+
+    has_basic || has_actions || has_kv || has_carousel
+}
+
+fn populate_extra_metadata_from_val(extra_val: &serde_json::Value, att: &mut ParsedMessageAttachment) {
+    if !extra_val.is_null() {
+        att.urgency = json_val_i64(extra_val.get("urgency")).unwrap_or(0) as i32;
+        if extra_json_has_forward_flag(extra_val) {
+            att.is_forwarded = true;
+        }
+        let (oa, bot) = account_badges_from_value(extra_val);
+        att.sender_oa_verified |= oa;
+        att.sender_zalo_bot |= bot;
+    }
+}
+
+fn populate_early_extra_metadata(msg: &DbMessage, att: &mut ParsedMessageAttachment) {
+    if msg.extra_json.trim().is_empty() {
+        return;
+    }
+    if let Ok(extra_val) = serde_json::from_str::<serde_json::Value>(&msg.extra_json) {
+        populate_extra_metadata_from_val(&extra_val, att);
+    }
+}
+
 pub fn parse_message_attachment(msg: &DbMessage) -> ParsedMessageAttachment {
     if msg.msg_type == "chat.undo" {
-        return ParsedMessageAttachment {
+        let mut att = ParsedMessageAttachment {
             kind: AttachmentRenderKind::Text,
             title: "Tin nhắn đã được thu hồi".to_string(),
             ..Default::default()
         };
+        populate_early_extra_metadata(msg, &mut att);
+        return att;
     }
 
     if matches!(msg.msg_type.as_str(), "chat.delete" | "chat.delete.everyone") || msg.is_deleted {
-        return ParsedMessageAttachment {
+        let mut att = ParsedMessageAttachment {
             kind: AttachmentRenderKind::Deleted,
             title: "Tin nhắn đã bị xóa".to_string(),
             is_deleted: true,
             ..Default::default()
         };
+        populate_early_extra_metadata(msg, &mut att);
+        return att;
     }
 
     if matches!(msg.msg_type.as_str(), "chat.e2ee" | "group.e2ee") {
-        return ParsedMessageAttachment {
+        let mut att = ParsedMessageAttachment {
             kind: AttachmentRenderKind::SystemOrOther,
             title: "Tin nhắn được mã hóa đầu cuối".to_string(),
             ..Default::default()
         };
+        populate_early_extra_metadata(msg, &mut att);
+        return att;
     }
 
-    let val: serde_json::Value =
-        serde_json::from_str(&msg.content_json).unwrap_or(serde_json::Value::Null);
+    let val: serde_json::Value = if msg.content_json.trim().is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_str(&msg.content_json).unwrap_or(serde_json::Value::Null)
+    };
 
     if let Some(s) = val.as_str() {
-        return ParsedMessageAttachment {
+        let mut att = ParsedMessageAttachment {
             kind: AttachmentRenderKind::Text,
             title: s.to_string(),
             ..Default::default()
         };
+        populate_early_extra_metadata(msg, &mut att);
+        return att;
     }
 
-    let extra_val: serde_json::Value = serde_json::from_str(&msg.extra_json).unwrap_or(serde_json::Value::Null);
+    let extra_val: serde_json::Value = if msg.extra_json.trim().is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_str(&msg.extra_json).unwrap_or(serde_json::Value::Null)
+    };
     let obj = val.as_object();
     let params_val = parse_params_value(obj);
     let title = obj
@@ -8139,6 +8594,16 @@ pub fn parse_message_attachment(msg: &DbMessage) -> ParsedMessageAttachment {
             }
         }
     };
+
+    att.is_bank_transfer_card = has_bank_transfer_card_data(&msg.msg_type, obj, &params_val);
+    att.is_zinstant_card = has_zinstant_card_data(&msg.msg_type, &val, obj, &params_val);
+    att.is_forwarded = json_has_forward_flag(&val) || json_has_forward_flag(&params_val);
+    if !val.is_null() {
+        let (oa, bot) = account_badges_from_value(&val);
+        att.sender_oa_verified |= oa;
+        att.sender_zalo_bot |= bot;
+    }
+    populate_extra_metadata_from_val(&extra_val, &mut att);
 
     att
 }
@@ -12383,5 +12848,41 @@ mod tests {
         assert_eq!(prefer_higher_res_avatar(s240, different), different);
 
         assert_eq!(prefer_higher_res_avatar(&format!("  {s240}  "), "  "), s240);
+    }
+
+    #[test]
+    fn state_revisions_and_precomputed_attachment_metadata_work() {
+        let mut st = AppState::new(ThemeMode::Light);
+        assert_eq!(st.conversations_rev, 0);
+        st.bump_conversations_rev();
+        assert_eq!(st.conversations_rev, 1);
+
+        assert_eq!(st.thread_msg_rev("0:u1"), 0);
+        st.bump_thread_msg_rev("0:u1");
+        st.bump_thread_msg_rev("0:u1");
+        assert_eq!(st.thread_msg_rev("0:u1"), 2);
+
+        let fwd_msg = DbMessage {
+            msg_type: "chat.text".into(),
+            content_text: "hello".into(),
+            content_json: serde_json::json!({
+                "title": "hello",
+                "params": r#"{"fwLvl": 1}"#
+            })
+            .to_string(),
+            extra_json: serde_json::json!({
+                "urgency": 2,
+                "oaInfo": { "isVerified": true }
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let parsed = parse_message_attachment(&fwd_msg);
+        assert!(parsed.is_forwarded);
+        assert_eq!(parsed.urgency, 2);
+        assert!(parsed.sender_oa_verified);
+        assert!(!parsed.sender_zalo_bot);
+        assert!(!parsed.is_bank_transfer_card);
+        assert!(!parsed.is_zinstant_card);
     }
 }

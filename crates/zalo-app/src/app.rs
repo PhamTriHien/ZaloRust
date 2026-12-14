@@ -31,6 +31,14 @@ const APP_SETTINGS_KV_KEY: &str = "app_settings";
 const RESPONSIVE_DRAWER_THRESHOLD_WIDTH: f32 = 1160.0;
 const USER_IDLE_NOTIFICATION_MS: i64 = 180_000;
 
+fn clone_non_empty<T: Clone>(src: &[T]) -> Vec<T> {
+    if src.is_empty() {
+        Vec::new()
+    } else {
+        src.to_vec()
+    }
+}
+
 type DraftSnapshot = (String, Vec<OutgoingStyle>, Vec<OutgoingMention>, i32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,10 +119,12 @@ fn apply_thread_messages_loaded(
         state.sync_failed_send_ids_for_thread(&messages);
         state.invalidate_thread_attachment_cache(&thread.thread_id);
         let mut mark_newer_window = false;
+        let mut updated_existing = false;
         if let Some(existing_list) = state.messages_by_thread.get_mut(&key) {
             for existing in existing_list.iter_mut() {
                 if let Some(fresh) = messages.iter().find(|m| messages_match_id(m, existing)) {
                     *existing = fresh.clone();
+                    updated_existing = true;
                 }
             }
             if let Some(last) = existing_list.last() {
@@ -127,7 +137,11 @@ fn apply_thread_messages_loaded(
             }
         } else {
             state.messages_by_thread.insert(key.clone(), messages);
-            state.thread_has_more.insert(key, has_more);
+            state.thread_has_more.insert(key.clone(), has_more);
+            updated_existing = true;
+        }
+        if updated_existing {
+            state.bump_thread_msg_rev(&key);
         }
         if mark_newer_window {
             state.thread_has_newer_window.insert(thread.clone());
@@ -137,6 +151,7 @@ fn apply_thread_messages_loaded(
         state.sync_failed_send_ids_for_thread(&messages);
         state.invalidate_thread_attachment_cache(&thread.thread_id);
         state.messages_by_thread.insert(key.clone(), messages);
+        state.bump_thread_msg_rev(&key);
         state.thread_has_more.insert(key.clone(), has_more);
         state.thread_has_newer_window.remove(&thread);
         state.thread_viewing_history.remove(&thread);
@@ -182,6 +197,7 @@ fn apply_older_thread_messages_loaded(
         return;
     }
     state.messages_by_thread.insert(key.clone(), messages);
+    state.bump_thread_msg_rev(&key);
     state.thread_has_more.insert(key.clone(), has_more);
     if state.loading_history_thread.as_deref() == Some(key.as_str()) {
         state.loading_history_thread = None;
@@ -197,7 +213,9 @@ fn apply_invalidate_cached_threads(state: &mut AppState, threads: Vec<ThreadKey>
     for tk in threads {
         if state.selected_thread.as_ref() != Some(&tk) && !state.popout_threads.contains(&tk) {
             let key = AppState::thread_map_key(&tk.thread_id, tk.thread_type);
-            state.messages_by_thread.remove(&key);
+            if state.messages_by_thread.remove(&key).is_some() {
+                state.bump_thread_msg_rev(&key);
+            }
             state.thread_has_more.remove(&key);
             state.invalidate_thread_attachment_cache(&tk.thread_id);
         }
@@ -236,18 +254,23 @@ fn apply_incoming_message_arrived(
         if !ui_hidden_only
             && let Some(list) = state.messages_by_thread.get_mut(&key)
         {
+            let mut updated_existing = false;
             for msg in messages {
                 if let Some(pos) = list
                     .iter()
                     .position(|existing| messages_match_id(existing, &msg))
                 {
                     list[pos] = msg;
+                    updated_existing = true;
                 } else {
                     has_new_unmatched = true;
                     if !msg.is_self && msg.uid_from != "0" {
                         new_non_self += 1;
                     }
                 }
+            }
+            if updated_existing {
+                state.bump_thread_msg_rev(&key);
             }
         } else {
             for msg in &messages {
@@ -264,6 +287,7 @@ fn apply_incoming_message_arrived(
             *state.thread_pending_unreads.entry(key).or_insert(0) += new_non_self;
         }
     } else if !ui_hidden_only && (is_open || state.messages_by_thread.contains_key(&key)) {
+        let had_messages = !messages.is_empty();
         let list = state.messages_by_thread.entry(key.clone()).or_default();
         let mut new_non_self = 0i32;
         for msg in messages {
@@ -280,6 +304,9 @@ fn apply_incoming_message_arrived(
             }
         }
         list.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.id.cmp(&b.id)));
+        if had_messages {
+            state.bump_thread_msg_rev(&key);
+        }
         let is_popout_open = state.popout_threads.contains(&thread);
         let main_pinned = is_open && state.thread_pinned_to_bottom.contains(&thread);
         let popout_pinned = is_popout_open && state.popout_pinned_to_bottom.contains(&thread);
@@ -415,6 +442,7 @@ pub struct ZaloApp {
     last_title_unread: i32,
     last_taskbar_unread: i32,
     last_jump_list_sig: Option<Vec<(String, i32, String)>>,
+    last_jump_list_inputs: Option<(u64, usize, usize, String)>,
     last_tray_status: Option<(u32, bool, bool)>,
     last_saved_geometry: Option<WindowGeometry>,
     last_geometry_check_ms: i64,
@@ -574,6 +602,7 @@ impl ZaloApp {
             last_title_unread: 0,
             last_taskbar_unread: 0,
             last_jump_list_sig: None,
+            last_jump_list_inputs: None,
             last_tray_status: None,
             last_saved_geometry: initial_geometry,
             last_geometry_check_ms: 0,
@@ -641,7 +670,7 @@ impl ZaloApp {
                 .state
                 .settings
                 .high_contrast_override
-                .unwrap_or_else(platform::is_windows_high_contrast)
+                .unwrap_or_else(theme::cached_os_high_contrast)
     }
 
     fn sync_window_glass_backdrop(&mut self) {
@@ -816,14 +845,20 @@ impl ZaloApp {
         self.state.profile_fetch_errors.remove(&db_user.uid);
 
         if !db_user.avatar.is_empty() {
+            let mut conv_updated = false;
             for conv in &mut self.state.conversations {
-                if conv.is_cloud
+                if (conv.is_cloud
                     || (!self.state.send2me_id.is_empty()
                         && conv.thread_id == self.state.send2me_id
-                        && conv.thread_type == thread_type::USER)
+                        && conv.thread_type == thread_type::USER))
+                    && conv.avatar != db_user.avatar
                 {
                     conv.avatar = db_user.avatar.clone();
+                    conv_updated = true;
                 }
+            }
+            if conv_updated {
+                self.state.bump_conversations_rev();
             }
         }
         self.state.users.insert(db_user.uid.clone(), db_user);
@@ -1059,7 +1094,9 @@ impl ZaloApp {
                 self.close_active_modal(ctx);
             }
             for mk in &hidden_map_keys {
-                self.state.messages_by_thread.remove(mk);
+                if self.state.messages_by_thread.remove(mk).is_some() {
+                    self.state.bump_thread_msg_rev(mk);
+                }
                 self.state.media_store_by_thread.remove(mk);
                 self.state.voice_items_by_thread.remove(mk);
                 self.state.thread_has_more.remove(mk);
@@ -1134,6 +1171,7 @@ impl ZaloApp {
         self.last_ping_active_foreground = None;
         self.ping_active_first_sent = false;
         self.state.reset_for_logout();
+        self.state.bump_conversations_rev();
         self.state.app_lock.locked = false;
         self.state.app_lock.unlock_input.clear();
         self.state.app_lock.unlock_error = None;
@@ -1282,6 +1320,7 @@ impl ZaloApp {
                     self.state.self_user = self_user;
                     self.state.send2me_id = send2me_id;
                     self.state.conversations = conversations;
+                    self.state.bump_conversations_rev();
                     for u in users {
                         self.state.users.insert(u.uid.clone(), u);
                     }
@@ -1304,6 +1343,7 @@ impl ZaloApp {
                         self.state.self_user = self_user;
                     }
                     self.state.conversations = conversations;
+                    self.state.bump_conversations_rev();
                     for u in users {
                         self.state.users.insert(u.uid.clone(), u);
                     }
@@ -1433,6 +1473,7 @@ impl ZaloApp {
                 }
                 AppEvent::ConversationsUpdated(convs) => {
                     self.state.conversations = convs;
+                    self.state.bump_conversations_rev();
                     let now_ms = Utc::now().timestamp_millis();
                     if !self.state.is_hidden_unlocked(now_ms) {
                         self.enforce_hidden_lock_state(ctx, now_ms);
@@ -2265,6 +2306,7 @@ impl ZaloApp {
                     self.state.invalidate_thread_attachment_cache(&thread.thread_id);
                     let key = AppState::thread_map_key(&thread.thread_id, thread.thread_type);
                     self.state.messages_by_thread.insert(key.clone(), messages);
+                    self.state.bump_thread_msg_rev(&key);
                     self.state.thread_has_more.insert(key, has_more);
                     if is_historical {
                         self.state.thread_viewing_history.insert(thread.clone());
@@ -2340,9 +2382,13 @@ impl ZaloApp {
                             ThreadKey::from_db(&thread_id, thread_type).thread_type,
                         );
                         if let Some(msgs) = self.state.messages_by_thread.get_mut(&key) {
+                            let before_len = msgs.len();
                             msgs.retain(|m| {
                                 m.msg_id != effective_id && m.cli_msg_id != effective_id
                             });
+                            if msgs.len() != before_len {
+                                self.state.bump_thread_msg_rev(&key);
+                            }
                         }
                         if let Some(voices) = self.state.voice_items_by_thread.get_mut(&key) {
                             voices.retain(|m| {
@@ -2626,7 +2672,9 @@ impl ZaloApp {
                 } => {
                     self.state.media_renewing_ids.remove(&msg_id);
                     if !old_url.is_empty() && !new_url.is_empty() {
-                        for msgs in self.state.messages_by_thread.values_mut() {
+                        let mut modified_keys = Vec::new();
+                        for (key, msgs) in &mut self.state.messages_by_thread {
+                            let mut thread_modified = false;
                             for msg in msgs.iter_mut() {
                                 let id_match = !msg_id.is_empty()
                                     && (msg.msg_id == msg_id || msg.cli_msg_id == msg_id);
@@ -2637,8 +2685,15 @@ impl ZaloApp {
                                         msg.content_json.replace(&old_url, &new_url);
                                     msg.content_text =
                                         msg.content_text.replace(&old_url, &new_url);
+                                    thread_modified = true;
                                 }
                             }
+                            if thread_modified {
+                                modified_keys.push(key.clone());
+                            }
+                        }
+                        for key in modified_keys {
+                            self.state.bump_thread_msg_rev(&key);
                         }
                     }
                     self.state.invalidate_thread_attachment_cache("");
@@ -3279,6 +3334,7 @@ impl ZaloApp {
                     self.ping_active_first_sent = false;
                     self.state.account_switch.switching = true;
                     self.state.reset_for_logout();
+                    self.state.bump_conversations_rev();
                     self.pending_toast_actions.clear();
                     self.spell_check_pending = None;
                     self.last_spell_seen = None;
@@ -3858,7 +3914,8 @@ impl ZaloApp {
                     self.state.sync_failed_send_ids_for_thread(&messages);
                     self.state.invalidate_thread_attachment_cache(&thread.thread_id);
                     let key = AppState::thread_map_key(&thread.thread_id, thread.thread_type);
-                    let list = self.state.messages_by_thread.entry(key).or_default();
+                    let had_messages = !messages.is_empty();
+                    let list = self.state.messages_by_thread.entry(key.clone()).or_default();
                     for msg in messages {
                         if let Some(pos) = list
                             .iter()
@@ -3870,6 +3927,9 @@ impl ZaloApp {
                         }
                     }
                     list.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.id.cmp(&b.id)));
+                    if had_messages {
+                        self.state.bump_thread_msg_rev(&key);
+                    }
                     self.state
                         .thread_suppress_append_scroll
                         .insert(thread.clone());
@@ -4187,7 +4247,9 @@ impl ZaloApp {
                         } else {
                             let map_key =
                                 AppState::thread_map_key(&tk.thread_id, tk.thread_type);
-                            self.state.messages_by_thread.remove(&map_key);
+                            if self.state.messages_by_thread.remove(&map_key).is_some() {
+                                self.state.bump_thread_msg_rev(&map_key);
+                            }
                             self.state.thread_has_more.remove(&map_key);
                         }
                         ctx.request_repaint();
@@ -5437,25 +5499,25 @@ impl ZaloApp {
             return;
         }
 
-        let active_thread = self
+        let active_thread_ref = self
             .focused_popout_thread
             .as_ref()
             .filter(|t| self.state.popout_threads.contains(t))
-            .cloned()
-            .or_else(|| self.state.selected_thread.clone());
+            .or(self.state.selected_thread.as_ref());
 
-        if let Some(thread) = active_thread {
+        if let Some(thread) = active_thread_ref {
             let cur_text = self
                 .state
                 .drafts
-                .get(&thread)
-                .map(|d| d.text.clone())
-                .unwrap_or_default();
+                .get(thread)
+                .map_or("", |d| d.text.as_str());
             let changed = match &self.last_spell_seen {
-                Some((prev_t, prev_s)) => prev_t != &thread || prev_s != &cur_text,
+                Some((prev_t, prev_s)) => prev_t != thread || prev_s != cur_text,
                 None => true,
             };
             if changed {
+                let thread = thread.clone();
+                let cur_text = cur_text.to_owned();
                 self.last_spell_seen = Some((thread.clone(), cur_text.clone()));
                 if cur_text.trim().is_empty() {
                     self.spell_check_pending = None;
@@ -5473,14 +5535,15 @@ impl ZaloApp {
             self.spell_check_pending = None;
         }
 
-        if let Some((pending_thread, pending_text, due_ms)) = self.spell_check_pending.as_ref() {
-            if now_ms >= *due_ms {
-                let (thread, text) = (pending_thread.clone(), pending_text.clone());
-                self.spell_check_pending = None;
+        if let Some((_, _, due_ms)) = &self.spell_check_pending {
+            let due_ms = *due_ms;
+            if now_ms >= due_ms
+                && let Some((thread, text, _)) = self.spell_check_pending.take()
+            {
                 self.runtime
                     .send(UiCommand::CheckComposerSpelling { thread, text });
-            } else {
-                let wait_ms = (*due_ms - now_ms).clamp(50, 450) as u64;
+            } else if now_ms < due_ms {
+                let wait_ms = (due_ms - now_ms).clamp(50, 450) as u64;
                 ctx.request_repaint_after(Duration::from_millis(wait_ms));
             }
         }
@@ -5796,6 +5859,18 @@ impl ZaloApp {
             .unwrap_or_default()
     }
 
+    fn draft_matches_snapshot(&self, thread: &ThreadKey, snap: &DraftSnapshot) -> bool {
+        match self.state.drafts.get(thread) {
+            Some(d) => {
+                d.text == snap.0
+                    && d.text_styles == snap.1
+                    && d.mentions == snap.2
+                    && d.urgency == snap.3
+            }
+            None => snap.0.is_empty() && snap.1.is_empty() && snap.2.is_empty() && snap.3 == 0,
+        }
+    }
+
     fn track_main_draft_persist(&mut self, ctx: &egui::Context, now_ms: i64) {
         let cur_thread = if self.state.auth_phase == AuthPhase::Authenticated
             && !self.state.app_lock.locked
@@ -5812,13 +5887,20 @@ impl ZaloApp {
             self.main_draft_seen = cur_thread.as_ref().map(|t| self.draft_snapshot(t));
         }
 
-        if let Some(thread) = self.main_draft_thread.clone() {
-            let cur_snapshot = self.draft_snapshot(&thread);
-            match &self.main_draft_seen {
-                None => {
-                    self.main_draft_seen = Some(cur_snapshot);
+        let main_changed = match (&self.main_draft_thread, &self.main_draft_seen) {
+            (Some(thread), Some(prev)) => Some(!self.draft_matches_snapshot(thread, prev)),
+            (Some(_), None) => None,
+            (None, _) => Some(false),
+        };
+        match main_changed {
+            None => {
+                if let Some(thread) = &self.main_draft_thread {
+                    self.main_draft_seen = Some(self.draft_snapshot(thread));
                 }
-                Some(prev) if prev != &cur_snapshot => {
+            }
+            Some(true) => {
+                if let Some(thread) = self.main_draft_thread.clone() {
+                    let cur_snapshot = self.draft_snapshot(&thread);
                     self.main_draft_seen = Some(cur_snapshot.clone());
                     if self.popout_draft_seen.contains_key(&thread) {
                         self.popout_draft_seen.insert(thread.clone(), cur_snapshot);
@@ -5827,15 +5909,17 @@ impl ZaloApp {
                     self.main_draft_pending = Some((thread, now_ms + 380));
                     ctx.request_repaint_after(Duration::from_millis(400));
                 }
-                _ => {}
             }
+            Some(false) => {}
         }
 
-        if let Some((pending_thread, due_ms)) = self.main_draft_pending.clone() {
-            if now_ms >= due_ms {
-                self.main_draft_pending = None;
+        if let Some((_, due_ms)) = &self.main_draft_pending {
+            let due_ms = *due_ms;
+            if now_ms >= due_ms
+                && let Some((pending_thread, _)) = self.main_draft_pending.take()
+            {
                 self.send_draft_persist(&pending_thread);
-            } else {
+            } else if now_ms < due_ms {
                 let wait_ms = (due_ms - now_ms).clamp(30, 420) as u64;
                 ctx.request_repaint_after(Duration::from_millis(wait_ms));
             }
@@ -5843,12 +5927,13 @@ impl ZaloApp {
     }
 
     fn track_popout_draft_persist(&mut self, ctx: &egui::Context, thread: &ThreadKey, now_ms: i64) {
-        let cur_snapshot = self.draft_snapshot(thread);
         match self.popout_draft_seen.get(thread) {
             None => {
+                let cur_snapshot = self.draft_snapshot(thread);
                 self.popout_draft_seen.insert(thread.clone(), cur_snapshot);
             }
-            Some(prev) if prev != &cur_snapshot => {
+            Some(prev) if !self.draft_matches_snapshot(thread, prev) => {
+                let cur_snapshot = self.draft_snapshot(thread);
                 self.popout_draft_seen
                     .insert(thread.clone(), cur_snapshot.clone());
                 if self.main_draft_thread.as_ref() == Some(thread) {
@@ -5859,7 +5944,7 @@ impl ZaloApp {
                     .insert(thread.clone(), now_ms + 380);
                 ctx.request_repaint_after(Duration::from_millis(400));
             }
-            _ => {}
+            Some(_) => {}
         }
         if let Some(&due_ms) = self.popout_draft_pending.get(thread) {
             if now_ms >= due_ms {
@@ -5923,7 +6008,7 @@ impl ZaloApp {
         }
     }
 
-    fn draw_app_lock_screen(&mut self, ui: &mut egui::Ui) {
+    fn draw_app_lock_screen(&mut self, ui: &mut egui::Ui, scene_alpha: f32) {
         let lang = self.state.settings.ui_language.clone();
         let pal = theme::resolve_palette(
             self.state.theme,
@@ -5939,6 +6024,7 @@ impl ZaloApp {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(pal.chat_bg))
             .show(ui, |ui| {
+                ui.multiply_opacity(scene_alpha);
                 let avail = ui.available_size();
                 let card_w = 380.0_f32.min((avail.x - 32.0).max(260.0));
                 let inner_w = (card_w - 56.0).max(200.0);
@@ -6779,25 +6865,59 @@ fn popout_thread_title(state: &AppState, thread: &ThreadKey) -> String {
 }
 
 fn draw_toast_overlay(ctx: &egui::Context, state: &AppState, overlay_id: egui::Id) {
-    let Some(toast) = &state.toast else {
+    let cache_id = overlay_id.with("last_toast");
+    if let Some(toast) = &state.toast {
+        let needs_cache_update = ctx.data(|d| {
+            d.get_temp::<(String, bool)>(cache_id)
+                .is_none_or(|(txt, err)| txt != toast.text || err != toast.is_error)
+        });
+        if needs_cache_update {
+            ctx.data_mut(|d| {
+                d.insert_temp(cache_id, (toast.text.clone(), toast.is_error));
+            });
+        }
+    }
+    let vis_t = ui::motion::bool_t(
+        ctx,
+        overlay_id.with("vis"),
+        state.toast.is_some(),
+        ui::motion::DUR_POPOVER,
+        ui::motion::ease_out_cubic,
+    );
+    if vis_t <= 0.005 && state.toast.is_none() {
+        if ctx.data(|d| d.get_temp::<(String, bool)>(cache_id).is_some()) {
+            ctx.data_mut(|d| d.remove_temp::<(String, bool)>(cache_id));
+        }
         return;
+    }
+    let cached_toast;
+    let (toast_text, is_error): (&str, bool) = if let Some(toast) = &state.toast {
+        (toast.text.as_str(), toast.is_error)
+    } else {
+        let Some(cached) = ctx.data(|d| d.get_temp::<(String, bool)>(cache_id)) else {
+            return;
+        };
+        cached_toast = cached;
+        (cached_toast.0.as_str(), cached_toast.1)
     };
     let pal = theme::resolve_palette(
         state.theme,
         state.settings.accent_preset,
         state.settings.high_contrast_override,
     );
-    let bg = if toast.is_error {
+    let bg = if is_error {
         pal.danger_btn_bg
     } else {
         pal.toast_bg
     };
     let max_w = (ctx.content_rect().width() - 64.0).clamp(180.0, 420.0);
-    egui::Area::new(overlay_id)
+    let area_resp = egui::Area::new(overlay_id)
         .order(egui::Order::Tooltip)
         .interactable(false)
+        .fade_in(false)
         .anchor(Align2::CENTER_BOTTOM, egui::vec2(0.0, -24.0))
         .show(ctx, |ui| {
+            ui.multiply_opacity(vis_t);
             Frame::new()
                 .fill(bg)
                 .corner_radius(CornerRadius::same(10))
@@ -6806,11 +6926,19 @@ fn draw_toast_overlay(ctx: &egui::Context, state: &AppState, overlay_id: egui::I
                 .show(ui, |ui| {
                     ui.set_max_width(max_w);
                     ui.add(
-                        egui::Label::new(egui::RichText::new(&toast.text).color(Color32::WHITE))
+                        egui::Label::new(egui::RichText::new(toast_text).color(Color32::WHITE))
                             .wrap(),
                     );
                 });
         });
+    ui::motion::apply_layer_enter_transform(
+        ctx,
+        area_resp.response.layer_id,
+        area_resp.response.rect,
+        vis_t,
+        12.0,
+        0.95,
+    );
 }
 
 fn draw_drop_hover_overlay(
@@ -6822,6 +6950,7 @@ fn draw_drop_hover_overlay(
     high_contrast_override: Option<bool>,
     hovered_files: &[egui::HoveredFile],
 ) {
+    let enter_t = ui::motion::enter_t(ctx, overlay_id, 1, ui::motion::DUR_POPOVER);
     let pal = theme::resolve_palette(mode, accent, high_contrast_override);
     let rect = ctx.content_rect();
     let count = hovered_files.len().max(1);
@@ -6840,21 +6969,33 @@ fn draw_drop_hover_overlay(
         crate::i18n::tr(lang, "Thả {count} tệp vào đây để gửi").replace("{count}", &count.to_string())
     };
 
-    egui::Area::new(overlay_id)
+    egui::Area::new(overlay_id.with("scrim"))
         .fixed_pos(rect.min)
         .order(egui::Order::Foreground)
         .interactable(false)
+        .fade_in(false)
         .show(ctx, |ui| {
             ui.set_min_size(rect.size());
             ui.set_max_size(rect.size());
-            let painter = ui.painter();
-            painter.rect_filled(
+            ui.multiply_opacity(enter_t);
+            ui.painter().rect_filled(
                 rect,
                 CornerRadius::same(0),
                 Color32::from_rgba_unmultiplied(0, 20, 50, 110),
             );
-            let card_w = 360.0_f32.min((rect.width() - 48.0).max(200.0));
-            let card_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(card_w, 140.0));
+        });
+
+    let card_w = 360.0_f32.min((rect.width() - 48.0).max(200.0));
+    let card_resp = egui::Area::new(overlay_id)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .order(egui::Order::Foreground)
+        .interactable(false)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            ui.multiply_opacity(enter_t);
+            let (card_rect, _) =
+                ui.allocate_exact_size(egui::vec2(card_w, 140.0), Sense::hover());
+            let painter = ui.painter();
             let card_bg = Color32::from_rgba_unmultiplied(
                 pal.card_bg.r(),
                 pal.card_bg.g(),
@@ -6883,6 +7024,15 @@ fn draw_drop_hover_overlay(
                 pal.text_primary,
             );
         });
+    ctx.move_to_top(card_resp.response.layer_id);
+    ui::motion::apply_layer_enter_transform(
+        ctx,
+        card_resp.response.layer_id,
+        card_resp.response.rect,
+        enter_t,
+        10.0,
+        0.96,
+    );
 }
 
 impl eframe::App for ZaloApp {
@@ -7314,10 +7464,36 @@ impl eframe::App for ZaloApp {
             platform::update_tray_status(tray_status.0, tray_status.1, tray_status.2);
         }
 
-        let jump_list_sig = compute_jump_list_sig(&self.state);
-        if self.last_jump_list_sig.as_ref() != Some(&jump_list_sig) {
-            platform::update_windows_jump_list(&jump_list_sig);
-            self.last_jump_list_sig = Some(jump_list_sig);
+        if self.state.app_lock.locked || self.state.auth_phase != AuthPhase::Authenticated {
+            self.last_jump_list_inputs = None;
+            if self.last_jump_list_sig.as_ref().is_none_or(|s| !s.is_empty()) {
+                let empty = Vec::new();
+                platform::update_windows_jump_list(&empty);
+                self.last_jump_list_sig = Some(empty);
+            }
+        } else {
+            let inputs_changed = match &self.last_jump_list_inputs {
+                Some((rev, u_len, g_len, lang)) => {
+                    *rev != self.state.conversations_rev
+                        || *u_len != self.state.users.len()
+                        || *g_len != self.state.groups.len()
+                        || lang != &self.state.settings.ui_language
+                }
+                None => true,
+            };
+            if inputs_changed {
+                self.last_jump_list_inputs = Some((
+                    self.state.conversations_rev,
+                    self.state.users.len(),
+                    self.state.groups.len(),
+                    self.state.settings.ui_language.clone(),
+                ));
+                let jump_list_sig = compute_jump_list_sig(&self.state);
+                if self.last_jump_list_sig.as_ref() != Some(&jump_list_sig) {
+                    platform::update_windows_jump_list(&jump_list_sig);
+                    self.last_jump_list_sig = Some(jump_list_sig);
+                }
+            }
         }
 
         if !(self.hidden_to_tray && self.state.popout_threads.is_empty()) {
@@ -7388,13 +7564,17 @@ impl eframe::App for ZaloApp {
                 || self.state.active_message_effect.is_some()
                 || auth_needs_tick
                 || !self.state.typing_by_thread.is_empty()
-                || self.state.toast.is_some()
                 || self.state.highlight_msg_id.is_some()
                 || self.state.incoming_call.is_some();
             if needs_periodic_tick {
                 ctx.request_repaint_after(Duration::from_millis(200));
             } else {
                 let mut wake_after: Option<Duration> = None;
+                if let Some(toast) = &self.state.toast {
+                    let rem_ms = toast.expires_at_ms.saturating_sub(now_ms).max(16) as u64;
+                    let toast_wake = Duration::from_millis(rem_ms);
+                    wake_after = Some(wake_after.map_or(toast_wake, |cur| cur.min(toast_wake)));
+                }
                 if self.state.auth_phase == AuthPhase::Authenticated {
                     if self.state.app_lock.enabled
                         && !self.state.app_lock.locked
@@ -7457,6 +7637,24 @@ impl eframe::App for ZaloApp {
             return;
         }
         self.state.advance_ui_frame();
+        let top_scene_key: u64 = if self.state.app_lock.locked {
+            0
+        } else if self.state.auth_phase != AuthPhase::Authenticated {
+            1
+        } else {
+            2
+        };
+        let top_scene_t = ui::motion::enter_t(
+            ui.ctx(),
+            egui::Id::unique("zalo_top_scene"),
+            top_scene_key,
+            ui::motion::DUR_SCENE,
+        );
+        let top_scene_alpha = 0.35 + 0.65 * top_scene_t;
+        if top_scene_key != 2 {
+            ui::motion::reset_enter(ui.ctx(), egui::Id::unique("zalo_nav_tab_scene"));
+        }
+
         if self.state.app_lock.locked {
             if !self.state.popout_threads.is_empty()
                 || !self.tracked_popout_threads.is_empty()
@@ -7465,20 +7663,23 @@ impl eframe::App for ZaloApp {
             {
                 self.close_all_popout_threads(ui.ctx());
             }
-            self.draw_app_lock_screen(ui);
+            self.draw_app_lock_screen(ui, top_scene_alpha);
             return;
         }
 
         if self.state.auth_phase != AuthPhase::Authenticated {
             synthesize_standard_clipboard_events(ui.ctx(), true);
+            let prev_opacity = ui.opacity();
+            ui.multiply_opacity(top_scene_alpha);
             ui::login_view::draw(ui, &mut self.state, &self.runtime);
+            ui.set_opacity(prev_opacity);
         } else {
             self.handle_authenticated_shortcuts(ui);
 
             let (dropped, hovered_files) = ui.ctx().input(|i| {
                 (
-                    i.raw.dropped_files.clone(),
-                    i.raw.hovered_files.clone(),
+                    clone_non_empty(&i.raw.dropped_files),
+                    clone_non_empty(&i.raw.hovered_files),
                 )
             });
             if hovered_files.is_empty() && dropped.is_empty() {
@@ -7511,21 +7712,45 @@ impl eframe::App for ZaloApp {
             }
             self.last_viewport_width = viewport_w;
 
+            let prev_opacity = ui.opacity();
+            ui.multiply_opacity(top_scene_alpha);
             ui::nav_rail::draw(ui, &mut self.state, &self.runtime);
+
+            let tab_t = ui::motion::enter_t(
+                ui.ctx(),
+                egui::Id::unique("zalo_nav_tab_scene"),
+                self.state.nav_tab as u64,
+                ui::motion::DUR_SCENE,
+            );
+            let central_alpha = 0.35 + 0.65 * top_scene_t.min(tab_t);
 
             let accent = self.state.settings.accent_preset;
             let high_contrast = self.state.settings.high_contrast_override;
             let glass_active = self.is_glass_active();
             match self.state.nav_tab {
                 NavTab::Messages => {
+                    let want_drawer =
+                        self.state.right_drawer_open && self.state.selected_thread.is_some();
+                    let drawer_t = ui::motion::bool_t(
+                        ui.ctx(),
+                        egui::Id::unique("right_drawer_slide"),
+                        want_drawer,
+                        ui::motion::DUR_DRAWER,
+                        ui::motion::ease_drawer,
+                    );
                     let narrow_with_drawer = viewport_w < RESPONSIVE_DRAWER_THRESHOLD_WIDTH
-                        && self.state.right_drawer_open
+                        && drawer_t > 0.5
                         && self.state.selected_thread.is_some();
                     if !narrow_with_drawer {
                         ui::conversation_list::draw(ui, &mut self.state, &self.runtime);
                     }
-                    if self.state.right_drawer_open && self.state.selected_thread.is_some() {
-                        ui::right_drawer::draw(ui, &mut self.state, &self.runtime);
+                    if drawer_t > 0.005 && self.state.selected_thread.is_some() {
+                        ui::right_drawer::draw_animated(
+                            ui,
+                            &mut self.state,
+                            &self.runtime,
+                            drawer_t,
+                        );
                     }
                     let pal = theme::resolve_palette(self.state.theme, accent, high_contrast);
                     let outer_fill = if glass_active && self.state.selected_thread.is_some() {
@@ -7533,9 +7758,11 @@ impl eframe::App for ZaloApp {
                     } else {
                         pal.chat_bg
                     };
+                    ui.set_opacity(prev_opacity);
                     egui::CentralPanel::default()
                         .frame(Frame::new().fill(outer_fill))
                         .show(ui, |ui| {
+                            ui.multiply_opacity(central_alpha);
                             ui::chat_view::draw(ui, &mut self.state, &self.runtime);
                         });
                 }
@@ -7546,9 +7773,11 @@ impl eframe::App for ZaloApp {
                     } else {
                         pal.chat_bg
                     };
+                    ui.set_opacity(prev_opacity);
                     egui::CentralPanel::default()
                         .frame(Frame::new().fill(outer_fill))
                         .show(ui, |ui| {
+                            ui.multiply_opacity(central_alpha);
                             ui::contacts_view::draw(ui, &mut self.state, &self.runtime);
                         });
                 }
@@ -7559,9 +7788,11 @@ impl eframe::App for ZaloApp {
                     } else {
                         pal.chat_bg
                     };
+                    ui.set_opacity(prev_opacity);
                     egui::CentralPanel::default()
                         .frame(Frame::new().fill(outer_fill))
                         .show(ui, |ui| {
+                            ui.multiply_opacity(central_alpha);
                             ui::contacts_view::draw_cloud_workspace(
                                 ui,
                                 &mut self.state,
@@ -7576,9 +7807,11 @@ impl eframe::App for ZaloApp {
                     } else {
                         pal.chat_bg
                     };
+                    ui.set_opacity(prev_opacity);
                     egui::CentralPanel::default()
                         .frame(Frame::new().fill(outer_fill))
                         .show(ui, |ui| {
+                            ui.multiply_opacity(central_alpha);
                             ui::contacts_view::draw_todo_workspace(
                                 ui,
                                 &mut self.state,
@@ -7587,20 +7820,24 @@ impl eframe::App for ZaloApp {
                         });
                 }
             }
+            ui.set_opacity(prev_opacity);
 
+            let drop_overlay_id = egui::Id::unique("zalo_drop_overlay");
             if !hovered_files.is_empty()
                 && self.state.drop_target_thread.is_none()
                 && self.state.selected_thread.is_some()
             {
                 draw_drop_hover_overlay(
                     ui.ctx(),
-                    egui::Id::unique("zalo_drop_overlay"),
+                    drop_overlay_id,
                     &self.state.settings.ui_language,
                     self.state.theme,
                     self.state.settings.accent_preset,
                     self.state.settings.high_contrast_override,
                     &hovered_files,
                 );
+            } else {
+                ui::motion::reset_enter(ui.ctx(), drop_overlay_id);
             }
 
             let prev_modal_is_none = matches!(self.state.modal, ModalKind::None);
@@ -7611,7 +7848,7 @@ impl eframe::App for ZaloApp {
             let now_ms = Utc::now().timestamp_millis();
             self.track_main_draft_persist(ui.ctx(), now_ms);
             let mut close_threads: Vec<ThreadKey> = Vec::new();
-            let popout_threads = self.state.popout_threads.clone();
+            let popout_threads = clone_non_empty(&self.state.popout_threads);
             for thread in &popout_threads {
                 if self.tracked_popout_threads.insert(thread.clone()) {
                     self.runtime.send(UiCommand::OpenPopoutThread(thread.clone()));
@@ -7842,8 +8079,8 @@ impl eframe::App for ZaloApp {
 
                         let (pop_dropped, pop_hovered) = pop_ctx.input(|i| {
                             (
-                                i.raw.dropped_files.clone(),
-                                i.raw.hovered_files.clone(),
+                                clone_non_empty(&i.raw.dropped_files),
+                                clone_non_empty(&i.raw.hovered_files),
                             )
                         });
                         if !pop_dropped.is_empty()
@@ -7878,18 +8115,22 @@ impl eframe::App for ZaloApp {
                                 );
                             });
 
+                        let pop_drop_overlay_id =
+                            egui::Id::unique(("zalo_drop_overlay_popout", &map_key));
                         if !pop_hovered.is_empty() {
                             draw_drop_hover_overlay(
                                 &pop_ctx,
-                                egui::Id::unique(("zalo_drop_overlay_popout", &map_key)),
+                                pop_drop_overlay_id,
                                 &self.state.settings.ui_language,
                                 self.state.theme,
                                 self.state.settings.accent_preset,
                                 self.state.settings.high_contrast_override,
                                 &pop_hovered,
                             );
+                        } else {
+                            ui::motion::reset_enter(&pop_ctx, pop_drop_overlay_id);
                         }
-                        if pop_focused && self.state.toast.is_some() {
+                        if pop_focused {
                             draw_toast_overlay(
                                 &pop_ctx,
                                 &self.state,
@@ -7966,6 +8207,7 @@ impl eframe::App for ZaloApp {
 
 impl ZaloApp {
     fn draw_incoming_call_banner(&mut self, ctx: &egui::Context) {
+        let banner_id = egui::Id::unique("zalo_incoming_call_banner");
         if self.state.auth_phase != AuthPhase::Authenticated
             || self.state.app_lock.locked
             || self.state.voip.sidecar_active
@@ -7974,11 +8216,18 @@ impl ZaloApp {
                 ModalKind::None | ModalKind::IncomingCall(_)
             )
         {
+            ui::motion::reset_enter(ctx, banner_id);
             return;
         }
         let Some(detail) = self.state.incoming_call.clone() else {
+            ui::motion::reset_enter(ctx, banner_id);
             return;
         };
+
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(&(detail.call_id.as_deref(), detail.uid.as_str()), &mut hasher);
+        let call_key = std::hash::Hasher::finish(&hasher);
+        let enter_t = ui::motion::enter_t(ctx, banner_id, call_key, ui::motion::DUR_POPOVER);
 
         let lang = self.state.settings.ui_language.clone();
         let pal = theme::resolve_palette(
@@ -8011,11 +8260,13 @@ impl ZaloApp {
         let dark_mode = theme::resolve_dark_mode(self.state.theme);
         let max_w = (ctx.content_rect().width() - 32.0).clamp(280.0, 520.0);
 
-        egui::Area::new(egui::Id::unique("zalo_incoming_call_banner"))
+        let area_resp = egui::Area::new(banner_id)
             .order(egui::Order::Tooltip)
             .interactable(true)
+            .fade_in(false)
             .anchor(Align2::CENTER_TOP, egui::vec2(0.0, 12.0))
             .show(ctx, |ui| {
+                ui.multiply_opacity(enter_t);
                 Frame::new()
                     .fill(pal.card_bg)
                     .corner_radius(CornerRadius::same(12))
@@ -8135,6 +8386,14 @@ impl ZaloApp {
                         });
                     });
             });
+        ui::motion::apply_layer_enter_transform(
+            ctx,
+            area_resp.response.layer_id,
+            area_resp.response.rect,
+            enter_t,
+            -10.0,
+            0.97,
+        );
     }
 }
 
@@ -8898,5 +9157,56 @@ mod tests {
             &state.modal,
             ModalKind::ImageLightbox { url, .. } if url == me_full
         ));
+    }
+
+    #[test]
+    fn thread_message_helpers_bump_thread_msg_rev_on_mutations() {
+        let mut state = AppState::new(ThemeMode::Light);
+        let mut dirty = false;
+        let th = ThreadKey::user("u1");
+        let tkey = AppState::thread_map_key(&th.thread_id, th.thread_type);
+        assert_eq!(state.thread_msg_rev(&tkey), 0);
+
+        apply_thread_messages_loaded(
+            &mut state,
+            &mut dirty,
+            false,
+            th.clone(),
+            vec![test_db_msg(1, "10", "c10", 100, "one")],
+            true,
+            true,
+            None,
+        );
+        let r1 = state.thread_msg_rev(&tkey);
+        assert!(r1 > 0);
+
+        apply_older_thread_messages_loaded(
+            &mut state,
+            &mut dirty,
+            false,
+            th.clone(),
+            vec![
+                test_db_msg(0, "9", "c9", 90, "zero"),
+                test_db_msg(1, "10", "c10", 100, "one"),
+            ],
+            false,
+        );
+        let r2 = state.thread_msg_rev(&tkey);
+        assert!(r2 > r1);
+
+        apply_incoming_message_arrived(
+            &mut state,
+            &mut dirty,
+            false,
+            th.clone(),
+            vec![test_db_msg(2, "11", "c11", 110, "two")],
+            false,
+            "u1",
+        );
+        let r3 = state.thread_msg_rev(&tkey);
+        assert!(r3 > r2);
+
+        apply_invalidate_cached_threads(&mut state, vec![th]);
+        assert!(state.thread_msg_rev(&tkey) > r3);
     }
 }

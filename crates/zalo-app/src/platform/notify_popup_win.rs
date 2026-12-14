@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use image::imageops::FilterType;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -24,13 +25,14 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetMessageW, HTCLIENT, HWND_TOPMOST, IDC_HAND, KillTimer, LoadCursorW, MA_NOACTIVATE, MSG,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SPI_GETWORKAREA, SW_HIDE, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetTimer, SetWindowPos,
-    ShowWindow, SystemParametersInfoW, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    GetMessageW, HTCLIENT, HWND_TOPMOST, IDC_HAND, KillTimer, LWA_ALPHA, LoadCursorW,
+    MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SPI_GETWORKAREA, SW_HIDE,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SetCursor, SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
     WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -51,6 +53,10 @@ const CLOSE_BTN_INSET_PX: i32 = 4;
 const POPUP_AUTO_HIDE_MS: u32 = 10_000;
 const POPUP_HOVER_RESUME_MS: u32 = 4_000;
 const POPUP_TIMER_ID: usize = 1;
+const POPUP_ANIM_TIMER_ID: usize = 2;
+const POPUP_ANIM_TICK_MS: u32 = 16;
+const POPUP_ENTER_MS: f32 = 200.0;
+const POPUP_EXIT_MS: f32 = 150.0;
 
 const DWMWA_WINDOW_CORNER_PREFERENCE: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(33);
 const DWMWCP_ROUND: i32 = 2;
@@ -117,6 +123,13 @@ struct DecodedAvatar {
     rgba: Vec<u8>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PopupAnimPhase {
+    Idle,
+    Entering,
+    Exiting,
+}
+
 struct PopupInnerState {
     pending: Option<PopupNotificationPayload>,
     active: Option<PopupNotificationPayload>,
@@ -126,9 +139,14 @@ struct PopupInnerState {
     visible: bool,
     hovered: bool,
     close_hovered: bool,
+    close_pressed: bool,
     width: i32,
     height: i32,
     scale: f32,
+    anim_phase: PopupAnimPhase,
+    anim_start: Option<Instant>,
+    target_x: i32,
+    target_y: i32,
 }
 
 impl Default for PopupInnerState {
@@ -142,9 +160,14 @@ impl Default for PopupInnerState {
             visible: false,
             hovered: false,
             close_hovered: false,
+            close_pressed: false,
             width: POPUP_BASE_W,
             height: POPUP_BASE_H,
             scale: 1.0,
+            anim_phase: PopupAnimPhase::Idle,
+            anim_start: None,
+            target_x: 0,
+            target_y: 0,
         }
     }
 }
@@ -678,6 +701,22 @@ fn dist_point_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -
     (dx * dx + dy * dy).sqrt()
 }
 
+fn popup_enter_offset_and_alpha(t: f32, scale: f32) -> (i32, u8) {
+    let c = t.clamp(0.0, 1.0);
+    let eased = 1.0 - (1.0 - c).powi(3);
+    let dx = (24.0 * scale.max(0.0) * (1.0 - eased)).round() as i32;
+    let alpha = (255.0 * eased).round().clamp(0.0, 255.0) as u8;
+    (dx, alpha)
+}
+
+fn popup_exit_offset_and_alpha(t: f32, scale: f32) -> (i32, u8) {
+    let c = t.clamp(0.0, 1.0);
+    let eased = c.powi(3);
+    let dx = (14.0 * scale.max(0.0) * eased).round() as i32;
+    let alpha = (255.0 * (1.0 - eased)).round().clamp(0.0, 255.0) as u8;
+    (dx, alpha)
+}
+
 fn draw_close_button_bgra(
     pixels: &mut [u8],
     width: i32,
@@ -685,6 +724,7 @@ fn draw_close_button_bgra(
     scale: f32,
     pal: PopupPalette,
     close_hovered: bool,
+    close_pressed: bool,
 ) {
     let (left, top, right, bottom) = close_button_rect(width, height, scale);
     let stride = (width.max(0) as usize) * 4;
@@ -692,7 +732,7 @@ fn draw_close_button_bgra(
     let cy = (top + bottom) as f32 * 0.5 - 0.5;
     let btn_radius = ((right - left) as f32) * 0.5;
 
-    if close_hovered {
+    if close_hovered || close_pressed {
         for py in top..bottom {
             if py < 0 || py >= height {
                 continue;
@@ -704,13 +744,16 @@ fn draw_close_button_bgra(
                 let dist = (((px as f32) - cx).powi(2) + ((py as f32) - cy).powi(2)).sqrt();
                 let cov = smoothstep01(btn_radius - dist);
                 blend_pixel_bgra(pixels, stride, px, py, pal.close_hover_bg, cov);
+                if close_pressed {
+                    blend_pixel_bgra(pixels, stride, px, py, pal.close_hover_fg, cov * 0.16);
+                }
             }
         }
     }
 
     let arm = (4.0 * scale).max(3.0);
     let stroke_r = (0.75 * scale).max(0.65);
-    let fg = if close_hovered {
+    let fg = if close_hovered || close_pressed {
         pal.close_hover_fg
     } else {
         pal.close_fg
@@ -849,7 +892,18 @@ fn paint_popup(hwnd: HWND, shared: &PopupShared) {
         LIGHT_POPUP_PALETTE
     };
 
-    let (width, height, scale, title, body, avatar, avatar_initials, avatar_rgb, close_hovered) =
+    let (
+        width,
+        height,
+        scale,
+        title,
+        body,
+        avatar,
+        avatar_initials,
+        avatar_rgb,
+        close_hovered,
+        close_pressed,
+    ) =
         if let Ok(guard) = shared.state.lock() {
             let (title, body) = guard
                 .active
@@ -866,6 +920,7 @@ fn paint_popup(hwnd: HWND, shared: &PopupShared) {
                 guard.avatar_initials.clone(),
                 guard.avatar_fallback_rgb,
                 guard.close_hovered,
+                guard.close_pressed,
             )
         } else {
             let _ = unsafe { EndPaint(hwnd, &ps) };
@@ -922,7 +977,15 @@ fn paint_popup(hwnd: HWND, shared: &PopupShared) {
         avatar_rgb,
         pal.border,
     );
-    draw_close_button_bgra(pixels, width, height, scale, pal, close_hovered);
+    draw_close_button_bgra(
+        pixels,
+        width,
+        height,
+        scale,
+        pal,
+        close_hovered,
+        close_pressed,
+    );
     let _ = unsafe { GdiFlush() };
 
     let _ = unsafe { SetBkMode(mem_dc, TRANSPARENT) };
@@ -1020,12 +1083,166 @@ fn apply_dwm_popup_style(hwnd: HWND, dark_mode: bool) {
 
 fn hide_popup_window(hwnd: HWND, shared: &PopupShared) {
     let _ = unsafe { KillTimer(Some(hwnd), POPUP_TIMER_ID) };
+    let _ = unsafe { KillTimer(Some(hwnd), POPUP_ANIM_TIMER_ID) };
     let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
     if let Ok(mut guard) = shared.state.lock() {
         guard.visible = false;
         guard.hovered = false;
         guard.close_hovered = false;
+        guard.close_pressed = false;
         guard.active = None;
+        guard.anim_phase = PopupAnimPhase::Idle;
+        guard.anim_start = None;
+    }
+}
+
+fn current_anim_dx(guard: &PopupInnerState) -> i32 {
+    match guard.anim_phase {
+        PopupAnimPhase::Idle => 0,
+        PopupAnimPhase::Entering => {
+            let t = guard
+                .anim_start
+                .map_or(1.0, |s| (s.elapsed().as_secs_f32() * 1000.0 / POPUP_ENTER_MS).clamp(0.0, 1.0));
+            popup_enter_offset_and_alpha(t, guard.scale).0
+        }
+        PopupAnimPhase::Exiting => {
+            let t = guard
+                .anim_start
+                .map_or(1.0, |s| (s.elapsed().as_secs_f32() * 1000.0 / POPUP_EXIT_MS).clamp(0.0, 1.0));
+            popup_exit_offset_and_alpha(t, guard.scale).0
+        }
+    }
+}
+
+fn start_exit_animation(hwnd: HWND, shared: &PopupShared) {
+    let anim_enabled = super::windows::is_os_animations_enabled();
+    let should_animate = if let Ok(mut guard) = shared.state.lock() {
+        if !guard.visible {
+            return;
+        }
+        if guard.anim_phase == PopupAnimPhase::Exiting {
+            return;
+        }
+        if !anim_enabled {
+            false
+        } else {
+            let start = match guard.anim_phase {
+                PopupAnimPhase::Entering => {
+                    let t_in = guard.anim_start.map_or(1.0, |s| {
+                        (s.elapsed().as_secs_f32() * 1000.0 / POPUP_ENTER_MS).clamp(0.0, 1.0)
+                    });
+                    let alpha_norm = (1.0 - (1.0 - t_in).powi(3)).clamp(0.0, 1.0);
+                    let t_out = (1.0 - alpha_norm).clamp(0.0, 1.0).cbrt();
+                    let back = Duration::from_secs_f32((t_out * POPUP_EXIT_MS) / 1000.0);
+                    Instant::now().checked_sub(back).unwrap_or_else(Instant::now)
+                }
+                _ => Instant::now(),
+            };
+            guard.anim_phase = PopupAnimPhase::Exiting;
+            guard.anim_start = Some(start);
+            true
+        }
+    } else {
+        false
+    };
+
+    if !should_animate {
+        hide_popup_window(hwnd, shared);
+        return;
+    }
+
+    let _ = unsafe { KillTimer(Some(hwnd), POPUP_TIMER_ID) };
+    let _ = unsafe { KillTimer(Some(hwnd), POPUP_ANIM_TIMER_ID) };
+    let _ = unsafe { SetTimer(Some(hwnd), POPUP_ANIM_TIMER_ID, POPUP_ANIM_TICK_MS, None) };
+}
+
+fn step_popup_animation(hwnd: HWND, shared: &PopupShared) {
+    enum StepOutcome {
+        KillAnimTimer,
+        FinishEnter { x: i32, y: i32 },
+        FinishHide,
+        ApplyFrame { x: i32, y: i32, alpha: u8 },
+    }
+
+    let outcome = if let Ok(mut guard) = shared.state.lock() {
+        if !guard.visible {
+            guard.anim_phase = PopupAnimPhase::Idle;
+            guard.anim_start = None;
+            StepOutcome::KillAnimTimer
+        } else {
+            match guard.anim_phase {
+                PopupAnimPhase::Idle => StepOutcome::KillAnimTimer,
+                PopupAnimPhase::Entering => {
+                    let elapsed_ms = guard
+                        .anim_start
+                        .map_or(POPUP_ENTER_MS, |s| s.elapsed().as_secs_f32() * 1000.0);
+                    let t = (elapsed_ms / POPUP_ENTER_MS).clamp(0.0, 1.0);
+                    if t >= 1.0 {
+                        let tx = guard.target_x;
+                        let ty = guard.target_y;
+                        guard.anim_phase = PopupAnimPhase::Idle;
+                        guard.anim_start = None;
+                        StepOutcome::FinishEnter { x: tx, y: ty }
+                    } else {
+                        let (dx, alpha) = popup_enter_offset_and_alpha(t, guard.scale);
+                        StepOutcome::ApplyFrame {
+                            x: guard.target_x + dx,
+                            y: guard.target_y,
+                            alpha,
+                        }
+                    }
+                }
+                PopupAnimPhase::Exiting => {
+                    let elapsed_ms = guard
+                        .anim_start
+                        .map_or(POPUP_EXIT_MS, |s| s.elapsed().as_secs_f32() * 1000.0);
+                    let t = (elapsed_ms / POPUP_EXIT_MS).clamp(0.0, 1.0);
+                    if t >= 1.0 {
+                        StepOutcome::FinishHide
+                    } else {
+                        let (dx, alpha) = popup_exit_offset_and_alpha(t, guard.scale);
+                        StepOutcome::ApplyFrame {
+                            x: guard.target_x + dx,
+                            y: guard.target_y,
+                            alpha,
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        StepOutcome::KillAnimTimer
+    };
+
+    let apply_pos_and_alpha = |x: i32, y: i32, alpha: u8| {
+        let _ = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA) };
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                x,
+                y,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+            )
+        };
+    };
+
+    match outcome {
+        StepOutcome::KillAnimTimer => {
+            let _ = unsafe { KillTimer(Some(hwnd), POPUP_ANIM_TIMER_ID) };
+        }
+        StepOutcome::FinishEnter { x, y } => {
+            apply_pos_and_alpha(x, y, 255);
+            let _ = unsafe { KillTimer(Some(hwnd), POPUP_ANIM_TIMER_ID) };
+        }
+        StepOutcome::FinishHide => {
+            hide_popup_window(hwnd, shared);
+        }
+        StepOutcome::ApplyFrame { x, y, alpha } => {
+            apply_pos_and_alpha(x, y, alpha);
+        }
     }
 }
 
@@ -1045,6 +1262,7 @@ fn handle_show_popup(hwnd: HWND, shared: &PopupShared) {
         .and_then(|p| decode_circle_avatar(p, av_diameter));
     let initials = initial_avatar_text(&payload.title);
     let fallback_rgb = fallback_avatar_rgb(&payload.title);
+    let anim_enabled = super::windows::is_os_animations_enabled();
 
     if let Ok(mut guard) = shared.state.lock() {
         guard.active = Some(payload);
@@ -1054,22 +1272,51 @@ fn handle_show_popup(hwnd: HWND, shared: &PopupShared) {
         guard.width = w;
         guard.height = h;
         guard.scale = scale;
+        guard.target_x = x;
+        guard.target_y = y;
         guard.visible = true;
         guard.close_hovered = false;
+        guard.close_pressed = false;
+        if anim_enabled {
+            guard.anim_phase = PopupAnimPhase::Entering;
+            guard.anim_start = Some(Instant::now());
+        } else {
+            guard.anim_phase = PopupAnimPhase::Idle;
+            guard.anim_start = None;
+        }
     }
 
     apply_dwm_popup_style(hwnd, shared.dark_mode.load(Ordering::Acquire));
-    let _ = unsafe {
-        SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            x,
-            y,
-            w,
-            h,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        )
-    };
+    let _ = unsafe { KillTimer(Some(hwnd), POPUP_ANIM_TIMER_ID) };
+    if anim_enabled {
+        let (dx0, alpha0) = popup_enter_offset_and_alpha(0.0, scale);
+        let _ = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha0, LWA_ALPHA) };
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                x + dx0,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+        };
+        let _ = unsafe { SetTimer(Some(hwnd), POPUP_ANIM_TIMER_ID, POPUP_ANIM_TICK_MS, None) };
+    } else {
+        let _ = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) };
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+        };
+    }
     let _ = unsafe { KillTimer(Some(hwnd), POPUP_TIMER_ID) };
     let _ = unsafe { SetTimer(Some(hwnd), POPUP_TIMER_ID, POPUP_AUTO_HIDE_MS, None) };
     let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
@@ -1083,16 +1330,21 @@ fn reposition_visible_popup(hwnd: HWND, shared: &PopupShared) {
     let (work_area, dpi) = query_primary_work_area_and_dpi(hwnd);
     shared.dpi.store(dpi, Ordering::Release);
     let (x, y, w, h, scale) = compute_popup_rect(work_area, dpi);
-    if let Ok(mut guard) = shared.state.lock() {
+    let dx = if let Ok(mut guard) = shared.state.lock() {
+        guard.target_x = x;
+        guard.target_y = y;
         guard.width = w;
         guard.height = h;
         guard.scale = scale;
-    }
+        current_anim_dx(&guard)
+    } else {
+        0
+    };
     let _ = unsafe {
         SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
-            x,
+            x + dx,
             y,
             w,
             h,
@@ -1142,7 +1394,7 @@ unsafe extern "system" fn popup_wnd_proc(
         }
         WM_APP_POPUP_HIDE => {
             if let Some(shared) = lookup_popup_shared(hwnd) {
-                hide_popup_window(hwnd, &shared);
+                start_exit_animation(hwnd, &shared);
             }
             LRESULT(0)
         }
@@ -1155,6 +1407,7 @@ unsafe extern "system" fn popup_wnd_proc(
         }
         WM_APP_POPUP_QUIT | WM_CLOSE => {
             let _ = unsafe { KillTimer(Some(hwnd), POPUP_TIMER_ID) };
+            let _ = unsafe { KillTimer(Some(hwnd), POPUP_ANIM_TIMER_ID) };
             let _ = unsafe { DestroyWindow(hwnd) };
             LRESULT(0)
         }
@@ -1171,10 +1424,22 @@ unsafe extern "system" fn popup_wnd_proc(
                 let (x, y) = signed_mouse_coords(lparam);
                 let mut need_track = false;
                 let mut close_changed = false;
+                let mut restart_enter_anim = false;
                 if let Ok(mut guard) = shared.state.lock() {
                     if !guard.hovered {
                         guard.hovered = true;
                         need_track = true;
+                    }
+                    if guard.anim_phase == PopupAnimPhase::Exiting {
+                        let t_out = guard.anim_start.map_or(0.0, |s| {
+                            (s.elapsed().as_secs_f32() * 1000.0 / POPUP_EXIT_MS).clamp(0.0, 1.0)
+                        });
+                        let t_in = (1.0 - t_out).clamp(0.0, 1.0);
+                        let back = Duration::from_secs_f32((t_in * POPUP_ENTER_MS) / 1000.0);
+                        guard.anim_phase = PopupAnimPhase::Entering;
+                        guard.anim_start =
+                            Some(Instant::now().checked_sub(back).unwrap_or_else(Instant::now));
+                        restart_enter_anim = true;
                     }
                     let over_close = is_point_in_close_button(
                         x,
@@ -1187,6 +1452,10 @@ unsafe extern "system" fn popup_wnd_proc(
                         guard.close_hovered = over_close;
                         close_changed = true;
                     }
+                    if !over_close && guard.close_pressed {
+                        guard.close_pressed = false;
+                        close_changed = true;
+                    }
                 }
                 if need_track {
                     let _ = unsafe { KillTimer(Some(hwnd), POPUP_TIMER_ID) };
@@ -1197,6 +1466,13 @@ unsafe extern "system" fn popup_wnd_proc(
                         dwHoverTime: 0,
                     };
                     let _ = unsafe { TrackMouseEvent(&mut tme) };
+                }
+                if restart_enter_anim {
+                    let _ = unsafe { KillTimer(Some(hwnd), POPUP_TIMER_ID) };
+                    let _ = unsafe { KillTimer(Some(hwnd), POPUP_ANIM_TIMER_ID) };
+                    let _ = unsafe {
+                        SetTimer(Some(hwnd), POPUP_ANIM_TIMER_ID, POPUP_ANIM_TICK_MS, None)
+                    };
                 }
                 if close_changed {
                     let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
@@ -1214,6 +1490,10 @@ unsafe extern "system" fn popup_wnd_proc(
                         guard.close_hovered = false;
                         need_redraw = true;
                     }
+                    if guard.close_pressed {
+                        guard.close_pressed = false;
+                        need_redraw = true;
+                    }
                     was_visible = guard.visible;
                 }
                 if was_visible {
@@ -1221,6 +1501,29 @@ unsafe extern "system" fn popup_wnd_proc(
                     let _ = unsafe {
                         SetTimer(Some(hwnd), POPUP_TIMER_ID, POPUP_HOVER_RESUME_MS, None)
                     };
+                }
+                if need_redraw {
+                    let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            if let Some(shared) = lookup_popup_shared(hwnd) {
+                let (x, y) = signed_mouse_coords(lparam);
+                let mut need_redraw = false;
+                if let Ok(mut guard) = shared.state.lock() {
+                    let over_close = is_point_in_close_button(
+                        x,
+                        y,
+                        guard.width,
+                        guard.height,
+                        guard.scale,
+                    );
+                    if over_close != guard.close_pressed {
+                        guard.close_pressed = over_close;
+                        need_redraw = true;
+                    }
                 }
                 if need_redraw {
                     let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
@@ -1243,12 +1546,16 @@ unsafe extern "system" fn popup_wnd_proc(
                     guard.visible = false;
                     guard.hovered = false;
                     guard.close_hovered = false;
+                    guard.close_pressed = false;
                     guard.active = None;
+                    guard.anim_phase = PopupAnimPhase::Idle;
+                    guard.anim_start = None;
                     (close_hit, action)
                 } else {
                     (false, None)
                 };
                 let _ = unsafe { KillTimer(Some(hwnd), POPUP_TIMER_ID) };
+                let _ = unsafe { KillTimer(Some(hwnd), POPUP_ANIM_TIMER_ID) };
                 let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
 
                 if !clicked_close && let Some(action) = action_opt {
@@ -1274,15 +1581,17 @@ unsafe extern "system" fn popup_wnd_proc(
         }
         WM_RBUTTONUP => {
             if let Some(shared) = lookup_popup_shared(hwnd) {
-                hide_popup_window(hwnd, &shared);
+                start_exit_animation(hwnd, &shared);
             }
             LRESULT(0)
         }
         WM_TIMER => {
-            if wparam.0 == POPUP_TIMER_ID
-                && let Some(shared) = lookup_popup_shared(hwnd)
-            {
-                hide_popup_window(hwnd, &shared);
+            if let Some(shared) = lookup_popup_shared(hwnd) {
+                if wparam.0 == POPUP_TIMER_ID {
+                    start_exit_animation(hwnd, &shared);
+                } else if wparam.0 == POPUP_ANIM_TIMER_ID {
+                    step_popup_animation(hwnd, &shared);
+                }
             }
             LRESULT(0)
         }
@@ -1322,7 +1631,7 @@ fn run_popup_message_loop(shared: Arc<PopupShared>, ready_tx: mpsc::SyncSender<b
 
     let hwnd = match unsafe {
         CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
             class_name,
             w!("Zalo Notification"),
             WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
@@ -1348,6 +1657,7 @@ fn run_popup_message_loop(shared: Arc<PopupShared>, ready_tx: mpsc::SyncSender<b
         map.insert(hwnd.0 as isize, Arc::clone(&shared));
     }
     apply_dwm_popup_style(hwnd, shared.dark_mode.load(Ordering::Acquire));
+    let _ = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) };
     let _ = ready_tx.send(true);
 
     let mut msg = MSG::default();
@@ -1371,7 +1681,7 @@ mod tests {
     use super::{
         DARK_POPUP_PALETTE, POPUP_BASE_H, POPUP_BASE_W, composite_circle_avatar, compute_popup_rect,
         fill_background_and_border, flatten_notification_body, is_point_in_close_button,
-        split_urgency_prefix,
+        popup_enter_offset_and_alpha, popup_exit_offset_and_alpha, split_urgency_prefix,
     };
     use windows::Win32::Foundation::RECT;
 
@@ -1458,5 +1768,27 @@ mod tests {
             (buf[corner_idx + 2], buf[corner_idx + 1], buf[corner_idx]),
             DARK_POPUP_PALETTE.bg
         );
+    }
+
+    #[test]
+    fn popup_enter_and_exit_offsets_and_alphas_follow_cubic_curves_and_scale() {
+        assert_eq!(popup_enter_offset_and_alpha(0.0, 1.0), (24, 0));
+        assert_eq!(popup_enter_offset_and_alpha(-0.5, 1.0), (24, 0));
+        assert_eq!(popup_enter_offset_and_alpha(1.0, 1.0), (0, 255));
+        assert_eq!(popup_enter_offset_and_alpha(1.5, 1.5), (0, 255));
+        assert_eq!(popup_enter_offset_and_alpha(0.0, 1.5), (36, 0));
+
+        let (mid_enter_dx, mid_enter_alpha) = popup_enter_offset_and_alpha(0.5, 1.0);
+        assert_eq!(mid_enter_dx, 3);
+        assert!(mid_enter_alpha >= 220);
+
+        assert_eq!(popup_exit_offset_and_alpha(0.0, 1.0), (0, 255));
+        assert_eq!(popup_exit_offset_and_alpha(-0.5, 1.0), (0, 255));
+        assert_eq!(popup_exit_offset_and_alpha(1.0, 1.0), (14, 0));
+        assert_eq!(popup_exit_offset_and_alpha(1.5, 1.5), (21, 0));
+
+        let (mid_exit_dx, mid_exit_alpha) = popup_exit_offset_and_alpha(0.5, 1.0);
+        assert_eq!(mid_exit_dx, 2);
+        assert!(mid_exit_alpha >= 220);
     }
 }

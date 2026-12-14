@@ -16,6 +16,7 @@ use crate::state::{
 use crate::theme::{self, FONT_BOLD, ThemeMode, ZaloPalette};
 use crate::ui::avatar;
 use crate::ui::icons::{self, IconKind};
+use crate::ui::motion;
 
 fn cloud_thread_id(state: &AppState) -> Option<String> {
     if !state.send2me_id.trim().is_empty() {
@@ -228,6 +229,30 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, runtime: &RuntimeHandle) {
                     pal.nav_rail_bg,
                     Some(Stroke::new(1.5, Color32::from_white_alpha(190))),
                 );
+                if ui.is_rect_visible(av_resp.rect) {
+                    let av_hov = motion::hover_t(ui.ctx(), av_resp.id, av_resp.hovered());
+                    let av_prs = motion::press_t(
+                        ui.ctx(),
+                        av_resp.id,
+                        av_resp.is_pointer_button_down_on(),
+                    );
+                    if av_hov > 0.005 {
+                        ui.painter().circle_filled(
+                            av_resp.rect.center(),
+                            22.0,
+                            Color32::WHITE.gamma_multiply(av_hov * 0.08),
+                        );
+                    }
+                    if av_prs > 0.005 {
+                        ui.painter().circle(
+                            av_resp.rect.center(),
+                            22.0 * (1.0 - av_prs * 0.04),
+                            Color32::WHITE.gamma_multiply(av_prs * 0.14),
+                            Stroke::new(1.5, Color32::WHITE.gamma_multiply(av_prs * 0.45)),
+                        );
+                    }
+                    motion::paint_click_ripple(ui, &av_resp, av_resp.rect, 22.0, Color32::WHITE);
+                }
                 av_resp.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::Role::Button, true, &self_name)
                 });
@@ -401,6 +426,28 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, runtime: &RuntimeHandle) {
                     }
                 }
 
+                let active_rect = match state.nav_tab {
+                    NavTab::Messages => msg_resp.rect,
+                    NavTab::Contacts => contacts_resp.rect,
+                    NavTab::Todo => todo_resp.rect,
+                    NavTab::Cloud => cloud_resp.rect,
+                };
+                let pill_y = motion::slide_f32(
+                    ui.ctx(),
+                    egui::Id::unique("nav_rail_active_y"),
+                    active_rect.center().y,
+                    motion::DUR_TAB_SLIDE,
+                );
+                let pill_rect = Rect::from_center_size(
+                    Pos2::new(active_rect.left() - 6.5, pill_y),
+                    Vec2::new(3.0, 22.0),
+                );
+                if ui.is_rect_visible(pill_rect) {
+                    let pill_color = if dark { pal.accent_blue } else { Color32::WHITE };
+                    ui.painter()
+                        .rect_filled(pill_rect, CornerRadius::same(2), pill_color);
+                }
+
                 ui.add_space(6.0);
 
                 let dark = theme::resolve_dark_mode(state.theme);
@@ -543,12 +590,15 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, runtime: &RuntimeHandle) {
                         let (ind_rect, mut ind_resp) =
                             ui.allocate_exact_size(Vec2::splat(26.0), sense);
                         if ui.is_rect_visible(ind_rect) {
-                            if spec.can_reconnect && ind_resp.hovered() {
-                                ui.painter().circle_filled(
-                                    ind_rect.center(),
-                                    13.0,
-                                    pal.nav_rail_hover,
-                                );
+                            if spec.can_reconnect {
+                                let hov = motion::hover_t(ui.ctx(), ind_resp.id, ind_resp.hovered());
+                                if hov > 0.005 {
+                                    ui.painter().circle_filled(
+                                        ind_rect.center(),
+                                        13.0,
+                                        pal.nav_rail_hover.gamma_multiply(hov),
+                                    );
+                                }
                             }
                             if spec.is_connecting {
                                 ui.painter().circle(
@@ -564,9 +614,19 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, runtime: &RuntimeHandle) {
                                     egui::Spinner::new().size(13.0).color(spec.color),
                                 );
                             } else {
+                                let prs = if spec.can_reconnect {
+                                    motion::press_t(
+                                        ui.ctx(),
+                                        ind_resp.id,
+                                        ind_resp.is_pointer_button_down_on(),
+                                    )
+                                } else {
+                                    0.0
+                                };
+                                let circle_r = 10.5 * (1.0 - prs * 0.08);
                                 ui.painter().circle(
                                     ind_rect.center(),
-                                    10.5,
+                                    circle_r,
                                     pal.danger_banner_bg,
                                     Stroke::new(1.4, spec.color),
                                 );
@@ -575,7 +635,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, runtime: &RuntimeHandle) {
                                     Align2::CENTER_CENTER,
                                     "!",
                                     FontId::new(
-                                        theme::scaled_size(12.5),
+                                        theme::scaled_size(12.5 * (1.0 - prs * 0.06)),
                                         FontFamily::Name(FONT_BOLD.into()),
                                     ),
                                     spec.color,
@@ -594,6 +654,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, runtime: &RuntimeHandle) {
                                     );
                                 }
                             }
+                            motion::paint_click_ripple(ui, &ind_resp, ind_rect, 13.0, spec.color);
                         }
                         let ws_tip = tr(&state.settings.ui_language, spec.tooltip);
                         ind_resp.widget_info(|| {

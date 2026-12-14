@@ -412,6 +412,7 @@ const OS_QUERY_CACHE_TTL: Duration = Duration::from_secs(2);
 
 static OS_DARK_MODE_CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
 static OS_HIGH_CONTRAST_CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+static OS_ANIMATIONS_CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
 
 fn cached_ttl_bool_at(
     cache: &Mutex<Option<(Instant, bool)>>,
@@ -447,6 +448,16 @@ pub fn cached_os_high_contrast() -> bool {
         Instant::now(),
         OS_QUERY_CACHE_TTL,
         crate::platform::is_windows_high_contrast,
+    )
+}
+
+/// Returns whether OS client-area animations are enabled, cached for 2 seconds.
+pub fn cached_os_animations_enabled() -> bool {
+    cached_ttl_bool_at(
+        &OS_ANIMATIONS_CACHE,
+        Instant::now(),
+        OS_QUERY_CACHE_TTL,
+        crate::platform::is_os_animations_enabled,
     )
 }
 
@@ -712,8 +723,10 @@ pub fn action_button<'a>(
     enabled: bool,
     btn: egui::Button<'a>,
 ) -> egui::Response {
+    let dark_surface = ui.visuals().dark_mode;
     let resp = ui.add_enabled(enabled, btn);
     if enabled {
+        crate::ui::motion::paint_press_feedback(ui, &resp, 8.0, dark_surface);
         resp.on_hover_cursor(CursorIcon::PointingHand)
     } else {
         resp
@@ -805,7 +818,7 @@ pub fn apply_theme_full(
     visuals.widgets.active.bg_stroke = Stroke::new(1.2, pal.accent_blue);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0, pal.text_primary);
     visuals.widgets.active.corner_radius = CornerRadius::same(8);
-    visuals.widgets.active.expansion = 0.0;
+    visuals.widgets.active.expansion = -0.5;
 
     visuals.widgets.open.bg_fill = pal.selected_bg;
     visuals.widgets.open.weak_bg_fill = pal.hover_bg;
@@ -816,6 +829,11 @@ pub fn apply_theme_full(
 
     let mut style = egui::Style {
         visuals,
+        animation_time: if cached_os_animations_enabled() {
+            0.14
+        } else {
+            0.0
+        },
         ..Default::default()
     };
     style.spacing.item_spacing = egui::vec2(8.0, 8.0);
@@ -1369,5 +1387,18 @@ mod tests {
         assert_eq!(scaled_ui(f32::INFINITY), 1.0);
         assert_eq!(scaled_ui(f32::NEG_INFINITY), 1.0);
         assert_eq!(scaled_ui(-10.0), 1.0);
+    }
+
+    #[test]
+    fn style_animation_time_and_active_press_expansion_configured() {
+        let _guard = FONT_SCALE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(cached_os_animations_enabled(), cached_os_animations_enabled());
+        let ctx = egui::Context::default();
+        apply_theme_full(&ctx, ThemeMode::Light, 1.0, AccentPreset::ZaloBlue, Some(false));
+        let style = ctx.style_of(egui::Theme::Light);
+        assert!(style.animation_time <= 0.15);
+        assert!((style.visuals.widgets.active.expansion - (-0.5)).abs() < 1e-4);
+        assert_eq!(style.visuals.widgets.hovered.expansion, 0.0);
+        assert_eq!(style.visuals.widgets.open.expansion, 0.0);
     }
 }

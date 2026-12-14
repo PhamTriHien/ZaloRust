@@ -6,6 +6,7 @@ pub mod emoticons;
 pub mod icons;
 pub mod login_view;
 pub mod modals;
+pub mod motion;
 pub mod nav_rail;
 pub mod right_drawer;
 

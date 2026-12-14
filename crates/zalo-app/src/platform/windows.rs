@@ -108,7 +108,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, LR_DEFAULTCOLOR, LoadIconW,
     MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MONITORINFOF_PRIMARY, MSG, PostMessageW,
     PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SMTO_ABORTIFHUNG,
-    SPI_GETHIGHCONTRAST, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     SendMessageTimeoutW, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
     SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
@@ -883,6 +883,20 @@ pub fn is_windows_high_contrast() -> bool {
     }
     .is_ok();
     ok && hc.dwFlags.contains(HCF_HIGHCONTRASTON)
+}
+
+pub fn is_os_animations_enabled() -> bool {
+    let mut enabled = TRUE;
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut enabled as *mut BOOL).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok();
+    if ok { enabled.as_bool() } else { true }
 }
 
 struct RegKeyGuard(HKEY);
@@ -5855,6 +5869,7 @@ mod tests {
     #[test]
     fn windows_high_contrast_check_executes_cleanly() {
         let _ = is_windows_high_contrast();
+        let _ = is_os_animations_enabled();
     }
 
     #[test]

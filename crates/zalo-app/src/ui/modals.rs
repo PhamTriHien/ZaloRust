@@ -40,6 +40,7 @@ use crate::ui::avatar;
 use crate::ui::contacts_view;
 use crate::ui::conversation_list::parse_hex_color;
 use crate::ui::icons::{self, IconKind};
+use crate::ui::motion;
 use crate::ui::right_drawer;
 
 type PendingModalToasts = Arc<Mutex<Vec<(String, bool)>>>;
@@ -324,7 +325,10 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, runtime: &RuntimeHandle) {
             .ctx()
             .data(|d| d.get_temp::<bool>(video_open_id).unwrap_or(false))
         {
-            ui.ctx().data_mut(|d| d.remove::<bool>(video_open_id));
+            ui.ctx().data_mut(|d| {
+                d.remove::<bool>(video_open_id);
+                d.remove::<VideoPlayerLookupCache>(video_player_lookup_cache_id());
+            });
             if state.video_player.is_some() {
                 runtime.send(UiCommand::CloseVideoPlayer);
                 state.video_player = None;
@@ -341,12 +345,25 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, runtime: &RuntimeHandle) {
         state.excel_paste_prompt = None;
     }
 
+    let modal_session_active_id = modals_session_active_id();
     if matches!(state.modal, ModalKind::None) {
         state.hotkey_recording_active = false;
         state.clear_profile_return();
-        clear_all_modal_sessions(ui.ctx());
+        if ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(modal_session_active_id).unwrap_or(false))
+        {
+            clear_all_modal_sessions(ui.ctx());
+        }
         draw_pending_block_member_dialog(ui, runtime, &pal, &state.settings.ui_language);
         return;
+    }
+    if !ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(modal_session_active_id).unwrap_or(false))
+    {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(modal_session_active_id, true));
     }
 
     let mut modal = std::mem::replace(&mut state.modal, ModalKind::None);
@@ -512,19 +529,21 @@ fn draw_pending_block_member_dialog(
         return;
     };
 
+    let pending_modal_id = egui::Id::unique("modal_pending_block_member_confirm");
     if ui
         .ctx()
         .input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
     {
         ui.ctx()
             .data_mut(|d| d.remove::<Option<(String, String, String)>>(confirm_id));
+        motion::reset_enter(ui.ctx(), pending_modal_id.with("m_modal_enter"));
         return;
     }
 
     let mut close = false;
     let resp = show_themed_modal(
         ui.ctx(),
-        egui::Id::unique("modal_pending_block_member_confirm"),
+        pending_modal_id,
         pal,
         |ui| {
             let (max_w, _) = modal_bounds(ui.ctx(), 400.0);
@@ -574,6 +593,7 @@ fn draw_pending_block_member_dialog(
     if resp.should_close() || close {
         ui.ctx()
             .data_mut(|d| d.remove::<Option<(String, String, String)>>(confirm_id));
+        motion::reset_enter(ui.ctx(), pending_modal_id.with("m_modal_enter"));
     }
 }
 
@@ -603,6 +623,45 @@ fn modal_once_ids() -> [egui::Id; 23] {
         egui::Id::unique("modal_once_my_docs"),
         egui::Id::unique("modal_once_zcloud"),
     ]
+}
+
+fn modals_session_active_id() -> egui::Id {
+    egui::Id::unique("modals_session_active")
+}
+
+fn modals_active_enter_ids_id() -> egui::Id {
+    egui::Id::unique("modals_active_enter_ids")
+}
+
+fn track_active_modal_enter_id(ctx: &egui::Context, enter_id: egui::Id) {
+    let slot_id = modals_active_enter_ids_id();
+    let already_tracked = ctx.data(|d| {
+        d.get_temp::<Vec<egui::Id>>(slot_id)
+            .is_some_and(|ids| ids.contains(&enter_id))
+    });
+    if !already_tracked {
+        ctx.data_mut(|d| {
+            let mut ids = d.get_temp::<Vec<egui::Id>>(slot_id).unwrap_or_default();
+            if !ids.contains(&enter_id) {
+                ids.push(enter_id);
+                d.insert_temp(slot_id, ids);
+            }
+        });
+    }
+}
+
+fn reset_tracked_modal_enter_ids(ctx: &egui::Context) {
+    let slot_id = modals_active_enter_ids_id();
+    let ids = ctx.data_mut(|d| {
+        let existing = d.get_temp::<Vec<egui::Id>>(slot_id);
+        if existing.is_some() {
+            d.remove::<Vec<egui::Id>>(slot_id);
+        }
+        existing.unwrap_or_default()
+    });
+    for enter_id in ids {
+        motion::reset_enter(ctx, enter_id);
+    }
 }
 
 fn clear_non_profile_modal_sessions(d: &mut egui::util::IdTypeMap) {
@@ -680,6 +739,7 @@ fn clear_non_profile_modal_sessions(d: &mut egui::util::IdTypeMap) {
     d.remove::<Option<(ThreadKey, String)>>(egui::Id::unique("calendar_inspected_reminder"));
     d.remove::<CachedStickerSourceImage>(custom_sticker_src_cache_id());
     d.remove::<CachedStickerPreview>(custom_sticker_preview_cache_id());
+    d.remove::<VideoPlayerLookupCache>(video_player_lookup_cache_id());
 }
 
 fn clear_all_modal_sessions(ctx: &egui::Context) {
@@ -700,8 +760,10 @@ fn clear_all_modal_sessions(ctx: &egui::Context) {
         d.remove::<Option<String>>(egui::Id::unique("avatar_hist_confirm_delete"));
         d.remove::<HashSet<String>>(egui::Id::unique("avatar_hist_selected_ids"));
         d.remove::<Option<(String, String)>>(egui::Id::unique("profile_share_contact_search"));
+        d.remove::<bool>(modals_session_active_id());
         clear_non_profile_modal_sessions(d);
     });
+    reset_tracked_modal_enter_ids(ctx);
 }
 
 fn clear_modal_sessions_for_transition(
@@ -765,6 +827,7 @@ fn clear_modal_sessions_for_transition(
         }
         clear_non_profile_modal_sessions(d);
     });
+    reset_tracked_modal_enter_ids(ctx);
 }
 
 fn allocate_right_row(ui: &mut egui::Ui, height: f32, add_contents: impl FnOnce(&mut egui::Ui)) {
@@ -782,22 +845,25 @@ fn draw_pill_tab_button(
     label: &str,
     active: bool,
 ) -> egui::Response {
-    ui.add(
-        Button::new(if active {
-            theme::semibold(label, 12.5, pal.accent_blue)
-        } else {
-            RichText::new(label)
-                .size(theme::scaled_size(12.5))
-                .color(pal.text_secondary)
-        })
-        .fill(if active { pal.selected_bg } else { pal.input_bg })
-        .stroke(Stroke::new(
-            1.0,
-            if active { pal.accent_blue } else { pal.border },
-        ))
-        .corner_radius(CornerRadius::same(8)),
-    )
-    .on_hover_cursor(CursorIcon::PointingHand)
+    let resp = ui
+        .add(
+            Button::new(if active {
+                theme::semibold(label, 12.5, pal.accent_blue)
+            } else {
+                RichText::new(label)
+                    .size(theme::scaled_size(12.5))
+                    .color(pal.text_secondary)
+            })
+            .fill(if active { pal.selected_bg } else { pal.input_bg })
+            .stroke(Stroke::new(
+                1.0,
+                if active { pal.accent_blue } else { pal.border },
+            ))
+            .corner_radius(CornerRadius::same(8)),
+        )
+        .on_hover_cursor(CursorIcon::PointingHand);
+    motion::paint_press_feedback(ui, &resp, 8.0, modal_is_dark(pal));
+    resp
 }
 
 fn should_trigger_modal_once(ctx: &egui::Context, slot_id: egui::Id, key: &str) -> bool {
@@ -874,6 +940,34 @@ fn profile_modal_bounds(ctx: &egui::Context) -> (f32, f32) {
     (width, max_body_h)
 }
 
+fn show_animated_modal<R>(
+    ctx: &egui::Context,
+    id: egui::Id,
+    scrim_bg: Color32,
+    mut frame: Frame,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::ModalResponse<R> {
+    let enter_id = id.with("m_modal_enter");
+    track_active_modal_enter_id(ctx, enter_id);
+    let t = motion::enter_t(ctx, enter_id, 1, motion::DUR_MODAL);
+    if t < 0.999 {
+        frame.fill = frame.fill.gamma_multiply(t);
+        frame.stroke.color = frame.stroke.color.gamma_multiply(t);
+        frame.shadow.color = frame.shadow.color.gamma_multiply(t);
+    }
+    let y_offset = (1.0 - t) * 12.0;
+    egui::Modal::new(id)
+        .backdrop_color(scrim_bg.gamma_multiply(t))
+        .area(egui::Modal::default_area(id).anchor(Align2::CENTER_CENTER, Vec2::new(0.0, y_offset)))
+        .frame(frame)
+        .show(ctx, |ui| {
+            if t < 0.999 {
+                ui.multiply_opacity(t);
+            }
+            add_contents(ui)
+        })
+}
+
 fn show_profile_modal<R>(
     ctx: &egui::Context,
     id: egui::Id,
@@ -886,10 +980,7 @@ fn show_profile_modal<R>(
         .inner_margin(Margin::ZERO)
         .stroke(Stroke::new(1.0, pal.border))
         .shadow(theme::modal_shadow(modal_is_dark(pal)));
-    egui::Modal::new(id)
-        .backdrop_color(pal.scrim_bg)
-        .frame(frame)
-        .show(ctx, add_contents)
+    show_animated_modal(ctx, id, pal.scrim_bg, frame, add_contents)
 }
 
 fn draw_profile_section_band(ui: &mut egui::Ui, pal: &ZaloPalette) {
@@ -2009,10 +2100,7 @@ fn show_themed_modal<R>(
     pal: &ZaloPalette,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::ModalResponse<R> {
-    egui::Modal::new(id)
-        .backdrop_color(pal.scrim_bg)
-        .frame(modal_frame(pal))
-        .show(ctx, add_contents)
+    show_animated_modal(ctx, id, pal.scrim_bg, modal_frame(pal), add_contents)
 }
 
 fn modal_bounds(ctx: &egui::Context, preferred_w: f32) -> (f32, f32) {
@@ -4461,7 +4549,13 @@ fn draw_image_lightbox_modal(
     let mut keep_open = true;
     let screen_size = ui.ctx().content_rect().size();
     let fs_anim_id = egui::Id::unique("lightbox_fullscreen_anim");
-    let fs_t = ui.ctx().animate_bool_with_time(fs_anim_id, *fullscreen, 0.16);
+    let fs_t = motion::bool_t(
+        ui.ctx(),
+        fs_anim_id,
+        *fullscreen,
+        motion::DUR_DRAWER,
+        motion::ease_drawer,
+    );
     let norm_w = (screen_size.x * 0.78).clamp(380.0, 980.0);
     let fs_w = (screen_size.x - 36.0).max(norm_w);
     let view_w = norm_w + (fs_w - norm_w) * fs_t;
@@ -5666,29 +5760,91 @@ fn draw_settings_modal(
                                 (SettingsTab::QuickMessages, crate::i18n::tr(&lang, "Tin nhắn nhanh")),
                                 (SettingsTab::Account, crate::i18n::tr(&lang, "Tài khoản")),
                             ];
+                            let mut first_tab_top: Option<f32> = None;
+                            let mut active_tab_rect: Option<Rect> = None;
                             for (candidate, label) in tabs {
                                 let active = *tab == candidate;
-                                let text = if active {
-                                    theme::semibold(label, 13.5, pal.accent_blue)
-                                } else {
-                                    RichText::new(label)
-                                        .size(theme::scaled_size(13.5))
-                                        .color(pal.text_primary)
-                                };
-                                let fill = if active {
-                                    pal.selected_bg
-                                } else {
-                                    Color32::TRANSPARENT
-                                };
-                                let tab_btn = ui
-                                    .add_sized(
-                                        Vec2::new((nav_w - 8.0).max(110.0), 34.0),
-                                        Button::new(text)
-                                            .fill(fill)
-                                            .stroke(Stroke::NONE)
-                                            .corner_radius(CornerRadius::same(8)),
-                                    )
-                                    .on_hover_cursor(CursorIcon::PointingHand);
+                                let btn_size = Vec2::new((nav_w - 8.0).max(110.0), 34.0);
+                                let (rect, tab_btn) =
+                                    ui.allocate_exact_size(btn_size, Sense::click());
+                                if first_tab_top.is_none() {
+                                    first_tab_top = Some(rect.top());
+                                }
+                                if active {
+                                    active_tab_rect = Some(rect);
+                                }
+                                if ui.is_rect_visible(rect) {
+                                    let hov = motion::hover_t(ui.ctx(), tab_btn.id, tab_btn.hovered());
+                                    let prs = motion::press_t(
+                                        ui.ctx(),
+                                        tab_btn.id,
+                                        tab_btn.is_pointer_button_down_on(),
+                                    );
+                                    let act = motion::bool_t(
+                                        ui.ctx(),
+                                        tab_btn.id.with("m_act"),
+                                        active,
+                                        motion::DUR_HOVER,
+                                        motion::ease_out_cubic,
+                                    );
+                                    let rest_fill = motion::lerp_color(
+                                        Color32::TRANSPARENT,
+                                        pal.hover_bg,
+                                        hov,
+                                    );
+                                    let mut fill = motion::lerp_color(rest_fill, pal.selected_bg, act);
+                                    if prs > 0.005 {
+                                        let overlay = if modal_is_dark(pal) {
+                                            Color32::WHITE
+                                        } else {
+                                            Color32::BLACK
+                                        };
+                                        fill = motion::lerp_color(
+                                            fill,
+                                            overlay.gamma_multiply(0.14),
+                                            prs * 0.45,
+                                        );
+                                    }
+                                    if fill != Color32::TRANSPARENT {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            CornerRadius::same(8),
+                                            fill,
+                                        );
+                                    }
+                                    motion::paint_press_feedback(
+                                        ui,
+                                        &tab_btn,
+                                        8.0,
+                                        modal_is_dark(pal),
+                                    );
+                                    let text_color = motion::lerp_color(
+                                        pal.text_primary,
+                                        pal.accent_blue,
+                                        act,
+                                    );
+                                    let font = if active {
+                                        egui::FontId::new(
+                                            theme::scaled_size(13.5),
+                                            egui::FontFamily::Name(theme::FONT_SEMIBOLD.into()),
+                                        )
+                                    } else {
+                                        egui::FontId::proportional(theme::scaled_size(13.5))
+                                    };
+                                    let galley = ui.painter().layout(
+                                        label.to_string(),
+                                        font,
+                                        text_color,
+                                        (rect.width() - 16.0).max(40.0),
+                                    );
+                                    let text_pos = Pos2::new(
+                                        (rect.center().x - galley.size().x * 0.5)
+                                            .max(rect.left() + 8.0),
+                                        rect.center().y - galley.size().y * 0.5,
+                                    );
+                                    ui.painter().galley(text_pos, galley, text_color);
+                                }
+                                let tab_btn = tab_btn.on_hover_cursor(CursorIcon::PointingHand);
                                 tab_btn.widget_info(|| {
                                     egui::WidgetInfo::labeled(egui::Role::Button, true, label)
                                 });
@@ -5720,6 +5876,32 @@ fn draw_settings_modal(
                                     }
                                 }
                             }
+                            if let (Some(base_top), Some(target_rect)) =
+                                (first_tab_top, active_tab_rect)
+                            {
+                                let rel_y = target_rect.center().y - base_top;
+                                let slid_rel_y = motion::slide_f32(
+                                    ui.ctx(),
+                                    egui::Id::unique("settings_nav_pill_y"),
+                                    rel_y,
+                                    motion::DUR_TAB_SLIDE,
+                                );
+                                let pill_h = 20.0_f32.min((target_rect.height() - 10.0).max(12.0));
+                                let pill_rect = Rect::from_min_size(
+                                    Pos2::new(
+                                        target_rect.left() + 2.0,
+                                        base_top + slid_rel_y - pill_h * 0.5,
+                                    ),
+                                    Vec2::new(3.0, pill_h),
+                                );
+                                if ui.is_rect_visible(pill_rect) {
+                                    ui.painter().rect_filled(
+                                        pill_rect,
+                                        CornerRadius::same(2),
+                                        pal.accent_blue,
+                                    );
+                                }
+                            }
                         });
                 },
             );
@@ -5732,6 +5914,15 @@ fn draw_settings_modal(
                 Vec2::new(right_w, max_body_h),
                 Layout::top_down(Align::LEFT),
                 |ui| {
+                    let pane_t = motion::enter_t(
+                        ui.ctx(),
+                        egui::Id::unique("settings_right_pane_enter"),
+                        *tab as u64,
+                        0.13,
+                    );
+                    if pane_t < 0.999 {
+                        ui.multiply_opacity(0.4 + 0.6 * pane_t);
+                    }
                     ScrollArea::vertical()
                         .id_salt("settings_right_scroll")
                         .max_height(max_body_h)
@@ -18184,12 +18375,11 @@ fn sorted_filtered_friends(
         })
         .cloned()
         .collect();
-    friends.sort_by(|a, b| {
-        fold_vietnamese(&state.user_display_label(&a.uid, &a.display_name))
-            .cmp(&fold_vietnamese(
-                &state.user_display_label(&b.uid, &b.display_name),
-            ))
-            .then_with(|| a.uid.cmp(&b.uid))
+    friends.sort_by_cached_key(|u| {
+        (
+            fold_vietnamese(&state.user_display_label(&u.uid, &u.display_name)),
+            u.uid.clone(),
+        )
     });
     friends
 }
@@ -18290,6 +18480,144 @@ fn parse_recommended_sticker_cates(val: &serde_json::Value) -> Vec<(i64, String,
         out.push((id, name, icon));
     }
     out
+}
+
+#[derive(Clone)]
+struct VideoPlayerLookupCache {
+    selected_thread: Option<ThreadKey>,
+    msg_id: String,
+    url: String,
+    has_gallery_items: bool,
+    thread_map_key: Option<String>,
+    msg_rev: u64,
+    msg_len: usize,
+    total_threads: usize,
+    total_msgs: usize,
+    matched_thread: Option<ThreadKey>,
+    matched_msg: Option<DbMessage>,
+    gallery: Vec<LightboxGalleryItem>,
+}
+
+fn video_player_lookup_cache_id() -> egui::Id {
+    egui::Id::unique("video_player_lookup_cache")
+}
+
+fn resolve_video_player_context(
+    ctx: &egui::Context,
+    state: &AppState,
+    vp: &VideoPlayerState,
+) -> (Option<ThreadKey>, Option<DbMessage>, Vec<LightboxGalleryItem>) {
+    let cache_id = video_player_lookup_cache_id();
+    let has_gallery_items = !vp.gallery_items.is_empty();
+    let cached = ctx.data(|d| d.get_temp::<VideoPlayerLookupCache>(cache_id));
+    if let Some(c) = cached {
+        let key_matches = c.selected_thread == state.selected_thread
+            && c.msg_id == vp.msg_id
+            && c.url == vp.url
+            && c.has_gallery_items == has_gallery_items;
+        if key_matches {
+            let rev_matches = if let Some(ref tmap_key) = c.thread_map_key {
+                let cur_rev = state.thread_msg_rev(tmap_key);
+                let cur_len = state.messages_by_thread.get(tmap_key).map_or(0, Vec::len);
+                cur_rev == c.msg_rev && (cur_rev != 0 || cur_len == c.msg_len)
+            } else {
+                let cur_total_threads = state.messages_by_thread.len();
+                let cur_total_msgs: usize =
+                    state.messages_by_thread.values().map(Vec::len).sum();
+                cur_total_threads == c.total_threads && cur_total_msgs == c.total_msgs
+            };
+            if rev_matches {
+                let gallery = if has_gallery_items {
+                    vp.gallery_items.clone()
+                } else {
+                    c.gallery
+                };
+                return (c.matched_thread, c.matched_msg, gallery);
+            }
+        }
+    }
+
+    let matches_video_msg = |m: &DbMessage| -> bool {
+        !m.is_deleted
+            && !m.is_recalled
+            && ((!vp.msg_id.is_empty() && (m.msg_id == vp.msg_id || m.cli_msg_id == vp.msg_id))
+                || (!vp.url.is_empty() && {
+                    let att = parse_message_attachment(m);
+                    att.url == vp.url || att.hd_url == vp.url
+                }))
+    };
+
+    let mut matched_thread: Option<ThreadKey> = None;
+    let mut matched_msg: Option<DbMessage> = None;
+    if let Some(sel_t) = state.selected_thread.as_ref() {
+        let tkey = AppState::thread_map_key(&sel_t.thread_id, sel_t.thread_type);
+        if let Some(msgs) = state.messages_by_thread.get(&tkey)
+            && let Some(m) = msgs.iter().find(|m| matches_video_msg(m))
+        {
+            matched_thread = Some(sel_t.clone());
+            matched_msg = Some(m.clone());
+        }
+    }
+    if matched_thread.is_none() {
+        for (tkey, msgs) in &state.messages_by_thread {
+            if let Some(m) = msgs.iter().find(|m| matches_video_msg(m)) {
+                matched_thread = parse_calendar_thread_map_key(tkey);
+                matched_msg = Some(m.clone());
+                break;
+            }
+        }
+    }
+
+    let (cached_gallery, gallery) = if has_gallery_items {
+        (Vec::new(), vp.gallery_items.clone())
+    } else {
+        let resolved = matched_thread
+            .as_ref()
+            .map(|t| collect_thread_images(state, t))
+            .unwrap_or_default();
+        (resolved.clone(), resolved)
+    };
+
+    let thread_map_key = matched_thread
+        .as_ref()
+        .map(|t| AppState::thread_map_key(&t.thread_id, t.thread_type));
+    let msg_rev = thread_map_key
+        .as_deref()
+        .map_or(0, |k| state.thread_msg_rev(k));
+    let msg_len = thread_map_key
+        .as_deref()
+        .and_then(|k| state.messages_by_thread.get(k))
+        .map_or(0, Vec::len);
+    let (total_threads, total_msgs) = if thread_map_key.is_none() {
+        (
+            state.messages_by_thread.len(),
+            state.messages_by_thread.values().map(Vec::len).sum(),
+        )
+    } else {
+        (0, 0)
+    };
+
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            cache_id,
+            VideoPlayerLookupCache {
+                selected_thread: state.selected_thread.clone(),
+                msg_id: vp.msg_id.clone(),
+                url: vp.url.clone(),
+                has_gallery_items,
+                thread_map_key,
+                msg_rev,
+                msg_len,
+                total_threads,
+                total_msgs,
+                matched_thread: matched_thread.clone(),
+                matched_msg: matched_msg.clone(),
+                gallery: cached_gallery,
+            },
+        );
+    });
+
+    (matched_thread, matched_msg, gallery)
 }
 
 fn draw_video_player_modal(
@@ -18401,52 +18729,8 @@ fn draw_video_player_modal(
         vp.title.trim()
     };
 
-    let mut matched_thread: Option<ThreadKey> = None;
-    let mut matched_msg: Option<DbMessage> = None;
-    if let Some(sel_t) = state.selected_thread.as_ref() {
-        let tkey = AppState::thread_map_key(&sel_t.thread_id, sel_t.thread_type);
-        if let Some(msgs) = state.messages_by_thread.get(&tkey)
-            && let Some(m) = msgs.iter().find(|m| {
-                !m.is_deleted
-                    && !m.is_recalled
-                    && ((!vp.msg_id.is_empty()
-                        && (m.msg_id == vp.msg_id || m.cli_msg_id == vp.msg_id))
-                        || (!vp.url.is_empty() && {
-                            let att = parse_message_attachment(m);
-                            att.url == vp.url || att.hd_url == vp.url
-                        }))
-            })
-        {
-            matched_thread = Some(sel_t.clone());
-            matched_msg = Some(m.clone());
-        }
-    }
-    if matched_thread.is_none() {
-        for (tkey, msgs) in &state.messages_by_thread {
-            if let Some(m) = msgs.iter().find(|m| {
-                !m.is_deleted
-                    && !m.is_recalled
-                    && ((!vp.msg_id.is_empty()
-                        && (m.msg_id == vp.msg_id || m.cli_msg_id == vp.msg_id))
-                        || (!vp.url.is_empty() && {
-                            let att = parse_message_attachment(m);
-                            att.url == vp.url || att.hd_url == vp.url
-                        }))
-            }) {
-                matched_thread = parse_calendar_thread_map_key(tkey);
-                matched_msg = Some(m.clone());
-                break;
-            }
-        }
-    }
-    let gallery: Vec<LightboxGalleryItem> = if !vp.gallery_items.is_empty() {
-        vp.gallery_items.clone()
-    } else {
-        matched_thread
-            .as_ref()
-            .map(|t| collect_thread_images(state, t))
-            .unwrap_or_default()
-    };
+    let (matched_thread, matched_msg, gallery) =
+        resolve_video_player_context(ui.ctx(), state, &vp);
     let cur_gallery_idx = if gallery.is_empty() {
         None
     } else {
@@ -18460,7 +18744,13 @@ fn draw_video_player_modal(
     let mut step_gallery_to: Option<usize> = None;
 
     let fs_anim_id = egui::Id::unique("video_player_fullscreen_anim");
-    let fs_t = ui.ctx().animate_bool_with_time(fs_anim_id, vp.fullscreen, 0.16);
+    let fs_t = motion::bool_t(
+        ui.ctx(),
+        fs_anim_id,
+        vp.fullscreen,
+        motion::DUR_DRAWER,
+        motion::ease_drawer,
+    );
 
     let resp = show_themed_modal(ui.ctx(), egui::Id::unique("modal_video_player"), pal, |ui| {
         let screen = ui.ctx().content_rect();
@@ -18901,8 +19191,10 @@ fn draw_video_player_modal(
     if !keep_open {
         runtime.send(UiCommand::CloseVideoPlayer);
         state.video_player = None;
-        ui.ctx()
-            .data_mut(|d| d.remove::<bool>(egui::Id::unique("video_player_modal_open")));
+        ui.ctx().data_mut(|d| {
+            d.remove::<bool>(egui::Id::unique("video_player_modal_open"));
+            d.remove::<VideoPlayerLookupCache>(video_player_lookup_cache_id());
+        });
     }
     keep_open
 }

@@ -28,7 +28,7 @@ use crate::state::{
     color_image_from_rgba, db_msg_key, decode_rgba_image, extract_first_url,
     format_board_topic_summary, format_clock_time, format_date_divider, format_file_size,
     format_short_time, format_user_presence_label, message_deliver_uids, message_seen_uids,
-    message_urgency, parse_message_attachment, parse_numeric_msg_id, pinned_topic_jump_ids,
+    parse_message_attachment, parse_numeric_msg_id, pinned_topic_jump_ids,
     quote_summary_line, same_local_day,
 };
 use crate::theme::{self, ThemeMode, ZaloPalette};
@@ -38,6 +38,13 @@ use crate::ui::emoticons::{
     strip_vietnamese_diacritics,
 };
 use crate::ui::icons::{self, IconKind};
+use crate::ui::motion;
+
+fn stable_hash<T: Hash + ?Sized>(val: &T) -> u64 {
+    let mut h = DefaultHasher::new();
+    val.hash(&mut h);
+    h.finish()
+}
 
 const BURST_WINDOW_MS: i64 = 180_000;
 const RECALL_LIMIT_MS: i64 = 86_400_000;
@@ -323,6 +330,7 @@ struct AlbumRowInput<'a> {
     unread_divider_count: Option<i64>,
     scroll_unread_divider: bool,
     is_popout: bool,
+    group_perms: GroupChatPermissions,
 }
 
 #[derive(Clone, Copy)]
@@ -407,76 +415,6 @@ fn resolve_group_permissions(state: &AppState, thread: &ThreadKey) -> GroupChatP
         can_pin: is_admin || setting.set_topic_only == 0,
         sign_admin_msg: setting.sign_admin_msg != 0,
     }
-}
-
-fn has_forward_flag_in_json(val: &serde_json::Value) -> bool {
-    if val
-        .get("isForward")
-        .or_else(|| val.get("forwarded"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
-        return true;
-    }
-    if val.get("fw").is_some_and(|v| !v.is_null())
-        || val.get("fwLvl").is_some_and(|v| !v.is_null())
-    {
-        return true;
-    }
-    if let Some(r) = val.get("reference") {
-        let parsed = match r {
-            serde_json::Value::String(s) => serde_json::from_str::<serde_json::Value>(s).ok(),
-            other if !other.is_null() => Some(other.clone()),
-            _ => None,
-        };
-        if let Some(rv) = parsed
-            && (rv.get("type").and_then(|v| v.as_i64()) == Some(3)
-                || rv.get("fwLvl").is_some_and(|v| !v.is_null())
-                || rv.get("id").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty()))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn is_forwarded_message(msg: &DbMessage) -> bool {
-    if !msg.content_json.trim().is_empty()
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&msg.content_json)
-    {
-        if has_forward_flag_in_json(&val) {
-            return true;
-        }
-        if let Some(params) = val.get("params") {
-            let pval = match params {
-                serde_json::Value::String(s) => serde_json::from_str::<serde_json::Value>(s).ok(),
-                other => Some(other.clone()),
-            };
-            if pval.as_ref().is_some_and(has_forward_flag_in_json) {
-                return true;
-            }
-        }
-    }
-    if !msg.extra_json.trim().is_empty()
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&msg.extra_json)
-    {
-        if has_forward_flag_in_json(&val) {
-            return true;
-        }
-        for key in ["propertyExt", "paramsExt", "decorLog"] {
-            if let Some(sub) = val.get(key) {
-                if has_forward_flag_in_json(sub) {
-                    return true;
-                }
-                if let Some(meta) = sub.get("metaData")
-                    && has_forward_flag_in_json(meta)
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    false
 }
 
 struct PollBodyParams<'a> {
@@ -1002,6 +940,7 @@ struct MessageRowContext<'a> {
     unread_divider_count: Option<i64>,
     scroll_unread_divider: bool,
     is_popout: bool,
+    group_perms: GroupChatPermissions,
 }
 
 fn compute_latest_seen_rows(
@@ -1558,6 +1497,10 @@ fn draw_thread_surface(
                     .ctx()
                     .data(|d| d.get_temp::<bool>(was_open_id).unwrap_or(false))
                 {
+                    motion::reset_enter(
+                        ui.ctx(),
+                        Id::unique(("in_chat_search_enter", is_popout)),
+                    );
                     ui.ctx().data_mut(|d| {
                         d.insert_temp(was_open_id, false);
                         d.remove_temp::<Option<String>>(Id::unique((
@@ -1728,6 +1671,20 @@ fn draw_thread_surface(
                 },
             );
         }
+        if !state.sticker_picker.open && !state.emoji_picker_open {
+            let picker_was_open_id =
+                Id::unique(("composer_picker_was_open", ui.ctx().viewport_id()));
+            if ui
+                .ctx()
+                .data(|d| d.get_temp::<bool>(picker_was_open_id).unwrap_or(false))
+            {
+                ui.ctx().data_mut(|d| d.insert_temp(picker_was_open_id, false));
+                motion::reset_enter(
+                    ui.ctx(),
+                    Id::unique(("composer_picker_enter", ui.ctx().viewport_id())),
+                );
+            }
+        }
     }
 
     draw_sticker_pack_popover_if_open(
@@ -1749,6 +1706,15 @@ fn draw_thread_surface(
     egui::CentralPanel::default()
         .frame(Frame::new().fill(pal.chat_bg))
         .show(ui, |ui| {
+            let enter_t = motion::enter_t(
+                ui.ctx(),
+                Id::unique(("chat_thread_enter", is_popout)),
+                stable_hash(thread_map_key),
+                motion::DUR_SCENE,
+            );
+            if enter_t < 0.999 {
+                ui.multiply_opacity(0.45 + 0.55 * enter_t);
+            }
             draw_messages(ui, state, runtime, pal, thread, thread_map_key, is_popout);
         });
 
@@ -4705,6 +4671,16 @@ fn draw_in_chat_search_bar(
         .unwrap_or_else(|| crate::i18n::tr(&lang, "Tất cả"));
 
     let mut trigger_jump_to: Option<usize> = None;
+    let search_t = motion::enter_t(
+        ui.ctx(),
+        Id::unique(("in_chat_search_enter", is_popout)),
+        stable_hash(thread_map_key),
+        0.13,
+    );
+    let prev_opacity = ui.opacity();
+    if search_t < 0.999 {
+        ui.multiply_opacity(search_t);
+    }
 
     Frame::new()
         .fill(pal.header_bg)
@@ -5057,6 +5033,10 @@ fn draw_in_chat_search_bar(
                 trigger_jump_to = Some(match_idx);
             }
             if close_clicked {
+                motion::reset_enter(
+                    ui.ctx(),
+                    Id::unique(("in_chat_search_enter", is_popout)),
+                );
                 if is_popout {
                     state.popout_search_open.remove(thread);
                 } else {
@@ -5217,6 +5197,7 @@ fn draw_in_chat_search_bar(
     let r = ui.available_rect_before_wrap();
     ui.painter()
         .hline(r.x_range(), r.top(), Stroke::new(1.0, pal.divider));
+    ui.set_opacity(prev_opacity);
 }
 
 fn parse_search_custom_date_bounds(from_str: &str, to_str: &str) -> (Option<i64>, Option<i64>) {
@@ -5352,6 +5333,24 @@ fn cached_thread_messages_snapshot(
         .get(thread_map_key)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
+    let msg_rev = state.thread_msg_rev(thread_map_key);
+    let cache_id = Id::unique(("thread_msg_snapshot_cache", thread_map_key));
+    let cached = ctx.data(|d| d.get_temp::<(u64, usize, u64, Arc<Vec<DbMessage>>)>(cache_id));
+
+    if msg_rev > 0 {
+        if let Some((cached_rev, cached_len, _, cached_arc)) = cached
+            && cached_rev == msg_rev
+            && cached_len == raw.len()
+        {
+            return Arc::clone(&cached_arc);
+        }
+        let next = Arc::new(raw.to_vec());
+        ctx.data_mut(|d| {
+            d.insert_temp(cache_id, (msg_rev, raw.len(), 0u64, Arc::clone(&next)));
+        });
+        return next;
+    }
+
     let mut hasher = DefaultHasher::new();
     raw.len().hash(&mut hasher);
     for m in raw {
@@ -5377,20 +5376,16 @@ fn cached_thread_messages_snapshot(
         }
     }
     let fingerprint = hasher.finish();
-    let cache_id = Id::unique("thread_msg_snapshot_cache");
-    if let Some((cached_key, cached_fp, cached_arc)) =
-        ctx.data(|d| d.get_temp::<(String, u64, Arc<Vec<DbMessage>>)>(cache_id))
-        && cached_key == thread_map_key
+    if let Some((cached_rev, cached_len, cached_fp, cached_arc)) = cached
+        && cached_rev == 0
+        && cached_len == raw.len()
         && cached_fp == fingerprint
     {
-        return cached_arc;
+        return Arc::clone(&cached_arc);
     }
     let next = Arc::new(raw.to_vec());
     ctx.data_mut(|d| {
-        d.insert_temp(
-            cache_id,
-            (thread_map_key.to_string(), fingerprint, Arc::clone(&next)),
-        )
+        d.insert_temp(cache_id, (0u64, raw.len(), fingerprint, Arc::clone(&next)));
     });
     next
 }
@@ -5911,6 +5906,7 @@ fn draw_messages(
                     &expanded_runs,
                     scroll_target_at_start.as_deref(),
                 );
+                let group_perms = resolve_group_permissions(state, thread);
                 let mut prev_rendered_idx: Option<usize> = None;
                 let mut carried_unread_divider: Option<i64> = None;
 
@@ -6047,6 +6043,7 @@ fn draw_messages(
                             unread_divider_count,
                             scroll_unread_divider,
                             is_popout,
+                            group_perms,
                         };
                         ui.push_id(("album", msg.id, &msg.cli_msg_id, msg.ts), |ui| {
                             if let Some(target) =
@@ -6117,6 +6114,7 @@ fn draw_messages(
                             unread_divider_count,
                             scroll_unread_divider,
                             is_popout,
+                            group_perms,
                         };
                         ui.push_id((msg.id, &msg.cli_msg_id, &msg.msg_id, msg.ts), |ui| {
                             if let Some(target) =
@@ -6451,31 +6449,77 @@ fn draw_messages(
             },
         );
     } else {
-        ui.ctx().data_mut(|d| {
-            d.insert_temp(bar_rect_id, None::<Rect>);
-            d.insert_temp(more_open_id, false);
-            d.insert_temp(owner_id_key, None::<String>);
-        });
-    }
-
-    if offset_y > 16.0
-        && !top_visible_divider_showing
-        && let Some(ts) = top_visible_ts
-    {
-        let pill_label = format_date_divider(ts);
-        if !pill_label.is_empty() {
-            draw_sticky_floating_date_pill(
+        if prev_owner_msg_id.is_some() {
+            motion::reset_enter(
                 ui.ctx(),
-                pal,
-                scroll_out.inner_rect,
-                thread_map_key,
-                is_popout,
-                &pill_label,
+                Id::unique(("chat_hover_bar_ent", thread_map_key, is_popout)),
             );
+        }
+        if prev_hover_bar_rect.is_some() || prev_more_open || prev_owner_msg_id.is_some() {
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(bar_rect_id, None::<Rect>);
+                d.insert_temp(more_open_id, false);
+                d.insert_temp(owner_id_key, None::<String>);
+            });
         }
     }
 
-    if (dist_from_bottom >= 80.0 && max_offset_y > 80.0) || viewing_history {
+    let live_pill_label = if offset_y > 16.0
+        && !top_visible_divider_showing
+        && let Some(ts) = top_visible_ts
+    {
+        let label = format_date_divider(ts);
+        (!label.is_empty()).then_some(label)
+    } else {
+        None
+    };
+    let pill_label_cache_id = Id::unique(("chat_sticky_date_label", thread_map_key, is_popout));
+    let cached_pill_label = ui
+        .ctx()
+        .data(|d| d.get_temp::<String>(pill_label_cache_id));
+    let want_pill = live_pill_label.is_some();
+    let pill_label = if let Some(label) = live_pill_label {
+        if cached_pill_label.as_deref() != Some(label.as_str()) {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(pill_label_cache_id, label.clone()));
+        }
+        Some(label)
+    } else {
+        cached_pill_label
+    };
+    let pill_t = motion::bool_t(
+        ui.ctx(),
+        Id::unique(("chat_sticky_date_vis", thread_map_key, is_popout)),
+        want_pill,
+        motion::DUR_POPOVER,
+        motion::ease_out_cubic,
+    );
+    if pill_t > 0.01
+        && let Some(ref pill_label) = pill_label
+    {
+        draw_sticky_floating_date_pill(
+            ui.ctx(),
+            pal,
+            scroll_out.inner_rect,
+            thread_map_key,
+            is_popout,
+            pill_label,
+            pill_t,
+        );
+    } else if !want_pill && pill_t <= 0.01 && pill_label.is_some() {
+        ui.ctx()
+            .data_mut(|d| d.remove_temp::<String>(pill_label_cache_id));
+    }
+
+    let want_jump = (dist_from_bottom >= 80.0 && max_offset_y > 80.0) || viewing_history;
+    let jump_t = motion::bool_t(
+        ui.ctx(),
+        Id::unique(("chat_jump_vis", thread_map_key, is_popout)),
+        want_jump,
+        motion::DUR_POPOVER,
+        motion::ease_out_cubic,
+    );
+    if jump_t > 0.01 {
         let unread = state
             .thread_pending_unreads
             .get(thread_map_key)
@@ -6492,6 +6536,7 @@ fn draw_messages(
             unread,
             viewing_history,
             is_popout,
+            jump_t,
         );
     }
 }
@@ -6503,15 +6548,19 @@ fn draw_sticky_floating_date_pill(
     thread_map_key: &str,
     is_popout: bool,
     label: &str,
+    pill_t: f32,
 ) {
     let anchor = pos2(viewport_rect.center().x, viewport_rect.top() + 10.0);
-    egui::Area::new(Id::unique(("chat_sticky_date_pill", thread_map_key, is_popout)))
+    let area_resp = egui::Area::new(Id::unique(("chat_sticky_date_pill", thread_map_key, is_popout)))
         .fixed_pos(anchor)
         .pivot(Align2::CENTER_TOP)
         .order(Order::Foreground)
         .interactable(false)
         .constrain_to(viewport_rect)
         .show(ctx, |ui| {
+            if pill_t < 0.999 {
+                ui.multiply_opacity(pill_t);
+            }
             Frame::new()
                 .fill(pal.timestamp_pill_bg)
                 .corner_radius(CornerRadius::same(11))
@@ -6522,6 +6571,14 @@ fn draw_sticky_floating_date_pill(
                     );
                 });
         });
+    motion::apply_layer_enter_transform(
+        ctx,
+        area_resp.response.layer_id,
+        area_resp.response.rect,
+        pill_t,
+        -6.0,
+        1.0,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6536,6 +6593,7 @@ fn draw_jump_to_bottom_button(
     unread_count: i32,
     viewing_history: bool,
     is_popout: bool,
+    jump_t: f32,
 ) {
     let dark = theme::resolve_dark_mode(state.theme);
     let ctx = parent_ui.ctx().clone();
@@ -6553,7 +6611,8 @@ fn draw_jump_to_bottom_button(
         Some(galley) => Vec2::new(galley.size().x + 40.0, 34.0),
         None => Vec2::splat(38.0),
     };
-    let anchor = pos2(viewport_rect.right() - 20.0, viewport_rect.bottom() - 18.0);
+    let mut anchor = pos2(viewport_rect.right() - 20.0, viewport_rect.bottom() - 18.0);
+    anchor.y += (1.0 - jump_t) * 14.0;
     let jump_rect = Rect::from_min_size(
         pos2(
             (anchor.x - btn_size.x).max(viewport_rect.left()),
@@ -6568,6 +6627,9 @@ fn draw_jump_to_bottom_button(
             .layout(egui::Layout::left_to_right(Align::Center)),
     );
     jump_ui.set_clip_rect(viewport_rect.expand(12.0).intersect(parent_ui.clip_rect()));
+    if jump_t < 0.999 {
+        jump_ui.multiply_opacity(jump_t);
+    }
 
     let btn_rect = Frame::new()
         .shadow(theme::popover_shadow(dark))
@@ -6576,13 +6638,20 @@ fn draw_jump_to_bottom_button(
         .show(&mut jump_ui, |ui| {
             if let (Some(text), Some(galley)) = (history_text, history_galley) {
                 let (rect, mut resp) = ui.allocate_exact_size(btn_size, Sense::click());
-                let fill = if resp.hovered() {
-                    pal.hover_bg
-                } else {
-                    pal.card_bg
-                };
+                let hov = motion::hover_t(ui.ctx(), resp.id, resp.hovered());
+                let prs = motion::press_t(
+                    ui.ctx(),
+                    resp.id,
+                    resp.is_pointer_button_down_on(),
+                );
+                let draw_rect = motion::scale_rect_center(rect, 1.0 - prs * 0.04);
+                let fill = motion::lerp_color(
+                    pal.card_bg,
+                    pal.hover_bg,
+                    (hov.max(prs)).clamp(0.0, 1.0),
+                );
                 ui.painter().rect(
-                    rect,
+                    draw_rect,
                     CornerRadius::same(17),
                     fill,
                     Stroke::new(1.0, pal.border),
@@ -6590,16 +6659,17 @@ fn draw_jump_to_bottom_button(
                 );
                 icons::paint_icon(
                     ui.painter(),
-                    pos2(rect.left() + 16.0, rect.center().y),
-                    15.0,
+                    pos2(draw_rect.left() + 16.0, draw_rect.center().y),
+                    15.0 * (1.0 - prs * 0.04),
                     IconKind::ArrowDown,
                     pal.accent_blue,
                 );
                 ui.painter().galley(
-                    pos2(rect.left() + 28.0, rect.center().y - galley.size().y * 0.5),
+                    pos2(draw_rect.left() + 28.0, draw_rect.center().y - galley.size().y * 0.5),
                     galley,
                     pal.accent_blue,
                 );
+                motion::paint_click_ripple(ui, &resp, draw_rect, 17.0, pal.accent_blue);
                 resp = resp
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .on_hover_text(text);
@@ -7616,8 +7686,8 @@ fn is_centered_system_att(msg: &DbMessage, att: &ParsedMessageAttachment) -> boo
     if msg.is_recalled
         || msg.is_deleted
         || msg.msg_type == "chat.undo"
-        || is_bank_transfer_card_msg(msg)
-        || is_zinstant_card_msg(msg)
+        || att.is_bank_transfer_card
+        || att.is_zinstant_card
     {
         return false;
     }
@@ -7862,7 +7932,7 @@ fn draw_message_row(
 
     let att = ctx.att;
     let is_recalled = msg.is_recalled || msg.msg_type == "chat.undo";
-    let has_rich_card = is_bank_transfer_card_msg(msg) || is_zinstant_card_msg(msg);
+    let has_rich_card = att.is_bank_transfer_card || att.is_zinstant_card;
     if !is_recalled
         && !has_rich_card
         && matches!(
@@ -7887,7 +7957,7 @@ fn draw_message_row(
         ui.add_space(6.0);
     }
 
-    let group_perms = resolve_group_permissions(state, ctx.thread);
+    let group_perms = ctx.group_perms;
     if ctx.thread.thread_type == ThreadType::Group && is_first_in_burst {
         let sender_uid = if msg.is_self {
             state.self_uid.as_str()
@@ -7909,7 +7979,7 @@ fn draw_message_row(
         };
         if !msg.is_self {
             let sender_name = state.resolve_sender_name(&msg.uid_from, &msg.sender_name);
-            let (msg_oa_verified, msg_zalo_bot) = detect_msg_account_badges(msg);
+            let (msg_oa_verified, msg_zalo_bot) = (att.sender_oa_verified, att.sender_zalo_bot);
             ui.horizontal(|ui| {
                 if state.multi_select_mode {
                     ui.allocate_exact_size(Vec2::new(60.0, 1.0), Sense::hover());
@@ -8200,7 +8270,9 @@ fn draw_message_row(
         || att.kind == AttachmentRenderKind::Deleted
         || !matches!(state.modal, ModalKind::None)
     {
-        ui.ctx().data_mut(|d| d.insert_temp(hover_state_id, false));
+        if was_hovered {
+            ui.ctx().data_mut(|d| d.insert_temp(hover_state_id, false));
+        }
         return None;
     }
 
@@ -8226,8 +8298,10 @@ fn draw_message_row(
     );
     let locked_by_popup = popover_open || (is_owner && hover_mem.more_open);
     let hovered_now = pointer_in_zone || locked_by_popup;
-    ui.ctx()
-        .data_mut(|d| d.insert_temp(hover_state_id, hovered_now));
+    if hovered_now != was_hovered {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(hover_state_id, hovered_now));
+    }
 
     if hovered_now && bubble_resp.rect.intersects(ctx.viewport_rect) {
         Some(HoverActionTarget {
@@ -8325,7 +8399,7 @@ fn draw_album_row(
         ui.add_space(6.0);
     }
 
-    let group_perms = resolve_group_permissions(state, thread);
+    let group_perms = input.group_perms;
     if thread.thread_type == ThreadType::Group && is_first_in_burst {
         let sender_uid = if first.is_self {
             state.self_uid.as_str()
@@ -8347,7 +8421,8 @@ fn draw_album_row(
         };
         if !first.is_self {
             let sender_name = state.resolve_sender_name(&first.uid_from, &first.sender_name);
-            let (msg_oa_verified, msg_zalo_bot) = detect_msg_account_badges(first);
+            let (msg_oa_verified, msg_zalo_bot) =
+                (first_att.sender_oa_verified, first_att.sender_zalo_bot);
             ui.horizontal(|ui| {
                 if state.multi_select_mode {
                     ui.allocate_exact_size(Vec2::new(60.0, 1.0), Sense::hover());
@@ -8500,7 +8575,11 @@ fn draw_album_row(
                         .stroke(stroke)
                         .show(ui, |ui| {
                             ui.set_width(total_grid_w);
-                            if items.iter().any(|m| !m.is_recalled && is_forwarded_message(m)) {
+                            if items
+                                .iter()
+                                .zip(item_atts.iter())
+                                .any(|(m, a)| !m.is_recalled && a.is_forwarded)
+                            {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 4.0;
                                     let (ic_rect, _) =
@@ -8522,10 +8601,12 @@ fn draw_album_row(
                                 });
                                 ui.add_space(2.0);
                             }
-                            if let Some(urg_msg) =
-                                items.iter().max_by_key(|m| message_urgency(m))
+                            if let Some((urg_msg, urg_att)) = items
+                                .iter()
+                                .zip(item_atts.iter())
+                                .max_by_key(|(_, a)| a.urgency)
                             {
-                                draw_urgency_banner_if_any(ui, pal, urg_msg);
+                                draw_urgency_banner_if_any(ui, pal, urg_msg, urg_att);
                             }
                             if let Some((q_msg, quote)) =
                                 items.iter().find_map(|m| m.quote.as_ref().map(|q| (m, q)))
@@ -9381,7 +9462,14 @@ fn draw_floating_hover_bar_and_reactions(
     bar_min.y = bar_min
         .y
         .clamp(v_rect.top(), (v_rect.bottom() - est_size.y).max(v_rect.top()));
-    let est_bar_rect = Rect::from_min_size(bar_min, est_size);
+    let bar_t = motion::enter_t(
+        ctx,
+        Id::unique(("chat_hover_bar_ent", thread_map_key, is_popout)),
+        stable_hash(&target.owner_msg_id),
+        0.12,
+    );
+    let dy = (1.0 - bar_t) * 4.0;
+    let est_bar_rect = Rect::from_min_size(pos2(bar_min.x, bar_min.y + dy), est_size);
     let _bg_resp = parent_ui.interact(
         est_bar_rect,
         Id::unique(("chat_hover_bar_bg", thread_map_key, is_popout)),
@@ -9394,6 +9482,9 @@ fn draw_floating_hover_bar_and_reactions(
             .layout(egui::Layout::left_to_right(Align::Min)),
     );
     bar_ui.set_clip_rect(v_rect.expand(12.0).intersect(parent_ui.clip_rect()));
+    if bar_t < 0.999 {
+        bar_ui.multiply_opacity(bar_t);
+    }
 
     let bar_resp = Frame::new()
         .fill(pal.card_bg)
@@ -10572,14 +10663,18 @@ fn hash_attachment_media_dims_if_needed(
         return;
     }
 
-    if let Some(bank_card) = parse_bank_transfer_card_info(msg) {
+    if att.is_bank_transfer_card
+        && let Some(bank_card) = parse_bank_transfer_card_info(msg)
+    {
         if missing_dims && !bank_card.qr_url.is_empty() {
             let key = avatar::image_key_for_url("bank_qr", &bank_card.qr_url);
             state.textures.contains_key(&key).hash(hasher);
         }
         return;
     }
-    if let Some(zcard) = parse_zinstant_card_info(msg) {
+    if att.is_zinstant_card
+        && let Some(zcard) = parse_zinstant_card_info(msg)
+    {
         if missing_dims && zcard.carousel_items.len() <= 1 && !zcard.thumb_url.trim().is_empty() {
             let key = avatar::image_key_for_url("zinst_img", zcard.thumb_url.trim());
             hash_media_dim(state, &key, hasher);
@@ -10890,7 +10985,7 @@ fn draw_bubble_box(
             AttachmentRenderKind::Image | AttachmentRenderKind::Gif
         )
         && msg.quote.is_none()
-        && message_urgency(msg) == 0;
+        && att.urgency == 0;
     let has_caption = resolve_photo_caption(att).is_some();
 
     if is_edge_photo && !has_caption {
@@ -10941,7 +11036,7 @@ fn draw_bubble_box(
         .stroke(bubble_stroke)
         .show(ui, |ui| {
             ui.set_max_width(style.max_bubble_w);
-            if !is_recalled && is_forwarded_message(msg) {
+            if !is_recalled && att.is_forwarded {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     let (ic_rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
@@ -10959,7 +11054,7 @@ fn draw_bubble_box(
                 });
                 ui.add_space(2.0);
             }
-            draw_urgency_banner_if_any(ui, pal, msg);
+            draw_urgency_banner_if_any(ui, pal, msg, att);
             draw_bubble_content(ui, state, runtime, pal, &item);
             if style.show_timestamp || ttl_badge.is_some() || is_starred {
                 ui.add_space(3.0);
@@ -11070,8 +11165,13 @@ fn draw_overlay_timestamp_pill(
     }
 }
 
-fn draw_urgency_banner_if_any(ui: &mut egui::Ui, pal: &ZaloPalette, msg: &DbMessage) {
-    let urgency = message_urgency(msg);
+fn draw_urgency_banner_if_any(
+    ui: &mut egui::Ui,
+    pal: &ZaloPalette,
+    msg: &DbMessage,
+    att: &ParsedMessageAttachment,
+) {
+    let urgency = att.urgency;
     if urgency == 0 || msg.is_recalled {
         return;
     }
@@ -11131,11 +11231,15 @@ fn draw_bubble_content(
         ui.add_space(4.0);
     }
 
-    if let Some(bank_card) = parse_bank_transfer_card_info(msg) {
+    if att.is_bank_transfer_card
+        && let Some(bank_card) = parse_bank_transfer_card_info(msg)
+    {
         draw_bank_transfer_card(ui, state, runtime, pal, now_ms, &bank_card);
         return;
     }
-    if let Some(zinstant_card) = parse_zinstant_card_info(msg) {
+    if att.is_zinstant_card
+        && let Some(zinstant_card) = parse_zinstant_card_info(msg)
+    {
         draw_zinstant_card(ui, state, runtime, pal, thread, msg, now_ms, &zinstant_card);
         return;
     }
@@ -16438,6 +16542,7 @@ fn apply_zalo_style_to_format(
 #[derive(Clone)]
 struct CachedStyledTextJob {
     sig: u64,
+    is_plain: bool,
     job: LayoutJob,
     span_char_ranges: Vec<(usize, usize, InlineSpanKind)>,
     emoji_char_ranges: Vec<(usize, usize, String, f32)>,
@@ -16678,7 +16783,6 @@ fn draw_styled_prose_segment(
     } else {
         ""
     };
-    let has_emoji_tokens = contains_emoji_candidate(text);
 
     let mut sig_hasher = DefaultHasher::new();
     msg.id.hash(&mut sig_hasher);
@@ -16714,8 +16818,17 @@ fn draw_styled_prose_segment(
         .filter(|entry| entry.sig == cache_sig);
 
     let entry = if let Some(hit) = cached {
+        if hit.is_plain {
+            ui.add(
+                Label::new(theme::regular(text, 14.0, pal.text_primary))
+                    .selectable(!state.multi_select_mode)
+                    .wrap(),
+            );
+            return;
+        }
         hit
     } else {
+        let has_emoji_tokens = contains_emoji_candidate(text);
         let spans = collect_inline_spans_in_segment(state, thread, msg, text, start_utf16);
         let style_spans =
             parse_message_text_styles_in_segment(&msg.extra_json, text, start_utf16);
@@ -16737,6 +16850,14 @@ fn draw_styled_prose_segment(
             && emoji_spans.is_empty()
             && code_spans.is_empty()
         {
+            let plain_entry = CachedStyledTextJob {
+                sig: cache_sig,
+                is_plain: true,
+                job: LayoutJob::default(),
+                span_char_ranges: Vec::new(),
+                emoji_char_ranges: Vec::new(),
+            };
+            ui.ctx().data_mut(|d| d.insert_temp(cache_id, plain_entry));
             ui.add(
                 Label::new(theme::regular(text, 14.0, pal.text_primary))
                     .selectable(!state.multi_select_mode)
@@ -16994,6 +17115,7 @@ fn draw_styled_prose_segment(
 
         let built = CachedStyledTextJob {
             sig: cache_sig,
+            is_plain: false,
             job,
             span_char_ranges,
             emoji_char_ranges,
@@ -20014,39 +20136,89 @@ fn draw_composer(
         let can_send = state
             .active_draft()
             .is_some_and(|d| !d.text.trim().is_empty() || !d.attachments.is_empty());
+        let swap_t = motion::enter_t(
+            ui.ctx(),
+            Id::unique(("composer_send_swap", thread_map_key)),
+            u64::from(can_send),
+            0.13,
+        );
+        let swap_scale = motion::lerp_f32(0.88, 1.0, swap_t);
 
         if can_send {
             let send_label = crate::i18n::tr(&ui_lang, "Gửi");
-            let send_btn = icons::icon_button(
-                ui,
-                Vec2::splat(action_btn_size),
-                20.0,
-                IconKind::Send,
-                Color32::WHITE,
-                pal.primary_btn_bg,
-                pal.accent_blue_hover,
-                pal.accent_blue_hover,
-                false,
-                8.0,
-                send_label,
+            let (send_rect, mut send_btn) =
+                ui.allocate_exact_size(Vec2::splat(action_btn_size), Sense::click());
+            let hov = motion::hover_t(ui.ctx(), send_btn.id, send_btn.hovered());
+            let prs = motion::press_t(
+                ui.ctx(),
+                send_btn.id,
+                send_btn.is_pointer_button_down_on(),
             );
+            let total_scale = swap_scale * (1.0 - prs * 0.06);
+            let draw_rect = motion::scale_rect_center(send_rect, total_scale);
+            if ui.is_rect_visible(send_rect) {
+                let fill = motion::lerp_color(
+                    pal.primary_btn_bg,
+                    pal.accent_blue_hover,
+                    (hov.max(prs)).clamp(0.0, 1.0),
+                );
+                let painter = ui.painter();
+                painter.rect_filled(draw_rect, CornerRadius::same(8), fill);
+                icons::paint_icon(
+                    painter,
+                    draw_rect.center(),
+                    20.0 * total_scale,
+                    IconKind::Send,
+                    Color32::WHITE,
+                );
+                if send_btn.has_focus() {
+                    painter.rect_stroke(
+                        draw_rect.expand(1.0),
+                        CornerRadius::same(9),
+                        Stroke::new(2.0, ui.visuals().selection.bg_fill),
+                        StrokeKind::Outside,
+                    );
+                }
+            }
+            motion::paint_click_ripple(ui, &send_btn, draw_rect, 8.0, Color32::WHITE);
             send_btn.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, send_label));
+            send_btn = send_btn
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(send_label);
             action_send_clicked = send_btn.clicked();
         } else {
             let (like_rect, mut like_resp) =
                 ui.allocate_exact_size(Vec2::splat(action_btn_size), Sense::click());
+            let hov = motion::hover_t(ui.ctx(), like_resp.id, like_resp.hovered());
+            let prs = motion::press_t(
+                ui.ctx(),
+                like_resp.id,
+                like_resp.is_pointer_button_down_on(),
+            );
+            let total_scale = swap_scale * (1.0 - prs * 0.09);
+            let draw_rect = motion::scale_rect_center(like_rect, total_scale);
             if ui.is_rect_visible(like_rect) {
-                if like_resp.hovered() {
+                let fill = motion::lerp_color(Color32::TRANSPARENT, pal.hover_bg, hov);
+                if fill != Color32::TRANSPARENT {
                     ui.painter()
-                        .rect_filled(like_rect, CornerRadius::same(8), pal.hover_bg);
+                        .rect_filled(draw_rect, CornerRadius::same(8), fill);
                 }
                 icons::paint_quick_like(
                     ui.painter(),
-                    like_rect.center(),
-                    20.0,
+                    draw_rect.center(),
+                    20.0 * total_scale,
                     pal.accent_blue,
                 );
+                if like_resp.has_focus() {
+                    ui.painter().rect_stroke(
+                        draw_rect.expand(1.0),
+                        CornerRadius::same(9),
+                        Stroke::new(2.0, ui.visuals().selection.bg_fill),
+                        StrokeKind::Outside,
+                    );
+                }
             }
+            motion::paint_click_ripple(ui, &like_resp, draw_rect, 8.0, pal.accent_blue);
             let quick_like_tip = crate::i18n::tr(&ui_lang, "Gửi nhanh Thích");
             like_resp.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::Role::Button, true, quick_like_tip)
@@ -23620,12 +23792,31 @@ fn draw_composer_picker_popover(
 
     let dark = theme::resolve_dark_mode(state.theme);
     let thread_map_key = AppState::thread_map_key(&thread.thread_id, thread.thread_type);
+    let picker_open = state.sticker_picker.open || state.emoji_picker_open;
+    let picker_was_open_id = Id::unique(("composer_picker_was_open", ctx.viewport_id()));
+    if !ctx.data(|d| d.get_temp::<bool>(picker_was_open_id).unwrap_or(false)) {
+        ctx.data_mut(|d| d.insert_temp(picker_was_open_id, true));
+    }
+    let tab_code = match state.composer_tab {
+        ComposerTab::Emoji => 0u8,
+        ComposerTab::Sticker => 1u8,
+        ComposerTab::Gif => 2u8,
+    };
+    let pop_t = motion::enter_t(
+        ctx,
+        Id::unique(("composer_picker_enter", ctx.viewport_id())),
+        stable_hash(&(tab_code, picker_open)),
+        motion::DUR_POPOVER,
+    );
     let area_resp = egui::Area::new(Id::unique(("composer_unified_picker_popover", ctx.viewport_id())))
         .fixed_pos(anchor)
         .pivot(Align2::LEFT_BOTTOM)
         .order(Order::Foreground)
         .constrain_to(ctx.content_rect())
         .show(ctx, |ui| {
+            if pop_t < 0.999 {
+                ui.multiply_opacity(pop_t);
+            }
             Frame::new()
                 .fill(pal.card_bg)
                 .corner_radius(CornerRadius::same(12))
@@ -23715,6 +23906,14 @@ fn draw_composer_picker_popover(
                     }
                 });
         });
+    motion::apply_layer_enter_transform(
+        ctx,
+        area_resp.response.layer_id,
+        area_resp.response.rect,
+        pop_t,
+        8.0,
+        0.96,
+    );
 
     let toggle_rect = ctx.data(|d| {
         d.get_temp::<Rect>(Id::unique((
@@ -26723,10 +26922,6 @@ fn parse_bank_transfer_card_info(msg: &DbMessage) -> Option<BankTransferCardDisp
     })
 }
 
-fn is_bank_transfer_card_msg(msg: &DbMessage) -> bool {
-    parse_bank_transfer_card_info(msg).is_some()
-}
-
 fn draw_bank_transfer_card(
     ui: &mut egui::Ui,
     state: &mut AppState,
@@ -27671,10 +27866,6 @@ fn parse_zinstant_card_info(msg: &DbMessage) -> Option<ZInstantCardDisplay> {
         actions,
         carousel_items,
     })
-}
-
-fn is_zinstant_card_msg(msg: &DbMessage) -> bool {
-    parse_zinstant_card_info(msg).is_some()
 }
 
 #[allow(clippy::too_many_arguments)]

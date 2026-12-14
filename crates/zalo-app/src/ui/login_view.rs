@@ -1,3 +1,5 @@
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::time::Duration;
 
 use egui::{
@@ -13,6 +15,7 @@ use crate::state::{AppState, AuthPhase, LoginMethod, UiCommand};
 use crate::theme::{self, ThemeMode, ZaloPalette};
 use crate::ui::avatar;
 use crate::ui::icons::{self, IconKind};
+use crate::ui::motion;
 
 trait OtpFieldExt {
     fn non_empty_str(&self) -> Option<&str>;
@@ -357,34 +360,67 @@ fn draw_card_body(
     qr_size: f32,
     inner_w: f32,
 ) {
+    if matches!(phase, AuthPhase::Authenticated) {
+        return;
+    }
+
+    let method_tag: u8 = match state.password_login.method {
+        LoginMethod::Qr => 0,
+        LoginMethod::PhonePassword => 1,
+        LoginMethod::Enterprise => 2,
+        LoginMethod::ResetPassword => 3,
+        LoginMethod::Register => 4,
+    };
+    let mut hasher = DefaultHasher::new();
+    std::mem::discriminant(phase).hash(&mut hasher);
+    method_tag.hash(&mut hasher);
+    let trigger_key = hasher.finish();
+    let enter_t = motion::enter_t(ui.ctx(), Id::unique("login_card_body_enter"), trigger_key, 0.14);
+    let body_alpha = 0.4 + 0.6 * enter_t;
+
     match phase {
         AuthPhase::Initializing | AuthPhase::ConnectingSession => {
-            draw_restoring_state(ui, state, runtime, pal);
+            ui.scope(|ui| {
+                if body_alpha < 0.999 {
+                    ui.multiply_opacity(body_alpha);
+                }
+                draw_restoring_state(ui, state, runtime, pal);
+            });
         }
         AuthPhase::RestoreNetworkError(msg) => {
-            draw_restore_network_error(ui, state, runtime, pal, msg, inner_w);
+            ui.scope(|ui| {
+                if body_alpha < 0.999 {
+                    ui.multiply_opacity(body_alpha);
+                }
+                draw_restore_network_error(ui, state, runtime, pal, msg, inner_w);
+            });
         }
         AuthPhase::Authenticated => {}
         _ => {
             draw_method_tabs(ui, state, runtime, pal, inner_w);
             ui.add_space(16.0);
-            match state.password_login.method {
-                LoginMethod::Qr => {
-                    draw_qr_phase(ui, state, runtime, pal, phase, qr_size, inner_w);
+            ui.scope(|ui| {
+                if body_alpha < 0.999 {
+                    ui.multiply_opacity(body_alpha);
                 }
-                LoginMethod::PhonePassword => {
-                    draw_password_login(ui, state, runtime, pal, inner_w);
+                match state.password_login.method {
+                    LoginMethod::Qr => {
+                        draw_qr_phase(ui, state, runtime, pal, phase, qr_size, inner_w);
+                    }
+                    LoginMethod::PhonePassword => {
+                        draw_password_login(ui, state, runtime, pal, inner_w);
+                    }
+                    LoginMethod::Enterprise => {
+                        draw_enterprise_login(ui, state, runtime, pal, inner_w);
+                    }
+                    LoginMethod::ResetPassword => {
+                        draw_otp_auth_flow(ui, state, runtime, pal, inner_w, false);
+                    }
+                    LoginMethod::Register => {
+                        draw_otp_auth_flow(ui, state, runtime, pal, inner_w, true);
+                    }
                 }
-                LoginMethod::Enterprise => {
-                    draw_enterprise_login(ui, state, runtime, pal, inner_w);
-                }
-                LoginMethod::ResetPassword => {
-                    draw_otp_auth_flow(ui, state, runtime, pal, inner_w, false);
-                }
-                LoginMethod::Register => {
-                    draw_otp_auth_flow(ui, state, runtime, pal, inner_w, true);
-                }
-            }
+            });
             if !state.account_switch.accounts.is_empty() {
                 draw_saved_accounts_strip(ui, state, runtime, pal, inner_w);
             }
@@ -727,6 +763,7 @@ fn draw_method_tabs(
     inner_w: f32,
 ) {
     let lang = state.settings.ui_language.clone();
+    let dark_surface = theme::resolve_dark_mode(state.theme);
     let tab_row_h = (32.0 * theme::current_font_scale().max(1.0)).round();
     let tabs = [
         (LoginMethod::Qr, tr(&lang, "Mã QR")),
@@ -750,18 +787,10 @@ fn draw_method_tabs(
                 Layout::left_to_right(Align::Center).with_main_wrap(!single_row),
                 |ui| {
                     ui.spacing_mut().item_spacing = Vec2::splat(gap);
+                    let pill_idx = ui.painter().add(egui::Shape::Noop);
+                    let mut active_rect: Option<Rect> = None;
                     for (method, label) in tabs {
                         let active = state.password_login.method == method;
-                        let fill = if active {
-                            pal.card_bg
-                        } else {
-                            Color32::TRANSPARENT
-                        };
-                        let stroke = if active {
-                            Stroke::new(1.0, pal.border)
-                        } else {
-                            Stroke::NONE
-                        };
                         let text = if active {
                             theme::semibold(label, 11.5, pal.accent_blue)
                         } else {
@@ -770,8 +799,8 @@ fn draw_method_tabs(
                         let resp = ui
                             .add(
                                 egui::Button::new(text)
-                                    .fill(fill)
-                                    .stroke(stroke)
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE)
                                     .corner_radius(CornerRadius::same(7))
                                     .min_size(Vec2::new(tab_w, tab_row_h)),
                             )
@@ -779,9 +808,43 @@ fn draw_method_tabs(
                         resp.widget_info(|| {
                             egui::WidgetInfo::labeled(egui::Role::Button, true, label)
                         });
+                        motion::paint_press_feedback(ui, &resp, 7.0, dark_surface);
                         if resp.clicked() && !active {
                             switch_login_method(state, runtime, method);
                         }
+                        if state.password_login.method == method {
+                            active_rect = Some(resp.rect);
+                        }
+                    }
+                    if let Some(target_rect) = active_rect {
+                        let (pill_left, pill_right) = motion::slide_range(
+                            ui.ctx(),
+                            Id::unique("login_method_tab_slide"),
+                            target_rect.left(),
+                            target_rect.right(),
+                            motion::DUR_TAB_SLIDE,
+                        );
+                        let (pill_top, pill_bottom) = motion::slide_range(
+                            ui.ctx(),
+                            Id::unique("login_method_tab_slide_y"),
+                            target_rect.top(),
+                            target_rect.bottom(),
+                            motion::DUR_TAB_SLIDE,
+                        );
+                        let pill_rect = Rect::from_min_max(
+                            pos2(pill_left, pill_top),
+                            pos2(pill_right, pill_bottom),
+                        );
+                        ui.painter().set(
+                            pill_idx,
+                            egui::Shape::Rect(egui::epaint::RectShape::new(
+                                pill_rect,
+                                CornerRadius::same(7),
+                                pal.card_bg,
+                                Stroke::new(1.0, pal.border),
+                                StrokeKind::Inside,
+                            )),
+                        );
                     }
                 },
             );
@@ -2869,18 +2932,20 @@ fn draw_footer_bar(
 }
 
 fn primary_button(ui: &mut egui::Ui, pal: &ZaloPalette, text: &str) -> egui::Response {
-    ui.add(
+    let resp = ui.add(
         egui::Button::new(theme::semibold(text, 13.5, Color32::WHITE))
             .fill(pal.primary_btn_bg)
             .stroke(Stroke::NONE)
             .corner_radius(CornerRadius::same(8))
             .min_size(Vec2::new(144.0, 36.0)),
-    )
-    .on_hover_cursor(CursorIcon::PointingHand)
+    );
+    motion::paint_press_feedback(ui, &resp, 8.0, true);
+    resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 fn secondary_button(ui: &mut egui::Ui, pal: &ZaloPalette, text: &str) -> egui::Response {
-    ui.add(
+    let dark_surface = ui.visuals().dark_mode;
+    let resp = ui.add(
         egui::Button::new(
             RichText::new(text)
                 .size(theme::scaled_size(13.0))
@@ -2890,8 +2955,9 @@ fn secondary_button(ui: &mut egui::Ui, pal: &ZaloPalette, text: &str) -> egui::R
         .stroke(Stroke::new(1.0, pal.border))
         .corner_radius(CornerRadius::same(8))
         .min_size(Vec2::new(144.0, 36.0)),
-    )
-    .on_hover_cursor(CursorIcon::PointingHand)
+    );
+    motion::paint_press_feedback(ui, &resp, 8.0, dark_surface);
+    resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 fn full_primary_button(
@@ -2931,7 +2997,8 @@ fn full_secondary_button(
     width: f32,
     text: &str,
 ) -> egui::Response {
-    ui.add(
+    let dark_surface = ui.visuals().dark_mode;
+    let resp = ui.add(
         egui::Button::new(
             RichText::new(text)
                 .size(theme::scaled_size(13.0))
@@ -2941,8 +3008,9 @@ fn full_secondary_button(
         .stroke(Stroke::new(1.0, pal.border))
         .corner_radius(CornerRadius::same(8))
         .min_size(Vec2::new(width, 36.0)),
-    )
-    .on_hover_cursor(CursorIcon::PointingHand)
+    );
+    motion::paint_press_feedback(ui, &resp, 8.0, dark_surface);
+    resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 #[cfg(test)]

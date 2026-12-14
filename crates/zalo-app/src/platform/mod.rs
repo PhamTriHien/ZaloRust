@@ -2627,7 +2627,8 @@ pub use windows::{
     clear_toast_notifications_for_group, detect_windows_system_proxy,
     ensure_start_menu_aumid_shortcut, find_window_hwnd_by_title_for_current_pid,
     flash_taskbar_window, init_toast_com_activator, init_tray_icon, is_main_window_foreground,
-    is_system_dark_mode, is_windows_high_contrast, is_zalo_uri_protocol_registered,
+    is_os_animations_enabled, is_system_dark_mode, is_windows_high_contrast,
+    is_zalo_uri_protocol_registered,
     list_windows_recent_files, load_vietnamese_fonts, notify_friend_request_toast,
     notify_incoming_message, notify_incoming_message_for_thread,
     notify_incoming_message_for_thread_with_media, notify_incoming_message_for_thread_with_options,
@@ -2950,6 +2951,11 @@ pub fn is_system_dark_mode() -> bool {
 #[cfg(not(windows))]
 pub fn is_windows_high_contrast() -> bool {
     false
+}
+
+#[cfg(not(windows))]
+pub fn is_os_animations_enabled() -> bool {
+    true
 }
 
 #[cfg(not(windows))]

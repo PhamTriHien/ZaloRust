@@ -27,6 +27,7 @@ use crate::state::{
 use crate::theme::{self, FONT_BOLD, FONT_SEMIBOLD, ZaloPalette};
 use crate::ui::avatar;
 use crate::ui::icons::{self, IconKind};
+use crate::ui::motion;
 use crate::ui::right_drawer::{self, TTL_OPTIONS, format_ttl_label};
 
 const SEARCH_FRIENDS_INITIAL: usize = 10;
@@ -190,11 +191,11 @@ fn normalize_ts_ms(raw_ts: i64) -> i64 {
     }
 }
 
-fn conv_is_oa(state: &AppState, conv: &DbConversation) -> bool {
+fn conv_is_oa(ctx: &egui::Context, state: &AppState, conv: &DbConversation) -> bool {
     if conv.thread_type != thread_type::USER || conv.is_cloud {
         return false;
     }
-    if conv_is_oa_verified(state, &conv.thread_id) {
+    if conv_is_oa_verified_cached(ctx, state, &conv.thread_id) {
         return true;
     }
     state
@@ -420,6 +421,7 @@ pub(crate) fn conv_matches_filter(
     }
 }
 
+#[cfg(test)]
 fn conv_filter_unread_count(state: &AppState, filter: ConvFilter, hidden_unlocked: bool) -> i32 {
     if filter == ConvFilter::Hidden && !hidden_unlocked {
         return 0;
@@ -558,7 +560,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, runtime: &RuntimeHandle) {
                                 hidden_unlocked,
                             ),
                             ConvExtraFilter::AllCombined => !conv_ref.is_hidden,
-                            ConvExtraFilter::Oa => !conv_ref.is_hidden && conv_is_oa(state, conv_ref),
+                            ConvExtraFilter::Oa => {
+                                !conv_ref.is_hidden && conv_is_oa(ui.ctx(), state, conv_ref)
+                            }
                             ConvExtraFilter::Mentions => {
                                 !conv_ref.is_hidden
                                     && conv_ref.thread_type == thread_type::GROUP
@@ -650,31 +654,27 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, runtime: &RuntimeHandle) {
                     let row_h = conv_row_height();
                     let row_avail_w = ui.available_width();
                     for idx in main_indices {
-                        let is_selected_scroll = state.scroll_to_selected_conv && {
-                            let conv = &state.conversations[idx];
-                            state.selected_thread.as_ref().is_some_and(|s| {
-                                s.thread_id == conv.thread_id && s.db_type() == conv.thread_type
-                            })
-                        };
                         let expected_rect =
                             Rect::from_min_size(ui.cursor().min, Vec2::new(row_avail_w, row_h));
                         let visible = ui.is_rect_visible(expected_rect.expand(row_h));
-                        let (thread_id, thread_type_val) = {
+                        let (is_selected_scroll, popup_open) = {
                             let conv = &state.conversations[idx];
-                            (conv.thread_id.clone(), conv.thread_type)
+                            let is_sel = state.scroll_to_selected_conv
+                                && state.selected_thread.as_ref().is_some_and(|s| {
+                                    s.thread_id == conv.thread_id && s.db_type() == conv.thread_type
+                                });
+                            let more_popup_id = ui
+                                .scope_id()
+                                .with((&conv.thread_id, conv.thread_type))
+                                .with(("conv_more_popup", &conv.thread_id, conv.thread_type));
+                            (is_sel, Popup::is_id_open(ui.ctx(), more_popup_id))
                         };
-                        ui.push_id((&thread_id, thread_type_val), |ui| {
-                            let more_popup_id = ui.make_persistent_id((
-                                "conv_more_popup",
-                                &thread_id,
-                                thread_type_val,
-                            ));
-                            let popup_open = Popup::is_id_open(ui.ctx(), more_popup_id);
-                            if !is_selected_scroll && !popup_open && !visible {
-                                ui.allocate_space(Vec2::new(row_avail_w, row_h));
-                                return;
-                            }
-                            let conv = state.conversations[idx].clone();
+                        if !is_selected_scroll && !popup_open && !visible {
+                            ui.allocate_space(Vec2::new(row_avail_w, row_h));
+                            continue;
+                        }
+                        let conv = state.conversations[idx].clone();
+                        ui.push_id((&conv.thread_id, conv.thread_type), |ui| {
                             draw_conversation_row(ui, state, runtime, &pal, &conv);
                         });
                     }
@@ -1567,27 +1567,55 @@ fn draw_filter_tabs(
     }
     let now_ms = Utc::now().timestamp_millis();
     let hidden_unlocked = state.is_hidden_unlocked(now_ms);
-    let has_unread = state
-        .conversations
-        .iter()
-        .any(|c| conv_matches_filter(state, c, ConvFilter::Unread, hidden_unlocked));
-    let unread_count = conv_filter_unread_count(state, ConvFilter::Unread, hidden_unlocked);
-    let groups_unread = conv_filter_unread_count(state, ConvFilter::Groups, hidden_unlocked);
-    let strangers_unread = conv_filter_unread_count(state, ConvFilter::Strangers, hidden_unlocked);
-    let hidden_unread = conv_filter_unread_count(state, ConvFilter::Hidden, hidden_unlocked);
-    let other_unread = conv_filter_unread_count(state, ConvFilter::Other, hidden_unlocked);
-    let oa_unread: i32 = state
-        .conversations
-        .iter()
-        .filter(|c| !c.is_hidden && conv_is_oa(state, c) && c.unread_count > 0 && !c.is_muted)
-        .map(|c| c.unread_count.max(0))
-        .sum();
-    let mentions_unread: i64 = state
-        .conversations
-        .iter()
-        .filter(|c| !c.is_hidden && c.thread_type == thread_type::GROUP && c.unread_mentions > 0)
-        .map(|c| c.unread_mentions.max(0))
-        .sum();
+    let more_popup_id = ui.make_persistent_id("conv_filter_more_popup");
+    let more_popup_open = Popup::is_id_open(ui.ctx(), more_popup_id);
+    let archived_enabled = state.settings.archived_chat_status;
+
+    let mut has_unread = false;
+    let mut unread_count = 0_i32;
+    let mut other_unread = 0_i32;
+    let mut groups_unread = 0_i32;
+    let mut strangers_unread = 0_i32;
+    let mut hidden_unread = 0_i32;
+    let mut oa_unread = 0_i32;
+    let mut mentions_unread = 0_i64;
+    for c in &state.conversations {
+        if conv_matches_filter(state, c, ConvFilter::Unread, hidden_unlocked) {
+            has_unread = true;
+            if !c.is_muted {
+                unread_count = unread_count.saturating_add(c.unread_count.max(0));
+            }
+        }
+        if archived_enabled
+            && !c.is_muted
+            && c.unread_count > 0
+            && conv_matches_filter(state, c, ConvFilter::Other, hidden_unlocked)
+        {
+            other_unread = other_unread.saturating_add(c.unread_count.max(0));
+        }
+        if more_popup_open {
+            if !c.is_hidden && c.thread_type == thread_type::GROUP && c.unread_mentions > 0 {
+                mentions_unread += c.unread_mentions.max(0);
+            }
+            if c.unread_count > 0 && !c.is_muted {
+                let count = c.unread_count.max(0);
+                if conv_matches_filter(state, c, ConvFilter::Groups, hidden_unlocked) {
+                    groups_unread = groups_unread.saturating_add(count);
+                }
+                if conv_matches_filter(state, c, ConvFilter::Strangers, hidden_unlocked) {
+                    strangers_unread = strangers_unread.saturating_add(count);
+                }
+                if hidden_unlocked
+                    && conv_matches_filter(state, c, ConvFilter::Hidden, hidden_unlocked)
+                {
+                    hidden_unread = hidden_unread.saturating_add(count);
+                }
+                if !c.is_hidden && conv_is_oa(ui.ctx(), state, c) {
+                    oa_unread = oa_unread.saturating_add(count);
+                }
+            }
+        }
+    }
     let mentions_unread: i32 = i32::try_from(mentions_unread).unwrap_or(i32::MAX);
 
     let active_labels = sync_and_prune_selected_labels(state);
@@ -1615,19 +1643,18 @@ fn draw_filter_tabs(
         .inner_margin(Margin::symmetric(horiz_pad, 4))
         .show(ui, |ui| {
             let icon_box = 24.0;
+            let mut active_tab_rect: Option<Rect> = None;
             ui.spacing_mut().button_padding = Vec2::new(4.0, 2.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(if panel_w < 285.0 { 5.0 } else { 8.0 }, 4.0);
 
-                if filter_tab(
-                    ui,
-                    pal,
-                    tr(&lang, "Ưu tiên"),
-                    extra_filter == ConvExtraFilter::None && state.conv_filter == ConvFilter::Priority,
-                    tab_px,
-                )
-                .clicked()
-                {
+                let pri_selected = extra_filter == ConvExtraFilter::None
+                    && state.conv_filter == ConvFilter::Priority;
+                let pri_resp = filter_tab(ui, pal, tr(&lang, "Ưu tiên"), pri_selected, tab_px);
+                if pri_selected {
+                    active_tab_rect = Some(pri_resp.rect);
+                }
+                if pri_resp.clicked() {
                     state.conv_filter = ConvFilter::Priority;
                     extra_filter = ConvExtraFilter::None;
                 }
@@ -1641,14 +1668,13 @@ fn draw_filter_tabs(
                     } else {
                         other_base.to_string()
                     };
-                    let mut other_resp = filter_tab(
-                        ui,
-                        pal,
-                        &other_label,
-                        extra_filter == ConvExtraFilter::None
-                            && state.conv_filter == ConvFilter::Other,
-                        tab_px,
-                    );
+                    let other_selected = extra_filter == ConvExtraFilter::None
+                        && state.conv_filter == ConvFilter::Other;
+                    let mut other_resp =
+                        filter_tab(ui, pal, &other_label, other_selected, tab_px);
+                    if other_selected {
+                        active_tab_rect = Some(other_resp.rect);
+                    }
                     if other_unread > 0 {
                         other_resp = other_resp.on_hover_text(format!(
                             "{} ({other_unread} {})",
@@ -1661,15 +1687,12 @@ fn draw_filter_tabs(
                         extra_filter = ConvExtraFilter::None;
                     }
 
-                    if filter_tab(
-                        ui,
-                        pal,
-                        tr(&lang, "Tất cả"),
-                        extra_filter == ConvExtraFilter::AllCombined,
-                        tab_px,
-                    )
-                    .clicked()
-                    {
+                    let all_selected = extra_filter == ConvExtraFilter::AllCombined;
+                    let all_resp = filter_tab(ui, pal, tr(&lang, "Tất cả"), all_selected, tab_px);
+                    if all_selected {
+                        active_tab_rect = Some(all_resp.rect);
+                    }
+                    if all_resp.clicked() {
                         state.conv_filter = ConvFilter::Priority;
                         extra_filter = ConvExtraFilter::AllCombined;
                     }
@@ -1683,15 +1706,14 @@ fn draw_filter_tabs(
                 } else {
                     unread_base.to_string()
                 };
-                if filter_tab(
-                    ui,
-                    pal,
-                    &unread_label,
-                    extra_filter == ConvExtraFilter::None && state.conv_filter == ConvFilter::Unread,
-                    tab_px,
-                )
-                .clicked()
-                {
+                let unread_selected =
+                    extra_filter == ConvExtraFilter::None && state.conv_filter == ConvFilter::Unread;
+                let unread_resp =
+                    filter_tab(ui, pal, &unread_label, unread_selected, tab_px);
+                if unread_selected {
+                    active_tab_rect = Some(unread_resp.rect);
+                }
+                if unread_resp.clicked() {
                     state.conv_filter = ConvFilter::Unread;
                     extra_filter = ConvExtraFilter::None;
                 }
@@ -1733,6 +1755,7 @@ fn draw_filter_tabs(
                         egui::WidgetInfo::labeled(egui::Role::Button, true, more_tip)
                     });
                     Popup::menu(&more_resp)
+                        .id(more_popup_id)
                         .frame(menu_frame(ui, pal, dark))
                         .width(248.0)
                         .show(|ui| {
@@ -2252,6 +2275,20 @@ fn draw_filter_tabs(
                     ui.ctx().data_mut(|d| d.insert_temp(label_crud_id, crud));
                 });
             });
+            if let Some(active_rect) = active_tab_rect {
+                let (slide_l, slide_r) = motion::slide_range(
+                    ui.ctx(),
+                    egui::Id::unique("conv_filter_tab_line"),
+                    active_rect.left(),
+                    active_rect.right(),
+                    motion::DUR_TAB_SLIDE,
+                );
+                ui.painter().hline(
+                    slide_l..=slide_r,
+                    active_rect.bottom() - 1.0,
+                    Stroke::new(2.0, pal.accent_blue),
+                );
+            }
         });
 
     let secondary_filter_info: Option<(&str, Color32)> = match extra_filter {
@@ -2503,9 +2540,21 @@ fn menu_action_row(
     };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, 28.0), sense);
     if ui.is_rect_visible(rect) {
-        if enabled && resp.hovered() {
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(4), pal.hover_bg);
+        if enabled {
+            let hov = motion::hover_t(ui.ctx(), resp.id, resp.hovered());
+            let prs = motion::press_t(ui.ctx(), resp.id, resp.is_pointer_button_down_on());
+            let hover_fill = motion::lerp_color(Color32::TRANSPARENT, pal.hover_bg, hov);
+            let bg = motion::lerp_color(hover_fill, pal.selected_bg, prs * 0.7);
+            if bg != Color32::TRANSPARENT {
+                ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
+            }
+            motion::paint_click_ripple(
+                ui,
+                &resp,
+                rect,
+                4.0,
+                color_override.unwrap_or(pal.accent_blue),
+            );
         }
         let fg = if !enabled {
             pal.text_muted
@@ -2552,10 +2601,14 @@ fn label_menu_row_with_badge(
     let avail_w = ui.available_width().max(160.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, 28.0), Sense::click());
     if ui.is_rect_visible(rect) {
-        if resp.hovered() {
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(4), pal.hover_bg);
+        let hov = motion::hover_t(ui.ctx(), resp.id, resp.hovered());
+        let prs = motion::press_t(ui.ctx(), resp.id, resp.is_pointer_button_down_on());
+        let hover_fill = motion::lerp_color(Color32::TRANSPARENT, pal.hover_bg, hov);
+        let bg = motion::lerp_color(hover_fill, pal.selected_bg, prs * 0.7);
+        if bg != Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
         }
+        motion::paint_click_ripple(ui, &resp, rect, 4.0, pal.accent_blue);
         let inner = rect.shrink2(Vec2::new(8.0, 0.0));
         let mut row_ui = ui.new_child(
             UiBuilder::new()
@@ -2637,26 +2690,68 @@ fn filter_tab(
     selected: bool,
     font_size: f32,
 ) -> egui::Response {
-    let text_color = if selected {
-        pal.accent_blue
-    } else {
-        pal.text_secondary
-    };
     let font_id = if selected {
         FontId::new(font_size, FontFamily::Name(FONT_SEMIBOLD.into()))
     } else {
         FontId::new(font_size, FontFamily::Proportional)
     };
-    let text = RichText::new(label).font(font_id).color(text_color);
-    let resp = ui
-        .add(egui::Button::new(text).frame(false).min_size(Vec2::new(24.0, 24.0)))
-        .on_hover_cursor(CursorIcon::PointingHand);
-    if selected {
-        let y = resp.rect.bottom() - 1.0;
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font_id, pal.text_secondary);
+    let pad = ui.spacing().button_padding;
+    let size = Vec2::new(
+        (galley.size().x + pad.x * 2.0).max(24.0),
+        (galley.size().y + pad.y * 2.0).max(24.0),
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hov = motion::hover_t(ui.ctx(), resp.id, resp.hovered());
+        let prs = motion::press_t(ui.ctx(), resp.id, resp.is_pointer_button_down_on());
+        let act = motion::bool_t(
+            ui.ctx(),
+            resp.id.with("act"),
+            selected,
+            motion::DUR_TAB_SLIDE,
+            motion::ease_out_cubic,
+        );
+        let idle_or_hover = motion::lerp_color(pal.text_secondary, pal.text_primary, hov);
+        let text_color = motion::lerp_color(idle_or_hover, pal.accent_blue, act);
+
+        let bg_rect = rect.shrink2(Vec2::new(1.0, 1.0));
+        if hov > 0.005 && !selected {
+            ui.painter().rect_filled(
+                bg_rect,
+                CornerRadius::same(6),
+                pal.hover_bg.gamma_multiply(hov * 0.75),
+            );
+        }
+        if prs > 0.005 {
+            let press_rect = motion::scale_rect_center(bg_rect, 1.0 - prs * 0.03);
+            ui.painter().rect_filled(
+                press_rect,
+                CornerRadius::same(6),
+                pal.selected_bg.gamma_multiply(prs * 0.55),
+            );
+        }
+        motion::paint_click_ripple(ui, &resp, bg_rect, 6.0, pal.accent_blue);
+
+        let text_pos = Pos2::new(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
         ui.painter()
-            .hline(resp.rect.x_range(), y, Stroke::new(2.0, pal.accent_blue));
+            .galley_with_override_text_color(text_pos, galley, text_color);
+        if resp.has_focus() {
+            ui.painter().rect_stroke(
+                rect.expand(1.0),
+                CornerRadius::same(7),
+                Stroke::new(2.0, ui.visuals().selection.bg_fill),
+                StrokeKind::Outside,
+            );
+        }
     }
-    resp
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 fn is_raw_bubble_placeholder(s: &str) -> bool {
@@ -3693,7 +3788,7 @@ fn draw_global_search_results(
         Vec::new()
     };
     friend_hits
-        .sort_by_key(|u| fold_vietnamese(&state.user_display_label(&u.uid, &u.display_name)));
+        .sort_by_cached_key(|u| fold_vietnamese(&state.user_display_label(&u.uid, &u.display_name)));
     let friend_hit_ids: HashSet<String> = friend_hits.iter().map(|u| u.uid.clone()).collect();
 
     let mut group_hits: Vec<DbGroup> = if ui_state.category == SearchCategoryFilter::All {
@@ -3713,7 +3808,7 @@ fn draw_global_search_results(
     } else {
         Vec::new()
     };
-    group_hits.sort_by_key(|g| fold_vietnamese(&g.name));
+    group_hits.sort_by_cached_key(|g| fold_vietnamese(&g.name));
 
     let custom_date = ui
         .ctx()
@@ -4857,7 +4952,20 @@ fn resolve_conv_last_sender(state: &AppState, conv: &DbConversation) -> String {
     raw_sender.to_string()
 }
 
+#[cfg(test)]
 fn format_conv_preview(state: &AppState, conv: &DbConversation) -> String {
+    if conv.last_msg_preview.is_empty() {
+        return String::new();
+    }
+    let sender = resolve_conv_last_sender(state, conv);
+    format_conv_preview_with_sender(state, conv, &sender)
+}
+
+fn format_conv_preview_with_sender(
+    state: &AppState,
+    conv: &DbConversation,
+    sender: &str,
+) -> String {
     let lang = &state.settings.ui_language;
     let raw: String = conv
         .last_msg_preview
@@ -4894,12 +5002,11 @@ fn format_conv_preview(state: &AppState, conv: &DbConversation) -> String {
     } else {
         raw
     };
-    let sender = resolve_conv_last_sender(state, conv);
     if sender == "Bạn" {
         format!("{}: {body}", tr(lang, "Bạn"))
     } else if conv.thread_type == thread_type::GROUP
         && !sender.is_empty()
-        && !looks_like_numeric_uid(&sender)
+        && !looks_like_numeric_uid(sender)
     {
         format!("{sender}: {body}")
     } else {
@@ -4925,33 +5032,54 @@ fn conv_is_oa_verified(state: &AppState, uid: &str) -> bool {
         }
     }
     let tmap_key = AppState::thread_map_key(uid, ThreadType::User);
-    state
-        .messages_by_thread
-        .get(&tmap_key)
-        .is_some_and(|msgs| {
-            msgs.iter().any(|m| {
-                serde_json::from_str::<serde_json::Value>(&m.extra_json)
-                    .ok()
-                    .is_some_and(|val| {
-                        let oa = val
-                            .get("oaInfo")
-                            .or_else(|| val.get("propertyExt").and_then(|p| p.get("oaInfo")));
-                        oa.is_some_and(|o| {
-                            o.get("isVerified").and_then(|v| v.as_bool()).unwrap_or(false)
-                                || o.get("verified").and_then(|v| v.as_bool()).unwrap_or(false)
-                                || o.get("accountType")
-                                    .or_else(|| o.get("account_type"))
-                                    .and_then(|v| v.as_i64())
-                                    .is_some_and(|t| zalo_proto::is_oa_verified_type(t as i32))
-                        }) || val
-                            .get("accountType")
-                            .or_else(|| val.get("account_type"))
-                            .or_else(|| val.get("propertyExt").and_then(|p| p.get("accountType")))
-                            .and_then(|v| v.as_i64())
-                            .is_some_and(|t| zalo_proto::is_oa_verified_type(t as i32))
-                    })
-            })
-        })
+    let Some(msgs) = state.messages_by_thread.get(&tmap_key) else {
+        return false;
+    };
+    for m in msgs {
+        if !m.extra_json.contains("oaInfo")
+            && !m.extra_json.contains("accountType")
+            && !m.extra_json.contains("account_type")
+        {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&m.extra_json) {
+            let oa = val
+                .get("oaInfo")
+                .or_else(|| val.get("propertyExt").and_then(|p| p.get("oaInfo")));
+            let matched = oa.is_some_and(|o| {
+                o.get("isVerified").and_then(|v| v.as_bool()).unwrap_or(false)
+                    || o.get("verified").and_then(|v| v.as_bool()).unwrap_or(false)
+                    || o.get("accountType")
+                        .or_else(|| o.get("account_type"))
+                        .and_then(|v| v.as_i64())
+                        .is_some_and(|t| zalo_proto::is_oa_verified_type(t as i32))
+            }) || val
+                .get("accountType")
+                .or_else(|| val.get("account_type"))
+                .or_else(|| val.get("propertyExt").and_then(|p| p.get("accountType")))
+                .and_then(|v| v.as_i64())
+                .is_some_and(|t| zalo_proto::is_oa_verified_type(t as i32));
+            if matched {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn conv_is_oa_verified_cached(ctx: &egui::Context, state: &AppState, uid: &str) -> bool {
+    let tmap_key = AppState::thread_map_key(uid, ThreadType::User);
+    let rev_key = (state.users.len(), state.thread_msg_rev(&tmap_key));
+    let cache_id = egui::Id::unique(("conv_oa_ver_cache", uid));
+    if let Some((cached_users_len, cached_rev, verified)) =
+        ctx.data(|d| d.get_temp::<(usize, u64, bool)>(cache_id))
+        && (cached_users_len, cached_rev) == rev_key
+    {
+        return verified;
+    }
+    let verified = conv_is_oa_verified(state, uid);
+    ctx.data_mut(|d| d.insert_temp(cache_id, (rev_key.0, rev_key.1, verified)));
+    verified
 }
 
 pub(crate) struct PreparedStatusPill {
@@ -5134,32 +5262,39 @@ fn typing_preview_label(
 }
 
 fn ensure_group_collage_textures(state: &mut AppState, runtime: &RuntimeHandle, group_id: &str) {
-    let Some(group) = state.groups.get(group_id).cloned() else {
-        return;
+    let tiles: Vec<(String, String)> = {
+        let Some(group) = state.groups.get(group_id) else {
+            return;
+        };
+        let mut seen: HashSet<&str> = HashSet::with_capacity(4);
+        let mut items: Vec<(String, String)> = Vec::with_capacity(4);
+        for member in &group.members {
+            if !member.uid.is_empty() && seen.insert(member.uid.as_str()) {
+                let url = if !member.avatar.is_empty() {
+                    member.avatar.as_str()
+                } else {
+                    state.resolve_avatar_url(&member.uid).unwrap_or("")
+                };
+                items.push((member.uid.clone(), url.to_string()));
+                if items.len() == 4 {
+                    break;
+                }
+            }
+        }
+        if items.len() < 4 {
+            for uid in &group.member_ids {
+                if !uid.is_empty() && seen.insert(uid.as_str()) {
+                    let url = state.resolve_avatar_url(uid).unwrap_or("");
+                    items.push((uid.clone(), url.to_string()));
+                    if items.len() == 4 {
+                        break;
+                    }
+                }
+            }
+        }
+        items
     };
-    let mut seen = HashSet::new();
-    let mut ordered_uids = Vec::new();
-    for member in &group.members {
-        if !member.uid.is_empty() && seen.insert(member.uid.clone()) {
-            ordered_uids.push(member.uid.clone());
-        }
-    }
-    for uid in &group.member_ids {
-        if !uid.is_empty() && seen.insert(uid.clone()) {
-            ordered_uids.push(uid.clone());
-        }
-    }
-    for uid in ordered_uids.into_iter().take(4) {
-        let member_avt = group
-            .members
-            .iter()
-            .find(|m| m.uid == uid)
-            .map(|m| m.avatar.as_str())
-            .filter(|s| !s.is_empty());
-        let url = member_avt
-            .or_else(|| state.resolve_avatar_url(&uid))
-            .unwrap_or("")
-            .to_string();
+    for (_uid, url) in tiles {
         if !url.is_empty() {
             let key = avatar::image_key_for_url("avt", &url);
             let _ = avatar::ensure_image_texture(state, runtime, &key, &url);
@@ -5251,7 +5386,8 @@ fn draw_conversation_row_inner(
                     .users
                     .get(&conv.thread_id)
                     .is_some_and(|u| u.is_close_friend));
-        let is_oa_verified = is_direct_user && conv_is_oa_verified(state, &conv.thread_id);
+        let is_oa_verified =
+            is_direct_user && conv_is_oa_verified_cached(ui.ctx(), state, &conv.thread_id);
         let status_badges: Vec<UserStatusBadge> = if is_direct_user {
             let verified_lbl = tr(&lang, "Đã xác thực");
             let oa_lbl = tr(&lang, "Official Account");
@@ -5577,9 +5713,18 @@ fn draw_conversation_row_inner(
             } else {
                 conv.last_msg_sender.trim()
             };
-            if conv.thread_type == thread_type::GROUP
-                && looks_like_numeric_uid(missing_uid_cand)
-                && looks_like_numeric_uid(&resolve_conv_last_sender(state, conv))
+            let need_group_sender_check = conv.thread_type == thread_type::GROUP
+                && looks_like_numeric_uid(missing_uid_cand);
+            let need_plain_preview = typing_text.is_none()
+                && draft_summary.is_none()
+                && !conv.last_msg_preview.is_empty();
+            let last_sender = if need_group_sender_check || need_plain_preview {
+                Some(resolve_conv_last_sender(state, conv))
+            } else {
+                None
+            };
+            if need_group_sender_check
+                && last_sender.as_deref().is_some_and(looks_like_numeric_uid)
             {
                 let missing_uid = missing_uid_cand.to_string();
                 let req_id = egui::Id::unique("conv_sender_fetch_requested");
@@ -5718,23 +5863,34 @@ fn draw_conversation_row_inner(
 
                 let rem_w = ui.available_width().max(20.0);
                 let preview_px = theme::scaled_size(12.5);
-                let preview_a11y = if let Some(typing_lbl) = typing_text.as_deref() {
-                    typing_lbl.to_string()
-                } else if let Some(draft_text) = draft_summary.as_deref() {
-                    format!("{} {draft_text}", tr(&lang, "[Chưa gửi]"))
+                let plain_preview = if typing_text.is_none() && draft_summary.is_none() {
+                    Some(format_conv_preview_with_sender(
+                        state,
+                        conv,
+                        last_sender.as_deref().unwrap_or(""),
+                    ))
                 } else {
-                    format_conv_preview(state, conv)
+                    None
                 };
-                let mut a11y_parts = vec![title.clone()];
+                let preview_a11y: std::borrow::Cow<'_, str> =
+                    if let Some(typing_lbl) = typing_text.as_deref() {
+                        std::borrow::Cow::Borrowed(typing_lbl)
+                    } else if let Some(draft_text) = draft_summary.as_deref() {
+                        std::borrow::Cow::Owned(format!(
+                            "{} {draft_text}",
+                            tr(&lang, "[Chưa gửi]")
+                        ))
+                    } else {
+                        std::borrow::Cow::Borrowed(plain_preview.as_deref().unwrap_or(""))
+                    };
+                let mut a11y_parts = vec![title.as_str()];
+                let unread_a11y;
                 if conv.unread_count > 0 {
-                    a11y_parts.push(format!(
-                        "{} {}",
-                        conv.unread_count,
-                        tr(&lang, "tin chưa đọc")
-                    ));
+                    unread_a11y = format!("{} {}", conv.unread_count, tr(&lang, "tin chưa đọc"));
+                    a11y_parts.push(unread_a11y.as_str());
                 }
                 if !preview_a11y.is_empty() {
-                    a11y_parts.push(preview_a11y);
+                    a11y_parts.push(preview_a11y.as_ref());
                 }
                 a11y_label = a11y_parts.join(" — ");
 
@@ -5775,7 +5931,7 @@ fn draw_conversation_row_inner(
                             );
                             ui.add(Label::new(job).selectable(false).truncate());
                         } else {
-                            let preview = format_conv_preview(state, conv);
+                            let preview = plain_preview.unwrap_or_default();
                             let preview_rt = if conv.unread_count > 0 {
                                 theme::semibold(preview, 12.5, pal.text_primary)
                             } else {
@@ -5788,27 +5944,42 @@ fn draw_conversation_row_inner(
             });
         });
 
-        let bg_color = if is_drop_target || is_selected {
-            Some(pal.selected_bg)
-        } else if resp.hovered()
-            || pointer_in_row
-            || resp.context_menu_opened()
-            || more_popup_open
-            || kbd_focused
-        {
-            Some(pal.hover_bg)
-        } else if conv.is_pinned {
-            Some(pal.pinned_bg)
+        let hov = motion::hover_t(
+            ui.ctx(),
+            resp.id,
+            resp.hovered()
+                || pointer_in_row
+                || resp.context_menu_opened()
+                || more_popup_open
+                || kbd_focused,
+        );
+        let prs = motion::press_t(
+            ui.ctx(),
+            resp.id,
+            resp.is_pointer_button_down_on() && !more_btn_hovered,
+        );
+        let sel_t = motion::bool_t(
+            ui.ctx(),
+            resp.id.with("sel"),
+            is_selected || is_drop_target,
+            motion::DUR_HOVER,
+            motion::ease_out_cubic,
+        );
+        let base_bg = if conv.is_pinned {
+            pal.pinned_bg
         } else {
-            None
+            Color32::TRANSPARENT
         };
-        let highlight_rect = row_rect.shrink2(Vec2::new(4.0, 1.0));
-        if let Some(fill) = bg_color {
+        let hover_blend = motion::lerp_color(base_bg, pal.hover_bg, hov);
+        let bg_color = motion::lerp_color(hover_blend, pal.selected_bg, sel_t.max(prs * 0.6));
+        let highlight_rect = row_rect.shrink2(Vec2::new(4.0, 1.0)).shrink(prs * 0.8);
+        if bg_color != Color32::TRANSPARENT {
             ui.painter().set(
                 bg_idx,
-                egui::Shape::rect_filled(highlight_rect, CornerRadius::same(8), fill),
+                egui::Shape::rect_filled(highlight_rect, CornerRadius::same(8), bg_color),
             );
         }
+        motion::paint_click_ripple(ui, &resp, highlight_rect, 8.0, pal.accent_blue);
         if is_drop_target {
             ui.painter().rect_stroke(
                 highlight_rect,

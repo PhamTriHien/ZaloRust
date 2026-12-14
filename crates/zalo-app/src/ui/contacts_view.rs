@@ -27,6 +27,7 @@ use crate::ui::conversation_list::{
     resolve_conv_emoji_status,
 };
 use crate::ui::icons::{self, IconKind};
+use crate::ui::motion;
 use crate::ui::right_drawer;
 
 const HEADER_HEIGHT: f32 = 64.0;
@@ -219,6 +220,16 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, runtime: &RuntimeHandle) {
                 d.insert_temp(sort_desc_id, sort_desc);
                 d.insert_temp(grp_sort_id, group_sort);
             });
+
+            let detail_t = motion::enter_t(
+                ui.ctx(),
+                egui::Id::unique("contacts_detail_pane_enter"),
+                state.contacts_tab as u64,
+                0.14,
+            );
+            if detail_t < 0.999 {
+                ui.multiply_opacity(0.4 + 0.6 * detail_t);
+            }
 
             if state.contacts_tab == ContactsSubTab::Friends {
                 let body_rect = ui.available_rect_before_wrap();
@@ -465,9 +476,18 @@ fn draw_sidebar_nav(
         ),
     ];
 
+    let mut first_top: Option<f32> = None;
+    let mut active_rect: Option<Rect> = None;
     for (tab, icon, label, badge_count) in items {
         let active = state.contacts_tab == tab;
-        if draw_sidebar_nav_item(ui, pal, icon, &label, active, badge_count).clicked() {
+        let item_resp = draw_sidebar_nav_item(ui, pal, icon, &label, active, badge_count);
+        if first_top.is_none() {
+            first_top = Some(item_resp.rect.top());
+        }
+        if active {
+            active_rect = Some(item_resp.rect);
+        }
+        if item_resp.clicked() {
             let switched = state.contacts_tab != tab;
             state.contacts_tab = tab;
             if tab == ContactsSubTab::GroupInvites {
@@ -480,6 +500,24 @@ fn draw_sidebar_nav(
                 state.friend_requests_loading = true;
                 runtime.send(UiCommand::LoadFriendRequests);
             }
+        }
+    }
+    if let (Some(base_top), Some(target_rect)) = (first_top, active_rect) {
+        let rel_y = target_rect.center().y - base_top;
+        let slid_rel_y = motion::slide_f32(
+            ui.ctx(),
+            egui::Id::unique("contacts_sidebar_tab_pill_y"),
+            rel_y,
+            motion::DUR_TAB_SLIDE,
+        );
+        let pill_h = 22.0_f32.min((target_rect.height() - 12.0).max(12.0));
+        let pill_rect = Rect::from_min_size(
+            Pos2::new(target_rect.left() + 2.0, base_top + slid_rel_y - pill_h * 0.5),
+            Vec2::new(3.0, pill_h),
+        );
+        if ui.is_rect_visible(pill_rect) {
+            ui.painter()
+                .rect_filled(pill_rect, CornerRadius::same(2), pal.accent_blue);
         }
     }
 }
@@ -496,16 +534,39 @@ fn draw_sidebar_nav_item(
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, 48.0), Sense::click());
 
     if ui.is_rect_visible(rect) {
-        let bg = if active {
-            pal.selected_bg
-        } else if resp.hovered() {
-            pal.hover_bg
+        let hov = motion::hover_t(ui.ctx(), resp.id, resp.hovered());
+        let prs = motion::press_t(ui.ctx(), resp.id, resp.is_pointer_button_down_on());
+        let act = motion::bool_t(
+            ui.ctx(),
+            resp.id.with("m_act"),
+            active,
+            motion::DUR_HOVER,
+            motion::ease_out_cubic,
+        );
+        let rest_bg = motion::lerp_color(Color32::TRANSPARENT, pal.hover_bg, hov);
+        let mut bg = motion::lerp_color(rest_bg, pal.selected_bg, act);
+        if prs > 0.005 {
+            let overlay = if pal.sidebar_bg.r() < 128 {
+                Color32::WHITE
+            } else {
+                Color32::BLACK
+            };
+            bg = motion::lerp_color(bg, overlay.gamma_multiply(0.14), prs * 0.45);
+        }
+        let paint_rect = if prs > 0.005 {
+            motion::scale_rect_center(rect, 1.0 - prs * 0.018)
         } else {
-            Color32::TRANSPARENT
+            rect
+        };
+        let row_radius = if prs > 0.005 {
+            CornerRadius::from((prs * 4.0).round() as u8)
+        } else {
+            CornerRadius::ZERO
         };
         if bg != Color32::TRANSPARENT {
-            ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
+            ui.painter().rect_filled(paint_rect, row_radius, bg);
         }
+        motion::paint_click_ripple(ui, &resp, rect, 6.0, pal.accent_blue);
 
         let inner = rect.shrink2(Vec2::new(16.0, 0.0));
         let mut row_ui = ui.new_child(
@@ -516,11 +577,7 @@ fn draw_sidebar_nav_item(
         row_ui.spacing_mut().item_spacing.x = 12.0;
 
         let (icon_rect, _) = row_ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-        let icon_color = if active {
-            pal.accent_blue
-        } else {
-            pal.text_secondary
-        };
+        let icon_color = motion::lerp_color(pal.text_secondary, pal.accent_blue, act);
         icons::paint_icon(row_ui.painter(), icon_rect.center(), 18.0, icon, icon_color);
 
         let badge_reserve = if badge_count > 0 { 32.0 } else { 0.0 };
@@ -1057,20 +1114,22 @@ fn draw_friends_tab(
         .cloned()
         .collect();
 
-    friends.sort_by(|a, b| {
-        let la = best_user_label(a);
-        let lb = best_user_label(b);
-        let ka = friend_section_key(la);
-        let kb = friend_section_key(lb);
-        let sa = vietnamese_sort_key(la);
-        let sb = vietnamese_sort_key(lb);
-        let section_ord = (ka == '#').cmp(&(kb == '#'));
-        if section_ord != std::cmp::Ordering::Equal {
-            return section_ord;
-        }
-        let ord = ka.cmp(&kb).then_with(|| sa.cmp(&sb)).then_with(|| a.uid.cmp(&b.uid));
-        if sort_desc { ord.reverse() } else { ord }
-    });
+    if sort_desc {
+        friends.sort_by_cached_key(|u| {
+            let label = best_user_label(u);
+            let k = friend_section_key(label);
+            (
+                k == '#',
+                std::cmp::Reverse((k, vietnamese_sort_key(label), u.uid.clone())),
+            )
+        });
+    } else {
+        friends.sort_by_cached_key(|u| {
+            let label = best_user_label(u);
+            let k = friend_section_key(label);
+            (k == '#', k, vietnamese_sort_key(label), u.uid.clone())
+        });
+    }
 
     let active_sections: HashSet<char> = friends
         .iter()
@@ -1156,8 +1215,6 @@ fn filter_chip(
     swatch: Option<Color32>,
     selected: bool,
 ) -> egui::Response {
-    let fill = if selected { pal.selected_bg } else { pal.card_bg };
-    let border = if selected { pal.accent_blue } else { pal.border };
     let fg = if selected {
         swatch.unwrap_or(pal.accent_blue)
     } else if let Some(dot) = swatch {
@@ -1179,21 +1236,39 @@ fn filter_chip(
     let h = 26.0_f32;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
     if ui.is_rect_visible(rect) {
+        let hov = motion::hover_t(ui.ctx(), resp.id, resp.hovered());
+        let prs = motion::press_t(ui.ctx(), resp.id, resp.is_pointer_button_down_on());
+        let act = motion::bool_t(
+            ui.ctx(),
+            resp.id.with("m_act"),
+            selected,
+            motion::DUR_HOVER,
+            motion::ease_out_cubic,
+        );
+        let base_fill = motion::lerp_color(pal.card_bg, pal.hover_bg, hov);
+        let fill = motion::lerp_color(base_fill, pal.selected_bg, act);
+        let hover_border = motion::lerp_color(pal.border, pal.accent_blue, hov * 0.45);
+        let border = motion::lerp_color(hover_border, pal.accent_blue, act);
+        let paint_rect = motion::scale_rect_center(rect, 1.0 - prs * 0.04);
         ui.painter().rect(
-            rect,
+            paint_rect,
             CornerRadius::same(13),
             fill,
             Stroke::new(1.0, border),
             StrokeKind::Inside,
         );
-        let mut text_x = rect.left() + 10.0;
+        motion::paint_click_ripple(ui, &resp, paint_rect, 13.0, pal.accent_blue);
+        let mut text_x = paint_rect.left() + 10.0;
         if let Some(dot) = swatch {
-            ui.painter()
-                .circle_filled(Pos2::new(rect.left() + 13.0, rect.center().y), 4.0, dot);
-            text_x = rect.left() + 22.0;
+            ui.painter().circle_filled(
+                Pos2::new(paint_rect.left() + 13.0, paint_rect.center().y),
+                4.0,
+                dot,
+            );
+            text_x = paint_rect.left() + 22.0;
         }
         ui.painter().galley(
-            Pos2::new(text_x, rect.center().y - galley.size().y * 0.5),
+            Pos2::new(text_x, paint_rect.center().y - galley.size().y * 0.5),
             galley,
             fg,
         );
@@ -1804,34 +1879,39 @@ fn draw_groups_tab(
         .cloned()
         .collect();
 
-    groups.sort_by(|a, b| match sort_mode {
+    match sort_mode {
         GroupSortMode::NameAsc => {
-            let sa = vietnamese_sort_key(&best_group_label(a, &lang));
-            let sb = vietnamese_sort_key(&best_group_label(b, &lang));
-            sa.cmp(&sb).then_with(|| a.group_id.cmp(&b.group_id))
+            groups.sort_by_cached_key(|g| {
+                (vietnamese_sort_key(&best_group_label(g, &lang)), g.group_id.clone())
+            });
         }
         GroupSortMode::NameDesc => {
-            let sa = vietnamese_sort_key(&best_group_label(a, &lang));
-            let sb = vietnamese_sort_key(&best_group_label(b, &lang));
-            sb.cmp(&sa).then_with(|| b.group_id.cmp(&a.group_id))
+            groups.sort_by_cached_key(|g| {
+                std::cmp::Reverse((
+                    vietnamese_sort_key(&best_group_label(g, &lang)),
+                    g.group_id.clone(),
+                ))
+            });
         }
         GroupSortMode::RecentActivity => {
-            let ts_of = |g: &DbGroup| -> i64 {
-                state
-                    .conversations
-                    .iter()
-                    .find(|c| c.thread_id == g.group_id && c.thread_type == thread_type::GROUP)
-                    .map(|c| c.last_msg_ts)
-                    .unwrap_or(0)
-                    .max(g.updated_at)
-                    .max(g.created_time)
-            };
-            ts_of(b).cmp(&ts_of(a)).then_with(|| {
-                vietnamese_sort_key(&best_group_label(a, &lang))
-                    .cmp(&vietnamese_sort_key(&best_group_label(b, &lang)))
-            })
+            let mut group_last_ts: HashMap<&str, i64> = HashMap::new();
+            for c in &state.conversations {
+                if c.thread_type == thread_type::GROUP {
+                    group_last_ts
+                        .entry(c.thread_id.as_str())
+                        .or_insert(c.last_msg_ts);
+                }
+            }
+            groups.sort_by_cached_key(|g| {
+                let conv_ts = group_last_ts.get(g.group_id.as_str()).copied().unwrap_or(0);
+                let ts = conv_ts.max(g.updated_at).max(g.created_time);
+                (
+                    std::cmp::Reverse(ts),
+                    vietnamese_sort_key(&best_group_label(g, &lang)),
+                )
+            });
         }
-    });
+    }
 
     if groups.is_empty() {
         empty_state(
@@ -3484,6 +3564,7 @@ fn primary_button(ui: &mut egui::Ui, pal: &ZaloPalette, text: &str) -> egui::Res
                 .min_size(Vec2::new(82.0, 30.0)),
         )
         .on_hover_cursor(CursorIcon::PointingHand);
+    motion::paint_press_feedback(ui, &resp, 8.0, true);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, text));
     resp
 }
@@ -3498,6 +3579,7 @@ fn secondary_button(ui: &mut egui::Ui, pal: &ZaloPalette, text: &str) -> egui::R
                 .min_size(Vec2::new(82.0, 30.0)),
         )
         .on_hover_cursor(CursorIcon::PointingHand);
+    motion::paint_press_feedback(ui, &resp, 8.0, pal.card_bg.r() < 128);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, text));
     resp
 }
@@ -3742,18 +3824,33 @@ fn draw_cloud_store_delete_modal(
         return;
     };
 
+    let modal_id = egui::Id::unique("modal_confirm_cloud_store_delete");
+    let enter_id = modal_id.with("m_modal_enter");
+    let t = motion::enter_t(ui.ctx(), enter_id, 1, motion::DUR_MODAL);
+    let mut frame = Frame::new()
+        .fill(pal.card_bg)
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(18))
+        .stroke(Stroke::new(1.0, pal.border))
+        .shadow(theme::modal_shadow(dark_mode));
+    if t < 0.999 {
+        frame.fill = frame.fill.gamma_multiply(t);
+        frame.stroke.color = frame.stroke.color.gamma_multiply(t);
+        frame.shadow.color = frame.shadow.color.gamma_multiply(t);
+    }
+
     let mut clear_pending = false;
-    let resp = egui::Modal::new(egui::Id::unique("modal_confirm_cloud_store_delete"))
-        .backdrop_color(pal.scrim_bg)
-        .frame(
-            Frame::new()
-                .fill(pal.card_bg)
-                .corner_radius(CornerRadius::same(12))
-                .inner_margin(Margin::same(18))
-                .stroke(Stroke::new(1.0, pal.border))
-                .shadow(theme::modal_shadow(dark_mode)),
+    let resp = egui::Modal::new(modal_id)
+        .backdrop_color(pal.scrim_bg.gamma_multiply(t))
+        .area(
+            egui::Modal::default_area(modal_id)
+                .anchor(Align2::CENTER_CENTER, Vec2::new(0.0, (1.0 - t) * 12.0)),
         )
+        .frame(frame)
         .show(ui.ctx(), |ui| {
+            if t < 0.999 {
+                ui.multiply_opacity(t);
+            }
             let max_w = (ui.ctx().content_rect().width() - 48.0).clamp(260.0, 420.0);
             ui.set_min_width(300.0_f32.min(max_w));
             ui.set_max_width(max_w);
@@ -3826,6 +3923,7 @@ fn draw_cloud_store_delete_modal(
     if resp.should_close() || clear_pending {
         ui.ctx()
             .data_mut(|d| d.insert_temp::<Option<CloudBatchDeleteConfirm>>(confirm_id, None));
+        motion::reset_enter(ui.ctx(), enter_id);
     }
 }
 

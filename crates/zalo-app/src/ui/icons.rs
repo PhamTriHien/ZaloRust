@@ -7,6 +7,7 @@ use egui::{
 use zalo_proto::models::ReactionKind;
 
 use crate::theme::FONT_BOLD;
+use crate::ui::motion;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IconKind {
@@ -117,35 +118,54 @@ pub fn icon_button(
     };
     let (rect, mut resp) = ui.allocate_exact_size(box_size, sense);
     if ui.is_rect_visible(rect) {
-        let (bg, fg) = if !enabled {
+        if !enabled {
             let dimmed_bg = if bg_normal != Color32::TRANSPARENT {
                 bg_normal.gamma_multiply(0.5)
             } else {
                 Color32::TRANSPARENT
             };
-            (dimmed_bg, icon_color.gamma_multiply(0.4))
+            let fg = icon_color.gamma_multiply(0.4);
+            let painter = ui.painter();
+            if dimmed_bg != Color32::TRANSPARENT {
+                painter.rect_filled(rect, CornerRadius::from(radius), dimmed_bg);
+            }
+            paint_icon(painter, rect.center(), icon_size, kind, fg);
         } else {
-            let bg = if active || resp.is_pointer_button_down_on() {
-                bg_active
-            } else if resp.hovered() {
-                bg_hover
-            } else {
-                bg_normal
-            };
-            (bg, icon_color)
-        };
-        let painter = ui.painter();
-        if bg != Color32::TRANSPARENT {
-            painter.rect_filled(rect, CornerRadius::from(radius), bg);
-        }
-        paint_icon(painter, rect.center(), icon_size, kind, fg);
-        if enabled && resp.has_focus() {
-            painter.rect_stroke(
-                rect.expand(1.0),
-                CornerRadius::from(radius + 1.0),
-                Stroke::new(2.0, ui.visuals().selection.bg_fill),
-                StrokeKind::Outside,
+            let ctx = ui.ctx();
+            let hov = motion::hover_t(ctx, resp.id, resp.hovered());
+            let prs = motion::press_t(ctx, resp.id, resp.is_pointer_button_down_on());
+            let act = motion::bool_t(
+                ctx,
+                resp.id.with("m_act"),
+                active,
+                motion::DUR_HOVER,
+                motion::ease_out_cubic,
             );
+            let bg_idle = motion::lerp_color(bg_normal, bg_active, act);
+            let bg_hov = motion::lerp_color(bg_idle, bg_hover, hov * (1.0 - act));
+            let bg = motion::lerp_color(bg_hov, bg_active, prs);
+            let draw_rect = motion::scale_rect_center(rect, 1.0 - prs * 0.055);
+            let draw_icon_size = icon_size * (1.0 - prs * 0.07);
+            if bg != Color32::TRANSPARENT {
+                ui.painter()
+                    .rect_filled(draw_rect, CornerRadius::from(radius), bg);
+            }
+            motion::paint_click_ripple(ui, &resp, draw_rect, radius, icon_color);
+            paint_icon(
+                ui.painter(),
+                draw_rect.center(),
+                draw_icon_size,
+                kind,
+                icon_color,
+            );
+            if resp.has_focus() {
+                ui.painter().rect_stroke(
+                    rect.expand(1.0),
+                    CornerRadius::from(radius + 1.0),
+                    Stroke::new(2.0, ui.visuals().selection.bg_fill),
+                    StrokeKind::Outside,
+                );
+            }
         }
     }
     resp.widget_info(|| {

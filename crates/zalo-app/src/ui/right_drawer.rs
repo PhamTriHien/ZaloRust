@@ -24,6 +24,7 @@ use crate::state::{
 use crate::theme::{self, ZaloPalette};
 use crate::ui::avatar;
 use crate::ui::icons::{self, IconKind};
+use crate::ui::motion;
 
 const DRAWER_WIDTH: f32 = 344.0;
 const HEADER_HEIGHT: f32 = 64.0;
@@ -110,6 +111,20 @@ enum BoardSubTab {
 }
 
 pub fn draw(ui: &mut egui::Ui, state: &mut AppState, runtime: &RuntimeHandle) {
+    draw_animated(ui, state, runtime, 1.0);
+}
+
+pub fn draw_animated(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    runtime: &RuntimeHandle,
+    open_t: f32,
+) {
+    let t = if open_t.is_finite() {
+        open_t.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
     let pal = theme::resolve_palette(
         state.theme,
         state.settings.accent_preset,
@@ -129,7 +144,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, runtime: &RuntimeHandle) {
 
     egui::Panel::right("right_drawer")
         .resizable(false)
-        .exact_size(DRAWER_WIDTH)
+        .exact_size((DRAWER_WIDTH * t).round().max(1.0))
         .show_separator_line(false)
         .frame(
             Frame::new()
@@ -138,14 +153,27 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, runtime: &RuntimeHandle) {
         )
         .show(ui, |ui| {
             let panel_rect = ui.max_rect();
-            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            let content_rect = Rect::from_min_size(
+                panel_rect.min,
+                Vec2::new(DRAWER_WIDTH, panel_rect.height()),
+            );
+            let mut content_ui = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(content_rect)
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            content_ui.set_clip_rect(panel_rect.intersect(ui.clip_rect()));
+            if t < 0.999 {
+                content_ui.multiply_opacity(t.clamp(0.15, 1.0));
+            }
+            content_ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-            draw_drawer_header(ui, state, runtime, &pal, &thread);
+            draw_drawer_header(&mut content_ui, state, runtime, &pal, &thread);
 
             ScrollArea::vertical()
                 .id_salt(("right_drawer_scroll", &thread.thread_id, thread.db_type()))
                 .auto_shrink([false, false])
-                .show(ui, |ui| {
+                .show(&mut content_ui, |ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                     draw_profile_summary(ui, state, runtime, &pal, &thread, &meta);
                     draw_section_gap(ui, &pal, glass);
@@ -320,32 +348,39 @@ pub(crate) fn ensure_group_collage_textures(
     runtime: &RuntimeHandle,
     group_id: &str,
 ) {
-    let Some(group) = state.groups.get(group_id).cloned() else {
-        return;
+    let tiles: Vec<(String, String)> = {
+        let Some(group) = state.groups.get(group_id) else {
+            return;
+        };
+        let mut seen: HashSet<&str> = HashSet::with_capacity(4);
+        let mut items: Vec<(String, String)> = Vec::with_capacity(4);
+        for member in &group.members {
+            if !member.uid.is_empty() && seen.insert(member.uid.as_str()) {
+                let url = if !member.avatar.is_empty() {
+                    member.avatar.as_str()
+                } else {
+                    state.resolve_avatar_url(&member.uid).unwrap_or("")
+                };
+                items.push((member.uid.clone(), url.to_string()));
+                if items.len() == 4 {
+                    break;
+                }
+            }
+        }
+        if items.len() < 4 {
+            for uid in &group.member_ids {
+                if !uid.is_empty() && seen.insert(uid.as_str()) {
+                    let url = state.resolve_avatar_url(uid).unwrap_or("");
+                    items.push((uid.clone(), url.to_string()));
+                    if items.len() == 4 {
+                        break;
+                    }
+                }
+            }
+        }
+        items
     };
-    let mut seen = HashSet::new();
-    let mut ordered_uids = Vec::new();
-    for member in &group.members {
-        if !member.uid.is_empty() && seen.insert(member.uid.clone()) {
-            ordered_uids.push(member.uid.clone());
-        }
-    }
-    for uid in &group.member_ids {
-        if !uid.is_empty() && seen.insert(uid.clone()) {
-            ordered_uids.push(uid.clone());
-        }
-    }
-    for uid in ordered_uids.into_iter().take(4) {
-        let member_avt = group
-            .members
-            .iter()
-            .find(|m| m.uid == uid)
-            .map(|m| m.avatar.as_str())
-            .filter(|s| !s.is_empty());
-        let url = member_avt
-            .or_else(|| state.resolve_avatar_url(&uid))
-            .unwrap_or("")
-            .to_string();
+    for (_uid, url) in tiles {
         if !url.is_empty() {
             let key = avatar::image_key_for_url("avt", &url);
             let _ = avatar::ensure_image_texture(state, runtime, &key, &url);
@@ -4008,21 +4043,19 @@ fn draw_group_section(
                 members.push((uid.clone(), name, avt, is_admin));
             }
 
-            members.sort_by(|a, b| {
-                let rank = |uid: &str, admin: bool| -> u8 {
-                    if uid == group.creator_id {
-                        0
-                    } else if admin {
-                        1
-                    } else if uid == state.self_uid {
-                        2
-                    } else {
-                        3
-                    }
+            let creator_id = group.creator_id.as_str();
+            let self_uid = state.self_uid.as_str();
+            members.sort_by_cached_key(|(uid, name, _, is_admin)| {
+                let rank: u8 = if uid == creator_id {
+                    0
+                } else if *is_admin {
+                    1
+                } else if uid == self_uid {
+                    2
+                } else {
+                    3
                 };
-                rank(&a.0, a.3)
-                    .cmp(&rank(&b.0, b.3))
-                    .then_with(|| fold_vietnamese(&a.1).cmp(&fold_vietnamese(&b.1)))
+                (rank, fold_vietnamese(name))
             });
 
             let search_id = ui.make_persistent_id(("drawer_group_member_search", &group.group_id));
@@ -4077,25 +4110,20 @@ fn draw_group_section(
                 .data_mut(|d| d.insert_temp(search_id, member_search.clone()));
             ui.add_space(6.0);
 
+            let loaded_members_count = members.len();
             let q_folded = fold_vietnamese(member_search.trim());
-            let filtered_members: Vec<_> = if q_folded.is_empty() {
-                members.clone()
-            } else {
-                members
-                    .iter()
-                    .filter(|(uid, name, _, _)| {
-                        fold_vietnamese(name).contains(&q_folded)
-                            || state.users.get(uid).is_some_and(|u| {
-                                fold_vietnamese(&u.alias).contains(&q_folded)
-                                    || fold_vietnamese(&u.display_name).contains(&q_folded)
-                                    || fold_vietnamese(&u.zalo_name).contains(&q_folded)
-                            })
-                    })
-                    .cloned()
-                    .collect()
-            };
+            if !q_folded.is_empty() {
+                members.retain(|(uid, name, _, _)| {
+                    fold_vietnamese(name).contains(&q_folded)
+                        || state.users.get(uid).is_some_and(|u| {
+                            fold_vietnamese(&u.alias).contains(&q_folded)
+                                || fold_vietnamese(&u.display_name).contains(&q_folded)
+                                || fold_vietnamese(&u.zalo_name).contains(&q_folded)
+                        })
+                });
+            }
 
-            if filtered_members.is_empty() {
+            if members.is_empty() {
                 draw_empty_media_label(ui, pal, tr(&lang, "Không tìm thấy thành viên phù hợp"));
             } else {
                 let now_ms = Utc::now().timestamp_millis();
@@ -4106,7 +4134,7 @@ fn draw_group_section(
                     .max_height(220.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        for (uid, name, avt, is_admin) in &filtered_members {
+                        for (uid, name, avt, is_admin) in &members {
                         ui.push_id(uid, |ui| {
                             let presence = state.resolve_user_presence(uid, now_ms);
                             let online = matches!(presence, UserPresenceStatus::Online { .. });
@@ -4290,7 +4318,6 @@ fn draw_group_section(
                         });
                     }
                 });
-                let loaded_members_count = members.len();
                 let page_id = drawer_group_members_page_id(&group.group_id);
                 let now_ms = Utc::now().timestamp_millis();
                 let mut pg = ui.ctx().data(|d| {
@@ -5081,7 +5108,13 @@ pub(crate) fn draw_media_filter_bar(
     id_salt: &str,
 ) {
     let lang = state.settings.ui_language.clone();
-    let senders = collect_thread_media_senders(state, thread);
+    let sender_popup_id = egui::Id::unique((id_salt, "sender_popup", &thread.thread_id));
+    let sender_popup_open = Popup::is_id_open(ui.ctx(), sender_popup_id);
+    let senders = if sender_popup_open || state.media_sender_filter.is_some() {
+        collect_thread_media_senders(state, thread)
+    } else {
+        Vec::new()
+    };
     let avail_w = ui.available_width();
     let show_sender_inline = avail_w >= 340.0;
 
@@ -5140,9 +5173,17 @@ pub(crate) fn draw_media_filter_bar(
             6.0,
         );
         Popup::menu(&btn)
-            .id(egui::Id::unique((id_salt, "sender_popup", &thread.thread_id)))
+            .id(sender_popup_id)
             .width(196.0)
             .show(|ui| {
+                let fallback_senders;
+                let sender_list: &[(String, String)] =
+                    if sender_popup_open || state.media_sender_filter.is_some() {
+                        &senders
+                    } else {
+                        fallback_senders = collect_thread_media_senders(state, thread);
+                        &fallback_senders
+                    };
                 ScrollArea::vertical()
                     .id_salt((id_salt, "sender_scroll", thread.thread_id.as_str()))
                     .max_height(240.0)
@@ -5152,10 +5193,10 @@ pub(crate) fn draw_media_filter_bar(
                         state.media_sender_filter = None;
                         ui.close();
                     }
-                    if !senders.is_empty() {
+                    if !sender_list.is_empty() {
                         ui.separator();
                     }
-                    for (uid, name) in &senders {
+                    for (uid, name) in sender_list {
                         let active = state.media_sender_filter.as_deref() == Some(uid.as_str());
                         if menu_check_row(ui, pal, name, active).clicked() {
                             state.media_sender_filter = Some(uid.clone());
@@ -6104,6 +6145,8 @@ fn draw_media_tabs(
             Stroke::new(1.0, pal.divider),
         );
 
+        let mut active_bounds: Option<(f32, f32)> = None;
+
         for (idx, (tab, label)) in tabs.into_iter().enumerate() {
             let left = bar_rect.left() + idx as f32 * tab_w;
             let right = if idx == 3 {
@@ -6121,19 +6164,31 @@ fn draw_media_tabs(
                 .on_hover_cursor(CursorIcon::PointingHand);
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
 
-            if resp.hovered() && !active {
-                ui.painter().rect_filled(
-                    tab_rect.shrink2(Vec2::new(2.0, 2.0)),
-                    CornerRadius::same(6),
-                    pal.hover_bg,
-                );
+            let hov = motion::hover_t(ui.ctx(), resp.id, resp.hovered() && !active);
+            let prs = motion::press_t(ui.ctx(), resp.id, resp.is_pointer_button_down_on());
+            let act = motion::bool_t(
+                ui.ctx(),
+                resp.id.with("act"),
+                active,
+                motion::DUR_TAB_SLIDE,
+                motion::ease_out_cubic,
+            );
+            let pill_rect = tab_rect.shrink2(Vec2::new(2.0, 2.0));
+            let hover_fill = motion::lerp_color(Color32::TRANSPARENT, pal.hover_bg, hov);
+            let tab_fill = motion::lerp_color(hover_fill, pal.selected_bg, prs * 0.65);
+            if tab_fill != Color32::TRANSPARENT {
+                let paint_rect = if prs > 0.005 {
+                    motion::scale_rect_center(pill_rect, 1.0 - prs * 0.025)
+                } else {
+                    pill_rect
+                };
+                ui.painter()
+                    .rect_filled(paint_rect, CornerRadius::same(6), tab_fill);
             }
+            motion::paint_click_ripple(ui, &resp, pill_rect, 6.0, pal.accent_blue);
 
-            let text_color = if active {
-                pal.accent_blue
-            } else {
-                pal.text_secondary
-            };
+            let idle_text = motion::lerp_color(pal.text_secondary, pal.text_primary, hov);
+            let text_color = motion::lerp_color(idle_text, pal.accent_blue, act);
             let text = if active {
                 theme::semibold(label, 13.0, text_color)
             } else {
@@ -6148,11 +6203,7 @@ fn draw_media_tabs(
             tab_ui.add(Label::new(text).selectable(false).truncate());
 
             if active {
-                ui.painter().hline(
-                    (tab_rect.left() + 8.0)..=(tab_rect.right() - 8.0),
-                    bar_rect.bottom() - 1.0,
-                    Stroke::new(2.0, pal.accent_blue),
-                );
+                active_bounds = Some((tab_rect.left() + 8.0, tab_rect.right() - 8.0));
             }
 
             if resp.clicked() {
@@ -6181,6 +6232,21 @@ fn draw_media_tabs(
                     last_id: None,
                 });
             }
+        }
+
+        if let Some((active_left, active_right)) = active_bounds {
+            let (slide_l, slide_r) = motion::slide_range(
+                ui.ctx(),
+                egui::Id::unique(("drawer_media_tab_line", &thread.thread_id)),
+                active_left,
+                active_right,
+                motion::DUR_TAB_SLIDE,
+            );
+            ui.painter().hline(
+                slide_l..=slide_r,
+                bar_rect.bottom() - 1.0,
+                Stroke::new(2.0, pal.accent_blue),
+            );
         }
     }
 }
@@ -7947,9 +8013,15 @@ fn draw_collapsible_header(
     let avail_w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, 42.0), Sense::click());
     if ui.is_rect_visible(rect) {
-        if resp.hovered() {
-            ui.painter().rect_filled(rect, CornerRadius::ZERO, pal.hover_bg);
+        let hov = motion::hover_t(ui.ctx(), resp.id, resp.hovered());
+        let prs = motion::press_t(ui.ctx(), resp.id, resp.is_pointer_button_down_on());
+        let hover_fill = motion::lerp_color(Color32::TRANSPARENT, pal.hover_bg, hov);
+        let fill = motion::lerp_color(hover_fill, pal.selected_bg, prs * 0.65);
+        if fill != Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, CornerRadius::ZERO, fill);
         }
+        motion::paint_click_ripple(ui, &resp, rect, 0.0, pal.accent_blue);
+
         let inner = rect.shrink2(Vec2::new(H_PAD, 0.0));
         let mut hdr_ui = ui.new_child(
             UiBuilder::new()
@@ -7958,17 +8030,30 @@ fn draw_collapsible_header(
         );
 
         let (chev_rect, _) = hdr_ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-        icons::paint_icon(
-            hdr_ui.painter(),
-            chev_rect.center(),
-            14.0,
-            if expanded {
-                IconKind::ChevronDown
-            } else {
-                IconKind::ChevronRight
-            },
-            pal.text_secondary,
+        let rot_t = motion::bool_t(
+            ui.ctx(),
+            resp.id.with("chev"),
+            expanded,
+            motion::DUR_HOVER,
+            motion::ease_out_cubic,
         );
+        let angle = rot_t * std::f32::consts::FRAC_PI_2;
+        let (sin_a, cos_a) = angle.sin_cos();
+        let center = chev_rect.center();
+        let rotate_pt = |x: f32, y: f32| -> Pos2 {
+            Pos2::new(
+                center.x + x * cos_a - y * sin_a,
+                center.y + x * sin_a + y * cos_a,
+            )
+        };
+        hdr_ui.painter().add(egui::Shape::line(
+            vec![
+                rotate_pt(-2.5, -5.0),
+                rotate_pt(2.5, 0.0),
+                rotate_pt(-2.5, 5.0),
+            ],
+            Stroke::new(1.5, pal.text_secondary),
+        ));
 
         let title_w = hdr_ui.available_width().max(40.0);
         hdr_ui.allocate_ui_with_layout(
@@ -8266,7 +8351,7 @@ pub(crate) fn dropdown_button(
     let font = FontId::proportional(font_size);
     let galley = ui
         .painter()
-        .layout_no_wrap(text.to_string(), font.clone(), fg);
+        .layout_no_wrap(text.to_string(), font, fg);
     let pad_l = 10.0;
     let arrow_space = 22.0;
     let target_w = min_size
@@ -8276,40 +8361,53 @@ pub(crate) fn dropdown_button(
     let height = min_size.y.max(26.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(target_w, height), Sense::click());
     if ui.is_rect_visible(rect) {
-        let fill = if resp.hovered() {
-            pal.hover_bg
-        } else {
-            pal.input_bg
-        };
-        let border = if active {
+        let hov = motion::hover_t(ui.ctx(), resp.id, resp.hovered());
+        let prs = motion::press_t(ui.ctx(), resp.id, resp.is_pointer_button_down_on());
+        let hover_fill = motion::lerp_color(pal.input_bg, pal.hover_bg, hov);
+        let fill = motion::lerp_color(hover_fill, pal.selected_bg, prs * 0.7);
+        let target_border = if active {
             pal.accent_blue
         } else {
             pal.control_border
         };
+        let border = motion::lerp_color(
+            target_border,
+            pal.accent_blue,
+            (hov * 0.35).max(prs * 0.65),
+        );
         let corner = CornerRadius::same(radius.clamp(0.0, 255.0) as u8);
+        let paint_rect = if prs > 0.005 {
+            motion::scale_rect_center(rect, motion::lerp_f32(1.0, 0.97, prs))
+        } else {
+            rect
+        };
         ui.painter().rect(
-            rect,
+            paint_rect,
             corner,
             fill,
             Stroke::new(1.0, border),
             StrokeKind::Inside,
         );
+        motion::paint_click_ripple(ui, &resp, paint_rect, radius, pal.accent_blue);
         let text_clip = Rect::from_min_max(
-            rect.left_top(),
-            Pos2::new((rect.right() - arrow_space).max(rect.left() + 8.0), rect.bottom()),
+            paint_rect.left_top(),
+            Pos2::new(
+                (paint_rect.right() - arrow_space).max(paint_rect.left() + 8.0),
+                paint_rect.bottom(),
+            ),
         );
         let painter = ui.painter().with_clip_rect(text_clip);
         painter.galley(
             Pos2::new(
-                rect.left() + pad_l,
-                rect.center().y - galley.size().y * 0.5,
+                paint_rect.left() + pad_l,
+                paint_rect.center().y - galley.size().y * 0.5,
             ),
             galley,
             fg,
         );
         icons::paint_icon(
             ui.painter(),
-            Pos2::new(rect.right() - 11.0, rect.center().y),
+            Pos2::new(paint_rect.right() - 11.0, paint_rect.center().y),
             11.0,
             IconKind::ChevronDown,
             fg,
@@ -8327,21 +8425,29 @@ pub(crate) fn menu_check_row(
     let w = ui.available_width().max(132.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
     if ui.is_rect_visible(rect) {
-        let bg = if resp.hovered() {
-            pal.hover_bg
-        } else if selected {
+        let hov = motion::hover_t(ui.ctx(), resp.id, resp.hovered());
+        let prs = motion::press_t(ui.ctx(), resp.id, resp.is_pointer_button_down_on());
+        let base_bg = if selected {
             pal.selected_bg.gamma_multiply(0.55)
         } else {
             Color32::TRANSPARENT
         };
+        let hover_bg = motion::lerp_color(base_bg, pal.hover_bg, hov);
+        let bg = motion::lerp_color(hover_bg, pal.selected_bg, prs * 0.75);
+        let paint_rect = if prs > 0.005 {
+            motion::scale_rect_center(rect, motion::lerp_f32(1.0, 0.97, prs))
+        } else {
+            rect
+        };
         if bg != Color32::TRANSPARENT {
             ui.painter()
-                .rect_filled(rect, CornerRadius::same(6), bg);
+                .rect_filled(paint_rect, CornerRadius::same(6), bg);
         }
+        motion::paint_click_ripple(ui, &resp, paint_rect, 6.0, pal.accent_blue);
         if selected {
             icons::paint_icon(
                 ui.painter(),
-                Pos2::new(rect.left() + 13.0, rect.center().y),
+                Pos2::new(paint_rect.left() + 13.0, paint_rect.center().y),
                 12.0,
                 IconKind::Check,
                 pal.accent_blue,
@@ -8361,11 +8467,14 @@ pub(crate) fn menu_check_row(
             .painter()
             .layout_no_wrap(text.to_string(), font, fg);
         let clip = Rect::from_min_max(
-            Pos2::new(rect.left() + 26.0, rect.top()),
-            Pos2::new((rect.right() - 8.0).max(rect.left() + 30.0), rect.bottom()),
+            Pos2::new(paint_rect.left() + 26.0, paint_rect.top()),
+            Pos2::new(
+                (paint_rect.right() - 8.0).max(paint_rect.left() + 30.0),
+                paint_rect.bottom(),
+            ),
         );
         ui.painter().with_clip_rect(clip).galley(
-            Pos2::new(rect.left() + 26.0, rect.center().y - galley.size().y * 0.5),
+            Pos2::new(paint_rect.left() + 26.0, paint_rect.center().y - galley.size().y * 0.5),
             galley,
             fg,
         );
@@ -8393,24 +8502,29 @@ pub(crate) fn icon_label_button(
     let h = min_size.y.max(24.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
     if ui.is_rect_visible(rect) {
-        let actual_fill = if resp.hovered() {
-            fill.gamma_multiply(0.92)
+        let hov = motion::hover_t(ui.ctx(), resp.id, resp.hovered());
+        let prs = motion::press_t(ui.ctx(), resp.id, resp.is_pointer_button_down_on());
+        let hover_fill = motion::lerp_color(fill, fg, hov * 0.08);
+        let actual_fill = motion::lerp_color(hover_fill, fg, prs * 0.14);
+        let paint_rect = if prs > 0.005 {
+            motion::scale_rect_center(rect, motion::lerp_f32(1.0, 0.97, prs))
         } else {
-            fill
+            rect
         };
         ui.painter().rect(
-            rect,
+            paint_rect,
             CornerRadius::same(6),
             actual_fill,
             stroke,
             StrokeKind::Inside,
         );
+        motion::paint_click_ripple(ui, &resp, paint_rect, 6.0, fg);
         let content_w = galley.size().x + icon_w;
-        let start_x = rect.center().x - content_w * 0.5;
+        let start_x = paint_rect.center().x - content_w * 0.5;
         let text_x = if let Some(kind) = icon {
             icons::paint_icon(
                 ui.painter(),
-                Pos2::new(start_x + 5.5, rect.center().y),
+                Pos2::new(start_x + 5.5, paint_rect.center().y),
                 11.0,
                 kind,
                 fg,
@@ -8420,7 +8534,7 @@ pub(crate) fn icon_label_button(
             start_x
         };
         ui.painter().galley(
-            Pos2::new(text_x, rect.center().y - galley.size().y * 0.5),
+            Pos2::new(text_x, paint_rect.center().y - galley.size().y * 0.5),
             galley,
             fg,
         );
