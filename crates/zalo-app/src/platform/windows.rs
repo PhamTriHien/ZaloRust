@@ -487,6 +487,12 @@ impl TrayController {
         }
     }
 
+    pub(super) fn push_show_window(&self) {
+        if let Ok(mut state) = self.shared.state.lock() {
+            state.events.push_back(TrayEvent::ShowWindow);
+        }
+    }
+
     pub fn update_screenshot_hotkey(&self, modifiers: u32, vk: u32) -> bool {
         update_hotkey_on_shared(
             &self.shared,
@@ -809,7 +815,18 @@ pub fn init_tray_icon() {
     }
 }
 
+pub(super) fn trigger_show_main_window() {
+    if let Ok(slot) = global_tray_slot().lock()
+        && let Some(ctrl) = slot.as_ref()
+    {
+        ctrl.push_show_window();
+    }
+    request_ui_repaint();
+    set_main_window_visible(true);
+}
+
 pub fn cleanup_tray_icon() {
+    super::notify_popup_win::shutdown();
     shutdown_toast_com_activator();
     if let Ok(mut toasts) = active_toasts_slot().lock() {
         toasts.clear();
@@ -1132,8 +1149,26 @@ pub fn notify_incoming_message_for_thread_with_options(
     hero_image_path: Option<&Path>,
     allow_quick_reply: bool,
 ) {
+    let popup_payload = super::notify_popup_win::PopupNotificationPayload {
+        title: title.to_string(),
+        body: body.to_string(),
+        avatar_path: avatar_path.map(Path::to_path_buf),
+        group: thread.map(|(tid, ttype)| thread_toast_group(i32::from(ttype), tid)),
+        click_action: match thread {
+            Some((tid, ttype)) => super::notify_popup_win::PopupClickAction::FocusThread {
+                thread_id: tid.to_string(),
+                thread_type: i32::from(ttype),
+            },
+            None => super::notify_popup_win::PopupClickAction::ShowWindow,
+        },
+    };
+    if super::notify_popup_win::show(popup_payload) {
+        flash_taskbar_window();
+        return;
+    }
+
     let shown = match thread {
-        Some((tid, ttype)) => show_winrt_toast_for_thread(
+        Some((tid, ttype)) => dispatch_winrt_toast_for_thread_only(
             title,
             body,
             avatar_path,
@@ -1142,7 +1177,7 @@ pub fn notify_incoming_message_for_thread_with_options(
             i32::from(ttype),
             allow_quick_reply,
         ),
-        None => show_winrt_toast_for_thread(
+        None => dispatch_winrt_toast_for_thread_only(
             title,
             body,
             avatar_path,
@@ -1164,6 +1199,18 @@ pub fn notify_incoming_message_for_thread_with_options(
 }
 
 pub fn notify_friend_request_toast(title: &str, body: &str, avatar_path: Option<&Path>) -> bool {
+    let popup_payload = super::notify_popup_win::PopupNotificationPayload {
+        title: title.to_string(),
+        body: body.to_string(),
+        avatar_path: avatar_path.map(Path::to_path_buf),
+        group: Some("friend_requests".to_string()),
+        click_action: super::notify_popup_win::PopupClickAction::OpenFriendRequests,
+    };
+    if super::notify_popup_win::show(popup_payload) {
+        flash_taskbar_window();
+        return true;
+    }
+
     let action_label = sanitize_and_escape_xml(win_tr("Xem lời mời", "View Request"));
     let actions_xml = format!(
         r#"<actions><action content="{action_label}" arguments="action=open_friend_requests" activationType="foreground"/></actions>"#
@@ -1353,6 +1400,7 @@ pub fn clear_toast_notifications_for_group(group: &str) {
         return;
     }
     let clean_group = sanitize_toast_id(trimmed);
+    super::notify_popup_win::dismiss_if_group(&clean_group);
     let _com_guard = ToastComGuard::init();
     ensure_aumid_initialized();
     if let Ok(history) = ToastNotificationManager::History() {
@@ -1364,6 +1412,7 @@ pub fn clear_toast_notifications_for_group(group: &str) {
 }
 
 pub fn clear_all_toast_notifications() {
+    super::notify_popup_win::dismiss_all();
     if let Ok(mut toasts) = active_toasts_slot().lock() {
         toasts.clear();
     }
@@ -1869,7 +1918,7 @@ fn thread_toast_group_and_tag(thread_type: i32, thread_id: Option<&str>) -> (Str
     }
 }
 
-pub fn show_winrt_toast_for_thread(
+fn dispatch_winrt_toast_for_thread_only(
     title: &str,
     body: &str,
     avatar_path: Option<&Path>,
@@ -1891,6 +1940,43 @@ pub fn show_winrt_toast_for_thread(
     dispatch_winrt_toast_xml(&xml, Some(&group), Some(&tag))
 }
 
+pub fn show_winrt_toast_for_thread(
+    title: &str,
+    body: &str,
+    avatar_path: Option<&Path>,
+    image_path: Option<&Path>,
+    thread_id: Option<&str>,
+    thread_type: i32,
+    allow_quick_reply: bool,
+) -> bool {
+    let clean_tid = thread_id.map(str::trim).filter(|s| !s.is_empty());
+    let popup_payload = super::notify_popup_win::PopupNotificationPayload {
+        title: title.to_string(),
+        body: body.to_string(),
+        avatar_path: avatar_path.map(Path::to_path_buf),
+        group: clean_tid.map(|tid| thread_toast_group(thread_type, tid)),
+        click_action: match clean_tid {
+            Some(tid) => super::notify_popup_win::PopupClickAction::FocusThread {
+                thread_id: tid.to_string(),
+                thread_type,
+            },
+            None => super::notify_popup_win::PopupClickAction::ShowWindow,
+        },
+    };
+    if super::notify_popup_win::show(popup_payload) {
+        return true;
+    }
+    dispatch_winrt_toast_for_thread_only(
+        title,
+        body,
+        avatar_path,
+        image_path,
+        thread_id,
+        thread_type,
+        allow_quick_reply,
+    )
+}
+
 fn window_class_name(hwnd: HWND) -> String {
     let mut class_buf = [0u16; 128];
     let len = unsafe { GetClassNameW(hwnd, &mut class_buf) };
@@ -1902,9 +1988,11 @@ fn window_class_name(hwnd: HWND) -> String {
 }
 
 fn is_ignored_helper_window_class(cls: &str) -> bool {
-    let lower = cls.trim().to_ascii_lowercase();
+    let trimmed = cls.trim();
+    let lower = trimmed.to_ascii_lowercase();
     lower.is_empty()
         || lower.starts_with("wgpu")
+        || trimmed.eq_ignore_ascii_case(super::notify_popup_win::NOTIFY_POPUP_CLASS_NAME)
         || matches!(
             lower.as_str(),
             "zalorusttraywindowclass" | "winit thread event target" | "ime" | "msctfime ui"
@@ -3485,6 +3573,8 @@ pub fn apply_window_glass_backdrop(dark_mode: bool, glass_enabled: bool) -> usiz
     const ACCENT_DISABLED: u32 = 0;
     const ACCENT_ENABLE_BLURBEHIND: u32 = 3;
     const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
+
+    super::notify_popup_win::set_dark_mode(dark_mode);
 
     let cache = LAST_APPLIED_BACKDROP_BY_HWND.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(mut applied) = cache.lock() {
@@ -5548,6 +5638,9 @@ mod tests {
         assert!(is_ignored_helper_window_class("wgpu Device Class 7ff67c863db8"));
         assert!(is_ignored_helper_window_class("Winit Thread Event Target"));
         assert!(is_ignored_helper_window_class("ZaloRustTrayWindowClass"));
+        assert!(is_ignored_helper_window_class(
+            super::super::notify_popup_win::NOTIFY_POPUP_CLASS_NAME
+        ));
         assert!(is_ignored_helper_window_class("IME"));
         assert!(is_ignored_helper_window_class("MSCTFIME UI"));
         assert!(!is_ignored_helper_window_class("Window Class"));

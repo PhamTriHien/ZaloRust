@@ -1136,7 +1136,22 @@ fn parse_status_response(val: serde_json::Value) -> Result<StatusResponse> {
     let Some(parsed) = parse_value_if_json_str(val)? else {
         return Ok(StatusResponse::default());
     };
-    Ok(serde_json::from_value(parsed)?)
+    match parsed {
+        serde_json::Value::Object(_) => Ok(serde_json::from_value(parsed)?),
+        serde_json::Value::Bool(true)
+        | serde_json::Value::Array(_)
+        | serde_json::Value::Null => Ok(StatusResponse::default()),
+        serde_json::Value::Number(n) => {
+            if let Some(status) = n.as_i64() {
+                Ok(StatusResponse {
+                    status: status as i32,
+                })
+            } else {
+                Ok(serde_json::from_value(serde_json::Value::Number(n))?)
+            }
+        }
+        other => Ok(serde_json::from_value(other)?),
+    }
 }
 
 fn parse_user_qr_codes(val: serde_json::Value) -> Result<HashMap<String, String>> {
@@ -3453,5 +3468,33 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(male.gender, 0);
+    }
+
+    #[test]
+    fn parse_status_response_handles_object_null_bool_array_and_int_payloads() {
+        assert_eq!(
+            parse_status_response(serde_json::json!({ "status": 1 })).unwrap(),
+            StatusResponse { status: 1 }
+        );
+        assert_eq!(
+            parse_status_response(serde_json::Value::Null).unwrap(),
+            StatusResponse { status: 0 }
+        );
+        assert_eq!(
+            parse_status_response(serde_json::json!(true)).unwrap(),
+            StatusResponse { status: 0 }
+        );
+        assert_eq!(
+            parse_status_response(serde_json::json!([])).unwrap(),
+            StatusResponse { status: 0 }
+        );
+        assert_eq!(
+            parse_status_response(serde_json::json!(0)).unwrap(),
+            StatusResponse { status: 0 }
+        );
+        assert_eq!(
+            parse_status_response(serde_json::json!(1)).unwrap(),
+            StatusResponse { status: 1 }
+        );
     }
 }

@@ -65,3 +65,4 @@ cargo build --release --workspace
 
 - **VoIP Binaries**: Voice and video calls delegate directly to an installed official `ZaloCall.exe` rather than reimplementing proprietary WebRTC media engines (`ZaviMeet.exe` is excluded).
 - **LAN Peer Discovery**: `/api/lan/*` endpoints are omitted because LAN peer discovery is disabled upstream by Zalo (`isOffLanFriends: true`).
+- **Close Friends ("Bạn thân")**: Interactive close-friend toggles are omitted because the feature is disabled upstream by Zalo (`isOffCloseFriendFeature: true`); use conversation labels ("Phân loại") instead.

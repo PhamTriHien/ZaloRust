@@ -923,7 +923,7 @@ fn draw_profile_error_banner(
         .stroke(Stroke::new(1.0, pal.danger_red.gamma_multiply(0.45)))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            allocate_right_row(ui, 0.0, |ui| {
                 if ui
                     .small_button(tr(lang, "Thử lại"))
                     .on_hover_cursor(CursorIcon::PointingHand)
@@ -6762,25 +6762,22 @@ fn draw_settings_modal(
                                                 });
                                         });
                                         ui.add_space(4.0);
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                Frame::new()
-                                                    .fill(pal.bubble_self)
-                                                    .corner_radius(CornerRadius::same(10))
-                                                    .inner_margin(Margin::symmetric(10, 6))
-                                                    .show(ui, |ui| {
-                                                        ui.label(
-                                                            RichText::new(tr(
-                                                                &lang,
-                                                                "Mọi thứ đều ổn, cảm ơn bạn!",
-                                                            ))
-                                                            .size(preview_px)
-                                                            .color(pal.text_primary),
-                                                        );
-                                                    });
-                                            },
-                                        );
+                                        allocate_right_row(ui, 0.0, |ui| {
+                                            Frame::new()
+                                                .fill(pal.bubble_self)
+                                                .corner_radius(CornerRadius::same(10))
+                                                .inner_margin(Margin::symmetric(10, 6))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new(tr(
+                                                            &lang,
+                                                            "Mọi thứ đều ổn, cảm ơn bạn!",
+                                                        ))
+                                                        .size(preview_px)
+                                                        .color(pal.text_primary),
+                                                    );
+                                                });
+                                        });
                                     });
 
                                 ui.add_space(12.0);
@@ -10601,41 +10598,6 @@ fn draw_user_profile_modal(
                                     return_to_profile: true,
                                 };
                                 keep_open = false;
-                            }
-
-                            if is_friend {
-                                let is_close = state.close_friend_uids.contains(&uid);
-                                let close_lbl = if is_close {
-                                    tr(&lang, "Bỏ bạn thân")
-                                } else {
-                                    tr(&lang, "Đánh dấu bạn thân")
-                                };
-                                if draw_profile_action_row(
-                                    ui,
-                                    pal,
-                                    IconKind::Sparkles,
-                                    close_lbl,
-                                    if is_close {
-                                        pal.pin_amber
-                                    } else {
-                                        pal.text_primary
-                                    },
-                                    is_close.then_some(tr(&lang, "Bạn thân")),
-                                    false,
-                                )
-                                .clicked()
-                                {
-                                    let next = !is_close;
-                                    if next {
-                                        state.close_friend_uids.insert(uid.clone());
-                                    } else {
-                                        state.close_friend_uids.remove(&uid);
-                                    }
-                                    runtime.send(UiCommand::SetCloseFriend {
-                                        uid: uid.clone(),
-                                        is_close: next,
-                                    });
-                                }
                             }
 
                             if !is_oa
@@ -18088,63 +18050,60 @@ fn draw_starred_messages_modal(
                                             );
                                         });
                                         ui.add_space(8.0);
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                let goto_lbl = tr(&lang, "Đi tới");
-                                                let goto_btn = ui
-                                                    .add(
-                                                        Button::new(theme::semibold(
-                                                            goto_lbl,
-                                                            12.5,
-                                                            Color32::WHITE,
-                                                        ))
-                                                        .fill(pal.primary_btn_bg),
-                                                    )
-                                                    .on_hover_cursor(CursorIcon::PointingHand);
-                                                goto_btn.widget_info(|| {
-                                                    egui::WidgetInfo::labeled(
-                                                        egui::Role::Button,
-                                                        true,
+                                        allocate_right_row(ui, 0.0, |ui| {
+                                            let goto_lbl = tr(&lang, "Đi tới");
+                                            let goto_btn = ui
+                                                .add(
+                                                    Button::new(theme::semibold(
                                                         goto_lbl,
-                                                    )
+                                                        12.5,
+                                                        Color32::WHITE,
+                                                    ))
+                                                    .fill(pal.primary_btn_bg),
+                                                )
+                                                .on_hover_cursor(CursorIcon::PointingHand);
+                                            goto_btn.widget_info(|| {
+                                                egui::WidgetInfo::labeled(
+                                                    egui::Role::Button,
+                                                    true,
+                                                    goto_lbl,
+                                                )
+                                            });
+                                            if goto_btn.clicked() {
+                                                let msg_id_opt = (!entry.msg.msg_id.is_empty())
+                                                    .then_some(entry.msg.msg_id.as_str());
+                                                let cli_opt = entry
+                                                    .msg
+                                                    .cli_msg_id
+                                                    .parse::<i64>()
+                                                    .ok();
+                                                right_drawer::jump_to_thread_message(
+                                                    state,
+                                                    runtime,
+                                                    &entry.thread,
+                                                    msg_id_opt,
+                                                    cli_opt,
+                                                );
+                                                keep_open = false;
+                                            }
+                                            if active_tab == 0
+                                                && ui
+                                                    .button(tr(&lang, "Bỏ đánh dấu"))
+                                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                                    .clicked()
+                                            {
+                                                runtime.send(UiCommand::ToggleMessageStar {
+                                                    thread: entry.thread.clone(),
+                                                    msg: entry.msg.clone(),
+                                                    starred: false,
                                                 });
-                                                if goto_btn.clicked() {
-                                                    let msg_id_opt = (!entry.msg.msg_id.is_empty())
-                                                        .then_some(entry.msg.msg_id.as_str());
-                                                    let cli_opt = entry
-                                                        .msg
-                                                        .cli_msg_id
-                                                        .parse::<i64>()
-                                                        .ok();
-                                                    right_drawer::jump_to_thread_message(
-                                                        state,
-                                                        runtime,
-                                                        &entry.thread,
-                                                        msg_id_opt,
-                                                        cli_opt,
-                                                    );
-                                                    keep_open = false;
-                                                }
-                                                if active_tab == 0
-                                                    && ui
-                                                        .button(tr(&lang, "Bỏ đánh dấu"))
-                                                        .on_hover_cursor(CursorIcon::PointingHand)
-                                                        .clicked()
-                                                {
-                                                    runtime.send(UiCommand::ToggleMessageStar {
-                                                        thread: entry.thread.clone(),
-                                                        msg: entry.msg.clone(),
-                                                        starred: false,
-                                                    });
-                                                    unstar_message_optimistically(
-                                                        state,
-                                                        &entry.thread,
-                                                        &entry.msg,
-                                                    );
-                                                }
-                                            },
-                                        );
+                                                unstar_message_optimistically(
+                                                    state,
+                                                    &entry.thread,
+                                                    &entry.msg,
+                                                );
+                                            }
+                                        });
                                     });
                                 ui.add_space(6.0);
                             },

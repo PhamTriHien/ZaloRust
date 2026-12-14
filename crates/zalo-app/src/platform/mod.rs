@@ -2614,6 +2614,8 @@ pub fn prepare_named_temp_file_for_shell(
 #[cfg(windows)]
 pub mod media_win;
 #[cfg(windows)]
+mod notify_popup_win;
+#[cfg(windows)]
 pub mod ort_win;
 #[cfg(windows)]
 pub mod windows;

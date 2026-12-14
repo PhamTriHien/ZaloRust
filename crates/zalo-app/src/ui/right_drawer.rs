@@ -143,7 +143,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, runtime: &RuntimeHandle) {
             draw_drawer_header(ui, state, runtime, &pal, &thread);
 
             ScrollArea::vertical()
-                .id_salt("right_drawer_scroll")
+                .id_salt(("right_drawer_scroll", &thread.thread_id, thread.db_type()))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
@@ -492,7 +492,8 @@ fn draw_drawer_header(
 ) {
     let lang = state.settings.ui_language.clone();
     let avail_w = ui.available_width();
-    let (header_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, HEADER_HEIGHT), Sense::hover());
+    let hdr_h = (HEADER_HEIGHT * theme::current_font_scale().max(1.0)).round();
+    let (header_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, hdr_h), Sense::hover());
 
     if ui.is_rect_visible(header_rect) {
         if !theme::is_glass_theme(state.theme) {
@@ -517,6 +518,7 @@ fn draw_drawer_header(
                 .max_rect(inner_rect)
                 .layout(Layout::right_to_left(Align::Center)),
         );
+        hdr_ui.spacing_mut().item_spacing.x = 4.0;
 
         let close_tip = tr(&lang, "Đóng");
         let close_resp = icons::icon_button(
@@ -569,14 +571,34 @@ fn draw_drawer_header(
             runtime.send(UiCommand::OpenPopoutThread(thread.clone()));
         }
 
-        let title_rect = Rect::from_min_max(
-            Pos2::new(header_rect.left() + 80.0, header_rect.top()),
-            Pos2::new(header_rect.right() - 80.0, header_rect.bottom()),
-        );
+        let (title_rect, title_layout) =
+            if header_rect.width() >= 340.0 && theme::current_font_scale() <= 1.1 {
+                let min_x = header_rect.left() + 88.0;
+                let max_x = (header_rect.right() - 88.0).max(min_x + 1.0);
+                (
+                    Rect::from_min_max(
+                        Pos2::new(min_x, header_rect.top()),
+                        Pos2::new(max_x, header_rect.bottom()),
+                    ),
+                    Layout::centered_and_justified(egui::Direction::LeftToRight),
+                )
+            } else {
+                let min_x = header_rect.left() + 16.0;
+                let max_x = (header_rect.right() - 88.0)
+                    .max(header_rect.left() + 56.0)
+                    .max(min_x + 1.0);
+                (
+                    Rect::from_min_max(
+                        Pos2::new(min_x, header_rect.top()),
+                        Pos2::new(max_x, header_rect.bottom()),
+                    ),
+                    Layout::left_to_right(Align::Center),
+                )
+            };
         let mut title_ui = ui.new_child(
             UiBuilder::new()
                 .max_rect(title_rect)
-                .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+                .layout(title_layout),
         );
         title_ui.add(
             Label::new(theme::semibold(title, 16.0, pal.text_primary))
@@ -604,6 +626,65 @@ fn draw_status_badge_pill(ui: &mut egui::Ui, label: &str, accent: Color32) {
         .show(ui, |ui| {
             ui.add(Label::new(theme::semibold(label, 10.5, accent)).selectable(false));
         });
+}
+
+fn draw_centered_status_badge_rows(
+    ui: &mut egui::Ui,
+    pal: &ZaloPalette,
+    badges: &[crate::state::UserStatusBadge],
+) {
+    if badges.is_empty() {
+        return;
+    }
+    let avail_w = ui.available_width().max(40.0);
+    let spacing_x = 4.0_f32;
+    let row_h = (theme::scaled_size(10.5) + 8.0).ceil();
+    let mut rows: Vec<(f32, Vec<(&str, Color32)>)> = Vec::new();
+    let mut current_row: Vec<(&str, Color32)> = Vec::new();
+    let mut current_w = 0.0_f32;
+
+    for badge in badges {
+        let accent = status_badge_tone_color(pal, badge.tone);
+        let text_w = egui::WidgetText::from(theme::semibold(&badge.label, 10.5, accent))
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::TextStyle::Body,
+            )
+            .size()
+            .x
+            .ceil();
+        let pill_w = text_w + 14.0;
+        let needed = if current_row.is_empty() {
+            pill_w
+        } else {
+            spacing_x + pill_w
+        };
+        if !current_row.is_empty() && current_w + needed > avail_w {
+            rows.push((current_w, std::mem::take(&mut current_row)));
+            current_w = pill_w;
+        } else {
+            current_w += needed;
+        }
+        current_row.push((badge.label.as_str(), accent));
+    }
+    if !current_row.is_empty() {
+        rows.push((current_w, current_row));
+    }
+
+    for (row_w, row) in rows {
+        ui.allocate_ui_with_layout(
+            Vec2::new(row_w.min(avail_w), row_h),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = spacing_x;
+                for (label, accent) in row {
+                    draw_status_badge_pill(ui, label, accent);
+                }
+            },
+        );
+    }
 }
 
 fn resolve_active_emoji_status(
@@ -856,26 +937,32 @@ fn draw_profile_summary(
                     let emoji_status = resolve_active_emoji_status(state, &thread.thread_id, now_ms);
                     if !badges.is_empty() {
                         ui.add_space(6.0);
-                        ui.with_layout(
-                            Layout::left_to_right(Align::Center)
-                                .with_main_align(Align::Center)
-                                .with_main_wrap(true),
-                            |ui| {
-                                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                                for badge in &badges {
-                                    draw_status_badge_pill(
-                                        ui,
-                                        &badge.label,
-                                        status_badge_tone_color(pal, badge.tone),
-                                    );
-                                }
-                            },
-                        );
+                        draw_centered_status_badge_rows(ui, pal, &badges);
                     }
                     if let Some((es_cap, es_thumb)) = &emoji_status {
                         ui.add_space(5.0);
-                        ui.with_layout(
-                            Layout::left_to_right(Align::Center).with_main_align(Align::Center),
+                        let es_text_w = egui::WidgetText::from(theme::regular(
+                            es_cap,
+                            11.5,
+                            pal.accent_blue,
+                        ))
+                        .into_galley(
+                            ui,
+                            Some(egui::TextWrapMode::Extend),
+                            f32::INFINITY,
+                            egui::TextStyle::Body,
+                        )
+                        .size()
+                        .x
+                        .ceil();
+                        let chip_w = (es_text_w
+                            + if es_thumb.is_some() { 17.0 } else { 0.0 }
+                            + 16.0)
+                            .min(ui.available_width().max(40.0));
+                        let chip_h = (theme::scaled_size(11.5) + 10.0).ceil();
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(chip_w, chip_h),
+                            Layout::left_to_right(Align::Center),
                             |ui| {
                                 draw_emoji_status_chip(
                                     ui,
@@ -1084,27 +1171,34 @@ fn draw_peer_details_section(
             if !is_oa {
                 has_above = true;
                 ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(tr(&lang, "Tên gợi nhớ"))
-                                .size(theme::scaled_size(12.0))
-                                .color(pal.text_muted),
-                        );
-                        let shown = if alias_text.is_empty() {
-                            tr(&lang, "Chưa đặt tên gợi nhớ")
-                        } else {
-                            alias_text.as_str()
-                        };
-                        ui.label(theme::semibold(
-                            shown,
-                            13.5,
-                            if alias_text.is_empty() {
-                                pal.text_secondary
+                    ui.allocate_ui_with_layout(
+                        Vec2::new((ui.available_width() - 36.0).max(80.0), 0.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.label(
+                                RichText::new(tr(&lang, "Tên gợi nhớ"))
+                                    .size(theme::scaled_size(12.0))
+                                    .color(pal.text_muted),
+                            );
+                            let shown = if alias_text.is_empty() {
+                                tr(&lang, "Chưa đặt tên gợi nhớ")
                             } else {
-                                pal.text_primary
-                            },
-                        ));
-                    });
+                                alias_text.as_str()
+                            };
+                            ui.add(
+                                Label::new(theme::semibold(
+                                    shown,
+                                    13.5,
+                                    if alias_text.is_empty() {
+                                        pal.text_secondary
+                                    } else {
+                                        pal.text_primary
+                                    },
+                                ))
+                                .wrap(),
+                            );
+                        },
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let alias_tip = tr(&lang, "Đổi tên gợi nhớ");
                         let alias_resp = icons::icon_button(
@@ -1132,51 +1226,6 @@ fn draw_peer_details_section(
                             };
                         }
                     });
-                });
-            }
-
-            if user_opt.as_ref().is_some_and(|u| u.is_friend) {
-                let mut is_close_friend = state.close_friend_uids.contains(uid);
-                if has_above {
-                    ui.add_space(10.0);
-                }
-                has_above = true;
-                ui.horizontal(|ui| {
-                    let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-                    icons::paint_icon(
-                        ui.painter(),
-                        ic_r.center(),
-                        15.0,
-                        IconKind::Sparkles,
-                        if is_close_friend {
-                            pal.pin_amber
-                        } else {
-                            pal.text_secondary
-                        },
-                    );
-                    if ui
-                        .checkbox(
-                            &mut is_close_friend,
-                            RichText::new(tr(&lang, "Bạn thân"))
-                                .size(theme::scaled_size(13.0))
-                                .color(pal.text_primary),
-                        )
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .changed()
-                    {
-                        if is_close_friend {
-                            state.close_friend_uids.insert(uid.clone());
-                        } else {
-                            state.close_friend_uids.remove(uid);
-                        }
-                        if let Some(u) = state.users.get_mut(uid) {
-                            u.is_close_friend = is_close_friend;
-                        }
-                        runtime.send(UiCommand::SetCloseFriend {
-                            uid: uid.clone(),
-                            is_close: is_close_friend,
-                        });
-                    }
                 });
             }
 
@@ -6096,7 +6145,7 @@ fn draw_media_tabs(
                     .max_rect(tab_rect)
                     .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
             );
-            tab_ui.add(Label::new(text).selectable(false));
+            tab_ui.add(Label::new(text).selectable(false).truncate());
 
             if active {
                 ui.painter().hline(

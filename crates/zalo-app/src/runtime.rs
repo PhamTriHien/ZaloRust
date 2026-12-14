@@ -15926,7 +15926,6 @@ async fn activate_client(
     });
 
     let bs_client = client.clone();
-    let bs_db = db.clone();
     let bs_ev_tx = session_event_tx.clone();
     let bs_ctx = egui_ctx.clone();
     tokio::spawn(async move {
@@ -15937,11 +15936,6 @@ async fn activate_client(
                 .map(|it| it.thread_id)
                 .collect();
             let _ = bs_ev_tx.send(AppEvent::BlockSharingThreadsLoaded(blocked));
-            bs_ctx.request_repaint();
-        }
-        if let Ok(close_uids) = bs_client.get_close_friends().await {
-            let set = sync_close_friends_cache(&bs_db, &close_uids);
-            let _ = bs_ev_tx.send(AppEvent::CloseFriendsLoaded(set));
             bs_ctx.request_repaint();
         }
         let configs = bs_client
@@ -28194,7 +28188,9 @@ async fn handle_authenticated_cmd(
                     .filter(|m| !m.msg_id.is_empty())
                     .map(|m| (m.cli_msg_id.as_str(), m.msg_id.as_str(), m.uid_from.as_str()))
                     .unwrap_or(("", "", ""));
-                let remote_res = if is_e2ee_group_thread(&e2ee_svc, &key) {
+                let remote_res = if cli_id.is_empty() || msg_id.is_empty() || uid_from.is_empty() {
+                    Ok(())
+                } else if is_e2ee_group_thread(&e2ee_svc, &key) {
                     e2ee_svc
                         .delete_group_conversation(&key.thread_id, cli_id, msg_id, uid_from)
                         .await
@@ -35099,6 +35095,7 @@ async fn handle_authenticated_cmd(
                         let _ = tx_clone.send(AppEvent::CloseFriendUpdated { uid, is_close });
                     }
                     Err(err) => {
+                        tracing::warn!(uid = %uid, is_close, error = %err, "set_close_friend failed");
                         if let Ok(uids) = db_clone.list_close_friends() {
                             let set: HashSet<String> = uids.into_iter().map(|u| u.uid).collect();
                             let _ = tx_clone.send(AppEvent::CloseFriendsLoaded(set));
@@ -39485,7 +39482,7 @@ async fn handle_authenticated_cmd(
             let ctx_clone = egui_ctx.clone();
             tokio::spawn(async move {
                 match client
-                    .invite_user_multi_groups(&grids, &member_uid, 0, 0, client.language())
+                    .invite_user_multi_groups(&grids, &member_uid, -1, 0, client.language())
                     .await
                 {
                     Ok(status_map) => {

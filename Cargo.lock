@@ -6245,7 +6245,7 @@ dependencies = [
 
 [[package]]
 name = "zalo-app"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "anyhow",
  "arboard",
@@ -6275,7 +6275,7 @@ dependencies = [
 
 [[package]]
 name = "zalo-proto"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -6312,7 +6312,7 @@ dependencies = [
 
 [[package]]
 name = "zalo-store"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "aes-gcm",
  "anyhow",

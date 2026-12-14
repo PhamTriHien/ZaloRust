@@ -1035,6 +1035,7 @@ impl ZaloClient {
             repeat,
             emoji,
             pin,
+            self.uid(),
             self.imei(),
         );
         let url_str = format!("{base}{path}");
@@ -1661,7 +1662,7 @@ impl ZaloClient {
         };
         let params = serde_json::json!({
             target_key: thread_id,
-            "cliMsgId": now_ms,
+            "cliMsgId": now_ms.to_string(),
             "conver": {
                 "ownerId": owner_id,
                 "cliMsgId": last_cli_msg_id,
@@ -2561,6 +2562,7 @@ fn build_update_reminder_params(
     repeat: i32,
     emoji: &str,
     pin: bool,
+    creator_uid: &str,
     imei: &str,
 ) -> (&'static str, serde_json::Value) {
     match thread_type {
@@ -2582,15 +2584,17 @@ fn build_update_reminder_params(
         ),
         ThreadType::User => {
             let object_data = serde_json::json!({
-                "id": topic_id,
-                "uid": clean_id,
-                "title": title,
-                "startTime": start_time,
-                "repeat": repeat,
+                "creatorUid": creator_uid,
+                "toUid": clean_id,
                 "type": 0,
                 "color": -16_777_216,
                 "emoji": emoji,
+                "startTime": start_time,
                 "duration": -1,
+                "params": { "title": title },
+                "needPin": false,
+                "reminderId": topic_id,
+                "repeat": repeat,
             });
             (
                 "/api/board/oneone/update",
@@ -3335,13 +3339,17 @@ mod tests {
             3,
             "",
             false,
+            "10001",
             "imei-1",
         );
         assert_eq!(upd_1on1_path, "/api/board/oneone/update");
         let upd_obj: serde_json::Value =
             serde_json::from_str(upd_1on1_body["objectData"].as_str().unwrap()).unwrap();
-        assert_eq!(upd_obj["id"], "r-1");
-        assert_eq!(upd_obj["uid"], "20002");
+        assert_eq!(upd_obj["creatorUid"], "10001");
+        assert_eq!(upd_obj["toUid"], "20002");
+        assert_eq!(upd_obj["reminderId"], "r-1");
+        assert_eq!(upd_obj["params"]["title"], "Edited");
+        assert_eq!(upd_obj["needPin"], false);
         assert_eq!(upd_obj["repeat"], 3);
 
         let list_todo_params = build_list_todos_params(None, None, 0, 20, 0).unwrap();

@@ -160,14 +160,6 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, runtime: &RuntimeHandle) {
         state.contacts_label_filter = None;
     }
 
-    if state.contacts_tab == ContactsSubTab::Friends {
-        let cf_loaded_id = egui::Id::unique("contacts_close_friends_loaded");
-        if !ui.ctx().data(|d| d.get_temp::<bool>(cf_loaded_id).unwrap_or(false)) {
-            ui.ctx().data_mut(|d| d.insert_temp(cf_loaded_id, true));
-            runtime.send(UiCommand::LoadCloseFriends);
-        }
-    }
-
     let sidebar_w = (ui.ctx().content_rect().width() * 0.28).clamp(220.0, 300.0);
     egui::Panel::left("contacts_sidebar")
         .resizable(false)
@@ -558,13 +550,6 @@ fn draw_sidebar_nav_item(
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-fn friends_close_only_filter(ctx: &egui::Context) -> bool {
-    ctx.data(|d| {
-        d.get_temp::<bool>(egui::Id::unique("contacts_close_friends_only"))
-            .unwrap_or(false)
-    })
-}
-
 fn draw_friends_az_rail(ui: &mut egui::Ui, pal: &ZaloPalette, rail_rect: Rect) {
     if rail_rect.height() < 120.0 {
         return;
@@ -779,7 +764,6 @@ fn draw_detail_header(
     let lang = state.settings.ui_language.clone();
     let avail_w = ui.available_width();
     let query = fold_vietnamese(state.contacts_search.trim());
-    let close_only = friends_close_only_filter(ui.ctx());
     let (icon, title) = match state.contacts_tab {
         ContactsSubTab::Friends => {
             let count = state
@@ -790,7 +774,6 @@ fn draw_detail_header(
                         && u.uid != state.self_uid
                         && user_matches_query(u, &query)
                         && friend_matches_selected_label(state, &u.uid)
-                        && (!close_only || state.close_friend_uids.contains(&u.uid))
                 })
                 .count();
             (
@@ -995,10 +978,6 @@ fn draw_friends_tab(
     }
     let lang = state.settings.ui_language.clone();
     let now_ms = Utc::now().timestamp_millis();
-    let close_only_id = egui::Id::unique("contacts_close_friends_only");
-    let mut close_only = ui
-        .ctx()
-        .data(|d| d.get_temp::<bool>(close_only_id).unwrap_or(false));
     let online_cnt = state
         .users
         .values()
@@ -1007,15 +986,10 @@ fn draw_friends_tab(
 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-        let all_selected =
-            state.contacts_label_filter.is_none() && !close_only && !state.contacts_online_only;
+        let all_selected = state.contacts_label_filter.is_none() && !state.contacts_online_only;
         if filter_chip(ui, pal, tr(&lang, "Tất cả"), None, all_selected).clicked() {
             state.contacts_label_filter = None;
-            close_only = false;
             state.contacts_online_only = false;
-        }
-        if filter_chip(ui, pal, tr(&lang, "Bạn thân"), Some(pal.pin_amber), close_only).clicked() {
-            close_only = !close_only;
         }
         let online_label = format!("{} ({online_cnt})", tr(&lang, "Đang hoạt động"));
         if filter_chip(
@@ -1067,7 +1041,6 @@ fn draw_friends_tab(
             };
         }
     });
-    ui.ctx().data_mut(|d| d.insert_temp(close_only_id, close_only));
     ui.add_space(10.0);
 
     let query = fold_vietnamese(state.contacts_search.trim());
@@ -1079,7 +1052,6 @@ fn draw_friends_tab(
                 && u.uid != state.self_uid
                 && user_matches_query(u, &query)
                 && friend_matches_selected_label(state, &u.uid)
-                && (!close_only || state.close_friend_uids.contains(&u.uid))
                 && (!state.contacts_online_only || state.is_user_online(&u.uid, now_ms))
         })
         .cloned()
@@ -1120,7 +1092,6 @@ fn draw_friends_tab(
             pal,
             if query.is_empty()
                 && state.contacts_label_filter.is_none()
-                && !close_only
                 && !state.contacts_online_only
             {
                 tr(&lang, "Chưa có bạn bè nào")
@@ -1725,28 +1696,6 @@ fn draw_friend_actions_menu(
             ui.close();
         }
     });
-    let is_close_friend = state.close_friend_uids.contains(&friend.uid);
-    let close_label = if is_close_friend {
-        tr(&lang, "Bỏ bạn thân")
-    } else {
-        tr(&lang, "Đánh dấu bạn thân")
-    };
-    if ui.button(close_label).clicked() {
-        let next = !is_close_friend;
-        if next {
-            state.close_friend_uids.insert(friend.uid.clone());
-        } else {
-            state.close_friend_uids.remove(&friend.uid);
-        }
-        if let Some(u) = state.users.get_mut(&friend.uid) {
-            u.is_close_friend = next;
-        }
-        runtime.send(UiCommand::SetCloseFriend {
-            uid: friend.uid.clone(),
-            is_close: next,
-        });
-        ui.close();
-    }
     if user_has_oa_signal(state, &friend.uid) {
         let oa_lbl = if friend.is_blocked {
             tr(&lang, "Bỏ chặn Official Account")

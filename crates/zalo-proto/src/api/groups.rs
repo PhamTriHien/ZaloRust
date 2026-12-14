@@ -105,29 +105,15 @@ impl ZaloClient {
             Some(name) if !name.is_empty() => (name.to_string(), 1),
             _ => (now_ms.to_string(), 0),
         };
-        let member_types = vec![-1i32; options.members.len()];
-
-        let params = serde_json::json!({
-            "clientId": now_ms,
-            "gname": gname,
-            "gdesc": serde_json::Value::Null,
-            "members": options.members,
-            "membersTypes": member_types,
-            "nameChanged": name_changed,
-            "createLink": 1,
-            "clientLang": self.language(),
-            "imei": self.imei(),
-            "zsource": 601,
-        });
-
-        let encrypted = crypto::encode_aes(self.secret_key(), &params.to_string())?;
-        let url = self
-            .http
-            .make_url(&url_str, &[("params", &encrypted)], true)?;
-        let resp = self.http.post_form(url, &[], None).await?;
-        self.http
-            .resolve_zalo_json(resp, Some(self.secret_key()))
-            .await
+        let params = build_create_group_params(
+            now_ms,
+            &gname,
+            name_changed,
+            &options.members,
+            self.language(),
+            self.imei(),
+        );
+        self.get_encrypted_json(&url_str, &params, &[]).await
     }
 
     /// Renames a group (`/api/group/updateinfo`).
@@ -949,6 +935,29 @@ fn parse_status_response(val: serde_json::Value) -> Result<StatusResponse> {
     Ok(serde_json::from_value(parsed)?)
 }
 
+fn build_create_group_params(
+    now_ms: i64,
+    gname: &str,
+    name_changed: i32,
+    members: &[String],
+    client_lang: &str,
+    imei: &str,
+) -> serde_json::Value {
+    let member_types = vec![-1i32; members.len()];
+    serde_json::json!({
+        "clientId": now_ms,
+        "gname": gname,
+        "gdesc": serde_json::Value::Null,
+        "members": members,
+        "memberTypes": member_types,
+        "nameChanged": name_changed,
+        "createLink": 1,
+        "clientLang": client_lang,
+        "imei": imei,
+        "groupType": 1,
+    })
+}
+
 fn build_update_group_info_params(
     grid: &str,
     gname: &str,
@@ -1765,5 +1774,24 @@ mod tests {
         assert_eq!(log[1].1["srcInteraction"], 2);
 
         srv.abort();
+    }
+
+    #[test]
+    fn build_create_group_params_matches_zalo_pc_schema() {
+        let members = vec!["20002".to_string(), "30003".to_string()];
+        let params =
+            build_create_group_params(1_700_000_000_000, "My Group", 1, &members, "vi", "imei-1");
+        assert_eq!(params["clientId"], 1_700_000_000_000i64);
+        assert_eq!(params["gname"], "My Group");
+        assert!(params["gdesc"].is_null());
+        assert_eq!(params["members"], serde_json::json!(["20002", "30003"]));
+        assert_eq!(params["memberTypes"], serde_json::json!([-1, -1]));
+        assert!(params.get("membersTypes").is_none());
+        assert_eq!(params["nameChanged"], 1);
+        assert_eq!(params["createLink"], 1);
+        assert_eq!(params["clientLang"], "vi");
+        assert_eq!(params["imei"], "imei-1");
+        assert_eq!(params["groupType"], 1);
+        assert!(params.get("zsource").is_none());
     }
 }
