@@ -305,6 +305,35 @@ pub fn x25519_shared_secret(priv_key: &[u8; 32], pub_key32: &[u8; 32]) -> [u8; 3
     MontgomeryPoint(*pub_key32).mul_clamped(*priv_key).to_bytes()
 }
 
+/// Splits a downloaded Sync v2 batch buffer into its 4-byte little-endian length-prefixed frames.
+/// Falls back to treating `bytes` as a single raw frame if it is not cleanly framed end-to-end.
+pub fn split_sync2_batch_frames(bytes: &[u8]) -> Vec<&[u8]> {
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+
+    let mut frames = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if bytes.len() - pos < 4 {
+            return vec![bytes];
+        }
+        let len = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
+        pos += 4;
+        if len == 0 || bytes.len() - pos < len {
+            return vec![bytes];
+        }
+        frames.push(&bytes[pos..pos + len]);
+        pos += len;
+    }
+    if frames.is_empty() {
+        vec![bytes]
+    } else {
+        frames
+    }
+}
+
 /// Decrypts and authenticates a Sync v2 `MetadataCipherProto` chunk, returning the derived
 /// [`Sync2Session`], sender identity key, and compressed metadata payload.
 pub fn decrypt_metadata_chunk(
@@ -1426,5 +1455,76 @@ mod tests {
         assert_eq!(payload["req"]["queries"][0]["limit"], 2_147_483_647u64);
         assert_eq!(payload["ver"], 1);
         assert_eq!(payload["ussidx"], 0);
+    }
+
+    #[test]
+    fn split_sync2_batch_frames_decodes_single_and_multi_le32_frames() {
+        assert_eq!(split_sync2_batch_frames(&[]), Vec::<&[u8]>::new());
+
+        let single_payload: Vec<u8> = (0..319usize).map(|i| (i & 0xFF) as u8).collect();
+        let mut single_framed = Vec::with_capacity(4 + single_payload.len());
+        single_framed.extend_from_slice(&[0x3F, 0x01, 0x00, 0x00]);
+        single_framed.extend_from_slice(&single_payload);
+        assert_eq!(
+            split_sync2_batch_frames(&single_framed),
+            vec![single_payload.as_slice()]
+        );
+
+        let frame1 = b"frame-one".as_slice();
+        let frame2: Vec<u8> = (0u8..73).collect();
+        let frame3 = vec![0xABu8; 260];
+        let mut multi_framed = Vec::new();
+        for frame in [frame1, frame2.as_slice(), frame3.as_slice()] {
+            multi_framed.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+            multi_framed.extend_from_slice(frame);
+        }
+        assert_eq!(
+            split_sync2_batch_frames(&multi_framed),
+            vec![frame1, frame2.as_slice(), frame3.as_slice()]
+        );
+
+        let raw_meta = hex::decode(META_CT_HEX).unwrap();
+        assert!(raw_meta.starts_with(&[0x0A, 0x20]));
+        assert_eq!(
+            split_sync2_batch_frames(&raw_meta),
+            vec![raw_meta.as_slice()]
+        );
+
+        let short_prefix = [0x01u8, 0x02, 0x03];
+        assert_eq!(
+            split_sync2_batch_frames(&short_prefix),
+            vec![short_prefix.as_slice()]
+        );
+
+        let zero_len_frame = [0x00u8, 0x00, 0x00, 0x00, 0xAA];
+        assert_eq!(
+            split_sync2_batch_frames(&zero_len_frame),
+            vec![zero_len_frame.as_slice()]
+        );
+
+        let truncated_payload = [0x10u8, 0x00, 0x00, 0x00, 0x01, 0x02];
+        assert_eq!(
+            split_sync2_batch_frames(&truncated_payload),
+            vec![truncated_payload.as_slice()]
+        );
+
+        let mut trailing_garbage = Vec::new();
+        trailing_garbage.extend_from_slice(&3u32.to_le_bytes());
+        trailing_garbage.extend_from_slice(b"abc");
+        trailing_garbage.extend_from_slice(&[0x05, 0x06]);
+        assert_eq!(
+            split_sync2_batch_frames(&trailing_garbage),
+            vec![trailing_garbage.as_slice()]
+        );
+
+        let mut truncated_second_frame = Vec::new();
+        truncated_second_frame.extend_from_slice(&3u32.to_le_bytes());
+        truncated_second_frame.extend_from_slice(b"abc");
+        truncated_second_frame.extend_from_slice(&10u32.to_le_bytes());
+        truncated_second_frame.extend_from_slice(b"xy");
+        assert_eq!(
+            split_sync2_batch_frames(&truncated_second_frame),
+            vec![truncated_second_frame.as_slice()]
+        );
     }
 }
