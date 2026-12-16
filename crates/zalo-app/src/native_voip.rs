@@ -642,6 +642,8 @@ struct ZrtpSignalingConfig {
     srtp_no_ssrc: bool,
     aud_srtp_no_ssrc: bool,
     force_tcp: bool,
+    pub tcp_servers: Vec<ZrtpRelayServerInfo>,
+    pub p2p: bool,
 }
 
 impl Default for ZrtpSignalingConfig {
@@ -655,6 +657,8 @@ impl Default for ZrtpSignalingConfig {
             srtp_no_ssrc: false,
             aud_srtp_no_ssrc: false,
             force_tcp: false,
+            tcp_servers: Vec::new(),
+            p2p: false,
         }
     }
 }
@@ -748,7 +752,7 @@ impl ZrtpRelayHandle {
             version: 0x7e,
             user_id: self.user_id,
             token: self.token,
-            sub_cmd: 0,
+            sub_cmd: 2,
             call_id: self.call_id,
         };
         self.send_packet(&pkt).await
@@ -796,6 +800,7 @@ impl ZrtpRelaySession {
     #[allow(clippy::too_many_arguments)]
     pub async fn connect(
         servers: &[ZrtpRelayServerInfo],
+        tcp_servers: &[ZrtpRelayServerInfo],
         force_tcp: bool,
         is_caller: bool,
         is_group: bool,
@@ -804,12 +809,46 @@ impl ZrtpRelaySession {
         partner_id: i32,
         session_id: String,
     ) -> anyhow::Result<Self> {
-        let candidates = if force_tcp {
-            resolve_candidates_in_order(servers).await
+        tracing::info!(
+            is_caller,
+            is_group,
+            user_id,
+            partner_id,
+            call_id,
+            sess_id_len = session_id.len(),
+            force_tcp,
+            servers_count = servers.len(),
+            tcp_servers_count = tcp_servers.len(),
+            "Connecting ZRTC relay session"
+        );
+        if session_id.trim().is_empty() {
+            anyhow::bail!("Thiếu session_id để khởi tạo kết nối ZRTC");
+        }
+
+        let resolved_tcp = resolve_candidates_in_order(tcp_servers).await;
+        let (resolved_main, udp_candidates) = if force_tcp {
+            (resolve_candidates_in_order(servers).await, Vec::new())
         } else {
-            probe_candidates_by_echo(servers).await
+            let udp_inputs: Vec<ZrtpRelayServerInfo> = servers
+                .iter()
+                .filter(|info| info.tp_type != 1)
+                .cloned()
+                .collect();
+            let probed_udp = probe_candidates_by_echo(&udp_inputs).await;
+            let mut main = probed_udp.clone();
+            let mut seen: HashSet<SocketAddr> = main.iter().map(|(_, a)| *a).collect();
+            for srv in servers {
+                if srv.tp_type == 1
+                    && let Some(addr) = resolve_server_socket_addr(srv).await
+                    && seen.insert(addr)
+                {
+                    main.push((srv.clone(), addr));
+                }
+            }
+            (main, probed_udp)
         };
-        if candidates.is_empty() {
+
+        if udp_candidates.is_empty() && resolved_main.is_empty() && resolved_tcp.is_empty() {
             anyhow::bail!("Không tìm thấy địa chỉ máy chủ truyền tải VoIP hợp lệ");
         }
 
@@ -829,10 +868,12 @@ impl ZrtpRelaySession {
         };
         let req_bytes = req_pkt.encode()?;
 
-        let mut last_err: Option<anyhow::Error> = None;
+        let mut rejected_udp_addrs: HashSet<SocketAddr> = HashSet::new();
+        let mut last_server_rejection: Option<anyhow::Error> = None;
+        let mut last_udp_err: Option<anyhow::Error> = None;
 
         if !force_tcp {
-            for (info, addr) in &candidates {
+            for (info, addr) in &udp_candidates {
                 match try_udp_init_zrtp(*addr, &req_bytes).await {
                     Ok((sock, token)) => {
                         let sock = Arc::new(sock);
@@ -854,18 +895,49 @@ impl ZrtpRelaySession {
                             ),
                         });
                     }
-                    Err(err) => {
-                        tracing::debug!(addr = %addr, error = %err, "UDP InitZRTP failed");
-                        last_err = Some(err);
+                    Err(UdpInitError::ServerRejected(res_code)) => {
+                        let err = anyhow::anyhow!("InitZRTP UDP rejected with code {res_code}");
+                        tracing::warn!(
+                            addr = %addr,
+                            res_code,
+                            error = %err,
+                            "UDP InitZRTP rejected by relay server"
+                        );
+                        rejected_udp_addrs.insert(*addr);
+                        last_server_rejection = Some(err);
+                    }
+                    Err(UdpInitError::Transport(err)) => {
+                        tracing::warn!(addr = %addr, error = %err, "UDP InitZRTP failed");
+                        last_udp_err = Some(err);
                     }
                 }
             }
         }
 
-        for (info, addr) in &candidates {
-            if !force_tcp && info.sp_tcp == 0 {
-                continue;
+        let mut tcp_candidates = Vec::new();
+        let mut seen_tcp = HashSet::new();
+        for (info, addr) in &resolved_tcp {
+            if !rejected_udp_addrs.contains(addr) && seen_tcp.insert(*addr) {
+                tcp_candidates.push((info.clone(), *addr));
             }
+        }
+        for (info, addr) in &resolved_main {
+            if (force_tcp || info.tp_type == 1 || info.sp_tcp != 0)
+                && !rejected_udp_addrs.contains(addr)
+                && seen_tcp.insert(*addr)
+            {
+                tcp_candidates.push((info.clone(), *addr));
+            }
+        }
+
+        if tcp_candidates.is_empty() {
+            return Err(last_server_rejection
+                .or(last_udp_err)
+                .unwrap_or_else(|| anyhow::anyhow!("Kết nối máy chủ VoIP thất bại")));
+        }
+
+        let mut last_tcp_err: Option<anyhow::Error> = None;
+        for (info, addr) in &tcp_candidates {
             match try_tcp_init_zrtp(*addr, &req_bytes).await {
                 Ok((tx, rx, token)) => {
                     let handle = Arc::new(ZrtpRelayHandle {
@@ -884,13 +956,16 @@ impl ZrtpRelaySession {
                     });
                 }
                 Err(err) => {
-                    tracing::debug!(addr = %addr, error = %err, "TCP InitZRTP failed");
-                    last_err = Some(err);
+                    tracing::warn!(addr = %addr, error = %err, "TCP InitZRTP failed");
+                    last_tcp_err = Some(err);
                 }
             }
         }
 
-        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Kết nối máy chủ VoIP thất bại")))
+        Err(last_tcp_err
+            .or(last_server_rejection)
+            .or(last_udp_err)
+            .unwrap_or_else(|| anyhow::anyhow!("Kết nối máy chủ VoIP thất bại")))
     }
 
     /// Receives and decodes the next ZRTC packet from the relay.
@@ -952,11 +1027,6 @@ async fn resolve_candidates_in_order(
         {
             out.push((srv.clone(), addr));
         }
-    }
-    if out.is_empty()
-        && let Ok(fallback_addr) = DEFAULT_RELAY_FALLBACK.parse::<SocketAddr>()
-    {
-        out.push((ZrtpRelayServerInfo::default(), fallback_addr));
     }
     out
 }
@@ -1033,21 +1103,32 @@ async fn probe_candidates_by_echo(
         .collect()
 }
 
+enum UdpInitError {
+    ServerRejected(i32),
+    Transport(anyhow::Error),
+}
+
 async fn try_udp_init_zrtp(
     addr: SocketAddr,
     req_bytes: &[u8],
-) -> anyhow::Result<(UdpSocket, u32)> {
+) -> std::result::Result<(UdpSocket, u32), UdpInitError> {
     let bind_addr: SocketAddr = if addr.is_ipv6() {
-        "[::]:0".parse()?
+        SocketAddr::from(([0u16; 8], 0))
     } else {
-        "0.0.0.0:0".parse()?
+        SocketAddr::from(([0u8; 4], 0))
     };
-    let sock = UdpSocket::bind(bind_addr).await?;
-    sock.connect(addr).await?;
+    let sock = UdpSocket::bind(bind_addr)
+        .await
+        .map_err(|e| UdpInitError::Transport(e.into()))?;
+    sock.connect(addr)
+        .await
+        .map_err(|e| UdpInitError::Transport(e.into()))?;
     let mut buf = [0u8; MAX_UDP_DATAGRAM_LEN];
 
     for _attempt in 0..INIT_ZRTP_ATTEMPTS {
-        sock.send(req_bytes).await?;
+        sock.send(req_bytes)
+            .await
+            .map_err(|e| UdpInitError::Transport(e.into()))?;
         let deadline = tokio::time::Instant::now() + INIT_ZRTP_RETRY_DELAY;
         loop {
             let now = tokio::time::Instant::now();
@@ -1064,16 +1145,18 @@ async fn try_udp_init_zrtp(
                         if res_code == 0 {
                             return Ok((sock, token));
                         }
-                        anyhow::bail!("InitZRTP UDP rejected with code {res_code}");
+                        return Err(UdpInitError::ServerRejected(res_code));
                     }
                 }
-                Ok(Err(err)) => return Err(err.into()),
+                Ok(Err(err)) => return Err(UdpInitError::Transport(err.into())),
                 Err(_) => break,
             }
         }
     }
 
-    anyhow::bail!("InitZRTP UDP timed out after {INIT_ZRTP_ATTEMPTS} retries")
+    Err(UdpInitError::Transport(anyhow::anyhow!(
+        "InitZRTP UDP timed out after {INIT_ZRTP_ATTEMPTS} retries"
+    )))
 }
 
 async fn try_tcp_init_zrtp(
@@ -1275,15 +1358,12 @@ impl ActiveCallContext {
     }
 }
 
-struct PreconnectState {
-    result: Option<anyhow::Result<ZrtpRelaySession>>,
-    notify: Arc<Notify>,
-}
-
 struct PendingIncomingOffer {
     call_id: String,
     call_id_u32: u32,
     caller_uid: String,
+    zrtc_user_id: u32,
+    zrtc_partner_id: i32,
     group_id: Option<String>,
     host_uid: String,
     is_video: bool,
@@ -1293,7 +1373,6 @@ struct PendingIncomingOffer {
     extend_data_raw: Option<serde_json::Value>,
     zrtc_config_raw: Option<serde_json::Value>,
     servers: Vec<ZrtpRelayServerInfo>,
-    preconnect: Arc<tokio::sync::Mutex<PreconnectState>>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -1633,36 +1712,54 @@ impl NativeVoipController {
         let raw_ts_ms = extract_voip_raw_ts_ms(raw);
         let now_ms = Utc::now().timestamp_millis();
         if raw_ts_ms > 0 && now_ms.saturating_sub(raw_ts_ms) >= INCOMING_OFFER_MAX_AGE_MS {
+            tracing::warn!(
+                ts_ms = raw_ts_ms,
+                age_ms = now_ms.saturating_sub(raw_ts_ms),
+                "Discarding stale incoming VoIP WS frame"
+            );
             return;
         }
 
         let data_owned = parse_nested_json_value(raw.get("data"));
         let data = data_owned.as_ref().unwrap_or(raw);
+        let params = unwrap_params_obj(data, raw);
 
-        let act = pick_str(&[Some(data), Some(raw)], &["act", "action", "type"])
-            .to_ascii_lowercase();
-        let call_id = pick_str(&[Some(data), Some(raw)], &["callId", "call_id"]);
+        let act = opt_non_empty(pick_str(
+            &[Some(data), Some(raw)],
+            &["act", "action", "type"],
+        ))
+        .unwrap_or_else(|| pick_str(&[params.as_ref()], &["act", "action"]))
+        .to_ascii_lowercase();
+        let call_id = opt_non_empty(pick_str(
+            &[params.as_ref()],
+            &["id", "callId", "call_id"],
+        ))
+        .unwrap_or_else(|| pick_str(&[Some(data), Some(raw)], &["callId", "call_id"]));
         let my_uid = self.inner.client.uid();
 
         if is_voip_incoming_offer_act(&act) {
             let caller_uid = pick_str(
-                &[Some(data), Some(raw)],
-                &["callerId", "callerUid", "fromUid", "uidN", "uid", "userId"],
+                &[Some(data), Some(raw), params.as_ref()],
+                &["uidN", "callerId", "callerUid", "fromUid", "uid", "userId"],
             );
-            if caller_uid == my_uid {
+            if !caller_uid.is_empty() && caller_uid == my_uid {
                 return;
             }
             let group_id = opt_non_empty(pick_str(
-                &[Some(data), Some(raw)],
+                &[Some(data), Some(raw), params.as_ref()],
                 &["gid", "groupId", "group_id", "grid"],
             ));
             let is_group = group_id.is_some()
                 || act.starts_with("group_")
                 || matches!(
-                    pick_i64(&[Some(data), Some(raw)], &["callType", "call_type"]),
+                    pick_i64(
+                        &[Some(data), params.as_ref(), Some(raw)],
+                        &["callType", "call_type"],
+                    ),
                     Some(5 | 6)
                 );
-            let is_video = detect_voip_is_video(data, raw);
+            let offer_sources = [params.as_ref(), Some(data), Some(raw)];
+            let is_video = detect_voip_is_video(&offer_sources);
 
             if let Ok(active_guard) = self.inner.active_call.lock()
                 && let Some(active) = active_guard.as_ref()
@@ -1674,7 +1771,7 @@ impl NativeVoipController {
                     let gid = group_id;
                     self.inner.executor.spawn(async move {
                         if let Some(g) = gid {
-                            let _ = client
+                            if let Err(err) = client
                                 .send_voip_ipc_signal(
                                     12436,
                                     &serde_json::json!({
@@ -1684,9 +1781,12 @@ impl NativeVoipController {
                                         "status": 1,
                                     }),
                                 )
-                                .await;
-                        } else if !uid.is_empty() {
-                            let _ = client
+                                .await
+                            {
+                                tracing::warn!(call_id = %cid, error = %err, "VoIP 12436 busy signal failed");
+                            }
+                        } else if !uid.is_empty()
+                            && let Err(err) = client
                                 .send_voip_ipc_signal(
                                     402,
                                     &serde_json::json!({
@@ -1695,7 +1795,9 @@ impl NativeVoipController {
                                         "status": 1,
                                     }),
                                 )
-                                .await;
+                                .await
+                        {
+                            tracing::warn!(call_id = %cid, error = %err, "VoIP 402 busy signal failed");
                         }
                     });
                 }
@@ -1703,49 +1805,87 @@ impl NativeVoipController {
             }
 
             if call_id.is_empty() {
+                tracing::warn!(act = %act, caller_uid = %caller_uid, "Ignoring incoming VoIP offer with empty callId");
                 return;
             }
 
             let call_id_u32 = call_id
                 .parse::<u32>()
                 .unwrap_or_else(|_| generate_call_id_u32());
+            let zrtc_user_id = pick_u32(
+                &[Some(data), params.as_ref(), Some(raw)],
+                &["uidTo", "toId"],
+            )
+            .or_else(|| {
+                pick_u32(
+                    &[Some(data), params.as_ref(), Some(raw)],
+                    &["userId", "user_id"],
+                )
+            })
+            .unwrap_or_else(|| my_uid.trim().parse::<u32>().unwrap_or(0));
+            let zrtc_partner_id = pick_zrtc_i32(
+                &[Some(data), params.as_ref(), Some(raw)],
+                &["uidFrom", "fromId"],
+            )
+            .unwrap_or_else(|| parse_zrtc_i32_str(&caller_uid).unwrap_or(-1));
             let sess_id = pick_str(
-                &[Some(data), Some(raw)],
+                &offer_sources,
                 &["sessId", "session", "session_id", "sessionId"],
             );
-            let (mut servers, sig_cfg) = parse_servers_and_config(data, raw);
-            if servers.is_empty() {
+            let (mut servers, sig_cfg) = parse_servers_and_config(&offer_sources);
+            if servers.is_empty() && sig_cfg.tcp_servers.is_empty() {
+                tracing::warn!(call_id = %call_id, "Incoming offer missing relay servers; using fallback");
                 servers.push(ZrtpRelayServerInfo::default());
             }
             let host_uid = opt_non_empty(pick_str(
-                &[Some(data), Some(raw)],
+                &offer_sources,
                 &["hostCall", "host_call", "callerId"],
             ))
             .unwrap_or_else(|| caller_uid.clone());
+            let codec_raw = pick_sources_val(&offer_sources, &["codec"]).cloned();
+            let extend_data_raw = pick_sources_val(&offer_sources, &["extendData"]).cloned();
+            let zrtc_config_raw =
+                pick_sources_val(&offer_sources, &["zrtc_config", "zrtcConfig"]).cloned();
+
+            let first_server = servers
+                .first()
+                .map(|s| s.rtp_addr.as_str())
+                .or_else(|| sig_cfg.tcp_servers.first().map(|s| s.rtp_addr.as_str()))
+                .unwrap_or("");
+            tracing::info!(
+                act = %act,
+                call_id = %call_id,
+                caller_uid = %caller_uid,
+                zrtc_user_id,
+                zrtc_partner_id,
+                is_video,
+                is_group,
+                sess_id_len = sess_id.len(),
+                servers_len = servers.len(),
+                tcp_servers_len = sig_cfg.tcp_servers.len(),
+                first_server = %first_server,
+                srtp_mode = sig_cfg.srtp_mode,
+                srtcp = sig_cfg.srtcp,
+                force_tcp = sig_cfg.force_tcp,
+                p2p = sig_cfg.p2p,
+                "Received incoming VoIP offer"
+            );
 
             let offer = Arc::new(PendingIncomingOffer {
                 call_id: call_id.clone(),
                 call_id_u32,
                 caller_uid: caller_uid.clone(),
+                zrtc_user_id,
+                zrtc_partner_id,
                 group_id: group_id.clone(),
                 host_uid,
                 is_video,
                 is_group,
-                sess_id: sess_id.clone(),
-                codec_raw: data.get("codec").or_else(|| raw.get("codec")).cloned(),
-                extend_data_raw: data
-                    .get("extendData")
-                    .or_else(|| raw.get("extendData"))
-                    .cloned(),
-                zrtc_config_raw: data
-                    .get("zrtc_config")
-                    .or_else(|| raw.get("zrtc_config"))
-                    .cloned(),
-                servers: servers.clone(),
-                preconnect: Arc::new(tokio::sync::Mutex::new(PreconnectState {
-                    result: None,
-                    notify: Arc::new(Notify::new()),
-                })),
+                sess_id,
+                codec_raw,
+                extend_data_raw,
+                zrtc_config_raw,
+                servers,
                 cancelled: Arc::new(AtomicBool::new(false)),
             });
 
@@ -1763,13 +1903,14 @@ impl NativeVoipController {
             }
 
             let client = self.inner.client.clone();
-            let my_uid_u32 = client.uid().parse::<u32>().unwrap_or(0);
-            let partner_i32 = caller_uid.parse::<i32>().unwrap_or(-1);
             let offer_bg = Arc::clone(&offer);
             self.inner.executor.spawn(async move {
+                if offer_bg.cancelled.load(Ordering::Acquire) {
+                    return;
+                }
                 if is_group {
-                    if let Some(ref gid) = group_id {
-                        let _ = client
+                    if let Some(ref gid) = group_id
+                        && let Err(err) = client
                             .send_voip_ipc_signal(
                                 12439,
                                 &serde_json::json!({
@@ -1779,10 +1920,12 @@ impl NativeVoipController {
                                     "status": 0,
                                 }),
                             )
-                            .await;
+                            .await
+                    {
+                        tracing::warn!(call_id = %call_id, error = %err, "VoIP 12439 group ringring failed");
                     }
-                } else if !caller_uid.is_empty() {
-                    let _ = client
+                } else if !caller_uid.is_empty()
+                    && let Err(err) = client
                         .send_voip_ipc_signal(
                             407,
                             &serde_json::json!({
@@ -1791,34 +1934,10 @@ impl NativeVoipController {
                                 "status": 0,
                             }),
                         )
-                        .await;
+                        .await
+                {
+                    tracing::warn!(call_id = %call_id, error = %err, "VoIP 407 ringring failed");
                 }
-
-                if offer_bg.cancelled.load(Ordering::Acquire) {
-                    return;
-                }
-                let res = ZrtpRelaySession::connect(
-                    &servers,
-                    sig_cfg.force_tcp,
-                    false,
-                    is_group,
-                    my_uid_u32,
-                    call_id_u32,
-                    if is_group { 0 } else { partner_i32 },
-                    sess_id,
-                )
-                .await;
-
-                if offer_bg.cancelled.load(Ordering::Acquire) {
-                    if let Ok(session) = res {
-                        let _ = session.send_end_call().await;
-                    }
-                    return;
-                }
-
-                let mut pre = offer_bg.preconnect.lock().await;
-                pre.result = Some(res);
-                pre.notify.notify_waiters();
             });
             return;
         }
@@ -1856,25 +1975,23 @@ impl NativeVoipController {
                 let p = pending_guard.take().expect("checked");
                 p.cancelled.store(true, Ordering::Release);
                 self.inner.audio.stop_ringtone();
-                let inner = Arc::clone(&self.inner);
-                self.inner.executor.spawn(async move {
-                    let mut pre = p.preconnect.lock().await;
-                    if let Some(Ok(sess)) = pre.result.take() {
-                        let _ = sess.send_end_call().await;
-                    }
-                    let _ = inner.event_tx.send(AppEvent::VoipCallEnded {
-                        call_id: p.call_id.clone(),
-                    });
+                let _ = self.inner.event_tx.send(AppEvent::VoipCallEnded {
+                    call_id: p.call_id.clone(),
                 });
+                self.inner.egui_ctx.request_repaint();
             }
             return;
         }
 
-        if matches!(act.as_str(), "conf" | "config" | "group_state" | "group_notify") {
+        if matches!(
+            act.as_str(),
+            "onoff_camera" | "conf" | "config" | "group_state" | "group_notify"
+        ) {
             if let Ok(guard) = self.inner.active_call.lock()
                 && let Some(active) = guard.as_ref()
                 && (call_id.is_empty() || active.current_call_id() == call_id)
-                && let Some(vid_on) = parse_remote_video_state(data, raw)
+                && let Some(vid_on) =
+                    parse_remote_video_state(&act, &[params.as_ref(), Some(data), Some(raw)])
             {
                 let prev = active
                     .remote_camera_enabled
@@ -1897,16 +2014,8 @@ impl NativeVoipController {
                 p.cancelled.store(true, Ordering::Release);
                 cleared_pending = true;
                 self.inner.audio.stop_ringtone();
-                let inner = Arc::clone(&self.inner);
-                self.inner.executor.spawn(async move {
-                    let mut pre = p.preconnect.lock().await;
-                    if let Some(Ok(sess)) = pre.result.take() {
-                        let _ = sess.send_end_call().await;
-                    }
-                    let _ = inner.event_tx.send(AppEvent::VoipCallEnded {
-                        call_id: p.call_id.clone(),
-                    });
-                    inner.egui_ctx.request_repaint();
+                let _ = self.inner.event_tx.send(AppEvent::VoipCallEnded {
+                    call_id: p.call_id.clone(),
                 });
             }
 
@@ -1917,7 +2026,14 @@ impl NativeVoipController {
                 let should_terminate_group = !active.is_group
                     || matches!(
                         act.as_str(),
-                        "group_end" | "group_ended" | "group_finish" | "end" | "ended" | "finish"
+                        "group_end"
+                            | "group_ended"
+                            | "group_end_call"
+                            | "group_finish"
+                            | "end"
+                            | "ended"
+                            | "end_call"
+                            | "finish"
                     );
                 if should_terminate_group {
                     let reason = match act.as_str() {
@@ -1929,7 +2045,10 @@ impl NativeVoipController {
                     let _ = active
                         .signal_tx
                         .send(WsVoipSignal::Terminate(reason.to_string()));
-                    if active.current_phase() == VoipCallPhase::Active {
+                    if matches!(
+                        active.current_phase(),
+                        VoipCallPhase::Active | VoipCallPhase::Connecting
+                    ) {
                         let inner = Arc::clone(&self.inner);
                         let seq = active.call_seq;
                         let r = reason.to_string();
@@ -1938,7 +2057,8 @@ impl NativeVoipController {
                         });
                     }
                 }
-            } else if cleared_pending {
+            }
+            if cleared_pending {
                 self.inner.egui_ctx.request_repaint();
             }
         }
@@ -1959,18 +2079,26 @@ impl NativeVoipController {
         if self.inner.shutting_down.load(Ordering::Acquire) {
             return;
         }
-        self.inner.audio.stop_ringtone();
-        self.inner.audio.stop_ringback();
 
-        let pending_opt = self
-            .inner
-            .pending_incoming
-            .lock()
-            .ok()
-            .and_then(|mut g| g.take());
+        let Ok(mut active_guard) = self.inner.active_call.lock() else {
+            return;
+        };
+        if active_guard.is_some() {
+            drop(active_guard);
+            self.emit_toast("Bạn đang trong một cuộc gọi khác.", true);
+            return;
+        }
 
-        let clean_call_id = if !call_id.trim().is_empty() {
-            call_id.trim().to_string()
+        let clean_call_id_arg = call_id.trim().to_string();
+        let pending_opt = self.inner.pending_incoming.lock().ok().and_then(|mut g| {
+            let matches = g.as_ref().is_some_and(|p| {
+                clean_call_id_arg.is_empty() || p.call_id == clean_call_id_arg
+            });
+            if matches { g.take() } else { None }
+        });
+
+        let clean_call_id = if !clean_call_id_arg.is_empty() {
+            clean_call_id_arg
         } else if let Some(ref p) = pending_opt {
             p.call_id.clone()
         } else {
@@ -2059,17 +2187,11 @@ impl NativeVoipController {
             echo_ref: Arc::new(Mutex::new(VecDeque::with_capacity(32_768))),
         });
 
-        {
-            let Ok(mut guard) = self.inner.active_call.lock() else {
-                return;
-            };
-            if guard.is_some() {
-                self.emit_toast("Bạn đang trong một cuộc gọi khác.", true);
-                return;
-            }
-            *guard = Some(Arc::clone(&ctx));
-        }
+        *active_guard = Some(Arc::clone(&ctx));
+        drop(active_guard);
 
+        self.inner.audio.stop_ringtone();
+        self.inner.audio.stop_ringback();
         self.inner.audio.set_voip_playback_muted(false);
         self.emit_call_state(&ctx);
 
@@ -2090,7 +2212,7 @@ impl NativeVoipController {
         });
     }
 
-    /// Declines an incoming call (`402 status=3` or `12436 status=3`) and closes any preconnect relay.
+    /// Declines an incoming call (`402 status=3` or `12436 status=3`).
     pub fn decline_incoming_call(
         &self,
         uid: String,
@@ -2123,14 +2245,7 @@ impl NativeVoipController {
         let inner = Arc::clone(&self.inner);
         self.inner.executor.spawn(async move {
             let (pending_gid, pending_uid, pending_cid) = if let Some(p) = pending_opt {
-                let gid = p.group_id.clone();
-                let uid = p.caller_uid.clone();
-                let cid = p.call_id.clone();
-                let mut pre = p.preconnect.lock().await;
-                if let Some(Ok(sess)) = pre.result.take() {
-                    let _ = sess.send_end_call().await;
-                }
-                (gid, uid, cid)
+                (p.group_id.clone(), p.caller_uid.clone(), p.call_id.clone())
             } else {
                 (None, String::new(), String::new())
             };
@@ -2146,7 +2261,7 @@ impl NativeVoipController {
                 pending_cid
             };
             if let Some(gid) = effective_gid {
-                let _ = inner
+                if let Err(err) = inner
                     .client
                     .send_voip_ipc_signal(
                         12436,
@@ -2157,9 +2272,12 @@ impl NativeVoipController {
                             "status": 3,
                         }),
                     )
-                    .await;
-            } else if !effective_uid.is_empty() && !effective_cid.is_empty() {
-                let _ = inner
+                    .await
+                {
+                    tracing::warn!(call_id = %effective_cid, error = %err, "VoIP 12436 decline signal failed");
+                }
+            } else if !effective_uid.is_empty() && !effective_cid.is_empty()
+                && let Err(err) = inner
                     .client
                     .send_voip_ipc_signal(
                         402,
@@ -2169,7 +2287,9 @@ impl NativeVoipController {
                             "status": 3,
                         }),
                     )
-                    .await;
+                    .await
+            {
+                tracing::warn!(call_id = %effective_cid, error = %err, "VoIP 402 decline signal failed");
             }
             if !effective_cid.is_empty() {
                 let _ = inner
@@ -2412,8 +2532,11 @@ fn spawn_conf_update(inner: &Arc<NativeVoipInner>, ctx: &Arc<ActiveCallContext>)
                     "toId": target_id,
                     "audioState": if mic_muted { 0 } else { 1 },
                     "videoState": if camera_enabled { 1 } else { 0 },
+                    "isOnCam": if camera_enabled { 1 } else { 0 },
+                    "isOnMic": if mic_muted { 0 } else { 1 },
                     "mute": mic_muted,
                     "camera": camera_enabled,
+                    "data": "",
                 }),
             )
             .await;
@@ -2455,7 +2578,10 @@ async fn run_outgoing_1v1_call(
     }
 
     let d401 = unwrap_data_obj(&resp_401);
-    if let Some(srv_cid) = opt_non_empty(pick_str(&[Some(d401), Some(&resp_401)], &["callId", "call_id"])) {
+    if let Some(srv_cid) = opt_non_empty(pick_str(
+        &[Some(d401), Some(&resp_401)],
+        &["id", "callId", "call_id"],
+    )) {
         if let Ok(mut g) = ctx.call_id.lock() {
             *g = srv_cid.clone();
         }
@@ -2470,18 +2596,38 @@ async fn run_outgoing_1v1_call(
     ))
     .unwrap_or_else(|| format!("zrtc_{}_{}", ctx.call_id_u32.load(Ordering::Acquire), Utc::now().timestamp_millis()));
 
-    let (mut servers, sig_cfg) = parse_servers_and_config(d401, &resp_401);
-    if servers.is_empty() {
+    let (mut servers, sig_cfg) = parse_servers_and_config(&[Some(d401), Some(&resp_401)]);
+    if servers.is_empty() && sig_cfg.tcp_servers.is_empty() {
+        tracing::warn!(call_id = %ctx.current_call_id(), "401 response missing relay servers; using fallback");
         servers.push(ZrtpRelayServerInfo::default());
     }
 
-    let my_uid_u32 = inner.client.uid().parse::<u32>().unwrap_or(0);
-    let partner_i32 = peer_uid.parse::<i32>().unwrap_or(-1);
+    let my_uid_u32 = pick_u32(
+        &[Some(d401), Some(&resp_401)],
+        &["fromId", "uidFrom", "userId"],
+    )
+    .unwrap_or_else(|| inner.client.uid().trim().parse::<u32>().unwrap_or(0));
+    let partner_i32 = pick_u32(&[Some(d401), Some(&resp_401)], &["toId", "uidTo"])
+        .map(|v| v as i32)
+        .or_else(|| pick_i32(&[Some(d401), Some(&resp_401)], &["toId", "uidTo"]))
+        .unwrap_or_else(|| parse_zrtc_i32_str(&peer_uid).unwrap_or(-1));
     let call_id_u32 = ctx.call_id_u32.load(Ordering::Acquire);
     let call_id_str = ctx.current_call_id();
 
+    tracing::info!(
+        call_id_u32,
+        my_uid_u32,
+        partner_i32,
+        sess_id_len = sess_id.len(),
+        servers_len = servers.len(),
+        tcp_servers_len = sig_cfg.tcp_servers.len(),
+        p2p = sig_cfg.p2p,
+        "Initiating outgoing 1:1 ZRTC relay connection"
+    );
+
     let relay = match ZrtpRelaySession::connect(
         &servers,
+        &sig_cfg.tcp_servers,
         sig_cfg.force_tcp,
         true,
         false,
@@ -2522,7 +2668,6 @@ async fn run_outgoing_1v1_call(
     }
 
     let extend_str = build_extend_data_json(
-        call_type,
         &sig_cfg,
         relay.server_info(),
         relay.is_tcp(),
@@ -2628,7 +2773,9 @@ async fn run_outgoing_1v1_call(
 
     let ans_owned = parse_nested_json_value(answer_raw.get("data"));
     let ans_data = ans_owned.as_ref().unwrap_or(&answer_raw);
-    let status = pick_i64(&[Some(ans_data), Some(&answer_raw)], &["status"]).unwrap_or(0);
+    let ans_params = unwrap_params_obj(ans_data, &answer_raw);
+    let ans_sources = [ans_params.as_ref(), Some(ans_data), Some(&answer_raw)];
+    let status = pick_i64(&ans_sources, &["status"]).unwrap_or(0);
     if status != 0 {
         let msg = match status {
             1 => "Người nhận đang bận.",
@@ -2640,10 +2787,10 @@ async fn run_outgoing_1v1_call(
         return;
     }
 
-    let codec = negotiate_audio_codec(ans_data.get("codec").or_else(|| answer_raw.get("codec")));
+    let codec = negotiate_audio_codec(pick_sources_val(&ans_sources, &["codec"]));
     let mut final_cfg = sig_cfg.clone();
     apply_peer_extend_data(
-        ans_data.get("extendData").or_else(|| answer_raw.get("extendData")),
+        pick_sources_val(&ans_sources, &["extendData"]),
         &mut final_cfg,
     );
 
@@ -2676,77 +2823,118 @@ async fn run_accept_incoming_call(
     group_id: Option<String>,
     is_video: bool,
     is_group: bool,
-    _signal_rx: mpsc::UnboundedReceiver<WsVoipSignal>,
+    mut signal_rx: mpsc::UnboundedReceiver<WsVoipSignal>,
 ) {
-    let my_uid_u32 = inner.client.uid().parse::<u32>().unwrap_or(0);
-    let partner_i32 = caller_uid.parse::<i32>().unwrap_or(-1);
     let call_id_u32 = ctx.call_id_u32.load(Ordering::Acquire);
-
-    let (sess_id, codec, mut sig_cfg, relay_res) = if let Some(p) = pending_opt {
-        let mut servers_mut = p.servers.clone();
-        if servers_mut.is_empty() {
-            servers_mut.push(ZrtpRelayServerInfo::default());
-        }
-        let (_, mut cfg) = parse_zrtc_and_extend_only(
+    let (my_uid_u32, partner_i32, sess_id, mut servers, codec, mut sig_cfg) = if let Some(p) = pending_opt {
+        let (_, cfg) = parse_zrtc_and_extend_only(
             p.zrtc_config_raw.as_ref(),
             p.extend_data_raw.as_ref(),
         );
-        if is_group {
-            cfg.srtp_mode = 1;
-            cfg.srtcp = 0;
-        }
         let codec = negotiate_audio_codec(p.codec_raw.as_ref());
-        let sess = if p.sess_id.is_empty() {
-            format!("zrtc_{call_id_u32}_{}", Utc::now().timestamp_millis())
+        let uid_u32 = if p.zrtc_user_id != 0 {
+            p.zrtc_user_id
         } else {
-            p.sess_id.clone()
+            inner.client.uid().trim().parse::<u32>().unwrap_or(0)
         };
-
-        let pre_res = loop {
-            if ctx.cancelled.load(Ordering::Acquire) {
-                return;
-            }
-            let notify = {
-                let mut pre = p.preconnect.lock().await;
-                if let Some(res) = pre.result.take() {
-                    break res;
-                }
-                Arc::clone(&pre.notify)
-            };
-            tokio::select! {
-                _ = ctx.cancel_notify.notified() => return,
-                _ = notify.notified() => {}
-            }
-        };
-        (sess, codec, cfg, pre_res)
+        (
+            uid_u32,
+            p.zrtc_partner_id,
+            p.sess_id.clone(),
+            p.servers.clone(),
+            codec,
+            cfg,
+        )
     } else {
-        let servers = vec![ZrtpRelayServerInfo::default()];
         let mut cfg = ZrtpSignalingConfig::default();
         if is_group {
-            cfg.srtp_mode = 1;
-            cfg.srtcp = 0;
             cfg.srtp_no_seq = true;
             cfg.aud_srtp_no_seq = true;
         }
-        let sess = format!("zrtc_{call_id_u32}_{}", Utc::now().timestamp_millis());
-        let res = ZrtpRelaySession::connect(
+        (
+            inner.client.uid().trim().parse::<u32>().unwrap_or(0),
+            parse_zrtc_i32_str(&caller_uid).unwrap_or(-1),
+            String::new(),
+            Vec::new(),
+            NegotiatedAudioCodec::default(),
+            cfg,
+        )
+    };
+
+    if is_group {
+        sig_cfg.srtp_mode = 1;
+        sig_cfg.srtcp = 0;
+    }
+
+    if sess_id.trim().is_empty() {
+        tracing::warn!(call_id = %call_id, "Incoming call missing sessId; cannot InitZRTP");
+        teardown_active_call(
+            &inner,
+            ctx.call_seq,
+            "Thiếu thông tin phiên cuộc gọi.".to_string(),
+            true,
+        )
+        .await;
+        return;
+    }
+
+    if servers.is_empty() && sig_cfg.tcp_servers.is_empty() {
+        servers.push(ZrtpRelayServerInfo::default());
+    }
+
+    tracing::info!(
+        call_id = %call_id,
+        call_id_u32,
+        my_uid_u32,
+        partner_i32,
+        is_group,
+        is_video,
+        sess_id_len = sess_id.len(),
+        servers_len = servers.len(),
+        tcp_servers_len = sig_cfg.tcp_servers.len(),
+        p2p = sig_cfg.p2p,
+        "Connecting incoming ZRTC relay on accept"
+    );
+
+    let relay_res = {
+        let connect_fut = ZrtpRelaySession::connect(
             &servers,
-            false,
+            &sig_cfg.tcp_servers,
+            sig_cfg.force_tcp,
             false,
             is_group,
             my_uid_u32,
             call_id_u32,
             if is_group { 0 } else { partner_i32 },
-            sess.clone(),
-        )
-        .await;
-        (sess, NegotiatedAudioCodec::default(), cfg, res)
+            sess_id.clone(),
+        );
+        tokio::pin!(connect_fut);
+
+        loop {
+            if ctx.cancelled.load(Ordering::Acquire) {
+                return;
+            }
+            tokio::select! {
+                res = &mut connect_fut => break res,
+                _ = ctx.cancel_notify.notified() => return,
+                sig = signal_rx.recv() => {
+                    match sig {
+                        Some(WsVoipSignal::Terminate(reason)) => {
+                            teardown_active_call(&inner, ctx.call_seq, reason, false).await;
+                            return;
+                        }
+                        Some(_) => {}
+                        None => return,
+                    }
+                }
+            }
+        }
     };
 
     let relay = match relay_res {
         Ok(s) => s,
         Err(err) => {
-            tracing::warn!(error = %err, "Incoming InitZRTP failed");
+            tracing::warn!(call_id = %call_id, error = %err, "Incoming InitZRTP failed");
             teardown_active_call(&inner, ctx.call_seq, "Không kết nối được máy chủ cuộc gọi.".into(), true).await;
             return;
         }
@@ -2761,9 +2949,7 @@ async fn run_accept_incoming_call(
         *rh = Some(relay.handle());
     }
 
-    let call_type = VoipCallType::from_flags(is_group, is_video) as i32;
     let extend_str = build_extend_data_json(
-        call_type,
         &sig_cfg,
         relay.server_info(),
         relay.is_tcp(),
@@ -2790,11 +2976,12 @@ async fn run_accept_incoming_call(
             )
             .await
         {
+            tracing::warn!(call_id = %call_id, error = %err, "VoIP 12436 group/answer failed");
             let _ = relay.send_end_call().await;
             teardown_active_call(&inner, ctx.call_seq, format!("Không thể tham gia cuộc gọi nhóm: {err}"), true).await;
             return;
         }
-        let _ = inner
+        if let Err(err) = inner
             .client
             .send_voip_ipc_signal(
                 12043,
@@ -2809,7 +2996,10 @@ async fn run_accept_incoming_call(
                     "videoState": if is_video { 1 } else { 0 },
                 }),
             )
-            .await;
+            .await
+        {
+            tracing::warn!(call_id = %call_id, error = %err, "VoIP 12043 group/join failed");
+        }
         sig_cfg.srtcp = 0;
     } else if let Err(err) = inner
         .client
@@ -2828,8 +3018,14 @@ async fn run_accept_incoming_call(
         )
         .await
     {
+        tracing::warn!(call_id = %call_id, error = %err, "VoIP 402 answer failed");
         let _ = relay.send_end_call().await;
         teardown_active_call(&inner, ctx.call_seq, format!("Không thể trả lời cuộc gọi: {err}"), true).await;
+        return;
+    }
+
+    if ctx.cancelled.load(Ordering::Acquire) {
+        let _ = relay.send_end_call().await;
         return;
     }
 
@@ -2854,8 +3050,8 @@ async fn run_outgoing_group_call(
             &serde_json::json!({
                 "groupId": group_id,
                 "callId": init_cid,
-                "callees": callees,
-                "type": call_type,
+                "partners": callees,
+                "typeRequest": call_type,
                 "codec": CALLER_CODEC_OFFER_JSON,
             }),
         )
@@ -2874,7 +3070,10 @@ async fn run_outgoing_group_call(
     }
 
     let d_req = unwrap_data_obj(&resp_12433);
-    if let Some(srv_cid) = opt_non_empty(pick_str(&[Some(d_req), Some(&resp_12433)], &["callId", "call_id"])) {
+    if let Some(srv_cid) = opt_non_empty(pick_str(
+        &[Some(d_req), Some(&resp_12433)],
+        &["id", "callId", "call_id"],
+    )) {
         if let Ok(mut g) = ctx.call_id.lock() {
             *g = srv_cid.clone();
         }
@@ -2889,19 +3088,35 @@ async fn run_outgoing_group_call(
     ))
     .unwrap_or_else(|| format!("zrtc_{}_{}", ctx.call_id_u32.load(Ordering::Acquire), Utc::now().timestamp_millis()));
 
-    let (mut servers, mut sig_cfg) = parse_servers_and_config(d_req, &resp_12433);
-    if servers.is_empty() {
+    let (mut servers, mut sig_cfg) = parse_servers_and_config(&[Some(d_req), Some(&resp_12433)]);
+    if servers.is_empty() && sig_cfg.tcp_servers.is_empty() {
+        tracing::warn!(call_id = %ctx.current_call_id(), "12433 response missing relay servers; using fallback");
         servers.push(ZrtpRelayServerInfo::default());
     }
     sig_cfg.srtp_mode = 1;
     sig_cfg.srtcp = 0;
 
-    let my_uid_u32 = my_uid.parse::<u32>().unwrap_or(0);
+    let my_uid_u32 = pick_u32(
+        &[Some(d_req), Some(&resp_12433)],
+        &["fromId", "uidTo", "userId", "user_id"],
+    )
+    .unwrap_or_else(|| my_uid.trim().parse::<u32>().unwrap_or(0));
     let call_id_u32 = ctx.call_id_u32.load(Ordering::Acquire);
     let call_id_str = ctx.current_call_id();
 
+    tracing::info!(
+        call_id_u32,
+        my_uid_u32,
+        sess_id_len = sess_id.len(),
+        servers_len = servers.len(),
+        tcp_servers_len = sig_cfg.tcp_servers.len(),
+        p2p = sig_cfg.p2p,
+        "Initiating outgoing group ZRTC relay connection"
+    );
+
     let relay = match ZrtpRelaySession::connect(
         &servers,
+        &sig_cfg.tcp_servers,
         sig_cfg.force_tcp,
         true,
         true,
@@ -2914,6 +3129,7 @@ async fn run_outgoing_group_call(
     {
         Ok(s) => s,
         Err(err) => {
+            tracing::warn!(call_id = %call_id_str, error = %err, "Outgoing group InitZRTP failed");
             let _ = inner
                 .client
                 .send_voip_ipc_signal(
@@ -2939,7 +3155,6 @@ async fn run_outgoing_group_call(
     }
 
     let extend_str = build_extend_data_json(
-        call_type,
         &sig_cfg,
         relay.server_info(),
         relay.is_tcp(),
@@ -2952,16 +3167,21 @@ async fn run_outgoing_group_call(
             12434,
             &serde_json::json!({
                 "groupId": group_id,
+                "calleeId": group_id,
                 "callId": call_id_str,
+                "callType": call_type,
+                "partners": callees,
                 "session": sess_id,
                 "rtpAddress": relay.server_info().rtp_addr,
                 "rtcpAddress": relay.server_info().rtcp_addr,
                 "codec": CALLER_CODEC_OFFER_JSON,
                 "extendData": extend_str,
+                "data": "",
             }),
         )
         .await
     {
+        tracing::warn!(call_id = %call_id_str, error = %err, "VoIP 12434 group/request failed");
         let _ = relay.send_end_call().await;
         teardown_active_call(&inner, ctx.call_seq, format!("Không gửi được lời mời gọi nhóm: {err}"), true).await;
         return;
@@ -3026,32 +3246,50 @@ async fn activate_and_run_media(
     let srtp_mode = SrtpMode::from_i32(sig_cfg.srtp_mode);
     let protect_rtcp = !is_group && sig_cfg.srtcp != 0;
 
-    let audio_srtp_cfg = SrtpConfig::from_zalo_key(
+    let audio_srtp_cfg = match SrtpConfig::from_zalo_key(
         srtp_mode,
         protect_rtcp,
         sig_cfg.aud_srtp_no_seq,
         sig_cfg.aud_srtp_no_ssrc,
         &sig_cfg.srtp_key,
         &sess_id,
-    )
-    .unwrap_or(SrtpConfig {
-        mode: SrtpMode::Disabled,
-        protect_rtcp: false,
-        no_seq: false,
-        no_ssrc: false,
-        master_key: [0u8; 16],
-        master_salt: [0u8; 14],
-    });
+    ) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                sess_id_len = sess_id.len(),
+                "SrtpConfig derivation failed; SRTP disabled"
+            );
+            SrtpConfig {
+                mode: SrtpMode::Disabled,
+                protect_rtcp: false,
+                no_seq: false,
+                no_ssrc: false,
+                master_key: [0u8; 16],
+                master_salt: [0u8; 14],
+            }
+        }
+    };
 
-    let video_srtp_cfg = SrtpConfig::from_zalo_key(
+    let video_srtp_cfg = match SrtpConfig::from_zalo_key(
         srtp_mode,
         protect_rtcp,
         sig_cfg.srtp_no_seq,
         sig_cfg.srtp_no_ssrc,
         &sig_cfg.srtp_key,
         &sess_id,
-    )
-    .unwrap_or_else(|_| audio_srtp_cfg.clone());
+    ) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                sess_id_len = sess_id.len(),
+                "Video SrtpConfig derivation failed; using audio fallback"
+            );
+            audio_srtp_cfg.clone()
+        }
+    };
 
     if let Ok(mut vcfg) = ctx.video_srtp_cfg.lock() {
         *vcfg = Some(video_srtp_cfg.clone());
@@ -3066,12 +3304,14 @@ async fn activate_and_run_media(
     let local_audio_ssrc = generate_random_u32();
     let local_mic_level_bits = Arc::new(AtomicU32::new(0));
     let remote_audio_level_bits = Arc::new(AtomicU32::new(0));
+    let audio_rtcp_tx_srtp = Arc::new(Mutex::new(SrtpContext::new(audio_srtp_cfg.clone())));
 
     start_audio_tx_worker(
         Arc::clone(&inner),
         Arc::clone(&ctx),
         relay.handle(),
         audio_srtp_cfg.clone(),
+        Arc::clone(&audio_rtcp_tx_srtp),
         codec.clone(),
         local_audio_ssrc,
         Arc::clone(&local_mic_level_bits),
@@ -3111,13 +3351,16 @@ async fn activate_and_run_media(
         video_dec_rx,
     );
 
-    let mut audio_rx_srtp = SrtpContext::new(audio_srtp_cfg.clone());
-    let mut audio_rtcp_tx_srtp = SrtpContext::new(audio_srtp_cfg);
+    let mut audio_rx_srtp = SrtpContext::new(audio_srtp_cfg);
     let mut video_rx_srtp = SrtpContext::new(video_srtp_cfg.clone());
     let mut video_rtcp_tx_srtp = SrtpContext::new(video_srtp_cfg);
     let mut audio_streams: HashMap<u32, AudioRxStream> = HashMap::new();
     let mut video_streams: HashMap<u32, VideoRxStream> = HashMap::new();
     let mut last_pli_sent: Option<Instant> = None;
+    let mut audio_srtp_err_count: u64 = 0;
+    let mut audio_srtcp_err_count: u64 = 0;
+    let mut video_srtp_err_count: u64 = 0;
+    let mut video_srtcp_err_count: u64 = 0;
 
     let mut keepalive_tick = tokio::time::interval(RELAY_KEEPALIVE_INTERVAL);
     keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -3158,7 +3401,11 @@ async fn activate_and_run_media(
                         0,
                         0,
                     );
-                    if let Ok(protected) = audio_rtcp_tx_srtp.protect_rtcp(&rr) {
+                    let protected_opt = audio_rtcp_tx_srtp
+                        .lock()
+                        .ok()
+                        .and_then(|mut rtcp_srtp| rtcp_srtp.protect_rtcp(&rr).ok());
+                    if let Some(protected) = protected_opt {
                         let _ = relay.handle().try_send_packet(&ZrtpPacket::RelayMediaOut {
                             media_type: RelayMediaOutKind::AudioRtcp,
                             token: relay.token(),
@@ -3257,61 +3504,120 @@ async fn activate_and_run_media(
             pkt_res = relay.recv_packet() => {
                 match pkt_res {
                     Ok(ZrtpPacket::RelayRtpIn { is_video: false, is_aux: false, payload }) => {
-                        if let Ok(plain) = audio_rx_srtp.unprotect_rtp(&payload)
-                            && let Ok(rtp) = RtpPacket::parse(&plain)
-                        {
-                            let stream = audio_streams
-                                .entry(rtp.ssrc)
-                                .or_insert_with(|| AudioRxStream::new(&codec));
-                            stream.last_pkt_at = Instant::now();
-                            if stream
-                                .highest_seq
-                                .is_none_or(|prev| seq_diff(rtp.sequence_number, prev) > 0)
-                            {
-                                stream.highest_seq = Some(rtp.sequence_number);
+                        match audio_rx_srtp.unprotect_rtp(&payload) {
+                            Ok(plain) => {
+                                if let Ok(rtp) = RtpPacket::parse(&plain) {
+                                    let stream = audio_streams
+                                        .entry(rtp.ssrc)
+                                        .or_insert_with(|| AudioRxStream::new(&codec));
+                                    stream.last_pkt_at = Instant::now();
+                                    if stream
+                                        .highest_seq
+                                        .is_none_or(|prev| seq_diff(rtp.sequence_number, prev) > 0)
+                                    {
+                                        stream.highest_seq = Some(rtp.sequence_number);
+                                    }
+                                    stream.jitter.push(rtp.payload_type, rtp.sequence_number, rtp.payload);
+                                }
                             }
-                            stream.jitter.push(rtp.payload_type, rtp.sequence_number, rtp.payload);
+                            Err(err) => {
+                                audio_srtp_err_count = audio_srtp_err_count.wrapping_add(1);
+                                if audio_srtp_err_count == 1 || audio_srtp_err_count.is_multiple_of(100) {
+                                    tracing::warn!(
+                                        count = audio_srtp_err_count,
+                                        error = %err,
+                                        payload_len = payload.len(),
+                                        "Audio SRTP unprotect_rtp failed"
+                                    );
+                                }
+                            }
                         }
                     }
                     Ok(ZrtpPacket::RelayRtpIn { is_video: true, is_aux: false, payload }) => {
-                        if let Ok(plain) = video_rx_srtp.unprotect_rtp(&payload)
-                            && let Ok(rtp) = RtpPacket::parse(&plain)
-                        {
-                            let stream = video_streams
-                                .entry(rtp.ssrc)
-                                .or_insert_with(VideoRxStream::new);
-                            let has_gap = stream
-                                .last_seq
-                                .is_some_and(|prev| rtp.sequence_number != prev.wrapping_add(1));
-                            stream.last_seq = Some(rtp.sequence_number);
-
-                            if has_gap
-                                && last_pli_sent
-                                    .is_none_or(|t| t.elapsed() >= PLI_THROTTLE_INTERVAL)
-                            {
-                                last_pli_sent = Some(Instant::now());
-                                let pli = build_rtcp_pli(ctx.local_video_ssrc, rtp.ssrc);
-                                if let Ok(protected) = video_rtcp_tx_srtp.protect_rtcp(&pli) {
-                                    let _ = relay.handle().try_send_packet(&ZrtpPacket::RelayMediaOut {
-                                        media_type: RelayMediaOutKind::VideoRtcp,
-                                        token: relay.token(),
-                                        payload: protected,
+                        match video_rx_srtp.unprotect_rtp(&payload) {
+                            Ok(plain) => {
+                                if let Ok(rtp) = RtpPacket::parse(&plain) {
+                                    let stream = video_streams
+                                        .entry(rtp.ssrc)
+                                        .or_insert_with(VideoRxStream::new);
+                                    let is_dup_or_stale = stream.last_seq.is_some_and(|prev| {
+                                        let delta = seq_diff(rtp.sequence_number, prev);
+                                        prev == rtp.sequence_number || (delta <= 0 && delta > -1000)
                                     });
+                                    if !is_dup_or_stale {
+                                        let has_gap = stream
+                                            .last_seq
+                                            .is_some_and(|prev| rtp.sequence_number != prev.wrapping_add(1));
+                                        stream.last_seq = Some(rtp.sequence_number);
+
+                                        if has_gap
+                                            && last_pli_sent
+                                                .is_none_or(|t| t.elapsed() >= PLI_THROTTLE_INTERVAL)
+                                        {
+                                            last_pli_sent = Some(Instant::now());
+                                            let pli = build_rtcp_pli(ctx.local_video_ssrc, rtp.ssrc);
+                                            if let Ok(protected) = video_rtcp_tx_srtp.protect_rtcp(&pli) {
+                                                let _ = relay.handle().try_send_packet(&ZrtpPacket::RelayMediaOut {
+                                                    media_type: RelayMediaOutKind::VideoRtcp,
+                                                    token: relay.token(),
+                                                    payload: protected,
+                                                });
+                                            }
+                                        }
+
+                                        if let Some(annex_b) = stream.depacketizer.push_rtp(&rtp) {
+                                            let _ = video_dec_tx.try_send((rtp.ssrc, annex_b));
+                                        }
+                                    }
                                 }
                             }
-
-                            if let Some(annex_b) = stream.depacketizer.push_rtp(&rtp) {
-                                let _ = video_dec_tx.try_send((rtp.ssrc, annex_b));
+                            Err(err) => {
+                                video_srtp_err_count = video_srtp_err_count.wrapping_add(1);
+                                if video_srtp_err_count == 1 || video_srtp_err_count.is_multiple_of(100) {
+                                    tracing::warn!(
+                                        count = video_srtp_err_count,
+                                        error = %err,
+                                        payload_len = payload.len(),
+                                        "Video SRTP unprotect_rtp failed"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Ok(ZrtpPacket::RelayRtcpIn { is_video: false, payload, .. }) => {
+                        if let Err(err) = audio_rx_srtp.unprotect_rtcp(&payload) {
+                            audio_srtcp_err_count = audio_srtcp_err_count.wrapping_add(1);
+                            if audio_srtcp_err_count == 1 || audio_srtcp_err_count.is_multiple_of(100) {
+                                tracing::warn!(
+                                    count = audio_srtcp_err_count,
+                                    error = %err,
+                                    payload_len = payload.len(),
+                                    "Audio SRTCP unprotect_rtcp failed"
+                                );
                             }
                         }
                     }
                     Ok(ZrtpPacket::RelayRtcpIn { is_video: true, payload, .. }) => {
-                        if let Ok(plain) = video_rx_srtp.unprotect_rtcp(&payload)
-                            && is_rtcp_keyframe_request(&plain)
-                            && let Ok(mut guard) = ctx.video_tx.lock()
-                            && let Some(ctrl) = guard.as_mut()
-                        {
-                            ctrl.force_keyframe.store(true, Ordering::Release);
+                        match video_rx_srtp.unprotect_rtcp(&payload) {
+                            Ok(plain) => {
+                                if is_rtcp_keyframe_request(&plain)
+                                    && let Ok(mut guard) = ctx.video_tx.lock()
+                                    && let Some(ctrl) = guard.as_mut()
+                                {
+                                    ctrl.force_keyframe.store(true, Ordering::Release);
+                                }
+                            }
+                            Err(err) => {
+                                video_srtcp_err_count = video_srtcp_err_count.wrapping_add(1);
+                                if video_srtcp_err_count == 1 || video_srtcp_err_count.is_multiple_of(100) {
+                                    tracing::warn!(
+                                        count = video_srtcp_err_count,
+                                        error = %err,
+                                        payload_len = payload.len(),
+                                        "Video SRTCP unprotect_rtcp failed"
+                                    );
+                                }
+                            }
                         }
                     }
                     Ok(ZrtpPacket::InCallPingPong { seq, sub_cmd: 11, body, .. }) => {
@@ -3451,11 +3757,13 @@ fn decode_g711_resampled(
     written
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_audio_tx_worker(
     inner: Arc<NativeVoipInner>,
     ctx: Arc<ActiveCallContext>,
     relay: Arc<ZrtpRelayHandle>,
     srtp_cfg: SrtpConfig,
+    audio_rtcp_tx_srtp: Arc<Mutex<SrtpContext>>,
     codec: NegotiatedAudioCodec,
     local_ssrc: u32,
     local_mic_level_bits: Arc<AtomicU32>,
@@ -3675,7 +3983,11 @@ fn start_audio_tx_worker(
                             pkt_count,
                             octet_count,
                         );
-                        if let Ok(protected_rtcp) = tx_srtp.protect_rtcp(&sr) {
+                        let protected_rtcp = audio_rtcp_tx_srtp
+                            .lock()
+                            .ok()
+                            .and_then(|mut rtcp_srtp| rtcp_srtp.protect_rtcp(&sr).ok());
+                        if let Some(protected_rtcp) = protected_rtcp {
                             let _ = relay.try_send_packet(&ZrtpPacket::RelayMediaOut {
                                 media_type: RelayMediaOutKind::AudioRtcp,
                                 token: relay.token(),
@@ -3727,6 +4039,7 @@ fn start_video_tx_worker(
             let started = Instant::now();
             let mut last_encode: Option<Instant> = None;
             let mut last_preview: Option<Instant> = None;
+            let mut encode_err_count: u64 = 0;
 
             while !stop_w.load(Ordering::Acquire) && !ctx.cancelled.load(Ordering::Acquire) {
                 if webcam.is_disconnected() {
@@ -3775,32 +4088,46 @@ fn start_video_tx_worker(
                         let pts_100ns = (elapsed.as_nanos() / 100) as i64;
                         let rtp_ts = (elapsed.as_secs_f64() * 90_000.0) as u32;
 
-                        if let Ok(annex_b_pkts) = enc.encode_nv12(&nv12, w, h, pts_100ns, force_kf) {
-                            for au in annex_b_pkts {
-                                let rtp_fragments = packetize_h264_annex_b(&au, MAX_H264_RTP_PAYLOAD);
-                                for (marker, payload) in rtp_fragments {
-                                    let rtp = RtpPacket {
-                                        version: 2,
-                                        padding: false,
-                                        extension: false,
-                                        marker,
-                                        payload_type: H264_PAYLOAD_TYPE,
-                                        sequence_number: seq,
-                                        timestamp: rtp_ts,
-                                        ssrc: local_ssrc,
-                                        csrc: Vec::new(),
-                                        extension_profile: 0,
-                                        extension_data: Vec::new(),
-                                        payload,
-                                    };
-                                    seq = seq.wrapping_add(1);
-                                    if let Ok(protected) = tx_srtp.protect_rtp(&rtp.encode()) {
-                                        let _ = relay.try_send_packet(&ZrtpPacket::RelayMediaOut {
-                                            media_type: RelayMediaOutKind::VideoRtp,
-                                            token: relay.token(),
-                                            payload: protected,
-                                        });
+                        match enc.encode_nv12(&nv12, w, h, pts_100ns, force_kf) {
+                            Ok(annex_b_pkts) => {
+                                for au in annex_b_pkts {
+                                    let rtp_fragments = packetize_h264_annex_b(&au, MAX_H264_RTP_PAYLOAD);
+                                    for (marker, payload) in rtp_fragments {
+                                        let rtp = RtpPacket {
+                                            version: 2,
+                                            padding: false,
+                                            extension: false,
+                                            marker,
+                                            payload_type: H264_PAYLOAD_TYPE,
+                                            sequence_number: seq,
+                                            timestamp: rtp_ts,
+                                            ssrc: local_ssrc,
+                                            csrc: Vec::new(),
+                                            extension_profile: 0,
+                                            extension_data: Vec::new(),
+                                            payload,
+                                        };
+                                        seq = seq.wrapping_add(1);
+                                        if let Ok(protected) = tx_srtp.protect_rtp(&rtp.encode()) {
+                                            let _ = relay.try_send_packet(&ZrtpPacket::RelayMediaOut {
+                                                media_type: RelayMediaOutKind::VideoRtp,
+                                                token: relay.token(),
+                                                payload: protected,
+                                            });
+                                        }
                                     }
+                                }
+                            }
+                            Err(err) => {
+                                encode_err_count = encode_err_count.wrapping_add(1);
+                                if encode_err_count == 1 || encode_err_count.is_multiple_of(100) {
+                                    tracing::warn!(
+                                        count = encode_err_count,
+                                        error = %err,
+                                        width = w,
+                                        height = h,
+                                        "VoIP H.264 encode_nv12 failed"
+                                    );
                                 }
                             }
                         }
@@ -3829,6 +4156,7 @@ fn start_video_rx_decoder_worker(
         .name("zalo-voip-vid-rx".to_string())
         .spawn(move || {
             let mut decoders: HashMap<u32, VoipH264Decoder> = HashMap::new();
+            let mut decode_err_count: u64 = 0;
             while !ctx.cancelled.load(Ordering::Acquire) {
                 let Ok((ssrc, annex_b)) = rx.recv() else {
                     break;
@@ -3839,23 +4167,49 @@ fn start_video_rx_decoder_worker(
                 let dec = match decoders.entry(ssrc) {
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::hash_map::Entry::Vacant(e) => {
-                        let Ok(created) = VoipH264Decoder::new() else {
-                            continue;
-                        };
-                        e.insert(created)
+                        match VoipH264Decoder::new() {
+                            Ok(created) => e.insert(created),
+                            Err(err) => {
+                                decode_err_count = decode_err_count.wrapping_add(1);
+                                if decode_err_count == 1 || decode_err_count.is_multiple_of(100) {
+                                    tracing::warn!(
+                                        count = decode_err_count,
+                                        ssrc,
+                                        error = %err,
+                                        "VoIP H.264 decoder init failed"
+                                    );
+                                }
+                                continue;
+                            }
+                        }
                     }
                 };
-                if let Ok(Some((width, height, rgba))) = dec.decode_annex_b(&annex_b) {
-                    if !ctx.remote_camera_enabled.swap(true, Ordering::AcqRel) {
-                        emit_call_state_inner(&inner, &ctx);
+                match dec.decode_annex_b(&annex_b) {
+                    Ok(Some((width, height, rgba))) => {
+                        if !ctx.remote_camera_enabled.swap(true, Ordering::AcqRel) {
+                            emit_call_state_inner(&inner, &ctx);
+                        }
+                        let _ = inner.event_tx.send(AppEvent::VoipVideoFrame {
+                            is_local: false,
+                            width,
+                            height,
+                            rgba,
+                        });
+                        inner.egui_ctx.request_repaint();
                     }
-                    let _ = inner.event_tx.send(AppEvent::VoipVideoFrame {
-                        is_local: false,
-                        width,
-                        height,
-                        rgba,
-                    });
-                    inner.egui_ctx.request_repaint();
+                    Ok(None) => {}
+                    Err(err) => {
+                        decode_err_count = decode_err_count.wrapping_add(1);
+                        if decode_err_count == 1 || decode_err_count.is_multiple_of(100) {
+                            tracing::warn!(
+                                count = decode_err_count,
+                                ssrc,
+                                error = %err,
+                                bytes = annex_b.len(),
+                                "VoIP H.264 decode_annex_b failed"
+                            );
+                        }
+                    }
                 }
             }
         })
@@ -4053,22 +4407,24 @@ fn negotiate_audio_codec(codec_val: Option<&serde_json::Value>) -> NegotiatedAud
 }
 
 fn parse_servers_and_config(
-    primary: &serde_json::Value,
-    fallback: &serde_json::Value,
+    sources: &[Option<&serde_json::Value>],
 ) -> (Vec<ZrtpRelayServerInfo>, ZrtpSignalingConfig) {
     let mut servers = Vec::new();
-    let servers_val = primary
-        .get("servers")
-        .or_else(|| fallback.get("servers"))
-        .and_then(|v| parse_nested_json_value(Some(v)).or_else(|| Some(v.clone())));
-
-    if let Some(serde_json::Value::Array(arr)) = servers_val {
+    for src in sources.iter().flatten() {
+        let Some(raw_servers) = src.get("servers") else {
+            continue;
+        };
+        let servers_val =
+            parse_nested_json_value(Some(raw_servers)).unwrap_or_else(|| raw_servers.clone());
+        let Some(arr) = servers_val.as_array() else {
+            continue;
+        };
         for entry in arr {
             let Some(obj) = entry.as_object() else {
                 continue;
             };
-            let rtp_addr = pick_map_str(obj, &["rtpaddr", "rtpAddress", "rtp_address"]);
-            let rtcp_addr = pick_map_str(obj, &["rtcpaddr", "rtcpAddress", "rtcp_address"]);
+            let rtp_addr = pick_map_str(obj, &["rtp", "rtpaddr", "rtpAddress", "rtp_address"]);
+            let rtcp_addr = pick_map_str(obj, &["rtcp", "rtcpaddr", "rtcpAddress", "rtcp_address"]);
             let rtp_ipv6 = pick_map_str(obj, &["rtpIPv6", "rtpIpv6"]);
             let rtcp_ipv6 = pick_map_str(obj, &["rtcpIPv6", "rtcpIpv6"]);
             if rtp_addr.is_empty() && rtp_ipv6.is_empty() {
@@ -4090,14 +4446,20 @@ fn parse_servers_and_config(
                 tp_type,
             });
         }
+        if !servers.is_empty() {
+            break;
+        }
     }
 
     if servers.is_empty() {
-        let top_rtp = pick_str(&[Some(primary), Some(fallback)], &["rtpaddr", "rtpAddress", "rtp_address"]);
+        let top_rtp = pick_str(
+            sources,
+            &["rtpIP", "rtpIp", "rtp", "rtpaddr", "rtpAddress", "rtp_address"],
+        );
         if !top_rtp.is_empty() {
             let top_rtcp = opt_non_empty(pick_str(
-                &[Some(primary), Some(fallback)],
-                &["rtcpaddr", "rtcpAddress", "rtcp_address"],
+                sources,
+                &["rtcpIP", "rtcpIp", "rtcp", "rtcpaddr", "rtcpAddress", "rtcp_address"],
             ))
             .unwrap_or_else(|| top_rtp.clone());
             servers.push(ZrtpRelayServerInfo {
@@ -4105,20 +4467,75 @@ fn parse_servers_and_config(
                 rtcp_addr: top_rtcp,
                 rtp_ipv6: String::new(),
                 rtcp_ipv6: String::new(),
-                sp_tcp: 1,
-                tp_type: 0,
+                sp_tcp: pick_i32(sources, &["spTcp", "sp_tcp"]).unwrap_or(1),
+                tp_type: pick_i32(sources, &["tpType", "tp_type"]).unwrap_or(0),
             });
         }
     }
 
-    let zrtc_raw = primary
-        .get("zrtc_config")
-        .or_else(|| fallback.get("zrtc_config"));
-    let ext_raw = primary
-        .get("extendData")
-        .or_else(|| fallback.get("extendData"));
-    let (_, cfg) = parse_zrtc_and_extend_only(zrtc_raw, ext_raw);
+    let zrtc_raw = pick_sources_val(sources, &["zrtc_config", "zrtcConfig"]);
+    let ext_raw = pick_sources_val(sources, &["extendData"]);
+    let (_, mut cfg) = parse_zrtc_and_extend_only(zrtc_raw, ext_raw);
+    if cfg.tcp_servers.is_empty()
+        && let Some(ts_val) = pick_sources_val(sources, &["tcpServers", "tcp_servers"])
+    {
+        cfg.tcp_servers = parse_tcp_servers_list(ts_val);
+    }
     (servers, cfg)
+}
+
+fn parse_tcp_servers_list(val: &serde_json::Value) -> Vec<ZrtpRelayServerInfo> {
+    let parsed = parse_nested_json_value(Some(val)).unwrap_or_else(|| val.clone());
+    let Some(arr) = parsed.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in arr {
+        if let Some(s) = entry.as_str() {
+            let addr = s.trim();
+            if !addr.is_empty() {
+                out.push(ZrtpRelayServerInfo {
+                    rtp_addr: addr.to_string(),
+                    rtcp_addr: addr.to_string(),
+                    rtp_ipv6: String::new(),
+                    rtcp_ipv6: String::new(),
+                    sp_tcp: 1,
+                    tp_type: 1,
+                });
+            }
+            continue;
+        }
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let rtp_addr = pick_map_str(
+            obj,
+            &["rtp", "rtpaddr", "rtpAddress", "rtp_address", "rtpIP", "rtpIp"],
+        );
+        let rtcp_addr = pick_map_str(
+            obj,
+            &["rtcp", "rtcpaddr", "rtcpAddress", "rtcp_address", "rtcpIP", "rtcpIp"],
+        );
+        let rtp_ipv6 = pick_map_str(obj, &["rtpIPv6", "rtpIpv6"]);
+        let rtcp_ipv6 = pick_map_str(obj, &["rtcpIPv6", "rtcpIpv6"]);
+        if rtp_addr.is_empty() && rtp_ipv6.is_empty() {
+            continue;
+        }
+        let resolved_rtcp = if rtcp_addr.is_empty() {
+            rtp_addr.clone()
+        } else {
+            rtcp_addr
+        };
+        out.push(ZrtpRelayServerInfo {
+            rtp_addr,
+            rtcp_addr: resolved_rtcp,
+            rtp_ipv6,
+            rtcp_ipv6,
+            sp_tcp: pick_map_i32(obj, &["spTcp", "sp_tcp"]).unwrap_or(1),
+            tp_type: pick_map_i32(obj, &["tpType", "tp_type"]).unwrap_or(1),
+        });
+    }
+    out
 }
 
 fn parse_zrtc_and_extend_only(
@@ -4128,32 +4545,38 @@ fn parse_zrtc_and_extend_only(
     let mut cfg = ZrtpSignalingConfig::default();
     let zrtc_obj = parse_nested_json_value(zrtc_raw).or_else(|| zrtc_raw.cloned());
     if let Some(ref z) = zrtc_obj {
-        if let Some(m) = pick_i64(&[Some(z)], &["srtpMode", "srtp_mode"]) {
-            cfg.srtp_mode = m as i32;
+        if let Some(m) = pick_i32(&[Some(z)], &["srtpMode", "srtp_mode"]) {
+            cfg.srtp_mode = m;
         }
-        if let Some(s) = pick_i64(&[Some(z)], &["srtcp"]) {
-            cfg.srtcp = s as i32;
+        if let Some(s) = pick_bool_or_int(&[Some(z)], &["srtcp", "srtpRTCP", "srtp_rtcp"]) {
+            cfg.srtcp = i32::from(s);
         }
         let k = pick_str(&[Some(z)], &["srtpKey", "srtp_key"]);
         if !k.is_empty() {
             cfg.srtp_key = k;
         }
-        if let Some(no_seq) = parse_bool_or_int(z.get("srtpNoSeq")) {
+        if let Some(no_seq) = pick_bool_or_int(&[Some(z)], &["srtpNoSeq"]) {
             cfg.srtp_no_seq = no_seq;
             cfg.aud_srtp_no_seq = no_seq;
         }
-        if let Some(aud_no_seq) = parse_bool_or_int(z.get("audSrtpNoSeq")) {
+        if let Some(aud_no_seq) = pick_bool_or_int(&[Some(z)], &["audSrtpNoSeq"]) {
             cfg.aud_srtp_no_seq = aud_no_seq;
         }
-        if let Some(no_ssrc) = parse_bool_or_int(z.get("srtpNoSsrc")) {
+        if let Some(no_ssrc) = pick_bool_or_int(&[Some(z)], &["srtpNoSsrc"]) {
             cfg.srtp_no_ssrc = no_ssrc;
             cfg.aud_srtp_no_ssrc = no_ssrc;
         }
-        if let Some(aud_no_ssrc) = parse_bool_or_int(z.get("audSrtpNoSsrc")) {
+        if let Some(aud_no_ssrc) = pick_bool_or_int(&[Some(z)], &["audSrtpNoSsrc"]) {
             cfg.aud_srtp_no_ssrc = aud_no_ssrc;
         }
-        if let Some(force) = parse_bool_or_int(z.get("forceTCP").or_else(|| z.get("forceTcp"))) {
+        if let Some(force) = pick_bool_or_int(&[Some(z)], &["forceTCP", "forceTcp"]) {
             cfg.force_tcp = force;
+        }
+        if let Some(p2p) = pick_bool_or_int(&[Some(z)], &["p2p"]) {
+            cfg.p2p = p2p;
+        }
+        if let Some(ts_val) = z.get("tcpServers").or_else(|| z.get("tcp_servers")) {
+            cfg.tcp_servers = parse_tcp_servers_list(ts_val);
         }
     }
     apply_peer_extend_data(extend_raw, &mut cfg);
@@ -4165,30 +4588,29 @@ fn apply_peer_extend_data(extend_raw: Option<&serde_json::Value>, cfg: &mut Zrtp
     let Some(ref ext) = ext_obj else {
         return;
     };
-    if let Some(m) = pick_i64(&[Some(ext)], &["srtpMode", "srtp_mode"]) {
-        cfg.srtp_mode = m as i32;
+    if let Some(m) = pick_i32(&[Some(ext)], &["srtpMode", "srtp_mode"]) {
+        cfg.srtp_mode = m;
     }
-    if let Some(s) = pick_i64(&[Some(ext)], &["srtcp"]) {
-        cfg.srtcp = s as i32;
+    if let Some(s) = pick_bool_or_int(&[Some(ext)], &["srtcp", "srtpRTCP", "srtp_rtcp"]) {
+        cfg.srtcp = i32::from(s);
     }
     let k = pick_str(&[Some(ext)], &["srtpKey", "srtp_key"]);
     if !k.is_empty() {
         cfg.srtp_key = k;
     }
-    if let Some(force) = parse_bool_or_int(ext.get("forceTCP").or_else(|| ext.get("forceTcp"))) {
+    if let Some(force) = pick_bool_or_int(&[Some(ext)], &["forceTCP", "forceTcp"]) {
         cfg.force_tcp = force;
     }
 }
 
 fn build_extend_data_json(
-    call_type: i32,
     cfg: &ZrtpSignalingConfig,
     server: &ZrtpRelayServerInfo,
     is_tcp: bool,
     is_video: bool,
 ) -> String {
     let mut obj = serde_json::Map::new();
-    obj.insert("callType".into(), serde_json::json!(call_type));
+    obj.insert("callType".into(), serde_json::json!(if is_video { 1 } else { 0 }));
     obj.insert("newZrtc".into(), serde_json::json!(1));
     obj.insert("platform".into(), serde_json::json!(2));
     obj.insert("packetMode".into(), serde_json::json!(2));
@@ -4215,50 +4637,100 @@ fn build_extend_data_json(
 }
 
 fn is_rtcp_keyframe_request(rtcp: &[u8]) -> bool {
-    if rtcp.len() < 8 {
-        return false;
+    let mut offset = 0usize;
+    while offset + 4 <= rtcp.len() {
+        let b0 = rtcp[offset];
+        let version = (b0 >> 6) & 0x03;
+        if version != 2 {
+            break;
+        }
+        let fmt = b0 & 0x1f;
+        let pt = rtcp[offset + 1];
+        let words = usize::from(u16::from_be_bytes([rtcp[offset + 2], rtcp[offset + 3]]));
+        let pkt_len = (words + 1).saturating_mul(4);
+        if offset.saturating_add(pkt_len) > rtcp.len() {
+            break;
+        }
+        if pt == 206 && (fmt == 1 || fmt == 4) && pkt_len >= 8 {
+            return true;
+        }
+        offset += pkt_len;
     }
-    let pt = rtcp[1];
-    let fmt = rtcp[0] & 0x1f;
-    (pt == 206 && (fmt == 1 || fmt == 4)) || (pt == 205 && fmt == 1)
+    false
 }
 
-fn parse_remote_video_state(data: &serde_json::Value, raw: &serde_json::Value) -> Option<bool> {
-    for key in ["videoState", "videostate", "camera", "camState", "isVideo"] {
-        if let Some(b) = parse_bool_or_int(data.get(key).or_else(|| raw.get(key))) {
-            return Some(b);
-        }
+fn parse_remote_video_state(act: &str, sources: &[Option<&serde_json::Value>]) -> Option<bool> {
+    if let Some(b) = pick_bool_or_int(
+        sources,
+        &[
+            "isOnCam",
+            "is_on_cam",
+            "videoState",
+            "videostate",
+            "camera",
+            "camState",
+            "isVideo",
+            "is_video",
+        ],
+    ) {
+        return Some(b);
+    }
+    if act == "onoff_camera" {
+        return pick_bool_or_int(sources, &["type"]);
     }
     None
 }
 
-fn detect_voip_is_video(data: &serde_json::Value, raw: &serde_json::Value) -> bool {
-    if let Some(ct_num) = pick_i64(&[Some(data), Some(raw)], &["callType", "call_type", "mediaType"])
-        && matches!(ct_num, 3 | 6)
+fn detect_voip_is_video(sources: &[Option<&serde_json::Value>]) -> bool {
+    for src in sources.iter().flatten() {
+        if let Some(ext) = parse_nested_json_value(src.get("extendData"))
+            && ext.is_object()
+        {
+            if let Some(b) = pick_bool_or_int(&[Some(&ext)], &["isVideo", "is_video"]) {
+                return b;
+            }
+            if let Some(ct_num) = pick_i64(&[Some(&ext)], &["callType", "call_type"]) {
+                return match ct_num {
+                    0 => false,
+                    1 | 2 | 3 | 6 => true,
+                    _ => false,
+                };
+            }
+            let ct_str = pick_str(&[Some(&ext)], &["callType", "call_type"]).to_ascii_lowercase();
+            if ct_str.contains("video") {
+                return true;
+            }
+            if let Some(vid) = ext.get("video") {
+                if let Some(obj) = vid.as_object() {
+                    if obj
+                        .get("codec")
+                        .and_then(|c| c.as_array())
+                        .is_some_and(|a| !a.is_empty())
+                    {
+                        return true;
+                    }
+                } else if vid.as_bool() == Some(true) || vid.as_i64().is_some_and(|n| n != 0) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    if let Some(b) = pick_bool_or_int(
+        sources,
+        &["isVideo", "is_video", "videoCall", "video_call"],
+    ) {
+        return b;
+    }
+
+    if let Some(ct_num) = pick_i64(sources, &["callType", "call_type", "mediaType", "typeRequest"])
+        && matches!(ct_num, 2 | 3 | 6)
     {
         return true;
     }
-    let ct_str = pick_str(&[Some(data), Some(raw)], &["callType", "call_type"]).to_ascii_lowercase();
-    if ct_str.contains("video") {
-        return true;
-    }
-    if parse_bool_or_int(
-        data.get("isVideo")
-            .or_else(|| data.get("is_video"))
-            .or_else(|| raw.get("isVideo"))
-            .or_else(|| raw.get("is_video")),
-    ) == Some(true)
-    {
-        return true;
-    }
-    let ext = parse_nested_json_value(data.get("extendData").or_else(|| raw.get("extendData")));
-    if let Some(ref e) = ext
-        && (e.get("video").is_some_and(|v| !v.is_null())
-            || matches!(pick_i64(&[Some(e)], &["callType"]), Some(3 | 6)))
-    {
-        return true;
-    }
-    false
+    let ct_str = pick_str(sources, &["callType", "call_type", "mediaType", "typeRequest"])
+        .to_ascii_lowercase();
+    ct_str.contains("video")
 }
 
 fn is_voip_incoming_offer_act(act: &str) -> bool {
@@ -4282,7 +4754,15 @@ fn is_voip_incoming_offer_act(act: &str) -> bool {
 fn is_voip_ringback_act(act: &str) -> bool {
     matches!(
         act,
-        "ring" | "ringing" | "ring_ring" | "ringring" | "ringback" | "group_ring" | "group_ringing" | "group_ringring"
+        "ring"
+            | "ringing"
+            | "ring_ring"
+            | "ringring"
+            | "ringback"
+            | "group_ring"
+            | "group_ringing"
+            | "group_ring_ring"
+            | "group_ringring"
     )
 }
 
@@ -4309,6 +4789,7 @@ fn is_voip_terminal_act(act: &str) -> bool {
         act,
         "end"
             | "ended"
+            | "end_call"
             | "cancel"
             | "cancelled"
             | "canceled"
@@ -4323,6 +4804,7 @@ fn is_voip_terminal_act(act: &str) -> bool {
             | "finish"
             | "group_end"
             | "group_ended"
+            | "group_end_call"
             | "group_cancel"
             | "group_cancelled"
             | "group_canceled"
@@ -4387,6 +4869,24 @@ fn unwrap_data_obj(val: &serde_json::Value) -> &serde_json::Value {
     val.get("data").filter(|d| d.is_object()).unwrap_or(val)
 }
 
+fn unwrap_params_obj(data: &serde_json::Value, raw: &serde_json::Value) -> Option<serde_json::Value> {
+    for candidate in [data.get("params"), raw.get("params")].into_iter().flatten() {
+        if candidate.is_object() {
+            return Some(candidate.clone());
+        }
+        if let Some(s) = candidate.as_str() {
+            let trimmed = s.trim();
+            if trimmed.starts_with('{')
+                && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed)
+                && parsed.is_object()
+            {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
 fn parse_nested_json_value(val: Option<&serde_json::Value>) -> Option<serde_json::Value> {
     let v = val?;
     if v.is_object() || v.is_array() {
@@ -4398,6 +4898,23 @@ fn parse_nested_json_value(val: Option<&serde_json::Value>) -> Option<serde_json
             && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed)
         {
             return Some(parsed);
+        }
+    }
+    None
+}
+
+fn pick_sources_val<'a>(
+    sources: &[Option<&'a serde_json::Value>],
+    keys: &[&str],
+) -> Option<&'a serde_json::Value> {
+    for src in sources.iter().flatten() {
+        for key in keys {
+            if let Some(val) = src.get(*key)
+                && !val.is_null()
+                && !val.as_str().is_some_and(|s| s.trim().is_empty())
+            {
+                return Some(val);
+            }
         }
     }
     None
@@ -4421,6 +4938,84 @@ fn pick_str(sources: &[Option<&serde_json::Value>], keys: &[&str]) -> String {
         }
     }
     String::new()
+}
+
+fn pick_u32(sources: &[Option<&serde_json::Value>], keys: &[&str]) -> Option<u32> {
+    for src in sources.iter().flatten() {
+        for key in keys {
+            if let Some(val) = src.get(*key) {
+                if let Some(n) = val.as_u64() {
+                    if let Ok(v) = u32::try_from(n) {
+                        return Some(v);
+                    }
+                } else if let Some(n) = val.as_i64() {
+                    if let Ok(v) = u32::try_from(n) {
+                        return Some(v);
+                    }
+                } else if let Some(s) = val.as_str()
+                    && let Ok(v) = s.trim().parse::<u32>()
+                {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn pick_i32(sources: &[Option<&serde_json::Value>], keys: &[&str]) -> Option<i32> {
+    for src in sources.iter().flatten() {
+        for key in keys {
+            if let Some(val) = src.get(*key) {
+                if let Some(n) = val.as_i64() {
+                    if let Ok(v) = i32::try_from(n) {
+                        return Some(v);
+                    }
+                } else if let Some(n) = val.as_u64() {
+                    if let Ok(v) = i32::try_from(n) {
+                        return Some(v);
+                    }
+                } else if let Some(s) = val.as_str()
+                    && let Ok(v) = s.trim().parse::<i32>()
+                {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_zrtc_i32_str(s: &str) -> Option<i32> {
+    let t = s.trim();
+    if let Ok(v) = t.parse::<u32>() {
+        Some(v as i32)
+    } else {
+        t.parse::<i32>().ok()
+    }
+}
+
+fn pick_zrtc_i32(sources: &[Option<&serde_json::Value>], keys: &[&str]) -> Option<i32> {
+    for src in sources.iter().flatten() {
+        for key in keys {
+            if let Some(val) = src.get(*key) {
+                if let Some(n) = val.as_u64() {
+                    if let Ok(v) = u32::try_from(n) {
+                        return Some(v as i32);
+                    }
+                } else if let Some(n) = val.as_i64() {
+                    if let Ok(v) = i32::try_from(n) {
+                        return Some(v);
+                    }
+                } else if let Some(s) = val.as_str()
+                    && let Some(v) = parse_zrtc_i32_str(s)
+                {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn pick_i64(sources: &[Option<&serde_json::Value>], keys: &[&str]) -> Option<i64> {
@@ -4466,6 +5061,17 @@ fn pick_map_i32(map: &serde_json::Map<String, serde_json::Value>, keys: &[&str])
                 && let Ok(n) = s.trim().parse::<i32>()
             {
                 return Some(n);
+            }
+        }
+    }
+    None
+}
+
+fn pick_bool_or_int(sources: &[Option<&serde_json::Value>], keys: &[&str]) -> Option<bool> {
+    for src in sources.iter().flatten() {
+        for key in keys {
+            if let Some(b) = parse_bool_or_int(src.get(*key)) {
+                return Some(b);
             }
         }
     }
@@ -4702,7 +5308,7 @@ mod tests {
                 "forceTCP": 1
             }).to_string()
         });
-        let (srvs, cfg) = parse_servers_and_config(&payload, &serde_json::Value::Null);
+        let (srvs, cfg) = parse_servers_and_config(&[Some(&payload)]);
         assert_eq!(srvs.len(), 1);
         assert_eq!(srvs[0].rtp_addr, "10.20.30.40:3015");
         assert_eq!(srvs[0].rtcp_addr, "10.20.30.40:3016");
@@ -4713,13 +5319,288 @@ mod tests {
         assert!(cfg.force_tcp);
 
         let empty = serde_json::json!({});
-        let (empty_srvs, _) = parse_servers_and_config(&empty, &serde_json::Value::Null);
+        let (empty_srvs, _) = parse_servers_and_config(&[Some(&empty)]);
         assert!(empty_srvs.is_empty());
 
         let codec = negotiate_audio_codec(Some(&serde_json::json!(CALLER_CODEC_OFFER_JSON)));
         assert_eq!(codec.payload_type, OPUS_16K_PAYLOAD_TYPE);
         assert_eq!(codec.sample_rate, 16_000);
         assert_eq!(codec.channels, 1);
+    }
+
+    #[test]
+    fn incoming_1v1_video_offer_params_and_numeric_id_parsing() {
+        let raw = serde_json::json!({
+            "act": "req",
+            "data": {
+                "uidN": "987654321098765432",
+                "uidTo": "3000000123",
+                "uidFrom": "3000000456",
+                "params": serde_json::json!({
+                    "id": 44556677u64,
+                    "sessId": "sess_video_0123456789abcdef012345",
+                    "rtp": "120.138.69.10:3015",
+                    "rtcp": "120.138.69.10:3016",
+                    "zrtcConfig": serde_json::json!({
+                        "srtpMode": 1,
+                        "srtpRTCP": true,
+                        "p2p": 1,
+                        "tcpServers": [
+                            "120.138.69.11:443",
+                            {"rtp": "120.138.69.12:443", "rtcp": "120.138.69.12:444"}
+                        ]
+                    }).to_string(),
+                    "extendData": serde_json::json!({
+                        "callType": 1,
+                        "video": {"codec": [{"name": "h264", "payload": 97}]}
+                    }).to_string()
+                }).to_string()
+            }
+        });
+
+        let data = raw.get("data").unwrap();
+        let params = unwrap_params_obj(data, &raw).expect("params object");
+        let sources = [Some(&params), Some(data), Some(&raw)];
+
+        assert_eq!(
+            pick_str(&[Some(&params)], &["id", "callId"]),
+            "44556677"
+        );
+        assert_eq!(
+            pick_str(&sources, &["sessId"]),
+            "sess_video_0123456789abcdef012345"
+        );
+
+        // 64-bit noised uidN must NOT truncate into 32-bit; uidTo/uidFrom > i32::MAX preserve LE bits.
+        assert_eq!(pick_u32(&[Some(data)], &["uidN"]), None);
+        assert_eq!(pick_i32(&[Some(data)], &["uidN"]), None);
+        assert_eq!(pick_u32(&sources, &["uidTo"]), Some(3_000_000_123));
+        assert_eq!(
+            pick_zrtc_i32(&sources, &["uidFrom"]),
+            Some(3_000_000_456u32 as i32)
+        );
+
+        let (servers, cfg) = parse_servers_and_config(&sources);
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].rtp_addr, "120.138.69.10:3015");
+        assert_eq!(servers[0].rtcp_addr, "120.138.69.10:3016");
+        assert_eq!(cfg.srtcp, 1);
+        assert!(cfg.p2p);
+        assert_eq!(cfg.tcp_servers.len(), 2);
+        assert_eq!(cfg.tcp_servers[0].rtp_addr, "120.138.69.11:443");
+        assert_eq!(cfg.tcp_servers[0].tp_type, 1);
+        assert_eq!(cfg.tcp_servers[0].sp_tcp, 1);
+        assert_eq!(cfg.tcp_servers[1].rtp_addr, "120.138.69.12:443");
+        assert_eq!(cfg.tcp_servers[1].rtcp_addr, "120.138.69.12:444");
+
+        assert!(detect_voip_is_video(&sources));
+
+        // Top-level rtpIP fallback and audio callType=0 with empty/present video object.
+        let audio_payload = serde_json::json!({
+            "rtpIP": "120.138.69.20:3015",
+            "rtcpIP": "120.138.69.20:3016",
+            "extendData": serde_json::json!({
+                "callType": 0,
+                "video": {"codec": [{"name": "h264"}]}
+            }).to_string()
+        });
+        let (fallback_srvs, _) = parse_servers_and_config(&[Some(&audio_payload)]);
+        assert_eq!(fallback_srvs.len(), 1);
+        assert_eq!(fallback_srvs[0].rtp_addr, "120.138.69.20:3015");
+        assert!(!detect_voip_is_video(&[Some(&audio_payload)]));
+    }
+
+    #[test]
+    fn outgoing_401_and_answer_params_parsing() {
+        let resp_401 = serde_json::json!({
+            "data": {
+                "id": 99887766u64,
+                "fromId": 10001u32,
+                "toId": 20002u32,
+                "sessId": "sess_401_0123456789abcdef01234567",
+                "servers": [{"rtp": "10.0.0.1:3015", "rtcp": "10.0.0.1:3016"}],
+                "zrtcConfig": {
+                    "srtpMode": 1,
+                    "srtpRTCP": 0,
+                    "tcpServers": ["10.0.0.2:443"]
+                }
+            }
+        });
+        let d401 = unwrap_data_obj(&resp_401);
+        assert_eq!(
+            pick_str(&[Some(d401), Some(&resp_401)], &["id", "callId", "call_id"]),
+            "99887766"
+        );
+        assert_eq!(
+            pick_u32(&[Some(d401), Some(&resp_401)], &["fromId", "uidFrom", "userId"]),
+            Some(10001)
+        );
+        assert_eq!(
+            pick_u32(&[Some(d401), Some(&resp_401)], &["toId", "uidTo"]),
+            Some(20002)
+        );
+        let (srvs, cfg) = parse_servers_and_config(&[Some(d401), Some(&resp_401)]);
+        assert_eq!(srvs[0].rtp_addr, "10.0.0.1:3015");
+        assert_eq!(cfg.srtcp, 0);
+        assert_eq!(cfg.tcp_servers.len(), 1);
+        assert_eq!(cfg.tcp_servers[0].rtp_addr, "10.0.0.2:443");
+
+        let answer_raw = serde_json::json!({
+            "act": "answer",
+            "data": {
+                "params": serde_json::json!({
+                    "status": 0,
+                    "codec": [{"name": "opus/48000/2", "payload": 113}],
+                    "extendData": serde_json::json!({
+                        "srtpMode": 2,
+                        "srtcp": 1,
+                        "forceTCP": 1
+                    }).to_string()
+                }).to_string()
+            }
+        });
+        let ans_data = unwrap_data_obj(&answer_raw);
+        let ans_params = unwrap_params_obj(ans_data, &answer_raw).unwrap();
+        let ans_sources = [Some(&ans_params), Some(ans_data), Some(&answer_raw)];
+        assert_eq!(pick_i64(&ans_sources, &["status"]), Some(0));
+        let negotiated = negotiate_audio_codec(pick_sources_val(&ans_sources, &["codec"]));
+        assert_eq!(negotiated.payload_type, 113);
+        let mut final_cfg = cfg;
+        apply_peer_extend_data(
+            pick_sources_val(&ans_sources, &["extendData"]),
+            &mut final_cfg,
+        );
+        assert_eq!(final_cfg.srtp_mode, 2);
+        assert_eq!(final_cfg.srtcp, 1);
+        assert!(final_cfg.force_tcp);
+    }
+
+    #[test]
+    fn extend_data_call_type_terminal_actions_and_remote_video_state() {
+        let cfg = ZrtpSignalingConfig::default();
+        let srv = ZrtpRelayServerInfo::default();
+        let video_ext: serde_json::Value =
+            serde_json::from_str(&build_extend_data_json(&cfg, &srv, false, true)).unwrap();
+        assert_eq!(video_ext["callType"], 1);
+        assert!(video_ext.get("video").is_some());
+
+        let audio_ext: serde_json::Value =
+            serde_json::from_str(&build_extend_data_json(&cfg, &srv, false, false)).unwrap();
+        assert_eq!(audio_ext["callType"], 0);
+        assert!(audio_ext.get("video").is_none());
+
+        assert!(is_voip_terminal_act("end_call"));
+        assert!(is_voip_terminal_act("group_end_call"));
+        assert!(is_voip_ringback_act("group_ring_ring"));
+
+        let cam_off = serde_json::json!({"type": 0});
+        let cam_on = serde_json::json!({"type": 1});
+        assert_eq!(
+            parse_remote_video_state("onoff_camera", &[Some(&cam_off)]),
+            Some(false)
+        );
+        assert_eq!(
+            parse_remote_video_state("onoff_camera", &[Some(&cam_on)]),
+            Some(true)
+        );
+        assert_eq!(
+            parse_remote_video_state("mute_audio", &[Some(&cam_on)]),
+            None
+        );
+    }
+
+    #[test]
+    fn compound_rtcp_keyframe_detection_walks_all_subpackets() {
+        // RR (32B, pt=201) + SDES (8B, pt=202, words=1) + PLI (12B, pt=206, fmt=1)
+        let mut rr_sdes_pli = build_rtcp_rr(1, 2, 10, 0, 0, 0);
+        rr_sdes_pli.extend_from_slice(&[0x81, 202, 0x00, 0x01, 0, 0, 0, 1]);
+        rr_sdes_pli.extend_from_slice(&build_rtcp_pli(1, 2));
+        assert!(is_rtcp_keyframe_request(&rr_sdes_pli));
+
+        // SR (28B, pt=200) + FIR (20B, pt=206, fmt=4, words=4)
+        let mut sr_fir = build_rtcp_sr(1, 0, 0, 0, 0, 0);
+        sr_fir.extend_from_slice(&[0x84, 206, 0x00, 0x04]);
+        sr_fir.extend_from_slice(&[0u8; 16]);
+        assert!(is_rtcp_keyframe_request(&sr_fir));
+
+        // RR + NACK (pt=205, fmt=1) must not trigger keyframe request
+        let mut rr_nack = build_rtcp_rr(1, 2, 10, 0, 0, 0);
+        rr_nack.extend_from_slice(&[0x81, 205, 0x00, 0x02, 0, 0, 0, 1, 0, 0, 0, 2]);
+        assert!(!is_rtcp_keyframe_request(&rr_nack));
+    }
+
+    #[tokio::test]
+    async fn send_end_call_encodes_sub_cmd_2() {
+        let srv_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = srv_sock.local_addr().unwrap();
+        let cli_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        cli_sock.connect(srv_addr).await.unwrap();
+
+        let handle = ZrtpRelayHandle {
+            user_id: 10001,
+            token: 0x1122_3344,
+            call_id: 556677,
+            session_id: "sess_end_call_test".to_string(),
+            server_info: ZrtpRelayServerInfo::default(),
+            server_addr: srv_addr,
+            is_tcp: false,
+            transport: RelaySendTransport::Udp(cli_sock),
+        };
+        handle.send_end_call().await.unwrap();
+
+        let mut buf = [0u8; 128];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), srv_sock.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let pkt = ZrtpPacket::decode(&buf[..n]).unwrap();
+        assert!(matches!(
+            pkt,
+            ZrtpPacket::EndCallReq {
+                user_id: 10001,
+                token: 0x1122_3344,
+                sub_cmd: 2,
+                call_id: 556677,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn shared_audio_rtcp_srtp_context_increments_index_monotonically_across_rr_and_sr() {
+        let cfg = SrtpConfig::from_zalo_key(
+            SrtpMode::AesCm128HmacSha1_80,
+            true,
+            false,
+            false,
+            "0123456789abcdef0123456789abcd",
+            "session_shared_rtcp_0123456789abc",
+        )
+        .unwrap();
+        let tag_len = cfg.mode.rtcp_tag_len();
+        let shared = Arc::new(Mutex::new(SrtpContext::new(cfg.clone())));
+        let mut rx = SrtpContext::new(cfg);
+
+        let packets = [
+            build_rtcp_rr(111, 222, 1, 0, 0, 0),
+            build_rtcp_sr(111, 1, 2, 3, 4, 5),
+            build_rtcp_rr(111, 222, 2, 0, 0, 0),
+            build_rtcp_sr(111, 6, 7, 8, 9, 10),
+        ];
+
+        for (expected_idx, plain) in packets.iter().enumerate() {
+            let protected = shared.lock().unwrap().protect_rtcp(plain).unwrap();
+            let trailer_pos = protected.len() - tag_len - 4;
+            let trailer = u32::from_be_bytes([
+                protected[trailer_pos],
+                protected[trailer_pos + 1],
+                protected[trailer_pos + 2],
+                protected[trailer_pos + 3],
+            ]);
+            assert_eq!(trailer & 0x7fff_ffff, expected_idx as u32);
+            let unprotected = rx.unprotect_rtcp(&protected).unwrap();
+            assert_eq!(&unprotected, plain);
+        }
     }
 
     #[tokio::test]
@@ -4808,6 +5689,7 @@ mod tests {
         }];
         let mut relay = ZrtpRelaySession::connect(
             &servers,
+            &[],
             false,
             true,
             false,
@@ -4984,6 +5866,7 @@ mod tests {
         }];
         let mut relay = ZrtpRelaySession::connect(
             &servers,
+            &[],
             false,
             true,
             false,
@@ -5074,5 +5957,195 @@ mod tests {
             .unwrap();
         assert_eq!(ended_cid, expected_call_id);
         srv_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn connect_skips_tcp_retry_on_udp_rejected_addr_and_falls_back_to_untouched_tcp_server() {
+        let (tcp_same_listener, udp_same_sock, shared_addr) = loop {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            if let Ok(udp) = UdpSocket::bind(addr).await {
+                break (listener, udp, addr);
+            }
+        };
+
+        let tcp_same_accepted = Arc::new(AtomicBool::new(false));
+        let tcp_same_accepted_w = Arc::clone(&tcp_same_accepted);
+        let tcp_same_task = tokio::spawn(async move {
+            if tcp_same_listener.accept().await.is_ok() {
+                tcp_same_accepted_w.store(true, Ordering::Release);
+            }
+        });
+
+        let stop_udp = Arc::new(AtomicBool::new(false));
+        let stop_udp_w = Arc::clone(&stop_udp);
+        let udp_task = tokio::spawn(async move {
+            let mut buf = [0u8; MAX_UDP_DATAGRAM_LEN];
+            while !stop_udp_w.load(Ordering::Acquire) {
+                match tokio::time::timeout(
+                    Duration::from_millis(50),
+                    udp_same_sock.recv_from(&mut buf),
+                )
+                .await
+                {
+                    Ok(Ok((n, peer))) => {
+                        let Ok(pkt) = ZrtpPacket::decode(&buf[..n]) else {
+                            continue;
+                        };
+                        match pkt {
+                            ZrtpPacket::Echo {
+                                seq,
+                                timestamp_ascii,
+                            } => {
+                                let reply = ZrtpPacket::Echo {
+                                    seq,
+                                    timestamp_ascii,
+                                }
+                                .encode()
+                                .unwrap();
+                                let _ = udp_same_sock.send_to(&reply, peer).await;
+                            }
+                            ZrtpPacket::InitZrtpReq {
+                                user_id,
+                                call_id,
+                                is_caller,
+                                ..
+                            } => {
+                                let resp = ZrtpPacket::InitZrtpResp {
+                                    cmd: if is_caller { 11 } else { 12 },
+                                    user_id,
+                                    res_code: -106,
+                                    call_id,
+                                    token: 0,
+                                    extra_data: Vec::new(),
+                                }
+                                .encode()
+                                .unwrap();
+                                let _ = udp_same_sock.send_to(&resp, peer).await;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(Err(_)) => break,
+                    Err(_) => {}
+                }
+            }
+        });
+
+        let servers = vec![ZrtpRelayServerInfo {
+            rtp_addr: shared_addr.to_string(),
+            rtcp_addr: shared_addr.to_string(),
+            rtp_ipv6: String::new(),
+            rtcp_ipv6: String::new(),
+            sp_tcp: 1,
+            tp_type: 0,
+        }];
+
+        // Empty session_id must fail before network probing.
+        let empty_sess_err = ZrtpRelaySession::connect(
+            &servers,
+            &[],
+            false,
+            true,
+            false,
+            10001,
+            777,
+            20002,
+            "   ".to_string(),
+        )
+        .await
+        .err()
+        .expect("empty session_id must be rejected");
+        assert!(empty_sess_err.to_string().contains("session_id"));
+
+        // UDP server rejection (-106) must NOT retry TCP on the exact same address.
+        let rej_err = ZrtpRelaySession::connect(
+            &servers,
+            &[],
+            false,
+            true,
+            false,
+            10001,
+            777,
+            20002,
+            "sess_reject_106_0123456789abcdef".to_string(),
+        )
+        .await
+        .err()
+        .expect("UDP server rejection must fail without TCP retry on same addr");
+        assert!(rej_err.to_string().contains("-106"));
+        assert!(!tcp_same_accepted.load(Ordering::Acquire));
+
+        // With an untouched tcp_servers entry, connect falls back to that TCP server cleanly.
+        let tcp_only_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_only_addr = tcp_only_listener.local_addr().unwrap();
+        let expected_token = 0x55aa_1234u32;
+        let tcp_only_task = tokio::spawn(async move {
+            let (mut stream, _) = tcp_only_listener.accept().await.unwrap();
+            let mut decoder = TcpFrameDecoder::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                for frame in decoder.decode_frames(&buf[..n]).unwrap() {
+                    match ZrtpPacket::decode(&frame).unwrap() {
+                        ZrtpPacket::InitZrtpReq {
+                            user_id,
+                            call_id,
+                            is_caller,
+                            ..
+                        } => {
+                            let resp = ZrtpPacket::InitZrtpResp {
+                                cmd: if is_caller { 11 } else { 12 },
+                                user_id,
+                                res_code: 0,
+                                call_id,
+                                token: expected_token,
+                                extra_data: Vec::new(),
+                            }
+                            .encode()
+                            .unwrap();
+                            stream.write_all(&encode_tcp_frame(&resp).unwrap()).await.unwrap();
+                        }
+                        ZrtpPacket::EndCallReq { .. } => return,
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let tcp_servers = vec![ZrtpRelayServerInfo {
+            rtp_addr: tcp_only_addr.to_string(),
+            rtcp_addr: tcp_only_addr.to_string(),
+            rtp_ipv6: String::new(),
+            rtcp_ipv6: String::new(),
+            sp_tcp: 1,
+            tp_type: 1,
+        }];
+        let relay = ZrtpRelaySession::connect(
+            &servers,
+            &tcp_servers,
+            false,
+            true,
+            false,
+            10001,
+            777,
+            20002,
+            "sess_reject_106_0123456789abcdef".to_string(),
+        )
+        .await
+        .unwrap();
+        assert!(relay.is_tcp());
+        assert_eq!(relay.server_addr(), tcp_only_addr);
+        assert_eq!(relay.token(), expected_token);
+        assert!(!tcp_same_accepted.load(Ordering::Acquire));
+
+        relay.send_end_call().await.unwrap();
+        stop_udp.store(true, Ordering::Release);
+        tcp_only_task.await.unwrap();
+        udp_task.await.unwrap();
+        tcp_same_task.abort();
     }
 }

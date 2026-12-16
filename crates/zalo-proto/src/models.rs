@@ -3204,25 +3204,75 @@ fn extract_str_vec(val: &serde_json::Value) -> Vec<String> {
     }
 }
 
+fn is_truthy_extend_video(val: &serde_json::Value) -> bool {
+    match val {
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+        serde_json::Value::String(s) => {
+            let t = s.trim();
+            t == "1" || t.eq_ignore_ascii_case("true")
+        }
+        serde_json::Value::Array(arr) => !arr.is_empty(),
+        serde_json::Value::Object(map) => match map.get("codec") {
+            Some(serde_json::Value::Array(arr)) => !arr.is_empty(),
+            Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+            Some(_) => false,
+            None => !map.is_empty(),
+        },
+        _ => false,
+    }
+}
+
 fn extract_voip_is_video(sources: &[Option<&serde_json::Value>], action: &str) -> bool {
     for src in sources.iter().flatten() {
-        for key in ["isVideo", "is_video", "video"] {
-            if let Some(v) = src.get(key) {
-                match v {
-                    serde_json::Value::Bool(b) => return *b,
-                    serde_json::Value::Number(n) => return n.as_i64().unwrap_or(0) != 0,
-                    serde_json::Value::String(s) => {
-                        let t = s.trim();
-                        return t == "1" || t.eq_ignore_ascii_case("true");
-                    }
+        if let Some(ext) = parse_lenient_json_value(src.get("extendData")).filter(|v| v.is_object())
+        {
+            let ext_ref = Some(ext.as_ref());
+            let ext_flag = pick_first_bool(
+                &[ext_ref],
+                &["isVideo", "is_video", "videoCall", "video_call"],
+            );
+            if ext_flag == Some(true) {
+                return true;
+            }
+            if let Some(ct) = ext
+                .get("callType")
+                .or_else(|| ext.get("call_type"))
+                .filter(|v| {
+                    !v.is_null()
+                        && !matches!(v, serde_json::Value::String(s) if s.trim().is_empty())
+                })
+            {
+                match json_as_i64(ct) {
+                    Some(1) => return true,
+                    Some(0) => return false,
                     _ => {}
                 }
+                if let Some(s) = ct.as_str()
+                    && s.trim().to_ascii_lowercase().contains("video")
+                {
+                    return true;
+                }
+            } else if ext_flag == Some(false) {
+                return false;
+            } else if ext.get("video").is_some_and(is_truthy_extend_video) {
+                return true;
             }
         }
+    }
+
+    if let Some(is_video) =
+        pick_first_bool(sources, &["isVideo", "is_video", "videoCall", "video_call"])
+    {
+        return is_video;
+    }
+
+    for src in sources.iter().flatten() {
         if let Some(ct) = src
             .get("callType")
             .or_else(|| src.get("call_type"))
             .or_else(|| src.get("mediaType"))
+            .or_else(|| src.get("typeRequest"))
         {
             match ct {
                 serde_json::Value::String(s) => {
@@ -3238,6 +3288,7 @@ fn extract_voip_is_video(sources: &[Option<&serde_json::Value>], action: &str) -
             }
         }
     }
+
     action.to_ascii_lowercase().contains("video")
 }
 
@@ -3750,35 +3801,83 @@ fn pick_opt_str(sources: &[Option<&serde_json::Value>], keys: &[&str]) -> Option
     (!val.is_empty()).then_some(val)
 }
 
+fn pick_non_zero_opt_str(sources: &[Option<&serde_json::Value>], keys: &[&str]) -> Option<String> {
+    for src in sources.iter().flatten() {
+        for key in keys {
+            if let Some(s) = src.get(*key).and_then(scalar_to_non_empty_string)
+                && s != "0"
+            {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
 /// Parses detailed VoIP signaling metadata from a `voip` or `cmd = 604` payload.
 pub fn parse_voip_call_detail(content: &serde_json::Value) -> Option<VoipCallDetail> {
     let data_owned = parse_control_data(content);
-    let sources = [data_owned.as_ref(), Some(content)];
+    let params_owned = parse_lenient_json_value(data_owned.as_ref().and_then(|d| d.get("params")))
+        .or_else(|| parse_lenient_json_value(content.get("params")))
+        .filter(|v| v.is_object());
+    let sources = [data_owned.as_ref(), Some(content), params_owned.as_deref()];
+    let params_sources = [params_owned.as_deref(), data_owned.as_ref(), Some(content)];
+
     let action = content
         .get("act")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| pick_first_str(&sources, &["act", "action", "type"]));
+        .unwrap_or_else(|| {
+            let direct = pick_first_str(
+                &[data_owned.as_ref(), Some(content)],
+                &["act", "action", "type"],
+            );
+            if !direct.is_empty() {
+                direct
+            } else {
+                pick_first_str(&[params_owned.as_deref()], &["act", "action"])
+            }
+        });
     let uid = pick_first_str(
         &sources,
-        &["uid", "uidN", "fromUid", "callerId", "callerUid", "userId"],
+        &["uidN", "uid", "fromUid", "callerId", "callerUid", "userId"],
     );
     let group_id = pick_opt_str(&sources, &["gid", "groupId", "group_id", "grid"]);
-    let call_id = pick_opt_str(&sources, &["callId", "call_id"]);
+    let call_id = pick_non_zero_opt_str(&params_sources, &["callId", "call_id"])
+        .or_else(|| pick_non_zero_opt_str(&[params_owned.as_deref()], &["id"]));
     if uid.is_empty() && group_id.is_none() && action.is_empty() && call_id.is_none() {
         return None;
     }
 
-    let is_video = extract_voip_is_video(&sources, &action);
-    let caller_id = pick_opt_str(&sources, &["callerId", "callerUid", "fromUid", "uidN", "uid"]);
+    let is_video = extract_voip_is_video(&params_sources, &action);
+    let caller_id = pick_opt_str(&sources, &["callerId", "callerUid", "uidN", "fromUid", "uid"]);
     let callee_id = pick_opt_str(&sources, &["calleeId", "toId", "uidTo", "calleeUid"]);
-    let codec = pick_opt_str(&sources, &["codec"]);
-    let session_id = pick_opt_str(&sources, &["session_id", "session", "sessionId"]);
-    let rtp_address = pick_opt_str(&sources, &["rtpAddress", "rtp_address"]);
-    let rtcp_address = pick_opt_str(&sources, &["rtcpAddress", "rtcp_address"]);
-    let call_type = pick_first_i64(&sources, &["callType", "call_type", "mediaType"])
-        .and_then(|n| i32::try_from(n).ok());
+    let codec = pick_opt_str(&params_sources, &["codec"]);
+    let session_id = pick_opt_str(
+        &params_sources,
+        &["sessId", "session_id", "session", "sessionId"],
+    );
+    let rtp_address = pick_opt_str(
+        &params_sources,
+        &["rtpAddress", "rtp_address", "rtpIP", "rtpIp", "rtpaddr", "rtp"],
+    );
+    let rtcp_address = pick_opt_str(
+        &params_sources,
+        &[
+            "rtcpAddress",
+            "rtcp_address",
+            "rtcpIP",
+            "rtcpIp",
+            "rtcpaddr",
+            "rtcp",
+        ],
+    );
+    let call_type = pick_first_i64(
+        &params_sources,
+        &["callType", "call_type", "mediaType", "typeRequest"],
+    )
+    .and_then(|n| i32::try_from(n).ok());
     let ts = pick_first_i64(&sources, &["ts", "time"]);
 
     Some(VoipCallDetail {
@@ -8209,6 +8308,88 @@ mod tests {
 
         assert_eq!(parse_voip_call_detail(&serde_json::json!({})), None);
 
+        let official_params = serde_json::json!({
+            "id": 99887766,
+            "sessId": "zrtc-sess-1",
+            "rtpIP": "103.10.20.30:15000",
+            "rtcpIP": "103.10.20.30:15001",
+            "servers": [{ "rtp": "103.10.20.30:15000", "rtcp": "103.10.20.30:15001" }],
+            "zrtc_config": { "srtpRTCP": 1 },
+            "extendData": serde_json::json!({
+                "callType": 1,
+                "video": { "codec": ["h264"] }
+            }).to_string()
+        })
+        .to_string();
+        let official_video = parse_voip_call_detail(&serde_json::json!({
+            "act_type": "voip",
+            "act": "request",
+            "id": "ctrl-top-id",
+            "data": serde_json::json!({
+                "uid": "20002",
+                "uidFrom": "20002",
+                "uidTo": "10001",
+                "uidN": "72057594037927937",
+                "callId": 0,
+                "params": official_params
+            }).to_string()
+        }))
+        .unwrap();
+        assert_eq!(official_video.uid, "72057594037927937");
+        assert_eq!(
+            official_video.caller_id.as_deref(),
+            Some("72057594037927937")
+        );
+        assert_eq!(official_video.callee_id.as_deref(), Some("10001"));
+        assert_eq!(official_video.call_id.as_deref(), Some("99887766"));
+        assert_eq!(official_video.session_id.as_deref(), Some("zrtc-sess-1"));
+        assert_eq!(
+            official_video.rtp_address.as_deref(),
+            Some("103.10.20.30:15000")
+        );
+        assert_eq!(
+            official_video.rtcp_address.as_deref(),
+            Some("103.10.20.30:15001")
+        );
+        assert!(official_video.is_video);
+
+        let official_audio_params = serde_json::json!({
+            "id": 99887767,
+            "sessId": "zrtc-sess-2",
+            "rtpIP": "103.10.20.30:15002",
+            "rtcpIP": "103.10.20.30:15003",
+            "servers": [{ "rtp": "103.10.20.30:15002", "rtcp": "103.10.20.30:15003" }],
+            "zrtc_config": { "srtpRTCP": 1 },
+            "extendData": {
+                "callType": 0,
+                "video": { "codec": ["h264"] }
+            }
+        })
+        .to_string();
+        let official_audio = parse_voip_call_detail(&serde_json::json!({
+            "act_type": "voip",
+            "act": "request",
+            "data": serde_json::json!({
+                "uidFrom": "20002",
+                "uidTo": "10001",
+                "uidN": "72057594037927937",
+                "params": official_audio_params
+            }).to_string()
+        }))
+        .unwrap();
+        assert_eq!(official_audio.uid, "72057594037927937");
+        assert_eq!(official_audio.call_id.as_deref(), Some("99887767"));
+        assert_eq!(official_audio.session_id.as_deref(), Some("zrtc-sess-2"));
+        assert!(!official_audio.is_video);
+
+        let no_params_ctrl = parse_voip_call_detail(&serde_json::json!({
+            "act": "request",
+            "id": "ctrl-only-id",
+            "data": { "uidN": "30003" }
+        }))
+        .unwrap();
+        assert_eq!(no_params_ctrl.call_id, None);
+
         let v2t = parse_voice_to_text_finish(&serde_json::json!({
             "act": "convert_finish",
             "data": {
@@ -8751,6 +8932,29 @@ mod tests {
             let v = serde_json::json!({ "callType": ct });
             assert!(!extract_voip_is_video(&[Some(&v)], "request"));
         }
+
+        let ext_video = serde_json::json!({ "extendData": "{\"callType\":1}" });
+        assert!(extract_voip_is_video(&[Some(&ext_video)], "request"));
+
+        let ext_audio_with_video_caps = serde_json::json!({
+            "extendData": { "callType": 0, "video": { "codec": ["h264"] } }
+        });
+        assert!(!extract_voip_is_video(&[Some(&ext_audio_with_video_caps)], "request"));
+
+        let ext_override = serde_json::json!({
+            "extendData": { "callType": 0, "isVideo": true }
+        });
+        assert!(extract_voip_is_video(&[Some(&ext_override)], "request"));
+
+        let ext_video_codec_nonempty = serde_json::json!({
+            "extendData": { "video": { "codec": ["vp8"] } }
+        });
+        assert!(extract_voip_is_video(&[Some(&ext_video_codec_nonempty)], "request"));
+
+        let ext_video_codec_empty = serde_json::json!({
+            "extendData": { "video": { "codec": [] } }
+        });
+        assert!(!extract_voip_is_video(&[Some(&ext_video_codec_empty)], "request"));
     }
 
     #[test]

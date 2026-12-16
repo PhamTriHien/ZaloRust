@@ -55,8 +55,9 @@ use windows::Win32::Media::Audio::{
 };
 use windows::Win32::Media::MediaFoundation::{
     CLSID_MSH264DecoderMFT, CLSID_MSH264EncoderMFT, CODECAPI_AVEncCommonRateControlMode,
-    CODECAPI_AVEncCommonRealTime, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame,
-    CODECAPI_AVLowLatencyMode, ICodecAPI, IMF2DBuffer, IMFActivate, IMFAttributes, IMFMediaBuffer,
+    CODECAPI_AVEncCommonRealTime, CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
+    CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMF2DBuffer,
+    IMFActivate, IMFAttributes, IMFMediaBuffer,
     IMFMediaSource, IMFMediaType, IMFSample, IMFSinkWriter, IMFSourceReader, IMFTransform,
     MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
@@ -78,8 +79,8 @@ use windows::Win32::Media::MediaFoundation::{
     MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
     MFCreateSourceReaderFromMediaSource, MFCreateSourceReaderFromURL, MFEnumDeviceSources,
     MFMediaType_Audio, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup,
-    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
-    MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_END_OF_STREAM,
     MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
     MFT_OUTPUT_STREAM_INFO, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO,
@@ -6118,7 +6119,7 @@ fn instantiate_h264_encoder_mft() -> anyhow::Result<IMFTransform> {
     };
     let mut activates_ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
     let mut count = 0u32;
-    let flags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_HARDWARE;
+    let flags = MFT_ENUM_FLAG_SYNCMFT;
     unsafe {
         MFTEnumEx(
             MFT_CATEGORY_VIDEO_ENCODER,
@@ -6168,6 +6169,8 @@ pub struct VoipH264Encoder {
     bitrate: u32,
     frame_duration_100ns: i64,
     out_info: MFT_OUTPUT_STREAM_INFO,
+    cached_sps: Option<Vec<u8>>,
+    cached_pps: Option<Vec<u8>>,
     _mf: MfSessionGuard,
     _mta: MtaGuard,
 }
@@ -6200,6 +6203,10 @@ impl VoipH264Encoder {
             let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &cbr.0) };
             let gop = make_variant_u32(30);
             let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &gop.0) };
+            let b_frames = make_variant_u32(0);
+            let _ = unsafe {
+                codec_api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &b_frames.0)
+            };
         }
 
         let (in_stream_id, out_stream_id) = resolve_mft_stream_ids(&mft);
@@ -6251,6 +6258,8 @@ impl VoipH264Encoder {
             bitrate: safe_bitrate,
             frame_duration_100ns: (10_000_000i64 / i64::from(safe_fps)).max(1),
             out_info,
+            cached_sps: None,
+            cached_pps: None,
             _mf: mf,
             _mta: mta,
         })
@@ -6354,7 +6363,11 @@ impl VoipH264Encoder {
                     if let Some(sample) = out_buf.0.pSample.take() {
                         let bytes = read_contiguous_sample_bytes(&sample)?;
                         if !bytes.is_empty() {
-                            packets.push(bytes);
+                            packets.push(ensure_sps_pps_on_idr(
+                                bytes,
+                                &mut self.cached_sps,
+                                &mut self.cached_pps,
+                            ));
                         }
                     }
                     if format_changed {
@@ -6392,6 +6405,66 @@ impl Drop for VoipH264Encoder {
         let _ = unsafe { self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0) };
         let _ = unsafe { self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0) };
     }
+}
+
+fn ensure_sps_pps_on_idr(
+    annex_b: Vec<u8>,
+    cached_sps: &mut Option<Vec<u8>>,
+    cached_pps: &mut Option<Vec<u8>>,
+) -> Vec<u8> {
+    if annex_b.is_empty() {
+        return annex_b;
+    }
+
+    let frame_nalu = |nalu: &[u8]| {
+        let mut framed = Vec::with_capacity(4 + nalu.len());
+        framed.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+        framed.extend_from_slice(nalu);
+        framed
+    };
+
+    let mut has_sps = false;
+    let mut has_pps = false;
+    let mut has_idr = false;
+
+    for nalu in zalo_proto::rtp::split_annex_b_nalus(&annex_b) {
+        if nalu.is_empty() {
+            continue;
+        }
+        match nalu[0] & 0x1f {
+            7 => {
+                has_sps = true;
+                *cached_sps = Some(frame_nalu(nalu));
+            }
+            8 => {
+                has_pps = true;
+                *cached_pps = Some(frame_nalu(nalu));
+            }
+            5 => has_idr = true,
+            _ => {}
+        }
+    }
+
+    if !has_idr {
+        return annex_b;
+    }
+
+    let prepend_sps = if has_sps { None } else { cached_sps.as_deref() };
+    let prepend_pps = if has_pps { None } else { cached_pps.as_deref() };
+    if prepend_sps.is_none() && prepend_pps.is_none() {
+        return annex_b;
+    }
+
+    let extra_len = prepend_sps.map_or(0, |s| s.len()) + prepend_pps.map_or(0, |p| p.len());
+    let mut out = Vec::with_capacity(extra_len + annex_b.len());
+    if let Some(sps) = prepend_sps {
+        out.extend_from_slice(sps);
+    }
+    if let Some(pps) = prepend_pps {
+        out.extend_from_slice(pps);
+    }
+    out.extend_from_slice(&annex_b);
+    out
 }
 
 struct DecoderOutputFormat {
@@ -7622,5 +7695,90 @@ mod tests {
             assert_eq!((w, h), (320, 240));
             assert_eq!(rgba.len(), 320 * 240 * 4);
         }
+    }
+
+    #[test]
+    fn ensure_sps_pps_on_idr_caches_and_prepends_without_duplication() {
+        let mut cached_sps = None;
+        let mut cached_pps = None;
+
+        let sps = [0x67u8, 0x42, 0xc0, 0x1e];
+        let pps = [0x68u8, 0xce, 0x3c, 0x80];
+        let idr = [0x65u8, 0x88, 0x84, 0x21];
+        let p_frame = [0x41u8, 0x9a, 0x01, 0x02];
+
+        // Bare IDR before SPS/PPS has been seen passes through untouched.
+        let early_idr = [&[0x00, 0x00, 0x01][..], &idr[..]].concat();
+        assert_eq!(
+            ensure_sps_pps_on_idr(early_idr.clone(), &mut cached_sps, &mut cached_pps),
+            early_idr
+        );
+        assert!(cached_sps.is_none());
+        assert!(cached_pps.is_none());
+
+        // Frame 0 with 3-byte start codes caches 4-byte Annex-B SPS+PPS and does not duplicate.
+        let frame0 = [
+            &[0x00, 0x00, 0x01][..],
+            &sps[..],
+            &[0x00, 0x00, 0x01][..],
+            &pps[..],
+            &[0x00, 0x00, 0x00, 0x01][..],
+            &idr[..],
+        ]
+        .concat();
+        let out0 = ensure_sps_pps_on_idr(frame0.clone(), &mut cached_sps, &mut cached_pps);
+        assert_eq!(out0, frame0);
+        let expected_sps = [&[0x00, 0x00, 0x00, 0x01][..], &sps[..]].concat();
+        let expected_pps = [&[0x00, 0x00, 0x00, 0x01][..], &pps[..]].concat();
+        assert_eq!(cached_sps.as_ref(), Some(&expected_sps));
+        assert_eq!(cached_pps.as_ref(), Some(&expected_pps));
+
+        // Non-IDR P-frame is returned unmodified without prepending SPS/PPS.
+        let p_pkt = [&[0x00, 0x00, 0x00, 0x01][..], &p_frame[..]].concat();
+        assert_eq!(
+            ensure_sps_pps_on_idr(p_pkt.clone(), &mut cached_sps, &mut cached_pps),
+            p_pkt
+        );
+
+        // Subsequent bare IDR gets cached SPS+PPS prepended.
+        let bare_idr = [&[0x00, 0x00, 0x00, 0x01][..], &idr[..]].concat();
+        let out_idr = ensure_sps_pps_on_idr(bare_idr.clone(), &mut cached_sps, &mut cached_pps);
+        assert_eq!(
+            out_idr,
+            [&expected_sps[..], &expected_pps[..], &bare_idr[..]].concat()
+        );
+
+        // Subsequent IDR already carrying updated SPS+PPS updates cache and is not duplicated.
+        let updated_sps = [0x67u8, 0x42, 0xc0, 0x1f];
+        let full_idr = [
+            &[0x00, 0x00, 0x00, 0x01][..],
+            &updated_sps[..],
+            &[0x00, 0x00, 0x00, 0x01][..],
+            &pps[..],
+            &[0x00, 0x00, 0x00, 0x01][..],
+            &idr[..],
+        ]
+        .concat();
+        assert_eq!(
+            ensure_sps_pps_on_idr(full_idr.clone(), &mut cached_sps, &mut cached_pps),
+            full_idr
+        );
+        assert_eq!(
+            cached_sps.as_ref(),
+            Some(&[&[0x00, 0x00, 0x00, 0x01][..], &updated_sps[..]].concat())
+        );
+
+        // IDR carrying SPS only gets missing cached PPS prepended.
+        let sps_idr = [
+            &[0x00, 0x00, 0x00, 0x01][..],
+            &updated_sps[..],
+            &[0x00, 0x00, 0x00, 0x01][..],
+            &idr[..],
+        ]
+        .concat();
+        assert_eq!(
+            ensure_sps_pps_on_idr(sps_idr.clone(), &mut cached_sps, &mut cached_pps),
+            [&expected_pps[..], &sps_idr[..]].concat()
+        );
     }
 }

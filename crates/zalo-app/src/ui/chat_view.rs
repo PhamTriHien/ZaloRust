@@ -698,8 +698,16 @@ struct PollBodyParams<'a> {
     now_ms: i64,
 }
 
+#[derive(Clone, Default)]
+struct MentionNavState {
+    active: bool,
+    query: String,
+    selected_idx: usize,
+}
+
 struct MentionPopoverInput<'a> {
     thread: &'a ThreadKey,
+    thread_map_key: &'a str,
     editor_id: Id,
     composer_rect: Rect,
     at_byte: usize,
@@ -1876,6 +1884,7 @@ fn draw_thread_surface(
                 pal,
                 &MentionPopoverInput {
                     thread,
+                    thread_map_key,
                     editor_id,
                     composer_rect,
                     at_byte,
@@ -20308,11 +20317,20 @@ fn draw_composer(
         }
     }
 
+    let mention_nav_id = Id::unique(("mention_nav_state", thread_map_key));
     if let Some((_, _, ref q)) = pre_mention_query {
         let candidates = collect_group_mention_candidates(state, &thread.thread_id, q);
         mention_candidates_count = candidates.len();
+        let mut nav = ui
+            .ctx()
+            .data(|d| d.get_temp::<MentionNavState>(mention_nav_id).unwrap_or_default());
+        if !nav.active || nav.query != *q {
+            nav.active = true;
+            nav.query = q.clone();
+            nav.selected_idx = 0;
+        }
         if !candidates.is_empty() {
-            state.mention_selected_idx = state.mention_selected_idx.min(candidates.len() - 1);
+            nav.selected_idx = nav.selected_idx.min(candidates.len() - 1);
             if editor_focused_before && !ime_blocked {
                 let mut down = false;
                 let mut up = false;
@@ -20324,20 +20342,27 @@ fn draw_composer(
                         || i.consume_key(Modifiers::NONE, Key::Enter);
                 });
                 if down {
-                    state.mention_selected_idx =
-                        (state.mention_selected_idx + 1) % candidates.len();
+                    nav.selected_idx = (nav.selected_idx + 1) % candidates.len();
                 } else if up {
-                    state.mention_selected_idx =
-                        (state.mention_selected_idx + candidates.len() - 1) % candidates.len();
+                    nav.selected_idx = (nav.selected_idx + candidates.len() - 1) % candidates.len();
                 } else if accept {
-                    mention_chosen_by_key = Some(candidates[state.mention_selected_idx].clone());
+                    mention_chosen_by_key = Some(candidates[nav.selected_idx].clone());
                 }
             }
         } else {
+            nav.selected_idx = 0;
+        }
+        state.mention_selected_idx = nav.selected_idx;
+        ui.ctx().data_mut(|d| d.insert_temp(mention_nav_id, nav));
+    } else {
+        let prev_nav = ui
+            .ctx()
+            .data(|d| d.get_temp::<MentionNavState>(mention_nav_id));
+        if prev_nav.is_some_and(|nav| nav.active) {
+            ui.ctx()
+                .data_mut(|d| d.remove_temp::<MentionNavState>(mention_nav_id));
             state.mention_selected_idx = 0;
         }
-    } else {
-        state.mention_selected_idx = 0;
     }
 
     let mut qm_matches_count = 0usize;
@@ -23953,6 +23978,63 @@ fn collect_group_mention_candidates(
     candidates
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MentionPopoverLayout {
+    pos_x: f32,
+    pos_y: f32,
+    popup_w: f32,
+    popup_h: f32,
+    scroll_h: f32,
+    row_inner_h: f32,
+    row_h: f32,
+    row_gap: f32,
+}
+
+#[derive(Clone)]
+struct MentionScrollState {
+    last_pass_nr: u64,
+    last_query: String,
+    last_selected_idx: usize,
+}
+
+fn compute_mention_popover_layout(
+    content_rect: Rect,
+    composer_rect: Rect,
+    candidate_count: usize,
+    font_scale_px_13: f32,
+) -> MentionPopoverLayout {
+    let avatar_size = 24.0_f32;
+    let row_pad_y = 5.0_f32;
+    let row_inner_h = avatar_size.max((font_scale_px_13 * 1.35).ceil());
+    let row_h = row_inner_h + row_pad_y * 2.0;
+    let row_gap = 2.0_f32;
+    let frame_margin = 14.0_f32;
+    let anchor = pos2(composer_rect.left() + 14.0, composer_rect.top() - 6.0);
+    let pop_w = (composer_rect.width() - 28.0).clamp(220.0, 320.0);
+    let popup_w = pop_w + frame_margin;
+    let total_content_h =
+        candidate_count as f32 * row_h + candidate_count.saturating_sub(1) as f32 * row_gap;
+    let avail_above = (anchor.y - content_rect.top() - 8.0 - frame_margin).max(row_h);
+    let max_scroll_h = avail_above.min(260.0);
+    let scroll_h = total_content_h.min(max_scroll_h);
+    let popup_h = scroll_h + frame_margin;
+    let min_x = content_rect.left() + 8.0;
+    let max_x = (content_rect.right() - popup_w - 8.0).max(min_x);
+    let pos_x = anchor.x.clamp(min_x, max_x);
+    let pos_y = (anchor.y - popup_h).max(content_rect.top() + 8.0);
+
+    MentionPopoverLayout {
+        pos_x,
+        pos_y,
+        popup_w,
+        popup_h,
+        scroll_h,
+        row_inner_h,
+        row_h,
+        row_gap,
+    }
+}
+
 fn draw_mention_popover(
     ctx: &egui::Context,
     state: &mut AppState,
@@ -23966,22 +24048,55 @@ fn draw_mention_popover(
     let at_byte = input.at_byte;
     let cursor_byte = input.cursor_byte;
     let query = input.query;
+
+    let mention_nav_id = Id::unique(("mention_nav_state", input.thread_map_key));
+    let mut nav = ctx.data(|d| d.get_temp::<MentionNavState>(mention_nav_id).unwrap_or_default());
+    if !nav.active || nav.query != query {
+        nav.active = true;
+        nav.query = query.to_string();
+        nav.selected_idx = 0;
+        state.mention_selected_idx = 0;
+        ctx.data_mut(|d| d.insert_temp(mention_nav_id, nav.clone()));
+    }
+
     let candidates = collect_group_mention_candidates(state, &thread.thread_id, query);
     if candidates.is_empty() {
         return false;
     }
 
     let dark = theme::resolve_dark_mode(state.theme);
-    let selected_idx = state.mention_selected_idx.min(candidates.len() - 1);
+    let selected_idx = nav.selected_idx.min(candidates.len() - 1);
     let mut chosen: Option<MentionCandidate> = None;
-    let anchor = pos2(composer_rect.left() + 14.0, composer_rect.top() - 6.0);
-    let pop_w = (composer_rect.width() - 28.0).clamp(220.0, 320.0);
+    let layout = compute_mention_popover_layout(
+        ctx.content_rect(),
+        composer_rect,
+        candidates.len(),
+        theme::scaled_size(13.0),
+    );
+    let pop_w = (layout.popup_w - 14.0).max(220.0);
+    let row_pad_y = ((layout.row_h - layout.row_inner_h) * 0.5)
+        .round()
+        .clamp(0.0, i8::MAX as f32) as i8;
+
+    let scroll_state_id = Id::unique(("mention_scroll_state", &thread.thread_id));
+    let cur_pass = ctx.cumulative_pass_nr();
+    let prev_scroll = ctx.data(|d| d.get_temp::<MentionScrollState>(scroll_state_id));
+    let (reopened, query_changed, selection_changed) = match prev_scroll.as_ref() {
+        None => (true, true, true),
+        Some(prev) => (
+            cur_pass > prev.last_pass_nr.saturating_add(1),
+            prev.last_query != query,
+            prev.last_selected_idx != selected_idx,
+        ),
+    };
+    let should_scroll_to_selected = reopened || query_changed || selection_changed;
 
     egui::Area::new(Id::unique(("composer_mention_popover", &thread.thread_id)))
-        .fixed_pos(anchor)
-        .pivot(Align2::LEFT_BOTTOM)
+        .fixed_pos(pos2(layout.pos_x, layout.pos_y))
+        .pivot(Align2::LEFT_TOP)
+        .default_size(Vec2::new(layout.popup_w, layout.popup_h))
         .order(Order::Foreground)
-        .constrain_to(ctx.content_rect())
+        .constrain(false)
         .show(ctx, |ui| {
             Frame::new()
                 .fill(pal.card_bg)
@@ -23991,30 +24106,41 @@ fn draw_mention_popover(
                 .shadow(theme::popover_shadow(dark))
                 .show(ui, |ui| {
                     ui.set_width(pop_w);
-                    ScrollArea::vertical()
+                    let mut scroll = ScrollArea::vertical()
                         .id_salt(("mention_autocomplete", &thread.thread_id))
-                        .max_height(190.0)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            for (idx, item) in candidates.into_iter().enumerate() {
-                                let row_id = ui.make_persistent_id(("mention_opt", idx, &item.uid));
-                                let prev_hovered = ui
-                                    .ctx()
-                                    .data(|d| d.get_temp::<bool>(row_id).unwrap_or(false));
-                                let bg = if idx == selected_idx {
-                                    pal.selected_bg
-                                } else if prev_hovered {
-                                    pal.hover_bg
-                                } else {
-                                    Color32::TRANSPARENT
-                                };
-                                let row_resp = Frame::new()
-                                    .fill(bg)
-                                    .corner_radius(CornerRadius::same(6))
-                                    .inner_margin(Margin::symmetric(8, 5))
-                                    .show(ui, |ui| {
-                                        ui.set_min_width(ui.available_width());
-                                        ui.horizontal(|ui| {
+                        .min_scrolled_height(layout.scroll_h)
+                        .max_height(layout.scroll_h)
+                        .auto_shrink([false, false]);
+                    if (reopened || query_changed) && selected_idx == 0 {
+                        scroll = scroll.vertical_scroll_offset(0.0);
+                    }
+                    scroll.show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = layout.row_gap;
+                        for (idx, item) in candidates.into_iter().enumerate() {
+                            let row_id = ui.make_persistent_id(("mention_opt", idx, &item.uid));
+                            let prev_hovered = ui
+                                .ctx()
+                                .data(|d| d.get_temp::<bool>(row_id).unwrap_or(false));
+                            let bg = if idx == selected_idx {
+                                pal.selected_bg
+                            } else if prev_hovered {
+                                pal.hover_bg
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let row_resp = Frame::new()
+                                .fill(bg)
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(8, row_pad_y))
+                                .show(ui, |ui| {
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(ui.available_width(), layout.row_inner_h),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.set_min_size(Vec2::new(
+                                                ui.available_width(),
+                                                layout.row_inner_h,
+                                            ));
                                             if item.is_all {
                                                 let (badge_rect, _) = ui.allocate_exact_size(
                                                     Vec2::splat(24.0),
@@ -24055,26 +24181,38 @@ fn draw_mention_popover(
                                                 .selectable(false)
                                                 .truncate(),
                                             );
-                                        });
-                                    })
-                                    .response;
+                                        },
+                                    );
+                                })
+                                .response;
 
-                                if idx == selected_idx {
-                                    row_resp.scroll_to_me(None);
-                                }
-
-                                let click_resp = ui
-                                    .interact(row_resp.rect, row_id, Sense::click())
-                                    .on_hover_cursor(CursorIcon::PointingHand);
-                                ui.ctx()
-                                    .data_mut(|d| d.insert_temp(row_id, click_resp.hovered()));
-                                if click_resp.clicked() {
-                                    chosen = Some(item);
-                                }
+                            if idx == selected_idx && should_scroll_to_selected {
+                                row_resp.scroll_to_me(None);
                             }
-                        });
+
+                            let click_resp = ui
+                                .interact(row_resp.rect, row_id, Sense::click())
+                                .on_hover_cursor(CursorIcon::PointingHand);
+                            ui.ctx()
+                                .data_mut(|d| d.insert_temp(row_id, click_resp.hovered()));
+                            if click_resp.clicked() {
+                                chosen = Some(item);
+                            }
+                        }
+                    });
                 });
         });
+
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            scroll_state_id,
+            MentionScrollState {
+                last_pass_nr: cur_pass,
+                last_query: query.to_string(),
+                last_selected_idx: selected_idx,
+            },
+        );
+    });
 
     if let Some(selected) = chosen {
         apply_mention_selection(ctx, state, thread, editor_id, at_byte, cursor_byte, selected);
@@ -24128,6 +24266,10 @@ fn apply_mention_selection(
         .set_char_range(Some(CCursorRange::one(CCursor::new(new_cursor_chars))));
     TextEdit::store_state(ctx, editor_id, te_state);
     ctx.memory_mut(|m| m.request_focus(editor_id));
+    let thread_map_key = AppState::thread_map_key(&thread.thread_id, thread.thread_type);
+    ctx.data_mut(|d| {
+        d.remove_temp::<MentionNavState>(Id::unique(("mention_nav_state", thread_map_key.as_str())));
+    });
     state.mention_selected_idx = 0;
 }
 
@@ -31404,5 +31546,52 @@ mod tests {
         }
         assert_eq!(header_count, ZALO_EMOJI_CATEGORIES.len());
         assert_eq!(item_count, ZALO_PICKER_ITEMS.len());
+    }
+
+    #[test]
+    fn compute_mention_popover_layout_sizes_single_two_many_and_short_viewport() {
+        let content_rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(900.0, 700.0));
+        let composer_rect = Rect::from_min_max(pos2(300.0, 620.0), pos2(880.0, 690.0));
+
+        let single = compute_mention_popover_layout(content_rect, composer_rect, 1, 13.0);
+        assert!((single.row_inner_h - 24.0).abs() < 0.01);
+        assert!((single.row_h - 34.0).abs() < 0.01);
+        assert!((single.row_gap - 2.0).abs() < 0.01);
+        assert!((single.scroll_h - 34.0).abs() < 0.01);
+        assert!((single.popup_h - 48.0).abs() < 0.01);
+        assert!((single.popup_w - 334.0).abs() < 0.01);
+        assert!((single.pos_y - (620.0 - 6.0 - 48.0)).abs() < 0.01);
+
+        let two = compute_mention_popover_layout(content_rect, composer_rect, 2, 13.0);
+        assert!((two.scroll_h - 70.0).abs() < 0.01);
+        assert!((two.popup_h - 84.0).abs() < 0.01);
+        assert!(two.scroll_h > 64.0);
+        assert!((two.pos_y - (620.0 - 6.0 - 84.0)).abs() < 0.01);
+
+        let ten = compute_mention_popover_layout(content_rect, composer_rect, 10, 13.0);
+        assert!(ten.scroll_h > 64.0);
+        assert!(ten.scroll_h <= 260.0);
+        assert!((ten.scroll_h - 260.0).abs() < 0.01);
+        assert!((ten.popup_h - 274.0).abs() < 0.01);
+        assert!((ten.pos_y - (620.0 - 6.0 - 274.0)).abs() < 0.01);
+
+        let short_content = Rect::from_min_max(pos2(0.0, 0.0), pos2(900.0, 260.0));
+        let short_composer = Rect::from_min_max(pos2(300.0, 160.0), pos2(880.0, 250.0));
+        let short_anchor_y = short_composer.top() - 6.0;
+        let short = compute_mention_popover_layout(short_content, short_composer, 10, 13.0);
+        assert!(short.pos_y >= 8.0);
+        assert!(short.pos_y + short.popup_h <= short_anchor_y + 0.01);
+        assert!(short.pos_y + short.popup_h < short_composer.top());
+
+        let scaled = compute_mention_popover_layout(content_rect, composer_rect, 2, 19.5);
+        assert!((scaled.row_inner_h - 27.0).abs() < 0.01);
+        assert!((scaled.row_h - 37.0).abs() < 0.01);
+        assert!((scaled.scroll_h - 76.0).abs() < 0.01);
+
+        let narrow_content = Rect::from_min_max(pos2(0.0, 0.0), pos2(450.0, 700.0));
+        let narrow_composer = Rect::from_min_max(pos2(250.0, 620.0), pos2(440.0, 690.0));
+        let clamped_x = compute_mention_popover_layout(narrow_content, narrow_composer, 2, 13.0);
+        assert!(clamped_x.pos_x >= narrow_content.left() + 8.0);
+        assert!(clamped_x.pos_x + clamped_x.popup_w <= narrow_content.right() - 8.0 + 0.01);
     }
 }

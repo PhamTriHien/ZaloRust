@@ -350,6 +350,11 @@ impl ZrtpPacket {
                 session_id,
                 extra_data,
             } => {
+                if session_id.is_empty() {
+                    return Err(ZaloError::InvalidArgument(
+                        "InitZrtpReq session_id cannot be empty".into(),
+                    ));
+                }
                 ZrtpHeader {
                     msg_type: MsgType::REQUEST,
                     version: 0x7e,
@@ -936,6 +941,26 @@ mod tests {
         assert_eq!(&encoded_group[29..36], &[5, 0, b'g', b'r', b'p', b'-', b'1']);
         assert_eq!(&encoded_group[36..], &[4, 0, 0x00, 0x03, 0x00, 0x01]);
         assert_eq!(ZrtpPacket::decode(&encoded_group).unwrap(), group);
+    }
+
+    #[test]
+    fn init_zrtp_req_rejects_empty_session_id() {
+        for is_group in [false, true] {
+            let pkt = ZrtpPacket::InitZrtpReq {
+                is_caller: true,
+                is_group,
+                user_id: 1001,
+                call_id: 2002,
+                partner_id: 3003,
+                session_id: String::new(),
+                extra_data: Vec::new(),
+            };
+            let err = pkt.encode().unwrap_err();
+            assert!(
+                matches!(err, ZaloError::InvalidArgument(ref msg) if msg == "InitZrtpReq session_id cannot be empty"),
+                "unexpected error: {err:?}"
+            );
+        }
     }
 
     #[test]

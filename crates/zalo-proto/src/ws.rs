@@ -3336,16 +3336,24 @@ fn dispatch_ctrl_action(action: &serde_json::Value, event_tx: &mpsc::UnboundedSe
     }
 }
 
+fn parse_json_string_field(obj: &mut serde_json::Map<String, serde_json::Value>, key: &str) {
+    if let Some(serde_json::Value::String(raw)) = obj.get(key) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty()
+            && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed)
+        {
+            obj.insert(key.to_string(), parsed);
+        }
+    }
+}
+
 fn normalize_voip_raw_content(content: &serde_json::Value) -> serde_json::Value {
     let mut normalized = content.clone();
-    if let Some(obj) = normalized.as_object_mut()
-        && let Some(serde_json::Value::String(raw_data)) = obj.get("data")
-    {
-        let trimmed = raw_data.trim();
-        if !trimmed.is_empty()
-            && let Ok(parsed_data) = serde_json::from_str::<serde_json::Value>(trimmed)
-        {
-            obj.insert("data".to_string(), parsed_data);
+    if let Some(obj) = normalized.as_object_mut() {
+        parse_json_string_field(obj, "data");
+        parse_json_string_field(obj, "params");
+        if let Some(data_obj) = obj.get_mut("data").and_then(|v| v.as_object_mut()) {
+            parse_json_string_field(data_obj, "params");
         }
     }
     normalized
@@ -6806,6 +6814,168 @@ mod tests {
             ev_rx.try_recv().unwrap(),
             WsEvent::ControlSync(ControlSyncEvent::VoipRaw(v))
                 if v["callId"] == "call-direct-calls" && v["data"].is_object() && v["data"]["codec"] == "opus"
+        ));
+    }
+
+    #[test]
+    fn official_zalo_incoming_1v1_voip_frame_normalizes_params_and_detects_video_vs_audio() {
+        let top_params = normalize_voip_raw_content(&serde_json::json!({
+            "act": "request",
+            "params": serde_json::json!({
+                "id": "556677",
+                "sessId": "sess-top"
+            }).to_string()
+        }));
+        assert!(top_params["params"].is_object());
+        assert_eq!(top_params["params"]["id"], "556677");
+
+        let obj_data_str_params = normalize_voip_raw_content(&serde_json::json!({
+            "act": "request",
+            "data": {
+                "uidN": "72057594037927999",
+                "params": serde_json::json!({ "sessId": "sess-obj" }).to_string()
+            }
+        }));
+        assert!(obj_data_str_params["data"]["params"].is_object());
+        assert_eq!(obj_data_str_params["data"]["params"]["sessId"], "sess-obj");
+
+        let cfg = WsConfig {
+            uid: "10001".into(),
+            urls: vec!["wss://ws1.chat.zalo.me".into()],
+            socket_settings: SocketSettings::default(),
+            self_listen: false,
+            retry_on_close: false,
+        };
+        let mut cipher_key = None;
+        let mut ping_active = false;
+        let callbacks = Arc::new(Mutex::new(HashMap::new()));
+        let completed = Arc::new(Mutex::new(HashMap::new()));
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let mut dup = false;
+        let mut retries = HashMap::new();
+
+        let make_official_voip_frame = |call_type: i32, call_id_num: i64, sess_id: &str| {
+            let params_str = serde_json::json!({
+                "id": call_id_num,
+                "sessId": sess_id,
+                "rtpIP": "103.11.22.33:16000",
+                "rtcpIP": "103.11.22.33:16001",
+                "servers": [
+                    { "rtp": "103.11.22.33:16000", "rtcp": "103.11.22.33:16001" }
+                ],
+                "zrtc_config": {
+                    "srtpRTCP": 1
+                },
+                "extendData": serde_json::json!({
+                    "callType": call_type,
+                    "video": { "codec": ["h264"] }
+                }).to_string()
+            })
+            .to_string();
+            let inner_data_str = serde_json::json!({
+                "uidFrom": "20002",
+                "uidTo": "10001",
+                "uidN": "72057594037927937",
+                "params": params_str
+            })
+            .to_string();
+            make_frame(
+                1,
+                601,
+                0,
+                &serde_json::json!({
+                    "encrypt": 0,
+                    "data": serde_json::json!({
+                        "data": {
+                            "controls": [{
+                                "content": {
+                                    "act_type": "voip",
+                                    "act": "request",
+                                    "data": inner_data_str
+                                }
+                            }]
+                        }
+                    }).to_string()
+                }),
+            )
+        };
+
+        let video_frame = make_official_voip_frame(1, 91234567, "zrtc-sess-vid");
+        handle_binary_frame_with_completed(
+            &video_frame,
+            &cfg,
+            &mut cipher_key,
+            &mut ping_active,
+            &callbacks,
+            &completed,
+            &ev_tx,
+            &mut dup,
+            &mut retries,
+        )
+        .unwrap();
+        assert!(matches!(
+            ev_rx.try_recv().unwrap(),
+            WsEvent::ControlSync(ControlSyncEvent::VoipEvent {
+                uid,
+                group_id: None,
+                action,
+                is_video: true,
+            }) if uid == "72057594037927937" && action == "request"
+        ));
+        assert!(matches!(
+            ev_rx.try_recv().unwrap(),
+            WsEvent::ControlSync(ControlSyncEvent::VoipCall(d))
+                if d.uid == "72057594037927937"
+                    && d.caller_id.as_deref() == Some("72057594037927937")
+                    && d.callee_id.as_deref() == Some("10001")
+                    && d.call_id.as_deref() == Some("91234567")
+                    && d.session_id.as_deref() == Some("zrtc-sess-vid")
+                    && d.rtp_address.as_deref() == Some("103.11.22.33:16000")
+                    && d.rtcp_address.as_deref() == Some("103.11.22.33:16001")
+                    && d.is_video
+        ));
+        assert!(matches!(
+            ev_rx.try_recv().unwrap(),
+            WsEvent::ControlSync(ControlSyncEvent::VoipRaw(v))
+                if v["data"].is_object()
+                    && v["data"]["params"].is_object()
+                    && v["data"]["params"]["servers"][0]["rtp"] == "103.11.22.33:16000"
+                    && v["data"]["params"]["servers"][0]["rtcp"] == "103.11.22.33:16001"
+                    && v["data"]["params"]["zrtc_config"]["srtpRTCP"] == 1
+        ));
+
+        let audio_frame = make_official_voip_frame(0, 91234568, "zrtc-sess-aud");
+        handle_binary_frame_with_completed(
+            &audio_frame,
+            &cfg,
+            &mut cipher_key,
+            &mut ping_active,
+            &callbacks,
+            &completed,
+            &ev_tx,
+            &mut dup,
+            &mut retries,
+        )
+        .unwrap();
+        assert!(matches!(
+            ev_rx.try_recv().unwrap(),
+            WsEvent::ControlSync(ControlSyncEvent::VoipEvent {
+                uid,
+                is_video: false,
+                ..
+            }) if uid == "72057594037927937"
+        ));
+        assert!(matches!(
+            ev_rx.try_recv().unwrap(),
+            WsEvent::ControlSync(ControlSyncEvent::VoipCall(d))
+                if d.call_id.as_deref() == Some("91234568")
+                    && d.session_id.as_deref() == Some("zrtc-sess-aud")
+                    && !d.is_video
+        ));
+        assert!(matches!(
+            ev_rx.try_recv().unwrap(),
+            WsEvent::ControlSync(ControlSyncEvent::VoipRaw(v))
+                if v["data"]["params"].is_object()
         ));
     }
 

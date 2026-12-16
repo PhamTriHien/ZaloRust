@@ -629,6 +629,7 @@ fn is_voip_terminal_action(act: &str) -> bool {
         act,
         "end"
             | "ended"
+            | "end_call"
             | "cancel"
             | "cancelled"
             | "canceled"
@@ -642,6 +643,7 @@ fn is_voip_terminal_action(act: &str) -> bool {
             | "timeout"
             | "group_end"
             | "group_ended"
+            | "group_end_call"
             | "group_cancel"
             | "group_cancelled"
             | "group_canceled"
@@ -654,7 +656,13 @@ fn is_voip_terminal_action(act: &str) -> bool {
 fn is_voip_ringback_action(act: &str) -> bool {
     matches!(
         act,
-        "ring" | "ringing" | "ringback" | "group_ring" | "group_ringing"
+        "ring"
+            | "ringing"
+            | "ring_ring"
+            | "ringback"
+            | "group_ring"
+            | "group_ringing"
+            | "group_ring_ring"
     )
 }
 
@@ -716,6 +724,191 @@ fn extract_voip_raw_ts_ms(raw: &serde_json::Value) -> i64 {
         raw_num.saturating_mul(1000)
     } else {
         raw_num
+    }
+}
+
+fn unwrap_voip_json_object(
+    val: Option<&serde_json::Value>,
+) -> Option<std::borrow::Cow<'_, serde_json::Value>> {
+    match val? {
+        v @ serde_json::Value::Object(_) => Some(std::borrow::Cow::Borrowed(v)),
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty())
+                .then(|| serde_json::from_str::<serde_json::Value>(trimmed).ok())
+                .flatten()
+                .filter(|v| v.is_object())
+                .map(std::borrow::Cow::Owned)
+        }
+        _ => None,
+    }
+}
+
+fn pick_json_id_str_by_key(
+    sources: &[Option<&serde_json::Value>],
+    keys: &[&str],
+) -> Option<String> {
+    for key in keys {
+        for src in sources.iter().flatten() {
+            if let Some(id) = json_id_str(src.get(*key)) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn pick_json_id_str_by_source(
+    sources: &[Option<&serde_json::Value>],
+    keys: &[&str],
+) -> Option<String> {
+    for src in sources.iter().flatten() {
+        for key in keys {
+            if let Some(id) = json_id_str(src.get(*key)) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn parse_voip_bool_flag(val: &serde_json::Value) -> Option<bool> {
+    match val {
+        serde_json::Value::Bool(b) => Some(*b),
+        serde_json::Value::Number(n) => Some(n.as_i64().unwrap_or(0) != 0),
+        serde_json::Value::String(s) => {
+            let t = s.trim();
+            if t == "1" || t.eq_ignore_ascii_case("true") {
+                Some(true)
+            } else if t == "0" || t.eq_ignore_ascii_case("false") {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn detect_voip_raw_is_video(sources: &[Option<&serde_json::Value>], action: &str) -> bool {
+    for src in sources.iter().flatten() {
+        for key in ["isVideo", "is_video", "video"] {
+            if let Some(flag) = src.get(key).and_then(parse_voip_bool_flag) {
+                return flag;
+            }
+        }
+        if let Some(ct) = src
+            .get("callType")
+            .or_else(|| src.get("call_type"))
+            .or_else(|| src.get("mediaType"))
+        {
+            match ct {
+                serde_json::Value::String(s) => {
+                    let low = s.trim().to_ascii_lowercase();
+                    if low.contains("video") || matches!(low.as_str(), "2" | "3" | "6") {
+                        return true;
+                    }
+                }
+                serde_json::Value::Number(n) if matches!(n.as_i64(), Some(2 | 3 | 6)) => {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for src in sources.iter().flatten() {
+        let Some(ext_cow) =
+            unwrap_voip_json_object(src.get("extendData").or_else(|| src.get("extend_data")))
+        else {
+            continue;
+        };
+        let ext = ext_cow.as_ref();
+        for key in ["isVideo", "is_video"] {
+            if let Some(flag) = ext.get(key).and_then(parse_voip_bool_flag) {
+                return flag;
+            }
+        }
+        if let Some(v) = ext.get("video") {
+            if v.is_object() {
+                return true;
+            }
+            if let Some(flag) = parse_voip_bool_flag(v) {
+                return flag;
+            }
+        }
+        if let Some(ct) = ext
+            .get("callType")
+            .or_else(|| ext.get("call_type"))
+            .or_else(|| ext.get("mediaType"))
+        {
+            match ct {
+                serde_json::Value::String(s) => {
+                    let low = s.trim().to_ascii_lowercase();
+                    if low.contains("video") || matches!(low.as_str(), "1" | "2" | "3" | "6") {
+                        return true;
+                    }
+                    if low == "0" || low.contains("audio") || low.contains("voice") {
+                        return false;
+                    }
+                }
+                serde_json::Value::Number(n) => match n.as_i64() {
+                    Some(1 | 2 | 3 | 6) => return true,
+                    Some(0) => return false,
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+
+    action.to_ascii_lowercase().contains("video")
+}
+
+struct VoipRawMeta {
+    call_id: Option<String>,
+    caller_id: Option<String>,
+    raw_uid: Option<String>,
+    raw_gid: Option<String>,
+    is_video: bool,
+}
+
+fn extract_voip_raw_meta(raw: &serde_json::Value, act_lower: &str) -> VoipRawMeta {
+    let raw_data_cow = unwrap_voip_json_object(raw.get("data"));
+    let raw_data = raw_data_cow.as_deref().unwrap_or(raw);
+    let raw_params_cow = unwrap_voip_json_object(raw_data.get("params"))
+        .or_else(|| unwrap_voip_json_object(raw.get("params")));
+    let raw_params = raw_params_cow.as_deref();
+    let sources = [Some(raw_data), Some(raw), raw_params];
+
+    let call_id =
+        pick_json_id_str_by_source(&[Some(raw_data), Some(raw)], &["callId", "call_id"])
+            .or_else(|| pick_json_id_str_by_source(&[raw_params], &["id", "callId", "call_id"]));
+    let caller_id = pick_json_id_str_by_key(
+        &sources,
+        &["callerId", "caller_id", "callerUid", "fromUid", "uidN", "uid"],
+    );
+    let raw_uid = pick_json_id_str_by_key(
+        &sources,
+        &[
+            "uidN",
+            "uid",
+            "userId",
+            "callerId",
+            "caller_id",
+            "callerUid",
+            "fromUid",
+        ],
+    );
+    let raw_gid = pick_json_id_str_by_source(&sources, &["grid", "groupId", "group_id", "gid"]);
+    let is_video = detect_voip_raw_is_video(&sources, act_lower);
+
+    VoipRawMeta {
+        call_id,
+        caller_id,
+        raw_uid,
+        raw_gid,
+        is_video,
     }
 }
 
@@ -21627,15 +21820,8 @@ async fn handle_ws_event(
                         let is_answered = is_voip_answered_action(&act_lower);
                         let is_ringback = is_voip_ringback_action(&act_lower);
                         let my_uid = client_bg.uid();
-                        let raw_data = raw.get("data").unwrap_or(&raw);
-                        let caller_id = json_id_str(
-                            raw_data
-                                .get("callerId")
-                                .or_else(|| raw_data.get("caller_id"))
-                                .or_else(|| raw.get("callerId"))
-                                .or_else(|| raw.get("caller_id")),
-                        );
-                        let is_self_outgoing = caller_id.as_deref() == Some(my_uid);
+                        let meta = extract_voip_raw_meta(&raw, &act_lower);
+                        let is_self_outgoing = meta.caller_id.as_deref() == Some(my_uid);
 
                         if !is_fresh {
                             tracing::debug!(action = %act_lower, ts = raw_ts_ms, "Discarding stale VoipRaw frame");
@@ -21643,23 +21829,11 @@ async fn handle_ws_event(
                             voip_bg.handle_ws_voip_raw(&raw);
                             if is_terminal {
                                 audio_bg.stop_ringtone();
-                                let ended_cid = json_id_str(
-                                    raw_data
-                                        .get("callId")
-                                        .or_else(|| raw_data.get("call_id"))
-                                        .or_else(|| raw.get("callId")),
-                                )
-                                .unwrap_or_default();
+                                let ended_cid = meta.call_id.unwrap_or_default();
                                 let _ = ev_tx_bg.send(AppEvent::VoipCallEnded { call_id: ended_cid });
                             } else if is_answered {
                                 audio_bg.stop_ringtone();
-                                let answered_cid = json_id_str(
-                                    raw_data
-                                        .get("callId")
-                                        .or_else(|| raw_data.get("call_id"))
-                                        .or_else(|| raw.get("callId")),
-                                )
-                                .unwrap_or_default();
+                                let answered_cid = meta.call_id.unwrap_or_default();
                                 let _ = ev_tx_bg.send(AppEvent::VoipCallAnswered {
                                     call_id: answered_cid,
                                 });
@@ -21668,40 +21842,10 @@ async fn handle_ws_event(
                                 && is_voip_incoming_offer_action(&act_lower)
                                 && ControlSyncEvent::parse_voip_call_event(&raw).is_none()
                             {
-                                let raw_cid = json_id_str(
-                                    raw_data
-                                        .get("callId")
-                                        .or_else(|| raw_data.get("call_id"))
-                                        .or_else(|| raw.get("callId")),
-                                );
-                                let raw_uid = json_id_str(
-                                    raw_data
-                                        .get("uidN")
-                                        .or_else(|| raw_data.get("uid"))
-                                        .or_else(|| raw_data.get("userId"))
-                                        .or_else(|| raw.get("uid")),
-                                );
-                                let raw_gid = json_id_str(
-                                    raw_data
-                                        .get("grid")
-                                        .or_else(|| raw_data.get("groupId"))
-                                        .or_else(|| raw_data.get("gid"))
-                                        .or_else(|| raw.get("grid")),
-                                );
-                                let is_video = raw_data
-                                    .get("callType")
-                                    .or_else(|| raw.get("callType"))
-                                    .and_then(|v| v.as_str())
-                                    .is_some_and(|s| s.eq_ignore_ascii_case("video"))
-                                    || raw_data
-                                        .get("isVideo")
-                                        .or_else(|| raw_data.get("is_video"))
-                                        .and_then(|v| v.as_bool())
-                                        .unwrap_or(false);
                                 let hidden_locked = is_voip_thread_hidden_and_locked(
                                     &db_bg,
-                                    raw_gid.as_deref(),
-                                    caller_id.as_deref().or(raw_uid.as_deref()),
+                                    meta.raw_gid.as_deref(),
+                                    meta.caller_id.as_deref().or(meta.raw_uid.as_deref()),
                                     &hidden_pin_arc,
                                     &hidden_unlocked_arc,
                                 );
@@ -21734,12 +21878,12 @@ async fn handle_ws_event(
                                     drop(s);
                                     let _ = ev_tx_bg.send(AppEvent::IncomingVoipCall(
                                         VoipCallDetail {
-                                            uid: raw_uid.clone().unwrap_or_default(),
-                                            group_id: raw_gid,
+                                            uid: meta.raw_uid.clone().unwrap_or_default(),
+                                            group_id: meta.raw_gid,
                                             action: act_lower,
-                                            is_video,
-                                            call_id: raw_cid,
-                                            caller_id: caller_id.or(raw_uid),
+                                            is_video: meta.is_video,
+                                            call_id: meta.call_id,
+                                            caller_id: meta.caller_id.or(meta.raw_uid),
                                             callee_id: Some(my_uid.to_string()),
                                             ts: (raw_ts_ms > 0).then_some(raw_ts_ms),
                                             ..Default::default()
@@ -50448,5 +50592,49 @@ mod tests {
         assert!(!is_oa_user(&null_oa));
         assert!(is_oa_user(&oa_type));
         assert!(is_oa_user(&oa_json));
+    }
+
+    #[test]
+    fn voip_raw_action_and_params_extraction_handles_nested_payloads() {
+        assert!(is_voip_terminal_action("end_call"));
+        assert!(is_voip_terminal_action("group_end_call"));
+        assert!(is_voip_ringback_action("ring_ring"));
+        assert!(is_voip_ringback_action("group_ring_ring"));
+
+        let str_params_raw = serde_json::json!({
+            "act": "request",
+            "data": {
+                "uid": "10001",
+                "params": r#"{"id":998877,"uidN":"30003","extendData":"{\"callType\":1}"}"#
+            }
+        });
+        let meta_video = extract_voip_raw_meta(&str_params_raw, "request");
+        assert_eq!(meta_video.call_id.as_deref(), Some("998877"));
+        assert_eq!(meta_video.raw_uid.as_deref(), Some("30003"));
+        assert_eq!(meta_video.caller_id.as_deref(), Some("30003"));
+        assert!(meta_video.is_video);
+
+        let obj_params_audio = serde_json::json!({
+            "act": "end_call",
+            "data": {
+                "params": {
+                    "callId": "cid-42",
+                    "callerId": "40004",
+                    "extendData": { "callType": 0 }
+                }
+            }
+        });
+        let meta_audio = extract_voip_raw_meta(&obj_params_audio, "end_call");
+        assert_eq!(meta_audio.call_id.as_deref(), Some("cid-42"));
+        assert_eq!(meta_audio.caller_id.as_deref(), Some("40004"));
+        assert!(!meta_audio.is_video);
+
+        let top_call_type = serde_json::json!({
+            "act": "group_request",
+            "data": { "callType": 6, "grid": "g-99" }
+        });
+        let meta_group_video = extract_voip_raw_meta(&top_call_type, "group_request");
+        assert_eq!(meta_group_video.raw_gid.as_deref(), Some("g-99"));
+        assert!(meta_group_video.is_video);
     }
 }
