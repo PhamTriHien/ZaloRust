@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::{Timelike, Utc};
@@ -4517,13 +4517,21 @@ struct ActiveSession {
     user_page_limits: Arc<Mutex<HashMap<String, usize>>>,
     history_tail_cursors: Arc<Mutex<HashMap<ThreadKey, (i64, i64)>>>,
     ws_queue_cmds_received: Arc<AtomicBool>,
+    ws_q_dm_cmd: Arc<AtomicU16>,
+    ws_q_grp_cmd: Arc<AtomicU16>,
+    ws_initial_q_sent: Arc<AtomicBool>,
     ws_q_510_draining: Arc<AtomicBool>,
     ws_q_511_draining: Arc<AtomicBool>,
     ws_q_510_drained_ok: Arc<AtomicBool>,
     ws_q_511_drained_ok: Arc<AtomicBool>,
     ws_q_510_sub: Arc<AtomicU8>,
     ws_q_511_sub: Arc<AtomicU8>,
+    ws_q_510_last_activity_ms: Arc<AtomicI64>,
+    ws_q_511_last_activity_ms: Arc<AtomicI64>,
+    ws_q_510_got_page: Arc<AtomicBool>,
+    ws_q_511_got_page: Arc<AtomicBool>,
     ws_drain_epoch: Arc<AtomicU64>,
+    ws_overflow_510_syncing: Arc<AtomicBool>,
     ws_overflow_511_syncing: Arc<AtomicBool>,
     ws_q_510_pending_live: Arc<std::sync::Mutex<Option<String>>>,
     ws_q_511_pending_live: Arc<std::sync::Mutex<Option<String>>>,
@@ -13295,9 +13303,12 @@ fn sanitize_poisoned_ws_queue_cursors(db: &ZaloDb) {
             cur.parse::<u128>(),
             ref_msg_id.as_deref().and_then(|r| r.parse::<u128>().ok()),
         ) {
-            (Ok(c), Some(r)) if r >= 1_000_000_000_000 => {
-                cur.len() > ref_msg_id.as_ref().map_or(0, String::len)
-                    || c > r.saturating_add(r / 4)
+            (Ok(c), Some(r))
+                if (14..=16).contains(&cur.len())
+                    && (12..=13).contains(&ref_msg_id.as_ref().map_or(0, String::len))
+                    && r >= 1_000_000_000_000 =>
+            {
+                c > r.saturating_add(r / 2)
             }
             _ => false,
         };
@@ -13346,12 +13357,330 @@ fn resolve_ws_queue_cursor(db: &ZaloDb, cmd: u16, sub_cmd: u8) -> Option<String>
         .filter(|s| is_valid_cloud_cursor_id(s))
 }
 
+fn parse_queue_cmd_pair(raw: &str) -> Option<(u16, u8)> {
+    let (cmd_str, sub_str) = raw.trim().split_once('_')?;
+    let cmd = cmd_str.trim().parse::<u16>().ok()?;
+    let sub = sub_str.trim().parse::<u8>().ok()?;
+    Some((cmd, sub))
+}
+
+fn resolve_queue_with_backup(
+    db: &ZaloDb,
+    cmd: u16,
+    sub_cmd: u8,
+    bk_cmds: &HashMap<String, String>,
+) -> (u16, u8, Option<String>) {
+    let primary_cur = resolve_ws_queue_cursor(db, cmd, sub_cmd).filter(|s| s != "1");
+    if primary_cur.is_some() {
+        return (cmd, sub_cmd, primary_cur);
+    }
+    if let Some(mapped) = bk_cmds.get(&format!("{cmd}_{sub_cmd}"))
+        && let Some((bk_cmd, bk_sub)) = parse_queue_cmd_pair(mapped)
+        && let Some(bk_cur) = resolve_ws_queue_cursor(db, bk_cmd, bk_sub).filter(|s| s != "1")
+    {
+        return (bk_cmd, bk_sub, Some(bk_cur));
+    }
+    (cmd, sub_cmd, None)
+}
+
+fn resolve_e2ee_advertised_or_fallback(
+    e2ee: &E2eeService,
+    e2ee_q_cmds: &std::sync::Mutex<Vec<(u16, u8)>>,
+    q_cmds_received: bool,
+) -> Vec<(u16, u8)> {
+    let advertised = e2ee_q_cmds
+        .lock()
+        .ok()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    if advertised.is_empty() && !q_cmds_received {
+        let [m1, m2, ctrl] = e2ee.offline_queue_commands();
+        vec![(m1, 0), (m2, 0), (ctrl, 0), (514, 0), (518, 0), (519, 0)]
+    } else {
+        advertised
+    }
+}
+
+struct AtomicBoolResetGuard(Arc<AtomicBool>);
+
+impl Drop for AtomicBoolResetGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_group_overflow_recovery(
+    sess: &ActiveSession,
+    db: &ZaloDb,
+    event_tx: &mpsc::UnboundedSender<AppEvent>,
+    egui_ctx: &egui::Context,
+    cmd: u16,
+    sub_cmd: u8,
+    pre_evict_cursor: Option<String>,
+    mut pre_evict_anchors: HashMap<String, String>,
+) {
+    if sess.ws_overflow_511_syncing.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let overflow_flag = Arc::clone(&sess.ws_overflow_511_syncing);
+    let ov_db = db.clone();
+    let ov_client = sess.client.clone();
+    let ov_cursors = Arc::clone(&sess.cloud_cursors);
+    let ov_limits = Arc::clone(&sess.user_page_limits);
+    let ov_active = Arc::clone(&sess.active_thread);
+    let ov_popouts = Arc::clone(&sess.open_popout_threads);
+    let ov_tx = event_tx.clone();
+    let ov_ctx = egui_ctx.clone();
+    tokio::spawn(async move {
+        let _reset_guard = AtomicBoolResetGuard(overflow_flag);
+        let queue_info = format!("{cmd}_{sub_cmd}");
+        let last_act_id = pre_evict_cursor
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| is_valid_cloud_cursor_id(s))
+            .unwrap_or("1");
+        let gr_ofl_res = ov_client
+            .get_groups_with_offline_messages(&queue_info, last_act_id)
+            .await;
+
+        let mut target_groups: Vec<(String, Option<String>)> = Vec::new();
+        let mut seen_gids: HashSet<String> = HashSet::new();
+        let run_full_stale_sync = match gr_ofl_res {
+            Ok(resp) => {
+                for gid in resp.grids {
+                    if seen_gids.insert(gid.clone()) {
+                        let anchor = pre_evict_anchors.remove(&gid);
+                        target_groups.push((gid, anchor));
+                    }
+                }
+                resp.evict
+            }
+            Err(err) => {
+                tracing::warn!(
+                    cmd,
+                    sub_cmd,
+                    error = %err,
+                    "get_groups_with_offline_messages failed during group overflow recovery"
+                );
+                true
+            }
+        };
+        for (gid, anchor) in pre_evict_anchors {
+            if seen_gids.insert(gid.clone()) {
+                target_groups.push((gid, Some(anchor)));
+            }
+        }
+
+        if !target_groups.is_empty() {
+            let mut affected_keys: Vec<ThreadKey> = Vec::with_capacity(target_groups.len());
+            let sem = Arc::new(tokio::sync::Semaphore::new(6));
+            let mut join_set = tokio::task::JoinSet::new();
+            for (gid, anchor) in target_groups {
+                let gkey = ThreadKey::group(gid);
+                affected_keys.push(gkey.clone());
+                let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+                    break;
+                };
+                let d = ov_db.clone();
+                let c = ov_client.clone();
+                let cur = Arc::clone(&ov_cursors);
+                join_set.spawn(async move {
+                    let _permit = permit;
+                    let _ = sync_recent_cloud_thread_with_gap_fill(
+                        &d,
+                        &c,
+                        &cur,
+                        &gkey,
+                        false,
+                        None,
+                        anchor.as_deref(),
+                    )
+                    .await;
+                });
+            }
+            while join_set.join_next().await.is_some() {}
+
+            let affected_set: HashSet<ThreadKey> = affected_keys.iter().cloned().collect();
+            let _ = ov_tx.send(AppEvent::InvalidateCachedThreads(affected_keys));
+            if let Ok(convs) = ov_db.list_conversations() {
+                let _ = ov_tx.send(AppEvent::ConversationsUpdated(convs));
+            }
+            let active_now = ov_active.lock().await.clone();
+            let watched = collect_watched_threads_with_active(active_now, &ov_popouts);
+            for key in watched {
+                if !affected_set.contains(&key) {
+                    continue;
+                }
+                let (msgs, has_more) = load_thread_page_accurate(
+                    &ov_db,
+                    &ov_client,
+                    &ov_cursors,
+                    &ov_limits,
+                    &key,
+                )
+                .await;
+                let _ = ov_tx.send(AppEvent::ThreadMessagesLoaded {
+                    thread: key,
+                    messages: msgs,
+                    has_more,
+                    scroll_to_bottom: false,
+                    unread_anchor: None,
+                });
+            }
+            ov_ctx.request_repaint();
+        }
+
+        if run_full_stale_sync {
+            let group_ids: Vec<String> = ov_db
+                .list_groups()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|g| g.group_id)
+                .collect();
+            sync_preview_and_stale_cloud_threads(
+                &ov_db,
+                &ov_client,
+                &ov_cursors,
+                Some(&ov_limits),
+                Some(&ov_active),
+                Some(&ov_popouts),
+                &ov_tx,
+                &ov_ctx,
+                group_ids,
+                false,
+                true,
+                false,
+            )
+            .await;
+        }
+    });
+}
+
+fn spawn_dm_overflow_recovery(
+    sess: &ActiveSession,
+    db: &ZaloDb,
+    event_tx: &mpsc::UnboundedSender<AppEvent>,
+    egui_ctx: &egui::Context,
+) {
+    if sess.ws_overflow_510_syncing.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let overflow_flag = Arc::clone(&sess.ws_overflow_510_syncing);
+    let ov_db = db.clone();
+    let ov_client = sess.client.clone();
+    let ov_cursors = Arc::clone(&sess.cloud_cursors);
+    let ov_limits = Arc::clone(&sess.user_page_limits);
+    let ov_active = Arc::clone(&sess.active_thread);
+    let ov_popouts = Arc::clone(&sess.open_popout_threads);
+    let ov_tx = event_tx.clone();
+    let ov_ctx = egui_ctx.clone();
+    tokio::spawn(async move {
+        let _reset_guard = AtomicBoolResetGuard(overflow_flag);
+        let group_ids: Vec<String> = ov_db
+            .list_groups()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|g| g.group_id)
+            .collect();
+        sync_preview_and_stale_cloud_threads(
+            &ov_db,
+            &ov_client,
+            &ov_cursors,
+            Some(&ov_limits),
+            Some(&ov_active),
+            Some(&ov_popouts),
+            &ov_tx,
+            &ov_ctx,
+            group_ids,
+            false,
+            true,
+            false,
+        )
+        .await;
+        let _ = ov_tx.send(AppEvent::Toast {
+            text: "Một số tin nhắn riêng cũ khi ứng dụng đang đóng có thể chưa đầy đủ. Vào Cài đặt để đồng bộ từ điện thoại.".to_string(),
+            is_error: false,
+        });
+        ov_ctx.request_repaint();
+    });
+}
+
+fn try_paginate_ws_offline_page(
+    sess: &ActiveSession,
+    cmd: u16,
+    sub_cmd: u8,
+    last_action_id: Option<&str>,
+    continued: &mut bool,
+    send_failed: &mut bool,
+    stalled_incomplete: &mut bool,
+) {
+    if let Some(action_id) = last_action_id
+        .map(str::trim)
+        .filter(|s| is_valid_cloud_cursor_id(s))
+    {
+        let is_cycle = sess
+            .ws_q_last_requested
+            .lock()
+            .ok()
+            .is_some_and(|mut guard| {
+                if guard.get(&(cmd, sub_cmd)).map(String::as_str) == Some(action_id) {
+                    true
+                } else {
+                    guard.insert((cmd, sub_cmd), action_id.to_string());
+                    false
+                }
+            });
+        if is_cycle {
+            *stalled_incomplete = true;
+            tracing::warn!(
+                cmd,
+                sub_cmd,
+                action_id = %action_id,
+                "WS offline queue pagination hit cursor cycle while more=true"
+            );
+        } else if let Err(err) = sess.ws.request_offline_queue_with_pre_ids(
+            cmd,
+            sub_cmd,
+            false,
+            Some(action_id),
+            &[],
+        ) {
+            *send_failed = true;
+            tracing::warn!(
+                cmd,
+                sub_cmd,
+                error = %err,
+                "WS offline queue next page request failed"
+            );
+        } else {
+            *continued = true;
+        }
+    } else {
+        *stalled_incomplete = true;
+        tracing::warn!(
+            cmd,
+            sub_cmd,
+            last_action_id = ?last_action_id,
+            "WS offline queue reported more=true without valid pagination cursor"
+        );
+    }
+}
+
 fn reset_ws_drain_state(sess: &ActiveSession) {
     sess.ws_drain_epoch.fetch_add(1, Ordering::AcqRel);
+    sess.ws_initial_q_sent.store(false, Ordering::Release);
+    sess.ws_q_dm_cmd.store(510, Ordering::Release);
+    sess.ws_q_grp_cmd.store(511, Ordering::Release);
     sess.ws_q_510_draining.store(false, Ordering::Release);
     sess.ws_q_511_draining.store(false, Ordering::Release);
     sess.ws_q_510_drained_ok.store(false, Ordering::Release);
     sess.ws_q_511_drained_ok.store(false, Ordering::Release);
+    sess.ws_q_510_last_activity_ms.store(0, Ordering::Release);
+    sess.ws_q_511_last_activity_ms.store(0, Ordering::Release);
+    sess.ws_q_510_got_page.store(false, Ordering::Release);
+    sess.ws_q_511_got_page.store(false, Ordering::Release);
+    sess.ws_overflow_510_syncing.store(false, Ordering::Release);
     sess.ws_overflow_511_syncing.store(false, Ordering::Release);
     if let Ok(mut guard) = sess.ws_q_510_pending_live.lock() {
         *guard = None;
@@ -13428,13 +13757,19 @@ async fn sync_preview_and_stale_cloud_threads(
                 pre_preview_anchors.insert((c.thread_type, c.thread_id.clone()), anchor);
             }
         }
-        for c in local_convs.into_iter().take(150) {
-            if !c.last_msg_id.is_empty() && c.last_msg_id != "0" {
-                preview_cursors.insert(
-                    format!("{}_{}", c.thread_id, c.thread_type),
-                    c.last_msg_id,
-                );
-            }
+        let mut preview_candidates: Vec<DbConversation> = local_convs
+            .into_iter()
+            .filter(|c| !c.last_msg_id.is_empty() && c.last_msg_id != "0")
+            .collect();
+        preview_candidates.sort_by_key(|c| std::cmp::Reverse(c.last_msg_ts));
+        for c in preview_candidates
+            .into_iter()
+            .take(zalo_proto::api::conversations::MAX_PRELOAD_PREVIEW_CURSORS)
+        {
+            preview_cursors.insert(
+                format!("{}_{}", c.thread_id, c.thread_type),
+                c.last_msg_id,
+            );
         }
     }
     for gid in &normalized_group_ids {
@@ -13644,7 +13979,10 @@ async fn sync_preview_and_stale_cloud_threads(
             .map(|c| c.last_msg_id.clone())
             .filter(|id| is_valid_cloud_cursor_id(id))
             .or_else(|| db.get_newest_numeric_message_id(&tid, ttype).ok().flatten());
+        let is_exhausted = load_cloud_old_exhausted(db, &tid, ttype);
         let synced_tip_opt = load_cloud_synced_tip(db, &tid, ttype);
+        let missing_synced_tip =
+            synced_tip_opt.is_none() && last_msg_ts > 0 && !is_exhausted;
         let effective_seen = match (anchor_opt.as_deref(), synced_tip_opt.as_deref()) {
             (Some(a), Some(s)) => Some(if is_numeric_id_newer(s, Some(a)) { s } else { a }),
             (Some(a), None) => Some(a),
@@ -13663,12 +14001,16 @@ async fn sync_preview_and_stale_cloud_threads(
         } else {
             anchor_opt
         };
-        if has_saved_gap || gap_between_anchor_and_tip || (last_msg_ts > 0 && has_newer) {
+        if has_saved_gap
+            || gap_between_anchor_and_tip
+            || missing_synced_tip
+            || (last_msg_ts > 0 && has_newer)
+        {
             non_empty_stale_candidates.push((last_msg_ts, key, is_oa, anchor_for_sync));
         }
     }
     non_empty_stale_candidates.sort_by_key(|item| std::cmp::Reverse(item.0));
-    non_empty_stale_candidates.truncate(40);
+    non_empty_stale_candidates.truncate(120);
 
     let mut sorted_empty_groups: Vec<(i64, String)> = normalized_group_ids
         .iter()
@@ -13677,6 +14019,7 @@ async fn sync_preview_and_stale_cloud_threads(
                 .ok()
                 .flatten()
                 .is_none_or(|c| c.last_msg_ts == 0)
+                && !load_cloud_old_exhausted(db, gid, thread_type::GROUP)
         })
         .map(|gid| {
             let score = db
@@ -15798,13 +16141,21 @@ async fn activate_client(
         user_page_limits,
         history_tail_cursors: Arc::new(Mutex::new(HashMap::new())),
         ws_queue_cmds_received,
+        ws_q_dm_cmd: Arc::new(AtomicU16::new(510)),
+        ws_q_grp_cmd: Arc::new(AtomicU16::new(511)),
+        ws_initial_q_sent: Arc::new(AtomicBool::new(false)),
         ws_q_510_draining: Arc::new(AtomicBool::new(false)),
         ws_q_511_draining: Arc::new(AtomicBool::new(false)),
         ws_q_510_drained_ok: Arc::new(AtomicBool::new(false)),
         ws_q_511_drained_ok: Arc::new(AtomicBool::new(false)),
         ws_q_510_sub: Arc::new(AtomicU8::new(1)),
         ws_q_511_sub: Arc::new(AtomicU8::new(1)),
+        ws_q_510_last_activity_ms: Arc::new(AtomicI64::new(0)),
+        ws_q_511_last_activity_ms: Arc::new(AtomicI64::new(0)),
+        ws_q_510_got_page: Arc::new(AtomicBool::new(false)),
+        ws_q_511_got_page: Arc::new(AtomicBool::new(false)),
         ws_drain_epoch: Arc::new(AtomicU64::new(0)),
+        ws_overflow_510_syncing: Arc::new(AtomicBool::new(false)),
         ws_overflow_511_syncing: Arc::new(AtomicBool::new(false)),
         ws_q_510_pending_live: Arc::new(std::sync::Mutex::new(None)),
         ws_q_511_pending_live: Arc::new(std::sync::Mutex::new(None)),
@@ -15872,6 +16223,15 @@ async fn sync_account_and_bootstrap(
     let now = Utc::now().timestamp_millis();
     log_db_err(db.cleanup_chat_delete_rows(), "bootstrap cleanup_chat_delete_rows");
     sanitize_poisoned_ws_queue_cursors(db);
+    match db.reconcile_stale_conversation_previews() {
+        Ok(repaired) if repaired > 0 => {
+            tracing::info!(repaired, "Reconciled stale conversation previews on startup");
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(error = %err, "startup reconcile_stale_conversation_previews failed");
+        }
+    }
 
     let mut self_user = match client.fetch_account_info().await {
         Ok(me) => Some(me),
@@ -15906,16 +16266,16 @@ async fn sync_account_and_bootstrap(
 
             for f in &friends {
                 let title = best_user_name(f);
-                if let Ok(Some(mut conv)) = db.get_conversation(&f.user_id, thread_type::USER) {
-                    if !title.is_empty() {
-                        conv.title = title;
-                    }
-                    if !f.avatar.is_empty() {
-                        conv.avatar = f.avatar.clone();
-                    }
-                    conv.updated_at = now;
-                    log_db_err(db.upsert_conversation(&conv), "update friend conversation");
-                }
+                log_db_err(
+                    db.update_conversation_metadata_if_exists(
+                        &f.user_id,
+                        thread_type::USER,
+                        &title,
+                        &f.avatar,
+                        now,
+                    ),
+                    "update friend conversation metadata",
+                );
             }
         }
         Err(err) => {
@@ -16020,38 +16380,49 @@ async fn sync_account_and_bootstrap(
             .as_ref()
             .map(|u| u.avatar.clone())
             .unwrap_or_default();
-        let conv = match db.get_conversation(&send2me, thread_type::USER).ok().flatten() {
-            Some(mut c) => {
-                c.title = "Cloud của tôi".to_string();
-                c.is_cloud = true;
-                if c.avatar.is_empty() {
-                    c.avatar = self_avatar;
-                }
-                c
-            }
-            None => DbConversation {
-                thread_id: send2me.clone(),
-                thread_type: thread_type::USER,
-                title: "Cloud của tôi".to_string(),
-                avatar: self_avatar,
-                last_msg_id: String::new(),
-                last_msg_preview: "Lưu trữ dữ liệu cá nhân".to_string(),
-                last_msg_sender: String::new(),
-                last_msg_ts: 0,
-                unread_count: 0,
-                is_pinned: true,
-                is_muted: false,
-                is_cloud: true,
-                is_hidden: false,
-                is_archived: false,
-                auto_delete_ttl: 0,
-                unread_mentions: 0,
-                labels_json: "[]".to_string(),
-                last_msg_sender_uid: String::new(),
-                updated_at: now,
-            },
-        };
-        log_db_err(db.upsert_conversation(&conv), "upsert bootstrap cloud conv");
+        if db
+            .get_conversation(&send2me, thread_type::USER)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            log_db_err(
+                db.upsert_conversation_metadata(
+                    &send2me,
+                    thread_type::USER,
+                    "Cloud của tôi",
+                    &self_avatar,
+                    true,
+                    now,
+                ),
+                "update bootstrap cloud conv metadata",
+            );
+        } else {
+            log_db_err(
+                db.upsert_conversation_if_missing(&DbConversation {
+                    thread_id: send2me.clone(),
+                    thread_type: thread_type::USER,
+                    title: "Cloud của tôi".to_string(),
+                    avatar: self_avatar,
+                    last_msg_id: String::new(),
+                    last_msg_preview: "Lưu trữ dữ liệu cá nhân".to_string(),
+                    last_msg_sender: String::new(),
+                    last_msg_ts: 0,
+                    unread_count: 0,
+                    is_pinned: true,
+                    is_muted: false,
+                    is_cloud: true,
+                    is_hidden: false,
+                    is_archived: false,
+                    auto_delete_ttl: 0,
+                    unread_mentions: 0,
+                    labels_json: "[]".to_string(),
+                    last_msg_sender_uid: String::new(),
+                    updated_at: now,
+                }),
+                "upsert bootstrap cloud conv",
+            );
+        }
     }
 
     sync_preview_and_stale_cloud_threads(
@@ -17902,7 +18273,9 @@ fn is_numeric_id_newer(candidate: &str, existing: Option<&str>) -> bool {
     };
     match (cand_clean.parse::<u128>(), old.parse::<u128>()) {
         (Ok(a), Ok(b)) => a > b,
-        _ => cand_clean > old,
+        (Ok(_), Err(_)) => true,
+        (Err(_), Ok(_)) => false,
+        (Err(_), Err(_)) => cand_clean > old,
     }
 }
 
@@ -18360,6 +18733,16 @@ async fn handle_ws_event(
                 guard.clear();
             }
             let drain_epoch = sess.ws_drain_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            let now_ms = Utc::now().timestamp_millis();
+            sess.ws_initial_q_sent.store(false, Ordering::Release);
+            sess.ws_q_dm_cmd.store(510, Ordering::Release);
+            sess.ws_q_grp_cmd.store(511, Ordering::Release);
+            sess.ws_q_510_last_activity_ms
+                .store(now_ms, Ordering::Release);
+            sess.ws_q_511_last_activity_ms
+                .store(now_ms, Ordering::Release);
+            sess.ws_q_510_got_page.store(false, Ordering::Release);
+            sess.ws_q_511_got_page.store(false, Ordering::Release);
             sess.ws_q_510_drained_ok.store(false, Ordering::Release);
             sess.ws_q_511_drained_ok.store(false, Ordering::Release);
             sess.ws_q_510_draining.store(true, Ordering::Release);
@@ -18377,20 +18760,124 @@ async fn handle_ws_event(
                 let watch_epoch = Arc::clone(&sess.ws_drain_epoch);
                 let w_d510 = Arc::clone(&sess.ws_q_510_draining);
                 let w_d511 = Arc::clone(&sess.ws_q_511_draining);
+                let w_dm_cmd = Arc::clone(&sess.ws_q_dm_cmd);
+                let w_grp_cmd = Arc::clone(&sess.ws_q_grp_cmd);
+                let w_sub_510 = Arc::clone(&sess.ws_q_510_sub);
+                let w_sub_511 = Arc::clone(&sess.ws_q_511_sub);
+                let w_act_510 = Arc::clone(&sess.ws_q_510_last_activity_ms);
+                let w_act_511 = Arc::clone(&sess.ws_q_511_last_activity_ms);
+                let w_got_510 = Arc::clone(&sess.ws_q_510_got_page);
+                let w_got_511 = Arc::clone(&sess.ws_q_511_got_page);
+                let w_last_req = Arc::clone(&sess.ws_q_last_requested);
+                let w_ws = sess.ws.clone();
+                let w_db = db.clone();
                 tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(15)).await;
-                    if watch_epoch.load(Ordering::Acquire) == drain_epoch {
-                        if w_d510.swap(false, Ordering::AcqRel) {
-                            tracing::warn!(
-                                drain_epoch,
-                                "WS 510 offline queue drain timed out; leaving cursor pinned"
-                            );
+                    let mut retried_dm = false;
+                    let mut retried_grp = false;
+                    let mut retry_dm_ms = 0i64;
+                    let mut retry_grp_ms = 0i64;
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        if watch_epoch.load(Ordering::Acquire) != drain_epoch {
+                            break;
                         }
-                        if w_d511.swap(false, Ordering::AcqRel) {
-                            tracing::warn!(
-                                drain_epoch,
-                                "WS 511 offline queue drain timed out; leaving cursor pinned"
-                            );
+                        if !w_d510.load(Ordering::Acquire) && !w_d511.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let now = Utc::now().timestamp_millis();
+                        for (label, draining, cmd_arc, sub_arc, act_arc, got_arc, retried, retry_ms) in [
+                            (
+                                "DM",
+                                &w_d510,
+                                &w_dm_cmd,
+                                &w_sub_510,
+                                &w_act_510,
+                                &w_got_510,
+                                &mut retried_dm,
+                                &mut retry_dm_ms,
+                            ),
+                            (
+                                "Group",
+                                &w_d511,
+                                &w_grp_cmd,
+                                &w_sub_511,
+                                &w_act_511,
+                                &w_got_511,
+                                &mut retried_grp,
+                                &mut retry_grp_ms,
+                            ),
+                        ] {
+                            if !draining.load(Ordering::Acquire) {
+                                continue;
+                            }
+                            let last_act = act_arc.load(Ordering::Acquire);
+                            let idle_ms = now.saturating_sub(last_act);
+                            if *retried {
+                                if (now.saturating_sub(*retry_ms) >= 25_000 || idle_ms >= 45_000)
+                                    && draining.swap(false, Ordering::AcqRel)
+                                {
+                                    tracing::warn!(
+                                        drain_epoch,
+                                        queue = label,
+                                        cmd = cmd_arc.load(Ordering::Acquire),
+                                        sub_cmd = sub_arc.load(Ordering::Acquire),
+                                        idle_ms,
+                                        "WS offline queue drain timed out after retry; leaving cursor pinned"
+                                    );
+                                }
+                            } else if idle_ms >= 20_000 {
+                                *retried = true;
+                                *retry_ms = now;
+                                let cmd = cmd_arc.load(Ordering::Acquire);
+                                let sub = sub_arc.load(Ordering::Acquire);
+                                let req_cur = w_last_req
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.get(&(cmd, sub)).cloned())
+                                    .or_else(|| resolve_ws_queue_cursor(&w_db, cmd, sub));
+                                let got_page = got_arc.load(Ordering::Acquire);
+                                if !got_page || req_cur.is_some() {
+                                    let first = !got_page;
+                                    tracing::warn!(
+                                        drain_epoch,
+                                        queue = label,
+                                        cmd,
+                                        sub_cmd = sub,
+                                        first,
+                                        cursor = ?req_cur,
+                                        idle_ms,
+                                        "WS offline queue stalled; issuing inactivity retry"
+                                    );
+                                    act_arc.store(now, Ordering::Release);
+                                    if let Err(err) = w_ws.request_offline_queue_with_pre_ids(
+                                        cmd,
+                                        sub,
+                                        first,
+                                        req_cur.as_deref(),
+                                        &[],
+                                    ) {
+                                        tracing::warn!(
+                                            drain_epoch,
+                                            queue = label,
+                                            cmd,
+                                            sub_cmd = sub,
+                                            error = %err,
+                                            "WS offline queue inactivity retry failed"
+                                        );
+                                        draining.store(false, Ordering::Release);
+                                    }
+                                } else {
+                                    tracing::warn!(
+                                        drain_epoch,
+                                        queue = label,
+                                        cmd,
+                                        sub_cmd = sub,
+                                        idle_ms,
+                                        "WS offline queue stalled without cursor; stopping drain"
+                                    );
+                                    draining.store(false, Ordering::Release);
+                                }
+                            }
                         }
                     }
                 });
@@ -18401,6 +18888,7 @@ async fn handle_ws_event(
             let e2ee_q_cmds_ck = Arc::clone(&sess.ws_e2ee_q_cmds);
             let e2ee_synced_ck = Arc::clone(&sess.ws_e2ee_q_synced);
             let q_flag_ck = Arc::clone(&sess.ws_queue_cmds_received);
+            let watch_epoch_ck = Arc::clone(&sess.ws_drain_epoch);
             let db_ck = db.clone();
             let ev_tx_ck = event_tx.clone();
             let ctx_ck = egui_ctx.clone();
@@ -18411,23 +18899,22 @@ async fn handle_ws_event(
                             if !q_flag_ck.load(Ordering::Acquire) {
                                 tokio::time::sleep(Duration::from_millis(50)).await;
                             }
-                            let mut advertised = e2ee_q_cmds_ck
-                                .lock()
-                                .ok()
-                                .map(|g| g.clone())
-                                .unwrap_or_default();
-                            if advertised.is_empty() && !q_flag_ck.load(Ordering::Acquire) {
-                                let [m1, m2, ctrl] = e2ee_ck.offline_queue_commands();
-                                advertised = vec![(m1, 0), (m2, 0), (ctrl, 0), (518, 0)];
-                            }
-                            if !advertised.is_empty()
-                                && !e2ee_synced_ck.swap(true, Ordering::AcqRel)
-                                && let Err(err) = e2ee_ck.sync_advertised_offline_queues(&advertised)
-                            {
-                                tracing::warn!(
-                                    error = %err,
-                                    "E2EE startup advertised offline queue sync failed"
+                            if watch_epoch_ck.load(Ordering::Acquire) == drain_epoch {
+                                let advertised = resolve_e2ee_advertised_or_fallback(
+                                    &e2ee_ck,
+                                    &e2ee_q_cmds_ck,
+                                    q_flag_ck.load(Ordering::Acquire),
                                 );
+                                if !advertised.is_empty()
+                                    && !e2ee_synced_ck.swap(true, Ordering::AcqRel)
+                                    && let Err(err) =
+                                        e2ee_ck.sync_advertised_offline_queues(&advertised)
+                                {
+                                    tracing::warn!(
+                                        error = %err,
+                                        "E2EE startup advertised offline queue sync failed"
+                                    );
+                                }
                             }
                             let _ = ev_tx_ck.send(AppEvent::E2eeError(None));
                             let _ = ev_tx_ck.send(build_e2ee_status_event(
@@ -18452,15 +18939,56 @@ async fn handle_ws_event(
                         }
                     }
                     ctx_ck.request_repaint();
+                } else {
+                    for _ in 0..20 {
+                        if watch_epoch_ck.load(Ordering::Acquire) != drain_epoch
+                            || e2ee_ck.last_sync_state().is_some()
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                    if watch_epoch_ck.load(Ordering::Acquire) != drain_epoch {
+                        return;
+                    }
+                    if e2ee_ck.last_sync_state().is_some() {
+                        if !q_flag_ck.load(Ordering::Acquire) {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        if watch_epoch_ck.load(Ordering::Acquire) != drain_epoch {
+                            return;
+                        }
+                        let advertised = resolve_e2ee_advertised_or_fallback(
+                            &e2ee_ck,
+                            &e2ee_q_cmds_ck,
+                            q_flag_ck.load(Ordering::Acquire),
+                        );
+                        if !advertised.is_empty()
+                            && !e2ee_synced_ck.swap(true, Ordering::AcqRel)
+                            && let Err(err) = e2ee_ck.sync_advertised_offline_queues(&advertised)
+                        {
+                            tracing::warn!(
+                                error = %err,
+                                "E2EE reconnect advertised offline queue sync failed"
+                            );
+                        }
+                    }
                 }
             });
             let flag = Arc::clone(&sess.ws_queue_cmds_received);
+            let initial_sent_fb = Arc::clone(&sess.ws_initial_q_sent);
             let ws = sess.ws.clone();
             let db_clone = db.clone();
+            let dm_cmd_fb = Arc::clone(&sess.ws_q_dm_cmd);
+            let grp_cmd_fb = Arc::clone(&sess.ws_q_grp_cmd);
             let drain_510 = Arc::clone(&sess.ws_q_510_draining);
             let drain_511 = Arc::clone(&sess.ws_q_511_draining);
             let sub_510 = Arc::clone(&sess.ws_q_510_sub);
             let sub_511 = Arc::clone(&sess.ws_q_511_sub);
+            let act_510_fb = Arc::clone(&sess.ws_q_510_last_activity_ms);
+            let act_511_fb = Arc::clone(&sess.ws_q_511_last_activity_ms);
+            let got_510_fb = Arc::clone(&sess.ws_q_510_got_page);
+            let got_511_fb = Arc::clone(&sess.ws_q_511_got_page);
             let pend_510 = Arc::clone(&sess.ws_q_510_pending_live);
             let pend_511 = Arc::clone(&sess.ws_q_511_pending_live);
             let last_req_q = Arc::clone(&sess.ws_q_last_requested);
@@ -18472,12 +19000,20 @@ async fn handle_ws_event(
                 tokio::time::sleep(Duration::from_millis(350)).await;
                 if flag.load(Ordering::SeqCst)
                     || watch_epoch_fb.load(Ordering::Acquire) != drain_epoch
+                    || initial_sent_fb.swap(true, Ordering::AcqRel)
                 {
                     return;
                 }
                 sanitize_poisoned_ws_queue_cursors(&db_clone);
+                dm_cmd_fb.store(510, Ordering::Release);
+                grp_cmd_fb.store(511, Ordering::Release);
                 sub_510.store(1, Ordering::Release);
                 sub_511.store(1, Ordering::Release);
+                got_510_fb.store(false, Ordering::Release);
+                got_511_fb.store(false, Ordering::Release);
+                let now_fb = Utc::now().timestamp_millis();
+                act_510_fb.store(now_fb, Ordering::Release);
+                act_511_fb.store(now_fb, Ordering::Release);
                 let last_u = resolve_ws_queue_cursor(&db_clone, 510, 1);
                 let last_g = resolve_ws_queue_cursor(&db_clone, 511, 1);
                 let last_ru = resolve_ws_queue_cursor(&db_clone, 610, 1);
@@ -18546,49 +19082,52 @@ async fn handle_ws_event(
                 if e2ee_fb.last_sync_state().is_some()
                     && !e2ee_synced_fb.swap(true, Ordering::AcqRel)
                 {
-                    let advertised = e2ee_q_cmds_fb
-                        .lock()
-                        .ok()
-                        .map(|g| g.clone())
-                        .filter(|v| !v.is_empty())
-                        .unwrap_or_else(|| {
-                            let [m1, m2, ctrl] = e2ee_fb.offline_queue_commands();
-                            vec![(m1, 0), (m2, 0), (ctrl, 0), (518, 0)]
-                        });
+                    let advertised = resolve_e2ee_advertised_or_fallback(
+                        &e2ee_fb,
+                        &e2ee_q_cmds_fb,
+                        flag.load(Ordering::Acquire),
+                    );
                     if let Err(err) = e2ee_fb.sync_advertised_offline_queues(&advertised) {
                         tracing::warn!(error = %err, "Fallback E2EE WS offline queue sync failed");
                     }
                 }
             });
         }
-        WsEvent::QueueCommands { q_cmds, ctrl_q_cmds } => {
+        WsEvent::QueueCommands {
+            q_cmds,
+            ctrl_q_cmds,
+            bk_cmds,
+        } => {
             let q_summary: Vec<(u16, u8)> = q_cmds.iter().map(|q| (q.cmd, q.sub_cmd)).collect();
             let ctrl_summary: Vec<(u16, u8)> =
                 ctrl_q_cmds.iter().map(|q| (q.cmd, q.sub_cmd)).collect();
             tracing::info!(
                 q_cmds = ?q_summary,
                 ctrl_q_cmds = ?ctrl_summary,
+                bk_cmds = ?bk_cmds,
                 "WebSocket QueueCommands received"
             );
             sess.ws_queue_cmds_received.store(true, Ordering::SeqCst);
+            let already_sent_fallback = sess.ws_initial_q_sent.swap(true, Ordering::AcqRel);
             sanitize_poisoned_ws_queue_cursors(db);
             let mut e2ee_advertised: Vec<(u16, u8)> = Vec::new();
             let mut requested = HashSet::new();
-            if let Ok(mut guard) = sess.ws_q_last_requested.lock() {
+            if !already_sent_fallback && let Ok(mut guard) = sess.ws_q_last_requested.lock() {
                 guard.clear();
             }
-            let preferred_510_sub = q_cmds
+            let preferred_dm = q_cmds
                 .iter()
-                .filter(|q| q.cmd == 510)
-                .map(|q| q.sub_cmd)
-                .max();
-            let preferred_511_sub = q_cmds
+                .filter(|q| matches!(q.cmd, 510 | 710))
+                .max_by_key(|q| (q.cmd, q.sub_cmd))
+                .map(|q| (q.cmd, q.sub_cmd));
+            let preferred_grp = q_cmds
                 .iter()
-                .filter(|q| q.cmd == 511)
-                .map(|q| q.sub_cmd)
-                .max();
-            let mut saw_510 = false;
-            let mut saw_511 = false;
+                .filter(|q| matches!(q.cmd, 511 | 711))
+                .max_by_key(|q| (q.cmd, q.sub_cmd))
+                .map(|q| (q.cmd, q.sub_cmd));
+            let mut saw_dm = false;
+            let mut saw_grp = false;
+            let now_q_ms = Utc::now().timestamp_millis();
             for q in q_cmds.iter().chain(ctrl_q_cmds.iter()) {
                 if E2eeService::is_e2ee_offline_cmd(q.cmd) {
                     if !e2ee_advertised.contains(&(q.cmd, q.sub_cmd)) {
@@ -18596,27 +19135,53 @@ async fn handle_ws_event(
                     }
                     continue;
                 }
-                if q.cmd == 510 && preferred_510_sub.is_some_and(|pref| q.sub_cmd != pref) {
+                if matches!(q.cmd, 510 | 710)
+                    && preferred_dm.is_some_and(|pref| (q.cmd, q.sub_cmd) != pref)
+                {
                     continue;
                 }
-                if q.cmd == 511 && preferred_511_sub.is_some_and(|pref| q.sub_cmd != pref) {
+                if matches!(q.cmd, 511 | 711)
+                    && preferred_grp.is_some_and(|pref| (q.cmd, q.sub_cmd) != pref)
+                {
                     continue;
                 }
-                if !requested.insert((q.cmd, q.sub_cmd)) {
+                let (eff_cmd, eff_sub, cursor) =
+                    resolve_queue_with_backup(db, q.cmd, q.sub_cmd, &bk_cmds);
+                if !requested.insert((eff_cmd, eff_sub)) {
                     continue;
                 }
-                let cursor = resolve_ws_queue_cursor(db, q.cmd, q.sub_cmd);
-                if q.cmd == 510 {
-                    saw_510 = true;
-                    sess.ws_q_510_sub.store(q.sub_cmd, Ordering::Release);
+                let is_dm = matches!(eff_cmd, 510 | 710);
+                let is_grp = matches!(eff_cmd, 511 | 711);
+                if is_dm {
+                    saw_dm = true;
+                } else if is_grp {
+                    saw_grp = true;
+                }
+                if already_sent_fallback
+                    && matches!(
+                        (eff_cmd, eff_sub),
+                        (510, 1) | (511, 1) | (610, 1) | (611, 1) | (603, 1)
+                    )
+                {
+                    continue;
+                }
+                if is_dm {
+                    sess.ws_q_dm_cmd.store(eff_cmd, Ordering::Release);
+                    sess.ws_q_510_sub.store(eff_sub, Ordering::Release);
+                    sess.ws_q_510_last_activity_ms
+                        .store(now_q_ms, Ordering::Release);
+                    sess.ws_q_510_got_page.store(false, Ordering::Release);
                     if let Ok(mut guard) = sess.ws_q_510_pending_live.lock() {
                         *guard = None;
                     }
                     sess.ws_q_510_drained_ok.store(false, Ordering::Release);
                     sess.ws_q_510_draining.store(true, Ordering::Release);
-                } else if q.cmd == 511 {
-                    saw_511 = true;
-                    sess.ws_q_511_sub.store(q.sub_cmd, Ordering::Release);
+                } else if is_grp {
+                    sess.ws_q_grp_cmd.store(eff_cmd, Ordering::Release);
+                    sess.ws_q_511_sub.store(eff_sub, Ordering::Release);
+                    sess.ws_q_511_last_activity_ms
+                        .store(now_q_ms, Ordering::Release);
+                    sess.ws_q_511_got_page.store(false, Ordering::Release);
                     if let Ok(mut guard) = sess.ws_q_511_pending_live.lock() {
                         *guard = None;
                     }
@@ -18626,90 +19191,108 @@ async fn handle_ws_event(
                 if let Some(ref cur) = cursor
                     && let Ok(mut guard) = sess.ws_q_last_requested.lock()
                 {
-                    guard.insert((q.cmd, q.sub_cmd), cur.clone());
+                    guard.insert((eff_cmd, eff_sub), cur.clone());
                 }
                 tracing::info!(
-                    cmd = q.cmd,
-                    sub_cmd = q.sub_cmd,
+                    cmd = eff_cmd,
+                    sub_cmd = eff_sub,
                     first = true,
                     last_id = ?cursor,
                     "WS offline queue request sent"
                 );
                 if let Err(err) = sess.ws.request_offline_queue_with_pre_ids(
-                    q.cmd,
-                    q.sub_cmd,
+                    eff_cmd,
+                    eff_sub,
                     true,
                     cursor.as_deref(),
                     &[],
                 ) {
-                    if q.cmd == 510 {
+                    if is_dm {
                         sess.ws_q_510_draining.store(false, Ordering::Release);
-                    } else if q.cmd == 511 {
+                    } else if is_grp {
                         sess.ws_q_511_draining.store(false, Ordering::Release);
                     }
-                    tracing::warn!(cmd = q.cmd, sub_cmd = q.sub_cmd, error = %err, "request_offline_queue_with_pre_ids failed");
+                    tracing::warn!(cmd = eff_cmd, sub_cmd = eff_sub, error = %err, "request_offline_queue_with_pre_ids failed");
                 }
             }
-            if !saw_510 {
-                let cursor_510 = resolve_ws_queue_cursor(db, 510, 1);
-                sess.ws_q_510_sub.store(1, Ordering::Release);
-                if let Ok(mut guard) = sess.ws_q_510_pending_live.lock() {
-                    *guard = None;
-                }
-                sess.ws_q_510_drained_ok.store(false, Ordering::Release);
-                sess.ws_q_510_draining.store(true, Ordering::Release);
-                if let Some(ref cur) = cursor_510
-                    && let Ok(mut guard) = sess.ws_q_last_requested.lock()
+            if !saw_dm {
+                let (eff_cmd, eff_sub, cursor_dm) =
+                    resolve_queue_with_backup(db, 510, 1, &bk_cmds);
+                if !(already_sent_fallback && (eff_cmd, eff_sub) == (510, 1))
+                    && requested.insert((eff_cmd, eff_sub))
                 {
-                    guard.insert((510, 1), cur.clone());
-                }
-                tracing::info!(
-                    cmd = 510u16,
-                    sub_cmd = 1u8,
-                    first = true,
-                    last_id = ?cursor_510,
-                    "QueueCommands omitted 510; sending fallback WS offline queue request"
-                );
-                if let Err(err) = sess.ws.request_offline_queue_with_pre_ids(
-                    510,
-                    1,
-                    true,
-                    cursor_510.as_deref(),
-                    &[],
-                ) {
-                    sess.ws_q_510_draining.store(false, Ordering::Release);
-                    tracing::warn!(cmd = 510u16, sub_cmd = 1u8, error = %err, "fallback 510 offline queue request failed");
+                    sess.ws_q_dm_cmd.store(eff_cmd, Ordering::Release);
+                    sess.ws_q_510_sub.store(eff_sub, Ordering::Release);
+                    sess.ws_q_510_last_activity_ms
+                        .store(now_q_ms, Ordering::Release);
+                    sess.ws_q_510_got_page.store(false, Ordering::Release);
+                    if let Ok(mut guard) = sess.ws_q_510_pending_live.lock() {
+                        *guard = None;
+                    }
+                    sess.ws_q_510_drained_ok.store(false, Ordering::Release);
+                    sess.ws_q_510_draining.store(true, Ordering::Release);
+                    if let Some(ref cur) = cursor_dm
+                        && let Ok(mut guard) = sess.ws_q_last_requested.lock()
+                    {
+                        guard.insert((eff_cmd, eff_sub), cur.clone());
+                    }
+                    tracing::info!(
+                        cmd = eff_cmd,
+                        sub_cmd = eff_sub,
+                        first = true,
+                        last_id = ?cursor_dm,
+                        "QueueCommands omitted DM queue; sending fallback WS offline queue request"
+                    );
+                    if let Err(err) = sess.ws.request_offline_queue_with_pre_ids(
+                        eff_cmd,
+                        eff_sub,
+                        true,
+                        cursor_dm.as_deref(),
+                        &[],
+                    ) {
+                        sess.ws_q_510_draining.store(false, Ordering::Release);
+                        tracing::warn!(cmd = eff_cmd, sub_cmd = eff_sub, error = %err, "fallback DM offline queue request failed");
+                    }
                 }
             }
-            if !saw_511 {
-                let cursor_511 = resolve_ws_queue_cursor(db, 511, 1);
-                sess.ws_q_511_sub.store(1, Ordering::Release);
-                if let Ok(mut guard) = sess.ws_q_511_pending_live.lock() {
-                    *guard = None;
-                }
-                sess.ws_q_511_drained_ok.store(false, Ordering::Release);
-                sess.ws_q_511_draining.store(true, Ordering::Release);
-                if let Some(ref cur) = cursor_511
-                    && let Ok(mut guard) = sess.ws_q_last_requested.lock()
+            if !saw_grp {
+                let (eff_cmd, eff_sub, cursor_grp) =
+                    resolve_queue_with_backup(db, 511, 1, &bk_cmds);
+                if !(already_sent_fallback && (eff_cmd, eff_sub) == (511, 1))
+                    && requested.insert((eff_cmd, eff_sub))
                 {
-                    guard.insert((511, 1), cur.clone());
-                }
-                tracing::info!(
-                    cmd = 511u16,
-                    sub_cmd = 1u8,
-                    first = true,
-                    last_id = ?cursor_511,
-                    "QueueCommands omitted 511; sending fallback WS offline queue request"
-                );
-                if let Err(err) = sess.ws.request_offline_queue_with_pre_ids(
-                    511,
-                    1,
-                    true,
-                    cursor_511.as_deref(),
-                    &[],
-                ) {
-                    sess.ws_q_511_draining.store(false, Ordering::Release);
-                    tracing::warn!(cmd = 511u16, sub_cmd = 1u8, error = %err, "fallback 511 offline queue request failed");
+                    sess.ws_q_grp_cmd.store(eff_cmd, Ordering::Release);
+                    sess.ws_q_511_sub.store(eff_sub, Ordering::Release);
+                    sess.ws_q_511_last_activity_ms
+                        .store(now_q_ms, Ordering::Release);
+                    sess.ws_q_511_got_page.store(false, Ordering::Release);
+                    if let Ok(mut guard) = sess.ws_q_511_pending_live.lock() {
+                        *guard = None;
+                    }
+                    sess.ws_q_511_drained_ok.store(false, Ordering::Release);
+                    sess.ws_q_511_draining.store(true, Ordering::Release);
+                    if let Some(ref cur) = cursor_grp
+                        && let Ok(mut guard) = sess.ws_q_last_requested.lock()
+                    {
+                        guard.insert((eff_cmd, eff_sub), cur.clone());
+                    }
+                    tracing::info!(
+                        cmd = eff_cmd,
+                        sub_cmd = eff_sub,
+                        first = true,
+                        last_id = ?cursor_grp,
+                        "QueueCommands omitted Group queue; sending fallback WS offline queue request"
+                    );
+                    if let Err(err) = sess.ws.request_offline_queue_with_pre_ids(
+                        eff_cmd,
+                        eff_sub,
+                        true,
+                        cursor_grp.as_deref(),
+                        &[],
+                    ) {
+                        sess.ws_q_511_draining.store(false, Ordering::Release);
+                        tracing::warn!(cmd = eff_cmd, sub_cmd = eff_sub, error = %err, "fallback Group offline queue request failed");
+                    }
                 }
             }
             if let Ok(mut guard) = sess.ws_e2ee_q_cmds.lock() {
@@ -19203,7 +19786,14 @@ async fn handle_ws_event(
             ids: _,
             evict,
         } => {
-            if cmd == 510 {
+            let dm_cmd = sess.ws_q_dm_cmd.load(Ordering::Acquire);
+            let grp_cmd = sess.ws_q_grp_cmd.load(Ordering::Acquire);
+            let pre_evict_cursor = if evict {
+                db.get_kv(&ws_queue_kv_key(cmd, sub_cmd)).ok().flatten()
+            } else {
+                None
+            };
+            if cmd == dm_cmd {
                 let active_sub = sess.ws_q_510_sub.load(Ordering::Acquire);
                 if sub_cmd == active_sub {
                     if sess.ws_q_510_draining.load(Ordering::Acquire) {
@@ -19218,10 +19808,10 @@ async fn handle_ws_event(
                         && let Some(ref lid) = last_id
                         && is_valid_cloud_cursor_id(lid)
                     {
-                        maybe_update_cursor_kv(db, &ws_queue_kv_key(510, active_sub), lid);
+                        maybe_update_cursor_kv(db, &ws_queue_kv_key(cmd, active_sub), lid);
                     }
                 }
-            } else if cmd == 511 {
+            } else if cmd == grp_cmd {
                 let active_sub = sess.ws_q_511_sub.load(Ordering::Acquire);
                 if sub_cmd == active_sub {
                     if sess.ws_q_511_draining.load(Ordering::Acquire) {
@@ -19236,12 +19826,45 @@ async fn handle_ws_event(
                         && let Some(ref lid) = last_id
                         && is_valid_cloud_cursor_id(lid)
                     {
-                        maybe_update_cursor_kv(db, &ws_queue_kv_key(511, active_sub), lid);
+                        maybe_update_cursor_kv(db, &ws_queue_kv_key(cmd, active_sub), lid);
                     }
                 }
             }
             if evict {
                 tracing::warn!(cmd, sub_cmd, "WS live queueStatus reported overflow (evict=1)");
+                if matches!(cmd, 511 | 711) {
+                    spawn_group_overflow_recovery(
+                        sess,
+                        db,
+                        event_tx,
+                        egui_ctx,
+                        cmd,
+                        sub_cmd,
+                        pre_evict_cursor,
+                        HashMap::new(),
+                    );
+                } else if matches!(cmd, 510 | 710) {
+                    spawn_dm_overflow_recovery(sess, db, event_tx, egui_ctx);
+                }
+            }
+        }
+        WsEvent::HasMessages {
+            queue_id,
+            cmd,
+            sub_cmd,
+            ids,
+        } => {
+            let last_id = resolve_ws_queue_cursor(db, cmd, sub_cmd);
+            for chunk in ids.chunks(20) {
+                if let Err(err) = sess.ws.send_get_msg(&queue_id, chunk, last_id.as_deref()) {
+                    tracing::warn!(
+                        cmd,
+                        sub_cmd,
+                        count = chunk.len(),
+                        error = %err,
+                        "WS send_get_msg failed for HasMessages chunk"
+                    );
+                }
             }
         }
         WsEvent::OldMessagesPage {
@@ -19277,6 +19900,18 @@ async fn handle_ws_event(
                 evict,
                 "WS offline queue page received"
             );
+            let is_dm_queue = matches!(cmd, 510 | 710);
+            let is_grp_queue = matches!(cmd, 511 | 711);
+            let now_page_ms = Utc::now().timestamp_millis();
+            if is_dm_queue {
+                sess.ws_q_510_last_activity_ms
+                    .store(now_page_ms, Ordering::Release);
+                sess.ws_q_510_got_page.store(true, Ordering::Release);
+            } else if is_grp_queue {
+                sess.ws_q_511_last_activity_ms
+                    .store(now_page_ms, Ordering::Release);
+                sess.ws_q_511_got_page.store(true, Ordering::Release);
+            }
             if error_code != 0 {
                 tracing::warn!(
                     cmd,
@@ -19286,13 +19921,18 @@ async fn handle_ws_event(
                     last_action_id = ?last_action_id,
                     "WS offline queue page returned non-zero error_code; keeping queue cursor & drained_ok=false"
                 );
-                if cmd == 510 {
+                if is_dm_queue {
                     sess.ws_q_510_draining.store(false, Ordering::Release);
-                } else if cmd == 511 {
+                } else if is_grp_queue {
                     sess.ws_q_511_draining.store(false, Ordering::Release);
                 }
                 return;
             }
+            let pre_evict_cursor = if evict {
+                db.get_kv(&ws_queue_kv_key(cmd, sub_cmd)).ok().flatten()
+            } else {
+                None
+            };
             let active_now = sess.active_thread.lock().await.clone();
             let popout_now = sess.focused_popout.lock().ok().and_then(|g| g.clone());
             let win_active = sess.window_visible_and_focused.load(Ordering::Relaxed);
@@ -19382,13 +20022,13 @@ async fn handle_ws_event(
                     let m_ttype = m.thread_type.as_i32();
                     let tk_pair = (m.thread_id.clone(), m_ttype);
                     existing_conv_last_ts.entry(tk_pair.clone()).or_insert_with(|| {
-                        db.get_conversation(&m.thread_id, m_ttype)
+                        db.get_latest_non_preview_message_ts(&m.thread_id, m_ttype)
                             .ok()
                             .flatten()
-                            .map_or(0, |c| c.last_msg_ts)
+                            .unwrap_or(0)
                     });
                     if evict
-                        && cmd == 511
+                        && is_grp_queue
                         && m.thread_type == ThreadType::Group
                         && !m.thread_id.is_empty()
                         && m.thread_id != "0"
@@ -19647,6 +20287,13 @@ async fn handle_ws_event(
                     db_msgs.push(dbm);
                 }
 
+                log_db_err(db.upsert_messages_batch(&db_msgs), "ws OldMessagesPage upsert batch");
+                flush_pending_seen_for_messages(
+                    db,
+                    &sess.pending_seen_by_msg,
+                    sess.client.uid(),
+                    &db_msgs,
+                );
                 if !delivered_receipts_by_thread.is_empty() || !seen_receipts_by_thread.is_empty() {
                     let r_client = sess.client.clone();
                     tokio::spawn(async move {
@@ -19664,14 +20311,6 @@ async fn handle_ws_event(
                         }
                     });
                 }
-
-                log_db_err(db.upsert_messages_batch(&db_msgs), "ws OldMessagesPage upsert batch");
-                flush_pending_seen_for_messages(
-                    db,
-                    &sess.pending_seen_by_msg,
-                    sess.client.uid(),
-                    &db_msgs,
-                );
                 if !poll_ids.is_empty() {
                     let client_bg = sess.client.clone();
                     let ev_tx_bg = event_tx.clone();
@@ -19771,41 +20410,68 @@ async fn handle_ws_event(
             let cursor_kv = ws_queue_kv_key(cmd, sub_cmd);
             let pre_kv = ws_queue_pre_ids_kv_key(cmd, sub_cmd);
             if let Some(ref reset_id) = reset_last_action_id
-                && is_valid_cloud_cursor_id(reset_id)
+                && reset_id.trim() == "0"
             {
                 tracing::info!(
                     cmd,
                     sub_cmd,
-                    reset_id = %reset_id,
-                    "WS offline queue resetLastActionId received; resetting cursor and re-pulling"
+                    more,
+                    "WS offline queue resetLastActionId=0 received; clearing cursor"
                 );
-                log_db_err(db.set_kv(&cursor_kv, reset_id), "reset ws_q cursor kv");
+                log_db_err(db.delete_kv(&cursor_kv), "clear ws_q cursor kv on reset 0");
+                log_db_err(db.delete_kv(&pre_kv), "clear ws_q pre_ids kv on reset 0");
+                if more {
+                    try_paginate_ws_offline_page(
+                        sess,
+                        cmd,
+                        sub_cmd,
+                        last_action_id.as_deref(),
+                        &mut continued,
+                        &mut send_failed,
+                        &mut stalled_incomplete,
+                    );
+                }
+            } else if let Some(ref reset_id) = reset_last_action_id
+                && is_valid_cloud_cursor_id(reset_id)
+            {
+                let reset_clean = reset_id.trim();
+                tracing::info!(
+                    cmd,
+                    sub_cmd,
+                    reset_id = %reset_clean,
+                    more,
+                    "WS offline queue resetLastActionId received; resetting cursor"
+                );
+                log_db_err(db.set_kv(&cursor_kv, reset_clean), "reset ws_q cursor kv");
                 log_db_err(db.delete_kv(&pre_kv), "clear ws_q pre_ids kv on reset");
                 let is_cycle = sess
                     .ws_q_last_requested
                     .lock()
                     .ok()
                     .is_some_and(|mut guard| {
-                        if guard.get(&(cmd, sub_cmd)).map(String::as_str) == Some(reset_id.as_str()) {
+                        if guard.get(&(cmd, sub_cmd)).map(String::as_str) == Some(reset_clean) {
                             true
                         } else {
-                            guard.insert((cmd, sub_cmd), reset_id.clone());
+                            guard.insert((cmd, sub_cmd), reset_clean.to_string());
                             false
                         }
                     });
                 if is_cycle {
-                    stalled_incomplete = true;
+                    if more {
+                        stalled_incomplete = true;
+                    }
                     tracing::warn!(
                         cmd,
                         sub_cmd,
-                        reset_id = %reset_id,
+                        reset_id = %reset_clean,
+                        more,
                         "WS offline queue resetLastActionId matched last requested cursor; stopping cycle"
                     );
                 } else if let Err(err) = sess.ws.request_offline_queue_with_pre_ids(
                     cmd,
                     sub_cmd,
                     false,
-                    Some(reset_id),
+                    Some(reset_clean),
                     &[],
                 ) {
                     send_failed = true;
@@ -19819,102 +20485,65 @@ async fn handle_ws_event(
                     continued = true;
                 }
             } else if more {
-                if let Some(ref action_id) = last_action_id
-                    && is_valid_cloud_cursor_id(action_id)
+                if let Some(qlid) = queue_last_id
+                    .as_deref()
+                    .filter(|s| is_valid_cloud_cursor_id(s))
                 {
-                    maybe_update_cursor_kv(db, &cursor_kv, action_id);
-                    let is_cycle = sess
-                        .ws_q_last_requested
-                        .lock()
-                        .ok()
-                        .is_some_and(|mut guard| {
-                            if guard.get(&(cmd, sub_cmd)).map(String::as_str)
-                                == Some(action_id.as_str())
-                            {
-                                true
-                            } else {
-                                guard.insert((cmd, sub_cmd), action_id.clone());
-                                false
-                            }
-                        });
-                    if is_cycle {
-                        stalled_incomplete = true;
-                        tracing::warn!(
-                            cmd,
-                            sub_cmd,
-                            action_id = %action_id,
-                            "WS offline queue pagination hit cursor cycle while more=true"
-                        );
-                    } else if let Err(err) = sess.ws.request_offline_queue_with_pre_ids(
-                        cmd,
-                        sub_cmd,
-                        false,
-                        Some(action_id),
-                        &[],
-                    ) {
-                        send_failed = true;
-                        tracing::warn!(
-                            cmd,
-                            sub_cmd,
-                            error = %err,
-                            "WS offline queue next page request failed"
-                        );
-                    } else {
-                        continued = true;
-                    }
-                } else {
-                    stalled_incomplete = true;
-                    tracing::warn!(
-                        cmd,
-                        sub_cmd,
-                        last_action_id = ?last_action_id,
-                        "WS offline queue reported more=true without valid pagination cursor"
-                    );
+                    maybe_update_cursor_kv(db, &cursor_kv, qlid);
                 }
-            } else if let Some(final_cursor) = queue_last_id
+                try_paginate_ws_offline_page(
+                    sess,
+                    cmd,
+                    sub_cmd,
+                    last_action_id.as_deref(),
+                    &mut continued,
+                    &mut send_failed,
+                    &mut stalled_incomplete,
+                );
+            } else if let Some(ref qlid) = queue_last_id {
+                if is_valid_cloud_cursor_id(qlid) {
+                    maybe_update_cursor_kv(db, &cursor_kv, qlid);
+                }
+            } else if let Some(final_cursor) = last_action_id
                 .as_deref()
                 .filter(|s| is_valid_cloud_cursor_id(s))
-                .or_else(|| {
-                    last_action_id
-                        .as_deref()
-                        .filter(|s| is_valid_cloud_cursor_id(s))
-                })
             {
                 maybe_update_cursor_kv(db, &cursor_kv, final_cursor);
             }
             if !continued {
                 if send_failed || stalled_incomplete || more {
-                    if cmd == 510 {
+                    if is_dm_queue {
                         sess.ws_q_510_draining.store(false, Ordering::Release);
-                    } else if cmd == 511 {
+                    } else if is_grp_queue {
                         sess.ws_q_511_draining.store(false, Ordering::Release);
                     }
-                } else if cmd == 510 {
+                } else if is_dm_queue {
                     flush_ws_live_cursor(
                         db,
                         &sess.ws_q_510_draining,
                         &sess.ws_q_510_drained_ok,
                         &sess.ws_q_510_pending_live,
-                        &ws_queue_kv_key(510, sub_cmd),
+                        &ws_queue_kv_key(cmd, sub_cmd),
                     );
-                } else if cmd == 511 {
+                } else if is_grp_queue {
                     flush_ws_live_cursor(
                         db,
                         &sess.ws_q_511_draining,
                         &sess.ws_q_511_drained_ok,
                         &sess.ws_q_511_pending_live,
-                        &ws_queue_kv_key(511, sub_cmd),
+                        &ws_queue_kv_key(cmd, sub_cmd),
                     );
                 }
             }
             if evict {
-                if cmd == 510 {
+                if is_dm_queue {
                     tracing::warn!(
                         cmd,
                         sub_cmd,
                         last_action_id = ?last_action_id,
-                        "WS 510 DM offline queue overflowed (evict=1); older offline DM messages exceeded server queue depth"
+                        "WS DM offline queue overflowed (evict=1); recovering recent threads"
                     );
+                    spawn_dm_overflow_recovery(sess, db, event_tx, egui_ctx);
                 } else {
                     tracing::warn!(
                         cmd,
@@ -19923,58 +20552,17 @@ async fn handle_ws_event(
                         "WS offline queue reported overflow (evict=1)"
                     );
                 }
-                if cmd == 511 && !sess.ws_overflow_511_syncing.swap(true, Ordering::AcqRel) {
-                    let overflow_flag = Arc::clone(&sess.ws_overflow_511_syncing);
-                    let ov_db = db.clone();
-                    let ov_client = sess.client.clone();
-                    let ov_cursors = Arc::clone(&sess.cloud_cursors);
-                    let ov_limits = Arc::clone(&sess.user_page_limits);
-                    let ov_active = Arc::clone(&sess.active_thread);
-                    let ov_popouts = Arc::clone(&sess.open_popout_threads);
-                    let ov_tx = event_tx.clone();
-                    let ov_ctx = egui_ctx.clone();
-                    tokio::spawn(async move {
-                        let mut pre_evict_keys = Vec::with_capacity(pre_evict_anchors.len());
-                        for (gid, anchor) in pre_evict_anchors {
-                            let gkey = ThreadKey::group(gid);
-                            pre_evict_keys.push(gkey.clone());
-                            let _ = sync_recent_cloud_thread_with_gap_fill(
-                                &ov_db,
-                                &ov_client,
-                                &ov_cursors,
-                                &gkey,
-                                false,
-                                None,
-                                Some(&anchor),
-                            )
-                            .await;
-                        }
-                        if !pre_evict_keys.is_empty() {
-                            let _ = ov_tx.send(AppEvent::InvalidateCachedThreads(pre_evict_keys));
-                        }
-                        let group_ids: Vec<String> = ov_db
-                            .list_groups()
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|g| g.group_id)
-                            .collect();
-                        sync_preview_and_stale_cloud_threads(
-                            &ov_db,
-                            &ov_client,
-                            &ov_cursors,
-                            Some(&ov_limits),
-                            Some(&ov_active),
-                            Some(&ov_popouts),
-                            &ov_tx,
-                            &ov_ctx,
-                            group_ids,
-                            false,
-                            true,
-                            false,
-                        )
-                        .await;
-                        overflow_flag.store(false, Ordering::Release);
-                    });
+                if is_grp_queue {
+                    spawn_group_overflow_recovery(
+                        sess,
+                        db,
+                        event_tx,
+                        egui_ctx,
+                        cmd,
+                        sub_cmd,
+                        pre_evict_cursor,
+                        pre_evict_anchors,
+                    );
                 }
             }
 
@@ -19983,14 +20571,15 @@ async fn handle_ws_event(
                 &sess.open_popout_threads,
             );
             let non_watched_affected: Vec<ThreadKey> = affected_threads
-                .into_iter()
+                .iter()
                 .filter(|k| !watched.contains(k))
+                .cloned()
                 .collect();
             if !non_watched_affected.is_empty() {
                 emit(AppEvent::InvalidateCachedThreads(non_watched_affected));
             }
             for key in watched {
-                if key.thread_type != page_ttype {
+                if !affected_threads.contains(&key) {
                     continue;
                 }
                 let (msgs, has_more) = load_thread_page_accurate(
@@ -22476,11 +23065,23 @@ async fn handle_ws_event(
                     };
                     if decrypted.is_empty() {
                         if matches!(cmd, 513 | 514 | 515 | 713 | 715) {
-                            let _ = e2ee_bg.request_next_offline_page(
+                            let persist_cursor_now = items.is_empty();
+                            if !persist_cursor_now {
+                                tracing::warn!(
+                                    cmd,
+                                    sub_cmd,
+                                    raw_items = items.len(),
+                                    more,
+                                    last_action_id = ?last_action_id,
+                                    "E2EE offline batch produced zero decrypted messages; advancing page without persisting cursor"
+                                );
+                            }
+                            let _ = e2ee_bg.request_next_offline_page_with_persist(
                                 cmd,
                                 sub_cmd,
                                 more,
                                 last_action_id.as_deref(),
+                                persist_cursor_now,
                             );
                         }
                         return;
@@ -22795,21 +23396,30 @@ async fn handle_ws_event(
             more,
             last_action_id,
         } => {
-            if matches!(cmd, 516 | 517) {
-                let _ = sess.e2ee.request_next_offline_page(
-                    cmd,
-                    sub_cmd,
-                    more,
-                    last_action_id.as_deref(),
-                );
-            }
-            if cmd != 542 && !items.is_empty() {
+            if cmd == 542 || items.is_empty() {
+                if matches!(cmd, 516 | 517) {
+                    let _ = sess.e2ee.request_next_offline_page(
+                        cmd,
+                        sub_cmd,
+                        more,
+                        last_action_id.as_deref(),
+                    );
+                }
+            } else {
                 let e2ee_bg = sess.e2ee.clone();
                 let db_bg = db.clone();
                 let ev_tx_bg = event_tx.clone();
                 let ctx_bg = egui_ctx.clone();
                 tokio::spawn(async move {
                     if let Ok(updates) = e2ee_bg.handle_control_sessions(&items).await {
+                        if matches!(cmd, 516 | 517) {
+                            let _ = e2ee_bg.request_next_offline_page(
+                                cmd,
+                                sub_cmd,
+                                more,
+                                last_action_id.as_deref(),
+                            );
+                        }
                         for u in updates {
                             let _ = ev_tx_bg.send(AppEvent::E2eeThreadUpdated {
                                 peer_uid: u.peer_uid,
@@ -22840,15 +23450,16 @@ async fn handle_ws_event(
             more,
             last_action_id,
         } => {
-            if matches!(cmd, 518 | 519) {
-                let _ = sess.e2ee.request_next_offline_page(
-                    cmd,
-                    sub_cmd,
-                    more,
-                    last_action_id.as_deref(),
-                );
-            }
-            if !items.is_empty() {
+            if items.is_empty() {
+                if matches!(cmd, 518 | 519) {
+                    let _ = sess.e2ee.request_next_offline_page(
+                        cmd,
+                        sub_cmd,
+                        more,
+                        last_action_id.as_deref(),
+                    );
+                }
+            } else {
                 let e2ee_bg = sess.e2ee.clone();
                 let client_bg = sess.client.clone();
                 let db_bg = db.clone();
@@ -22888,6 +23499,14 @@ async fn handle_ws_event(
                     }
                     match e2ee_bg.handle_delivery_acks(cmd, is_group_ack, &items).await {
                         Ok(_) => {
+                            if matches!(cmd, 518 | 519) {
+                                let _ = e2ee_bg.request_next_offline_page(
+                                    cmd,
+                                    sub_cmd,
+                                    more,
+                                    last_action_id.as_deref(),
+                                );
+                            }
                             let active_now = active_arc.lock().await.clone();
                             let watched =
                                 collect_watched_threads_with_active(active_now, &open_popouts_bg);
@@ -43848,41 +44467,17 @@ async fn update_conv_from_msg(
 }
 
 fn ensure_group_conversation(db: &ZaloDb, grp: &DbGroup, now: i64) {
-    if let Ok(Some(mut conv)) = db.get_conversation(&grp.group_id, thread_type::GROUP) {
-        if !grp.name.is_empty() {
-            conv.title = grp.name.clone();
-        }
-        if !grp.avatar.is_empty() {
-            conv.avatar = grp.avatar.clone();
-        }
-        conv.updated_at = now;
-        log_db_err(db.upsert_conversation(&conv), "ensure_group_conversation update");
-    } else {
-        log_db_err(
-            db.upsert_conversation(&DbConversation {
-                thread_id: grp.group_id.clone(),
-                thread_type: thread_type::GROUP,
-                title: grp.name.clone(),
-                avatar: grp.avatar.clone(),
-                last_msg_id: String::new(),
-                last_msg_preview: String::new(),
-                last_msg_sender: String::new(),
-                last_msg_sender_uid: String::new(),
-                last_msg_ts: 0,
-                unread_count: 0,
-                unread_mentions: 0,
-                is_pinned: false,
-                is_muted: false,
-                is_cloud: false,
-                is_hidden: false,
-                is_archived: false,
-                auto_delete_ttl: 0,
-                labels_json: "[]".to_string(),
-                updated_at: now,
-            }),
-            "ensure_group_conversation insert",
-        );
-    }
+    log_db_err(
+        db.upsert_conversation_metadata(
+            &grp.group_id,
+            thread_type::GROUP,
+            &grp.name,
+            &grp.avatar,
+            false,
+            now,
+        ),
+        "ensure_group_conversation metadata",
+    );
 }
 
 fn apply_proto_reaction(
@@ -50636,5 +51231,90 @@ mod tests {
         let meta_group_video = extract_voip_raw_meta(&top_call_type, "group_request");
         assert_eq!(meta_group_video.raw_gid.as_deref(), Some("g-99"));
         assert!(meta_group_video.is_video);
+    }
+
+    #[test]
+    fn is_numeric_id_newer_replaces_synthetic_gev_ids_with_numeric_ids() {
+        assert!(is_numeric_id_newer(
+            "8200000000",
+            Some("gev_join_1797089967110")
+        ));
+        assert!(!is_numeric_id_newer(
+            "gev_join_1797089967110",
+            Some("8200000000")
+        ));
+        assert!(is_numeric_id_newer("8200000001", Some("8200000000")));
+        assert!(!is_numeric_id_newer("8200000000", Some("8200000001")));
+    }
+
+    #[test]
+    fn sanitize_poisoned_ws_queue_cursors_option_b_preserves_valid_jumps_and_resets_legacy() {
+        let db = ZaloDb::open_in_memory().expect("open in-memory db");
+        db.set_kv("last_user_msg_id", "5000000000000")
+            .expect("set ref");
+        db.set_kv("ws_q_510_1", "9000000000000")
+            .expect("set >25% same-length jump");
+        sanitize_poisoned_ws_queue_cursors(&db);
+        assert_eq!(
+            resolve_ws_queue_cursor(&db, 510, 1).as_deref(),
+            Some("9000000000000")
+        );
+
+        db.set_kv("last_user_msg_id", "9500000000000")
+            .expect("set 13-digit ref");
+        db.set_kv("ws_q_510_1", "10100000000000")
+            .expect("set 13->14 rollover");
+        sanitize_poisoned_ws_queue_cursors(&db);
+        assert_eq!(
+            resolve_ws_queue_cursor(&db, 510, 1).as_deref(),
+            Some("10100000000000")
+        );
+
+        db.set_kv("ws_q_510_1", "7500000000000000000")
+            .expect("set 19-digit snowflake");
+        sanitize_poisoned_ws_queue_cursors(&db);
+        assert_eq!(
+            resolve_ws_queue_cursor(&db, 510, 1).as_deref(),
+            Some("7500000000000000000")
+        );
+
+        db.set_kv("ws_q_510_action", "9000000000001")
+            .expect("set legacy action key");
+        db.set_kv("ws_q_510_1", "9000000000001")
+            .expect("set matching legacy cursor");
+        sanitize_poisoned_ws_queue_cursors(&db);
+        assert_eq!(resolve_ws_queue_cursor(&db, 510, 1), None);
+    }
+
+    #[test]
+    fn resolve_queue_with_backup_falls_back_only_when_primary_missing() {
+        let db = ZaloDb::open_in_memory().expect("open in-memory db");
+        let mut bk_cmds = HashMap::new();
+        bk_cmds.insert("710_0".to_string(), "510_1".to_string());
+
+        db.set_kv("ws_q_510_1", "5555555").expect("set 510_1");
+        assert_eq!(
+            resolve_queue_with_backup(&db, 710, 0, &bk_cmds),
+            (510, 1, Some("5555555".to_string()))
+        );
+
+        db.set_kv("ws_q_710_0", "1").expect("set 710_0 sentinel");
+        assert_eq!(
+            resolve_queue_with_backup(&db, 710, 0, &bk_cmds),
+            (510, 1, Some("5555555".to_string()))
+        );
+
+        db.set_kv("ws_q_710_0", "7777777").expect("set 710_0");
+        assert_eq!(
+            resolve_queue_with_backup(&db, 710, 0, &bk_cmds),
+            (710, 0, Some("7777777".to_string()))
+        );
+
+        db.delete_kv("ws_q_710_0").expect("clear 710_0");
+        db.delete_kv("ws_q_510_1").expect("clear 510_1");
+        assert_eq!(
+            resolve_queue_with_backup(&db, 710, 0, &bk_cmds),
+            (710, 0, None)
+        );
     }
 }

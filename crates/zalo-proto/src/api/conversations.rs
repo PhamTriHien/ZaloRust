@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{Duration as ChronoDuration, Local, Timelike, Utc};
 
@@ -17,6 +17,96 @@ use crate::models::{
     UndoEvent, UnreadMarkData, UnreadMarkUpdateData, UnreadMarkUpdateResponse, UpdateTodoInput,
     ZaloMessage, ZpwServiceMap, de_bool_from_any, split_raw_messages,
 };
+
+/// Maximum number of per-thread cursors sent to `/api/preloadconvers/get-last-msgs`.
+pub const MAX_PRELOAD_PREVIEW_CURSORS: usize = 40;
+
+/// Response from `/api/conv/cm/grOfl` listing group IDs with missed offline messages.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OfflineGroupsResponse {
+    /// Deduplicated group IDs (without leading `'g'`).
+    pub grids: Vec<String>,
+    /// Whether older offline group entries were evicted on the server.
+    pub evict: bool,
+}
+
+/// Caps preload preview cursors to `max_entries`, keeping entries with the largest numeric cursor first.
+pub fn cap_preview_cursors(
+    cursors: &HashMap<String, String>,
+    max_entries: usize,
+) -> HashMap<String, String> {
+    if max_entries == 0 {
+        return HashMap::new();
+    }
+    if cursors.len() <= max_entries {
+        return cursors.clone();
+    }
+    let mut entries: Vec<(&String, &String)> = cursors.iter().collect();
+    entries.sort_by(|(k1, v1), (k2, v2)| {
+        let n1 = v1.trim().parse::<u128>().unwrap_or(0);
+        let n2 = v2.trim().parse::<u128>().unwrap_or(0);
+        n2.cmp(&n1).then_with(|| k1.cmp(k2))
+    });
+    entries
+        .into_iter()
+        .take(max_entries)
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+/// Parses a `/api/conv/cm/grOfl` response payload into [`OfflineGroupsResponse`].
+pub fn parse_offline_groups_response(val: &serde_json::Value) -> OfflineGroupsResponse {
+    let owned_inner = val.get("data").and_then(|v| match v {
+        serde_json::Value::Object(_) => Some(v.clone()),
+        serde_json::Value::String(s) if !s.trim().is_empty() => {
+            serde_json::from_str::<serde_json::Value>(s.trim()).ok()
+        }
+        _ => None,
+    });
+    let src = owned_inner.as_ref().unwrap_or(val);
+
+    let mut grids = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(arr) = src.get("grids").and_then(|v| v.as_array()) {
+        for item in arr {
+            let raw = match item {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Number(n) => {
+                    if let Some(u) = n.as_u64() {
+                        u.to_string()
+                    } else if let Some(i) = n.as_i64() {
+                        i.to_string()
+                    } else {
+                        continue;
+                    }
+                }
+                _ => continue,
+            };
+            let trimmed = raw.trim();
+            let cleaned = trimmed.strip_prefix('g').unwrap_or(trimmed).trim();
+            if !cleaned.is_empty() && cleaned != "0" && seen.insert(cleaned.to_string()) {
+                grids.push(cleaned.to_string());
+            }
+        }
+    }
+
+    let evict = match src.get("evict") {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::Number(n)) => n
+            .as_i64()
+            .map(|v| v != 0)
+            .or_else(|| n.as_u64().map(|v| v != 0))
+            .or_else(|| n.as_f64().map(|v| v != 0.0))
+            .unwrap_or(false),
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        }
+        _ => false,
+    };
+
+    OfflineGroupsResponse { grids, evict }
+}
 
 impl ZaloClient {
     /// Lists pinned conversation IDs (`/api/pinconvers/list`).
@@ -194,16 +284,61 @@ impl ZaloClient {
     ) -> Result<PreloadLastMessagesResponse> {
         let base = ZpwServiceMap::pick(&self.service_map().conversation, "conversation")?;
         let url_str = format!("{base}/api/preloadconvers/get-last-msgs");
-        let cursors_json = serde_json::to_string(cursors)?;
+        let capped = cap_preview_cursors(cursors, MAX_PRELOAD_PREVIEW_CURSORS);
+        let cursors_json = serde_json::to_string(&capped)?;
         let params = serde_json::json!({
             "threadIdLocalMsgId": cursors_json,
             "imei": self.imei(),
         });
-        let val = self.get_encrypted_value(&url_str, &params, &[]).await?;
+        let val = match self.get_encrypted_value(&url_str, &params, &[]).await {
+            Ok(v) => v,
+            Err(err @ ZaloError::Api {
+                code: Some(431 | 414),
+                ..
+            }) if !capped.is_empty() => {
+                tracing::warn!(
+                    error = %err,
+                    cursor_count = capped.len(),
+                    "get-last-msgs failed with HTTP 414/431; retrying once with empty cursor map"
+                );
+                let retry_params = serde_json::json!({
+                    "threadIdLocalMsgId": "{}",
+                    "imei": self.imei(),
+                });
+                self.get_encrypted_value(&url_str, &retry_params, &[]).await?
+            }
+            Err(err) => return Err(err),
+        };
         let Some(parsed) = parse_value_if_json_str(val)? else {
             return Ok(PreloadLastMessagesResponse::default());
         };
         Ok(parse_preload_last_messages(self.uid(), &parsed))
+    }
+
+    /// Fetches group IDs with missed offline messages (`/api/conv/cm/grOfl`).
+    pub async fn get_groups_with_offline_messages(
+        &self,
+        queue_info: &str,
+        last_act_id: &str,
+    ) -> Result<OfflineGroupsResponse> {
+        let base = ZpwServiceMap::pick(&self.service_map().conversation, "conversation")?;
+        let url_str = format!("{base}/api/conv/cm/grOfl");
+        let trimmed_act = last_act_id.trim();
+        let normalized_last_act_id = if trimmed_act.is_empty() || trimmed_act == "0" {
+            "1"
+        } else {
+            trimmed_act
+        };
+        let params = serde_json::json!({
+            "queueInfo": queue_info.trim(),
+            "lastActId": normalized_last_act_id,
+            "lastMsgId": "-1",
+        });
+        let val = self.get_encrypted_value(&url_str, &params, &[]).await?;
+        let Some(parsed) = parse_value_if_json_str(val)? else {
+            return Ok(OfflineGroupsResponse::default());
+        };
+        Ok(parse_offline_groups_response(&parsed))
     }
 
     /// Preloads last-seen timestamps for a batch of groups and 1-1 user threads (`/api/preloadconvers/get-last-seen`).
@@ -4276,5 +4411,241 @@ mod tests {
         assert_eq!(label_info["offset"], 2);
         assert_eq!(log[0].1["add"], serde_json::json!(["20002"]));
         assert_eq!(log[0].1["remove"], serde_json::json!(["30003"]));
+    }
+
+    #[test]
+    fn cap_preview_cursors_and_parse_offline_groups_behave_deterministically() {
+        let mut small = HashMap::new();
+        small.insert("u1".to_string(), "10".to_string());
+        assert_eq!(cap_preview_cursors(&small, 0), HashMap::new());
+        assert_eq!(cap_preview_cursors(&small, 40), small);
+
+        let mut many = HashMap::new();
+        for i in 1..=45u32 {
+            many.insert(format!("t_{i:02}"), (1000 + i).to_string());
+        }
+        many.insert("tie_b".to_string(), "1045".to_string());
+        many.insert("tie_a".to_string(), "1045".to_string());
+        let capped = cap_preview_cursors(&many, MAX_PRELOAD_PREVIEW_CURSORS);
+        assert_eq!(capped.len(), MAX_PRELOAD_PREVIEW_CURSORS);
+        assert!(capped.contains_key("tie_a"));
+        assert!(capped.contains_key("tie_b"));
+        assert!(!capped.contains_key("t_01"));
+        assert!(!capped.contains_key("t_07"));
+        assert!(capped.contains_key("t_08"));
+
+        let parsed = parse_offline_groups_response(&serde_json::json!({
+            "grids": ["g90001", 90002u64, " 90001 ", "0", 0, "g0", "", "g"],
+            "evict": "True"
+        }));
+        assert_eq!(
+            parsed,
+            OfflineGroupsResponse {
+                grids: vec!["90001".into(), "90002".into()],
+                evict: true,
+            }
+        );
+
+        assert_eq!(
+            parse_offline_groups_response(&serde_json::json!({
+                "grids": [],
+                "evict": 0
+            })),
+            OfflineGroupsResponse {
+                grids: Vec::new(),
+                evict: false,
+            }
+        );
+        assert!(
+            parse_offline_groups_response(&serde_json::json!({ "evict": 2 })).evict
+        );
+        assert!(
+            parse_offline_groups_response(&serde_json::json!({ "evict": "1" })).evict
+        );
+        assert!(
+            parse_offline_groups_response(&serde_json::json!({ "evict": true })).evict
+        );
+    }
+
+    #[tokio::test]
+    async fn preview_cursors_retry_on_414_431_and_gr_ofl_roundtrip_over_http() {
+        use base64::Engine as _;
+        use percent_encoding::percent_decode_str;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let key_b64 = base64::engine::general_purpose::STANDARD.encode(b"0123456789abcdef");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured: Arc<Mutex<Vec<(String, serde_json::Value)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let cap_srv = Arc::clone(&captured);
+        let key_srv = key_b64.clone();
+
+        let srv = tokio::spawn(async move {
+            for idx in 0..5 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    assert!(n > 0);
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let req = String::from_utf8_lossy(&buf);
+                let pq = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_string();
+                let (path, query) = pq.split_once('?').unwrap_or((pq.as_str(), ""));
+                let enc_p = query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("params="))
+                    .unwrap_or("");
+                let dec_p = percent_decode_str(enc_p).decode_utf8().unwrap();
+                let dec_json: serde_json::Value =
+                    serde_json::from_str(&crypto::decode_aes(&key_srv, &dec_p).unwrap()).unwrap();
+                cap_srv.lock().unwrap().push((path.to_string(), dec_json));
+
+                let resp = match idx {
+                    0 => {
+                        let body = "URI Too Long";
+                        format!(
+                            "HTTP/1.1 414 URI Too Long\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    2 => {
+                        let body = "Request Header Fields Too Large";
+                        format!(
+                            "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    1 | 3 => {
+                        let inner = serde_json::json!({
+                            "error_code": 0,
+                            "error_message": "Successful.",
+                            "data": {
+                                "msgs": [{
+                                    "msgId": "701",
+                                    "cliMsgId": "702",
+                                    "msgType": "webchat",
+                                    "uidFrom": "20002",
+                                    "idTo": "0",
+                                    "ts": 1700000001,
+                                    "content": "Retried preview"
+                                }],
+                                "groupMsgs": [],
+                                "pageMsgs": []
+                            }
+                        });
+                        let outer = serde_json::json!({
+                            "error_code": 0,
+                            "error_message": "",
+                            "data": crypto::encode_aes(&key_srv, &inner.to_string()).unwrap(),
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            outer.len(),
+                            outer
+                        )
+                    }
+                    _ => {
+                        let inner = serde_json::json!({
+                            "error_code": 0,
+                            "error_message": "",
+                            "data": {
+                                "grids": ["g90001", 90002u64, "90001", "0"],
+                                "evict": 1
+                            }
+                        });
+                        let outer = serde_json::json!({
+                            "error_code": 0,
+                            "error_message": "",
+                            "data": crypto::encode_aes(&key_srv, &inner.to_string()).unwrap(),
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            outer.len(),
+                            outer
+                        )
+                    }
+                };
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                sock.flush().await.unwrap();
+            }
+        });
+
+        let mut session = crate::auth::ZaloSession {
+            uid: "10001".into(),
+            imei: "imei-prev".into(),
+            secret_key: key_b64,
+            language: "vi".into(),
+            user_agent: "ua".into(),
+            api_version: crate::version::ApiVersionInfo::default(),
+            computer_name: String::new(),
+            cookies: Vec::new(),
+            login_info: crate::models::LoginInfo::default(),
+            server_info: crate::models::ServerInfo::default(),
+            zpw_chts_new: Vec::new(),
+            zpw_ctrs_new: Vec::new(),
+        };
+        session.login_info.zpw_service_map_v3.conversation = vec![format!("http://{addr}")];
+        let client = ZaloClient::from_session(session).unwrap();
+
+        let mut cursors = HashMap::new();
+        for i in 1..=50u32 {
+            cursors.insert(format!("u{i}"), (100 + i).to_string());
+        }
+
+        let res_414 = client
+            .get_last_messages_for_preview_with_cursors(&cursors)
+            .await
+            .unwrap();
+        assert_eq!(res_414.user_msgs.len(), 1);
+        assert_eq!(res_414.user_msgs[0].msg_id, "701");
+
+        let res_431 = client
+            .get_last_messages_for_preview_with_cursors(&cursors)
+            .await
+            .unwrap();
+        assert_eq!(res_431.user_msgs.len(), 1);
+
+        let gr_ofl = client
+            .get_groups_with_offline_messages(" 511_1 ", "0")
+            .await
+            .unwrap();
+        assert_eq!(
+            gr_ofl,
+            OfflineGroupsResponse {
+                grids: vec!["90001".into(), "90002".into()],
+                evict: true,
+            }
+        );
+
+        let _ = srv.await;
+        let log = captured.lock().unwrap();
+        assert_eq!(log.len(), 5);
+        let first_map: HashMap<String, String> =
+            serde_json::from_str(log[0].1["threadIdLocalMsgId"].as_str().unwrap()).unwrap();
+        assert_eq!(first_map.len(), MAX_PRELOAD_PREVIEW_CURSORS);
+        assert_eq!(log[1].1["threadIdLocalMsgId"], "{}");
+        assert_eq!(log[3].1["threadIdLocalMsgId"], "{}");
+        assert_eq!(log[4].0, "/api/conv/cm/grOfl");
+        assert_eq!(log[4].1["queueInfo"], "511_1");
+        assert_eq!(log[4].1["lastActId"], "1");
+        assert_eq!(log[4].1["lastMsgId"], "-1");
+        assert!(log[4].1.get("imei").is_none());
     }
 }

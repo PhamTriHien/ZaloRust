@@ -42,6 +42,7 @@ const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_STABLE_CONNECTION_DURATION: Duration = Duration::from_secs(15);
 const MAX_TRANSIENT_WS_RETRIES: u32 = 4;
 const MAX_SERVER_WS_RETRIES: u32 = 6;
+const QUEUE_STATUS_CMDS: &[u16] = &[501, 510, 521, 511, 710, 711];
 
 /// Standard Zalo WebSocket close codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +86,13 @@ pub struct WsQueueStatusEntry {
     pub evict: bool,
 }
 
+/// Entry from a WebSocket `cmd=533` push identifying a missed message to fetch via `cmd=570`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WsHasMessageId {
+    pub action_id: String,
+    pub msg_id: String,
+}
+
 /// Real-time events emitted by the Zalo WebSocket listener.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
@@ -103,6 +111,13 @@ pub enum WsEvent {
     QueueCommands {
         q_cmds: Vec<WsQueueCmd>,
         ctrl_q_cmds: Vec<WsQueueCmd>,
+        bk_cmds: HashMap<String, String>,
+    },
+    HasMessages {
+        queue_id: serde_json::Value,
+        cmd: u16,
+        sub_cmd: u8,
+        ids: Vec<WsHasMessageId>,
     },
     Message(ZaloMessage),
     OldMessagesPage {
@@ -866,6 +881,73 @@ impl WsHandle {
                 )))
             }
         }
+    }
+
+    /// Requests missed messages identified by `cmd=533` (`HAS_MSG`) over WebSocket (`cmd=570, subCmd=0`).
+    pub fn send_get_msg(
+        &self,
+        queue_id: &serde_json::Value,
+        ids: &[WsHasMessageId],
+        last_id: Option<&str>,
+    ) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let formatted_ids: Vec<serde_json::Value> = ids
+            .iter()
+            .filter_map(|entry| {
+                let action_id = entry.action_id.trim();
+                let msg_id = entry.msg_id.trim();
+                if action_id.is_empty() && msg_id.is_empty() {
+                    None
+                } else {
+                    Some(serde_json::json!({
+                        "actionId": action_id,
+                        "msgId": msg_id,
+                    }))
+                }
+            })
+            .collect();
+        if formatted_ids.is_empty() {
+            return Ok(());
+        }
+        let resolved_last_id = last_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "0")
+            .unwrap_or("1");
+        let data = serde_json::json!({
+            "queueId": queue_id,
+            "ids": formatted_ids,
+            "lastId": resolved_last_id,
+        });
+        self.send_raw(1, 570, 0, data, true)
+    }
+
+    /// Acknowledges processed offline/missed messages back to the queue (`cmd=532, subCmd=0`).
+    pub fn send_verify_msg(
+        &self,
+        queue_name: &str,
+        action_ids: &[String],
+        nretry: u32,
+    ) -> Result<()> {
+        if action_ids.is_empty() {
+            return Ok(());
+        }
+        let formatted_ids: Vec<serde_json::Value> = action_ids
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .map(|id| serde_json::json!({ "actionId": id }))
+            .collect();
+        if formatted_ids.is_empty() {
+            return Ok(());
+        }
+        let data = serde_json::json!({
+            "nretry": nretry,
+            "queueName": queue_name.trim(),
+            "ids": formatted_ids,
+        });
+        self.send_raw(1, 532, 0, data, true)
     }
 
     /// Sends a raw binary Zalo WebSocket frame `[version, cmd_lo, cmd_hi, sub_cmd, ...json]`.
@@ -1977,8 +2059,12 @@ fn handle_binary_frame_body(
         *ping_active = true;
         let _ = event_tx.send(WsEvent::Connected);
         let _ = event_tx.send(WsEvent::CipherKey(key.to_string()));
-        if let Some((q_cmds, ctrl_q_cmds)) = extract_handshake_queue_cmds(&parsed, key) {
-            let _ = event_tx.send(WsEvent::QueueCommands { q_cmds, ctrl_q_cmds });
+        if let Some(cmds) = extract_handshake_queue_cmds(&parsed, key) {
+            let _ = event_tx.send(WsEvent::QueueCommands {
+                q_cmds: cmds.q_cmds,
+                ctrl_q_cmds: cmds.ctrl_q_cmds,
+                bk_cmds: cmds.bk_cmds,
+            });
         }
         return Ok(());
     }
@@ -2007,24 +2093,16 @@ fn handle_binary_frame_body(
         Ok(full.get("data").cloned().unwrap_or(full))
     };
 
-    if version == 1 && cmd == 501 && sub_cmd == 0 {
+    if version == 1 && cmd == 501 {
         let data = decode_inner(cipher_key.as_deref())?;
-        for field in ["msgs", "pageMsgs"] {
-            if let Some(msgs) = data.get(field).and_then(|v| v.as_array()) {
-                for item in msgs {
-                    if let Err(err) = emit_msg_or_undo(
-                        &config.uid,
-                        config.self_listen,
-                        item.clone(),
-                        ThreadType::User,
-                        event_tx,
-                    ) {
-                        tracing::warn!(cmd, field, error = %err, "Skipping malformed WS user message item");
-                    }
-                }
-            }
-        }
-        emit_queue_status_updates(&data, &[501, 510, 521, 511], event_tx);
+        emit_msg_fields(
+            &data,
+            cmd,
+            &[("msgs", ThreadType::User), ("pageMsgs", ThreadType::User)],
+            config,
+            event_tx,
+        );
+        emit_queue_status_updates(&data, QUEUE_STATUS_CMDS, event_tx);
         return Ok(());
     }
 
@@ -2034,7 +2112,10 @@ fn handle_binary_frame_body(
     {
         let data = decode_inner(cipher_key.as_deref())?;
         let more = json_bool_or_int(data.get("more").or_else(|| data.get("hasMore")));
-        let last_action_id = pick_queue_cursor(&data, None);
+        let last_action_id = pick_queue_cursor(
+            &data,
+            parse_queue_status_entry(&data, cmd, sub_cmd).and_then(|q| q.last_id),
+        );
         let mut items = Vec::new();
         for field in ["msgs", "pageMsgs", "groupMsgs"] {
             if let Some(arr) = data.get(field).and_then(|v| v.as_array()) {
@@ -2068,26 +2149,20 @@ fn handle_binary_frame_body(
         return Ok(());
     }
 
-    if version == 1 && cmd == 521 && sub_cmd == 0 {
+    if version == 1 && cmd == 521 {
         let data = decode_inner(cipher_key.as_deref())?;
-        if let Some(msgs) = data.get("groupMsgs").and_then(|v| v.as_array()) {
-            for item in msgs {
-                if let Err(err) = emit_msg_or_undo(
-                    &config.uid,
-                    config.self_listen,
-                    item.clone(),
-                    ThreadType::Group,
-                    event_tx,
-                ) {
-                    tracing::warn!(cmd, error = %err, "Skipping malformed WS group message item");
-                }
-            }
-        }
-        emit_queue_status_updates(&data, &[501, 510, 521, 511], event_tx);
+        emit_msg_fields(
+            &data,
+            cmd,
+            &[("groupMsgs", ThreadType::Group)],
+            config,
+            event_tx,
+        );
+        emit_queue_status_updates(&data, QUEUE_STATUS_CMDS, event_tx);
         return Ok(());
     }
 
-    if (cmd == 510 || cmd == 511) && (sub_cmd == 0 || sub_cmd == 1) {
+    if matches!(cmd, 510 | 511 | 710 | 711) && (sub_cmd == 0 || sub_cmd == 1) {
         let full = decode_full(cipher_key.as_deref())?;
         let full_error = full.get("error_code").cloned();
         let error_code = full_error
@@ -2095,23 +2170,24 @@ fn handle_binary_frame_body(
             .and_then(json_val_i64)
             .unwrap_or(0);
         let data = full.get("data").cloned().unwrap_or(full);
-        let (field, thread_type) = if cmd == 510 {
-            ("msgs", ThreadType::User)
+        let thread_type = if matches!(cmd, 511 | 711) {
+            ThreadType::Group
         } else {
-            ("groupMsgs", ThreadType::Group)
+            ThreadType::User
         };
-        let items = data
-            .get(field)
+        let msgs_len = data
+            .get("msgs")
             .and_then(|v| v.as_array())
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let page_items_slice = if cmd == 510 {
-            data.get("pageMsgs").and_then(|v| v.as_array()).map(Vec::as_slice)
-        } else {
-            None
-        };
-        let page_items_len = page_items_slice.map_or(0, |s| s.len());
-        let reset_last_action_id = parse_non_zero_id(data.get("resetLastActionId"));
+            .map_or(0, Vec::len);
+        let page_items_len = data
+            .get("pageMsgs")
+            .and_then(|v| v.as_array())
+            .map_or(0, Vec::len);
+        let group_msgs_len = data
+            .get("groupMsgs")
+            .and_then(|v| v.as_array())
+            .map_or(0, Vec::len);
+        let reset_last_action_id = parse_reset_cursor_id(data.get("resetLastActionId"));
         let clear_unreads = parse_offline_clear_unreads(&data, cmd);
         let mut data_keys: Vec<String> = data
             .as_object()
@@ -2123,8 +2199,9 @@ fn handle_binary_frame_body(
             sub_cmd,
             error_code = ?full_error,
             data_keys = ?data_keys,
-            raw_items = items.len(),
+            raw_msgs = msgs_len,
             raw_page_items = page_items_len,
+            raw_group_msgs = group_msgs_len,
             clear_unreads = clear_unreads.len(),
             raw_last_action_id = ?data.get("lastActionId"),
             raw_last_id = ?data.get("lastId"),
@@ -2132,30 +2209,43 @@ fn handle_binary_frame_body(
             queue_status = ?data.get("queueStatus"),
             "WS offline queue raw metadata"
         );
-        let (mut messages, mut undos, mut deletes) =
-            split_raw_messages(&config.uid, items, thread_type, field);
+
+        let mut messages = Vec::new();
+        let mut undos = Vec::new();
+        let mut deletes = Vec::new();
         let mut oa_thread_ids = Vec::new();
-        if let Some(page_items) = page_items_slice {
-            let (page_msgs, page_undos, page_deletes) =
-                split_raw_messages(&config.uid, page_items, ThreadType::User, "pageMsgs");
-            let mut seen_oa = HashSet::new();
-            for msg in &page_msgs {
-                let tid = msg.thread_id.trim();
-                if !tid.is_empty() && seen_oa.insert(tid.to_string()) {
-                    oa_thread_ids.push(tid.to_string());
+        let mut seen_oa = HashSet::new();
+        for (field, msg_thread_type, is_oa) in [
+            ("msgs", ThreadType::User, false),
+            ("pageMsgs", ThreadType::User, true),
+            ("groupMsgs", ThreadType::Group, false),
+        ] {
+            if let Some(items) = data.get(field).and_then(|v| v.as_array())
+                && !items.is_empty()
+            {
+                let (part_msgs, part_undos, part_deletes) =
+                    split_raw_messages(&config.uid, items, msg_thread_type, field);
+                if is_oa {
+                    for msg in &part_msgs {
+                        let tid = msg.thread_id.trim();
+                        if !tid.is_empty() && seen_oa.insert(tid.to_string()) {
+                            oa_thread_ids.push(tid.to_string());
+                        }
+                    }
                 }
+                messages.extend(part_msgs);
+                undos.extend(part_undos);
+                deletes.extend(part_deletes);
             }
-            messages.extend(page_msgs);
-            undos.extend(page_undos);
-            deletes.extend(page_deletes);
         }
+
         let more = json_bool_or_int(data.get("more").or_else(|| data.get("hasMore")));
         let qs = parse_queue_status_entry(&data, cmd, sub_cmd);
         let qs_last_id = qs.as_ref().and_then(|q| q.last_id.clone());
         let page_cursor = normalize_queue_cursor(json_opt_str(&data, "lastActionId"))
             .or_else(|| normalize_queue_cursor(json_opt_str(&data, "lastId")))
             .or_else(|| qs_last_id.clone());
-        let queue_last_id = qs_last_id.or_else(|| page_cursor.clone());
+        let queue_last_id = qs_last_id;
         let qs_entry = qs.unwrap_or_default();
         let _ = event_tx.send(WsEvent::OldMessagesPage {
             thread_type,
@@ -2293,6 +2383,7 @@ fn handle_binary_frame_body(
                 thread_ids,
             }));
         }
+        emit_queue_status_updates(&data, QUEUE_STATUS_CMDS, event_tx);
         return Ok(());
     }
 
@@ -2380,7 +2471,7 @@ fn handle_binary_frame_body(
         return Ok(());
     }
 
-    if cmd == 502 && sub_cmd == 0 {
+    if cmd == 502 && (sub_cmd == 0 || sub_cmd == 1) {
         let data = decode_inner(cipher_key.as_deref())?;
         if let Some(arr) = data.get("delivereds").and_then(|v| v.as_array())
             && !arr.is_empty()
@@ -2400,10 +2491,11 @@ fn handle_binary_frame_body(
                 .collect();
             let _ = event_tx.send(WsEvent::SeenMessages(events));
         }
+        emit_queue_status_updates(&data, QUEUE_STATUS_CMDS, event_tx);
         return Ok(());
     }
 
-    if cmd == 522 && sub_cmd == 0 {
+    if cmd == 522 && (sub_cmd == 0 || sub_cmd == 1) {
         let data = decode_inner(cipher_key.as_deref())?;
         if let Some(arr) = data.get("delivereds").and_then(|v| v.as_array())
             && !arr.is_empty()
@@ -2433,6 +2525,97 @@ fn handle_binary_frame_body(
                 let _ = event_tx.send(WsEvent::SeenMessages(events));
             }
         }
+        emit_queue_status_updates(&data, QUEUE_STATUS_CMDS, event_tx);
+        return Ok(());
+    }
+
+    if cmd == 533 {
+        let data = decode_ws_inner_or_plain(&parsed, &decode_full, cipher_key.as_deref())?;
+        let queue_id = data.get("queueId").cloned().unwrap_or(serde_json::Value::Null);
+        let q_cmd = queue_id
+            .get("cmd")
+            .and_then(json_val_i64)
+            .and_then(|v| u16::try_from(v).ok())
+            .unwrap_or(510);
+        let q_sub = queue_id
+            .get("subCmd")
+            .or_else(|| queue_id.get("sub_cmd"))
+            .and_then(json_val_i64)
+            .and_then(|v| u8::try_from(v).ok())
+            .unwrap_or(1);
+        let ids = data
+            .get("ids")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let action_id =
+                            pick_non_empty_str(&[Some(item)], &["actionId", "action_id"]);
+                        let msg_id = pick_non_empty_str(&[Some(item)], &["msgId", "msg_id"]);
+                        if action_id.is_empty() && msg_id.is_empty() {
+                            None
+                        } else {
+                            Some(WsHasMessageId { action_id, msg_id })
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let _ = event_tx.send(WsEvent::HasMessages {
+            queue_id,
+            cmd: q_cmd,
+            sub_cmd: q_sub,
+            ids,
+        });
+        return Ok(());
+    }
+
+    if cmd == 570 || cmd == 534 {
+        let data = decode_ws_inner_or_plain(&parsed, &decode_full, cipher_key.as_deref())?;
+        emit_msg_fields(
+            &data,
+            cmd,
+            &[
+                ("msgs", ThreadType::User),
+                ("pageMsgs", ThreadType::User),
+                ("groupMsgs", ThreadType::Group),
+            ],
+            config,
+            event_tx,
+        );
+        emit_missed_clear_unreads(&data, event_tx);
+        emit_missed_receipts(&data, config, event_tx);
+        emit_queue_status_updates(&data, QUEUE_STATUS_CMDS, event_tx);
+        return Ok(());
+    }
+
+    if cmd == 532 {
+        let full = if parsed.get("encrypt").is_some()
+            && parsed.get("data").and_then(|v| v.as_str()).is_some()
+        {
+            decode_full(cipher_key.as_deref())?
+        } else {
+            parsed.clone()
+        };
+        let data = full.get("data").cloned().unwrap_or_else(|| full.clone());
+        let error = data
+            .get("error")
+            .or_else(|| full.get("error"))
+            .or_else(|| full.get("error_code"))
+            .and_then(json_val_i64);
+        if let Some(err_code) = error
+            && err_code != 0
+        {
+            tracing::warn!(
+                v = version,
+                cmd,
+                sub_cmd,
+                error = err_code,
+                "WS verify_msg returned non-zero error"
+            );
+        } else {
+            tracing::debug!(v = version, cmd, sub_cmd, error = ?error, "WS verify_msg ack received");
+        }
         return Ok(());
     }
 
@@ -2452,7 +2635,10 @@ fn handle_binary_frame_body(
     if matches!(cmd, 553 | 554 | 518 | 519) {
         let data = decode_inner(cipher_key.as_deref())?;
         let more = json_bool_or_int(data.get("more").or_else(|| data.get("hasMore")));
-        let last_action_id = pick_queue_cursor(&data, None);
+        let last_action_id = pick_queue_cursor(
+            &data,
+            parse_queue_status_entry(&data, cmd, sub_cmd).and_then(|q| q.last_id),
+        );
         let items = data
             .get("delivereds")
             .and_then(|v| v.as_array())
@@ -2560,7 +2746,10 @@ fn handle_binary_frame_body(
 
         if cmd == 558 {
             let more = json_bool_or_int(data.get("more").or_else(|| data.get("hasMore")));
-            let last_action_id = pick_queue_cursor(&data, None);
+            let last_action_id = pick_queue_cursor(
+                &data,
+                parse_queue_status_entry(&data, cmd, sub_cmd).and_then(|q| q.last_id),
+            );
             let items = data
                 .get("delivereds")
                 .and_then(|v| v.as_array())
@@ -2583,7 +2772,10 @@ fn handle_binary_frame_body(
             let items = parse_e2ee_session_control_items(cmd, &data);
             if is_e2ee_ctrl_sub1 || !items.is_empty() {
                 let more = json_bool_or_int(data.get("more").or_else(|| data.get("hasMore")));
-                let last_action_id = pick_queue_cursor(&data, None);
+                let last_action_id = pick_queue_cursor(
+                    &data,
+                    parse_queue_status_entry(&data, cmd, sub_cmd).and_then(|q| q.last_id),
+                );
                 let _ = event_tx.send(WsEvent::E2eeControlSessions {
                     cmd,
                     sub_cmd,
@@ -2609,6 +2801,224 @@ fn handle_binary_frame_body(
 
     tracing::debug!(v = version, cmd, sub_cmd, "Unhandled WS frame");
     Ok(())
+}
+
+fn decode_ws_inner_or_plain<F>(
+    parsed: &serde_json::Value,
+    decode_full: &F,
+    cipher_key: Option<&str>,
+) -> Result<serde_json::Value>
+where
+    F: Fn(Option<&str>) -> Result<serde_json::Value>,
+{
+    if parsed.get("encrypt").is_some()
+        && parsed.get("data").and_then(|v| v.as_str()).is_some()
+    {
+        let full = decode_full(cipher_key)?;
+        Ok(full.get("data").cloned().unwrap_or(full))
+    } else {
+        Ok(parsed.get("data").cloned().unwrap_or_else(|| parsed.clone()))
+    }
+}
+
+fn emit_msg_fields(
+    data: &serde_json::Value,
+    cmd: u16,
+    fields: &[(&str, ThreadType)],
+    config: &WsConfig,
+    event_tx: &mpsc::UnboundedSender<WsEvent>,
+) {
+    for &(field, thread_type) in fields {
+        if let Some(msgs) = data.get(field).and_then(|v| v.as_array()) {
+            for item in msgs {
+                if let Err(err) = emit_msg_or_undo(
+                    &config.uid,
+                    config.self_listen,
+                    item.clone(),
+                    thread_type,
+                    event_tx,
+                ) {
+                    tracing::warn!(cmd, field, error = %err, "Skipping malformed WS message item");
+                }
+            }
+        }
+    }
+}
+
+fn emit_missed_clear_unreads(
+    data: &serde_json::Value,
+    event_tx: &mpsc::UnboundedSender<WsEvent>,
+) {
+    let Some(clear_val) = data.get("clearUnreads") else {
+        return;
+    };
+    let Some(arr) = clear_val.as_array() else {
+        let has_group_msgs = data
+            .get("groupMsgs")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty());
+        let has_user_msgs = data
+            .get("msgs")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty())
+            || data
+                .get("pageMsgs")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty());
+        let ids = extract_clear_unread_thread_ids(&serde_json::json!({ "clearUnreads": clear_val }));
+        if !ids.is_empty() {
+            let thread_type = if has_group_msgs && !has_user_msgs {
+                ThreadType::Group
+            } else {
+                ThreadType::User
+            };
+            let _ = event_tx.send(WsEvent::ControlSync(ControlSyncEvent::UnreadsCleared {
+                thread_type,
+                thread_ids: ids,
+            }));
+        }
+        return;
+    };
+
+    let has_group_msgs = data
+        .get("groupMsgs")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty());
+    let has_user_msgs = data
+        .get("msgs")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty())
+        || data
+            .get("pageMsgs")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty());
+    let default_group = has_group_msgs && !has_user_msgs;
+
+    let mut user_ids = Vec::new();
+    let mut group_ids = Vec::new();
+    let push_unique = |out: &mut Vec<String>, id: String| {
+        if !out.iter().any(|existing| existing == &id) {
+            out.push(id);
+        }
+    };
+
+    for item in arr {
+        if let Some(parsed) = parse_inline_json_or_object(Some(item), false)
+            && let Some(obj) = parsed.as_object()
+        {
+            let id_to = pick_non_empty_str(
+                &[Some(parsed.as_ref())],
+                &[
+                    "idTo", "id_to", "threadId", "thread_id", "grid", "groupId", "group_id", "uid",
+                    "userId", "id",
+                ],
+            );
+            let last_msg_id =
+                pick_non_empty_str(&[Some(parsed.as_ref())], &["lastMsgId", "last_msg_id"]);
+            if id_to.is_empty() || last_msg_id == "0" {
+                continue;
+            }
+            let has_group_key = !pick_non_empty_str(
+                &[Some(parsed.as_ref())],
+                &["grid", "groupId", "group_id"],
+            )
+            .is_empty();
+            let is_group = obj
+                .get("isGroup")
+                .or_else(|| obj.get("is_group"))
+                .filter(|v| !v.is_null())
+                .map(|v| json_bool_or_int(Some(v)))
+                .unwrap_or(has_group_key || default_group);
+            if is_group {
+                push_unique(&mut group_ids, id_to);
+            } else {
+                push_unique(&mut user_ids, id_to);
+            }
+        } else {
+            let id = match item {
+                serde_json::Value::String(s) => s.trim().to_string(),
+                serde_json::Value::Number(n) => n.to_string(),
+                _ => String::new(),
+            };
+            if id.is_empty() {
+                continue;
+            }
+            if default_group {
+                push_unique(&mut group_ids, id);
+            } else {
+                push_unique(&mut user_ids, id);
+            }
+        }
+    }
+
+    if !user_ids.is_empty() {
+        let _ = event_tx.send(WsEvent::ControlSync(ControlSyncEvent::UnreadsCleared {
+            thread_type: ThreadType::User,
+            thread_ids: user_ids,
+        }));
+    }
+    if !group_ids.is_empty() {
+        let _ = event_tx.send(WsEvent::ControlSync(ControlSyncEvent::UnreadsCleared {
+            thread_type: ThreadType::Group,
+            thread_ids: group_ids,
+        }));
+    }
+}
+
+fn emit_missed_receipts(
+    data: &serde_json::Value,
+    config: &WsConfig,
+    event_tx: &mpsc::UnboundedSender<WsEvent>,
+) {
+    if let Some(arr) = data.get("delivereds").and_then(|v| v.as_array())
+        && !arr.is_empty()
+    {
+        let mut events: Vec<DeliveredEvent> = arr
+            .iter()
+            .map(|item| {
+                let is_group = !json_str(item, "groupId").trim().is_empty();
+                let tt = if is_group {
+                    ThreadType::Group
+                } else {
+                    ThreadType::User
+                };
+                parse_delivered_event(&config.uid, item, tt)
+            })
+            .collect();
+        if !config.self_listen {
+            events.retain(|e| e.thread_type != ThreadType::Group || !e.is_self);
+        }
+        if !events.is_empty() {
+            let _ = event_tx.send(WsEvent::DeliveredMessages(events));
+        }
+    }
+
+    let mut seen_events = Vec::new();
+    if let Some(arr) = data.get("seens").and_then(|v| v.as_array()) {
+        for item in arr {
+            let is_group = !json_str(item, "groupId").trim().is_empty();
+            let tt = if is_group {
+                ThreadType::Group
+            } else {
+                ThreadType::User
+            };
+            let ev = parse_seen_event(&config.uid, item, tt);
+            if tt != ThreadType::Group || config.self_listen || !ev.is_self {
+                seen_events.push(ev);
+            }
+        }
+    }
+    if let Some(arr) = data.get("groupSeens").and_then(|v| v.as_array()) {
+        for item in arr {
+            let ev = parse_seen_event(&config.uid, item, ThreadType::Group);
+            if config.self_listen || !ev.is_self {
+                seen_events.push(ev);
+            }
+        }
+    }
+    if !seen_events.is_empty() {
+        let _ = event_tx.send(WsEvent::SeenMessages(seen_events));
+    }
 }
 
 fn clean_ws_group_id(group_id: &str) -> Result<&str> {
@@ -2793,10 +3203,17 @@ fn has_nonzero_envelope_error(val: &serde_json::Value) -> bool {
     })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct HandshakeQueueCmds {
+    q_cmds: Vec<WsQueueCmd>,
+    ctrl_q_cmds: Vec<WsQueueCmd>,
+    bk_cmds: HashMap<String, String>,
+}
+
 fn extract_handshake_queue_cmds(
     parsed: &serde_json::Value,
     key: &str,
-) -> Option<(Vec<WsQueueCmd>, Vec<WsQueueCmd>)> {
+) -> Option<HandshakeQueueCmds> {
     let decoded_data = match parsed.get("data") {
         Some(serde_json::Value::String(raw_str)) => {
             let encrypt = parsed.get("encrypt").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
@@ -2816,17 +3233,47 @@ fn extract_handshake_queue_cmds(
 
     let source = decoded_data
         .as_ref()
-        .filter(|v| v.get("qCmds").is_some() || v.get("ctrl_qCmds").is_some())
+        .filter(|v| {
+            v.get("qCmds").is_some()
+                || v.get("ctrl_qCmds").is_some()
+                || v.get("bk_cmds").is_some()
+        })
         .or_else(|| {
-            (parsed.get("qCmds").is_some() || parsed.get("ctrl_qCmds").is_some()).then_some(parsed)
+            (parsed.get("qCmds").is_some()
+                || parsed.get("ctrl_qCmds").is_some()
+                || parsed.get("bk_cmds").is_some())
+            .then_some(parsed)
         })?;
 
     let q_cmds = parse_queue_cmd_array(source.get("qCmds"));
     let ctrl_q_cmds = parse_queue_cmd_array(source.get("ctrl_qCmds"));
-    if q_cmds.is_empty() && ctrl_q_cmds.is_empty() {
+    let bk_cmds = parse_bk_cmds_map(source.get("bk_cmds"));
+    if q_cmds.is_empty() && ctrl_q_cmds.is_empty() && bk_cmds.is_empty() {
         return None;
     }
-    Some((q_cmds, ctrl_q_cmds))
+    Some(HandshakeQueueCmds {
+        q_cmds,
+        ctrl_q_cmds,
+        bk_cmds,
+    })
+}
+
+fn parse_bk_cmds_map(val: Option<&serde_json::Value>) -> HashMap<String, String> {
+    let Some(obj) = val.and_then(|v| v.as_object()) else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::new();
+    for (k, v) in obj {
+        let key = k.trim();
+        let mapped = match v {
+            serde_json::Value::String(s) => s.trim(),
+            _ => continue,
+        };
+        if !key.is_empty() && !mapped.is_empty() {
+            out.insert(key.to_string(), mapped.to_string());
+        }
+    }
+    out
 }
 
 fn parse_queue_cmd_array(val: Option<&serde_json::Value>) -> Vec<WsQueueCmd> {
@@ -2880,6 +3327,17 @@ fn parse_non_zero_id(val: Option<&serde_json::Value>) -> Option<String> {
                 None
             }
         }
+        _ => None,
+    }
+}
+
+fn parse_reset_cursor_id(val: Option<&serde_json::Value>) -> Option<String> {
+    match val? {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        serde_json::Value::Number(n) => n.as_u64().map(|u| u.to_string()),
         _ => None,
     }
 }
@@ -3021,7 +3479,7 @@ fn parse_offline_clear_unreads(data: &serde_json::Value, cmd: u16) -> Vec<(Strin
                 .or_else(|| obj.get("is_group"))
                 .filter(|v| !v.is_null())
                 .map(|v| i32::from(json_bool_or_int(Some(v))))
-                .unwrap_or_else(|| i32::from(cmd == 511));
+                .unwrap_or_else(|| i32::from(matches!(cmd, 511 | 711)));
             Some((id_to, is_group, last_msg_id))
         })
         .collect()
@@ -3989,7 +4447,7 @@ mod tests {
                 assert_eq!(error_code, 0);
                 assert!(more);
                 assert_eq!(last_action_id.as_deref(), Some("987654"));
-                assert_eq!(queue_last_id.as_deref(), Some("987654"));
+                assert_eq!(queue_last_id, None);
                 assert_eq!(reset_last_action_id, None);
                 assert_eq!(messages.len(), 1);
                 assert_eq!(messages[0].msg_id, "300");
@@ -4061,7 +4519,7 @@ mod tests {
                 assert_eq!(error_code, 0);
                 assert!(more);
                 assert_eq!(last_action_id.as_deref(), Some("8888"));
-                assert_eq!(queue_last_id.as_deref(), Some("8888"));
+                assert_eq!(queue_last_id, None);
                 assert_eq!(reset_last_action_id, None);
                 assert_eq!(messages.len(), 1);
                 assert_eq!(messages[0].msg_id, "400");
@@ -4165,11 +4623,16 @@ mod tests {
         assert!(matches!(ev_rx.try_recv().unwrap(), WsEvent::Connected));
         assert!(matches!(ev_rx.try_recv().unwrap(), WsEvent::CipherKey(_)));
         match ev_rx.try_recv().unwrap() {
-            WsEvent::QueueCommands { q_cmds, ctrl_q_cmds } => {
+            WsEvent::QueueCommands {
+                q_cmds,
+                ctrl_q_cmds,
+                bk_cmds,
+            } => {
                 assert_eq!(q_cmds.len(), 2);
                 assert_eq!(q_cmds[0], WsQueueCmd { cmd: 510, sub_cmd: 0 });
                 assert_eq!(q_cmds[1], WsQueueCmd { cmd: 511, sub_cmd: 1 });
                 assert_eq!(ctrl_q_cmds, vec![WsQueueCmd { cmd: 610, sub_cmd: 0 }]);
+                assert!(bk_cmds.is_empty());
             }
             other => panic!("unexpected event: {other:?}"),
         }
@@ -4243,7 +4706,7 @@ mod tests {
                 assert_eq!(error_code, 0);
                 assert!(!more);
                 assert_eq!(last_action_id.as_deref(), Some("777"));
-                assert_eq!(queue_last_id.as_deref(), Some("777"));
+                assert_eq!(queue_last_id, None);
                 assert_eq!(reset_last_action_id, None);
                 assert_eq!(undos.len(), 1);
                 assert_eq!(undos[0].content.global_msg_id, "800");
@@ -8815,5 +9278,689 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn handshake_parses_bk_cmds_and_skips_empty_entries() {
+        let cfg = WsConfig {
+            uid: "10001".into(),
+            urls: vec!["wss://ws1-msg.chat.zalo.me".into()],
+            socket_settings: SocketSettings::default(),
+            self_listen: false,
+            retry_on_close: false,
+        };
+        let callbacks: UploadCallbacksMap = Arc::new(Mutex::new(HashMap::new()));
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let mut cipher_key = None;
+        let mut ping_active = false;
+        let mut dup = false;
+        let mut retries = HashMap::new();
+
+        let frame = make_frame(
+            1,
+            1,
+            1,
+            &serde_json::json!({
+                "key": "ABEiM0RVZneImaq7zN3u/w==",
+                "encrypt": 0,
+                "data": serde_json::json!({
+                    "data": {
+                        "qCmds": [{ "cmd": 510, "subCmd": 1 }],
+                        "ctrl_qCmds": [],
+                        "bk_cmds": {
+                            " 510_1 ": " 710_1 ",
+                            "511_1": "711_1",
+                            "": "710_0",
+                            "512_0": "   ",
+                            "513_0": 713
+                        }
+                    }
+                }).to_string()
+            }),
+        );
+        handle_binary_frame(
+            &frame,
+            &cfg,
+            &mut cipher_key,
+            &mut ping_active,
+            &callbacks,
+            &ev_tx,
+            &mut dup,
+            &mut retries,
+        )
+        .unwrap();
+        assert!(matches!(ev_rx.try_recv().unwrap(), WsEvent::Connected));
+        assert!(matches!(ev_rx.try_recv().unwrap(), WsEvent::CipherKey(_)));
+        match ev_rx.try_recv().unwrap() {
+            WsEvent::QueueCommands {
+                q_cmds,
+                ctrl_q_cmds,
+                bk_cmds,
+            } => {
+                assert_eq!(q_cmds, vec![WsQueueCmd { cmd: 510, sub_cmd: 1 }]);
+                assert!(ctrl_q_cmds.is_empty());
+                assert_eq!(bk_cmds.len(), 2);
+                assert_eq!(bk_cmds.get("510_1").map(String::as_str), Some("710_1"));
+                assert_eq!(bk_cmds.get("511_1").map(String::as_str), Some("711_1"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn send_get_msg_and_send_verify_msg_encode_wire_frames() {
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (stop_tx, _stop_rx) = watch::channel(false);
+        let handle = WsHandle {
+            cmd_tx,
+            stop_tx: Arc::new(stop_tx),
+            req_seq: Arc::new(AtomicU64::new(1)),
+            req_waiters: Arc::new(Mutex::new(HashMap::new())),
+        };
+
+        let queue_id = serde_json::json!({ "cmd": 510, "subCmd": 1 });
+        handle.send_get_msg(&queue_id, &[], Some("100")).unwrap();
+        assert!(cmd_rx.try_recv().is_err());
+
+        let ids = vec![WsHasMessageId {
+            action_id: " 111 ".into(),
+            msg_id: " 222 ".into(),
+        }];
+        handle.send_get_msg(&queue_id, &ids, Some("0")).unwrap();
+        match cmd_rx.try_recv().unwrap() {
+            OutgoingCommand::SendFrame {
+                version,
+                cmd,
+                sub_cmd,
+                data,
+                require_req_id,
+            } => {
+                assert_eq!((version, cmd, sub_cmd), (1, 570, 0));
+                assert!(require_req_id);
+                assert_eq!(data["queueId"], queue_id);
+                assert_eq!(data["lastId"], "1");
+                assert_eq!(
+                    data["ids"],
+                    serde_json::json!([{ "actionId": "111", "msgId": "222" }])
+                );
+            }
+            OutgoingCommand::Stop => panic!("expected SendFrame"),
+        }
+
+        handle.send_get_msg(&queue_id, &ids, Some(" 999 ")).unwrap();
+        match cmd_rx.try_recv().unwrap() {
+            OutgoingCommand::SendFrame { data, .. } => {
+                assert_eq!(data["lastId"], "999");
+            }
+            OutgoingCommand::Stop => panic!("expected SendFrame"),
+        }
+
+        handle.send_verify_msg("510_1", &[], 0).unwrap();
+        assert!(cmd_rx.try_recv().is_err());
+
+        handle
+            .send_verify_msg(" 510_1 ", &[" a1 ".into(), "".into(), "a2".into()], 2)
+            .unwrap();
+        match cmd_rx.try_recv().unwrap() {
+            OutgoingCommand::SendFrame {
+                version,
+                cmd,
+                sub_cmd,
+                data,
+                require_req_id,
+            } => {
+                assert_eq!((version, cmd, sub_cmd), (1, 532, 0));
+                assert!(require_req_id);
+                assert_eq!(data["nretry"], 2);
+                assert_eq!(data["queueName"], "510_1");
+                assert_eq!(
+                    data["ids"],
+                    serde_json::json!([{ "actionId": "a1" }, { "actionId": "a2" }])
+                );
+            }
+            OutgoingCommand::Stop => panic!("expected SendFrame"),
+        }
+    }
+
+    #[test]
+    fn realtime_sub1_receipts_and_unreads_emit_queue_status_710_711() {
+        let cfg = WsConfig {
+            uid: "10001".into(),
+            urls: vec!["wss://ws1-msg.chat.zalo.me".into()],
+            socket_settings: SocketSettings::default(),
+            self_listen: false,
+            retry_on_close: false,
+        };
+        let callbacks: UploadCallbacksMap = Arc::new(Mutex::new(HashMap::new()));
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let mut cipher_key = None;
+        let mut ping_active = false;
+        let mut dup = false;
+        let mut retries = HashMap::new();
+
+        let frames = [
+            make_frame(
+                1,
+                501,
+                1,
+                &serde_json::json!({
+                    "encrypt": 0,
+                    "data": serde_json::json!({
+                        "data": {
+                            "msgs": [{
+                                "msgId": "11",
+                                "cliMsgId": "11",
+                                "msgType": "webchat",
+                                "uidFrom": "20002",
+                                "idTo": "0",
+                                "ts": 1700000001,
+                                "content": "sub1 dm"
+                            }],
+                            "queueStatus": { "710_1": { "lastId": "7101" } }
+                        }
+                    }).to_string()
+                }),
+            ),
+            make_frame(
+                1,
+                521,
+                1,
+                &serde_json::json!({
+                    "encrypt": 0,
+                    "data": serde_json::json!({
+                        "data": {
+                            "groupMsgs": [{
+                                "msgId": "12",
+                                "cliMsgId": "12",
+                                "msgType": "webchat",
+                                "uidFrom": "30003",
+                                "idTo": "90001",
+                                "ts": 1700000002,
+                                "content": "sub1 grp"
+                            }],
+                            "queueStatus": { "711_1": { "lastId": "7111" } }
+                        }
+                    }).to_string()
+                }),
+            ),
+            make_frame(
+                1,
+                502,
+                1,
+                &serde_json::json!({
+                    "encrypt": 0,
+                    "data": serde_json::json!({
+                        "data": {
+                            "delivereds": [{ "msgId": "11", "deliveredUids": ["20002"] }],
+                            "queueStatus": { "510_1": { "lastId": "5102" } }
+                        }
+                    }).to_string()
+                }),
+            ),
+            make_frame(
+                1,
+                522,
+                1,
+                &serde_json::json!({
+                    "encrypt": 0,
+                    "data": serde_json::json!({
+                        "data": {
+                            "groupSeens": [{ "msgId": "12", "groupId": "90001", "seenUids": ["30003"] }],
+                            "queueStatus": { "511_1": { "lastId": "5112" } }
+                        }
+                    }).to_string()
+                }),
+            ),
+            make_frame(
+                1,
+                504,
+                0,
+                &serde_json::json!({
+                    "encrypt": 0,
+                    "data": serde_json::json!({
+                        "data": {
+                            "clearUnreads": ["20002"],
+                            "queueStatus": { "501_0": { "lastId": "5041" } }
+                        }
+                    }).to_string()
+                }),
+            ),
+            make_frame(
+                1,
+                524,
+                0,
+                &serde_json::json!({
+                    "encrypt": 0,
+                    "data": serde_json::json!({
+                        "data": {
+                            "grids": ["90001"],
+                            "queueStatus": { "521_0": { "lastId": "5241" } }
+                        }
+                    }).to_string()
+                }),
+            ),
+        ];
+
+        for frame in &frames {
+            handle_binary_frame(
+                frame,
+                &cfg,
+                &mut cipher_key,
+                &mut ping_active,
+                &callbacks,
+                &ev_tx,
+                &mut dup,
+                &mut retries,
+            )
+            .unwrap();
+        }
+
+        assert!(matches!(ev_rx.try_recv().unwrap(), WsEvent::Message(m) if m.msg_id == "11"));
+        assert!(matches!(
+            ev_rx.try_recv().unwrap(),
+            WsEvent::QueueStatusUpdated { cmd: 710, sub_cmd: 1, last_id: Some(ref id), .. } if id == "7101"
+        ));
+        assert!(matches!(ev_rx.try_recv().unwrap(), WsEvent::Message(m) if m.msg_id == "12"));
+        assert!(matches!(
+            ev_rx.try_recv().unwrap(),
+            WsEvent::QueueStatusUpdated { cmd: 711, sub_cmd: 1, last_id: Some(ref id), .. } if id == "7111"
+        ));
+        assert!(matches!(ev_rx.try_recv().unwrap(), WsEvent::DeliveredMessages(_)));
+        assert!(matches!(
+            ev_rx.try_recv().unwrap(),
+            WsEvent::QueueStatusUpdated { cmd: 510, sub_cmd: 1, last_id: Some(ref id), .. } if id == "5102"
+        ));
+        assert!(matches!(ev_rx.try_recv().unwrap(), WsEvent::SeenMessages(_)));
+        assert!(matches!(
+            ev_rx.try_recv().unwrap(),
+            WsEvent::QueueStatusUpdated { cmd: 511, sub_cmd: 1, last_id: Some(ref id), .. } if id == "5112"
+        ));
+        assert!(matches!(
+            ev_rx.try_recv().unwrap(),
+            WsEvent::ControlSync(ControlSyncEvent::UnreadsCleared { thread_type: ThreadType::User, .. })
+        ));
+        assert!(matches!(
+            ev_rx.try_recv().unwrap(),
+            WsEvent::QueueStatusUpdated { cmd: 501, sub_cmd: 0, last_id: Some(ref id), .. } if id == "5041"
+        ));
+        assert!(matches!(
+            ev_rx.try_recv().unwrap(),
+            WsEvent::ControlSync(ControlSyncEvent::UnreadsCleared { thread_type: ThreadType::Group, .. })
+        ));
+        assert!(matches!(
+            ev_rx.try_recv().unwrap(),
+            WsEvent::QueueStatusUpdated { cmd: 521, sub_cmd: 0, last_id: Some(ref id), .. } if id == "5241"
+        ));
+        assert!(ev_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn backup_offline_710_711_mixed_arrays_zero_reset_and_533_570_534_532() {
+        let cfg = WsConfig {
+            uid: "10001".into(),
+            urls: vec!["wss://ws1-msg.chat.zalo.me".into()],
+            socket_settings: SocketSettings::default(),
+            self_listen: false,
+            retry_on_close: false,
+        };
+        let callbacks: UploadCallbacksMap = Arc::new(Mutex::new(HashMap::new()));
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let mut cipher_key = None;
+        let mut ping_active = false;
+        let mut dup = false;
+        let mut retries = HashMap::new();
+
+        let frame_711 = make_frame(
+            1,
+            711,
+            1,
+            &serde_json::json!({
+                "encrypt": 0,
+                "data": serde_json::json!({
+                    "data": {
+                        "more": true,
+                        "lastActionId": "444",
+                        "resetLastActionId": "0",
+                        "msgs": [{
+                            "msgId": "21",
+                            "cliMsgId": "21",
+                            "msgType": "webchat",
+                            "uidFrom": "20002",
+                            "idTo": "0",
+                            "ts": 1700000010,
+                            "content": "Mixed dm"
+                        }],
+                        "pageMsgs": [{
+                            "msgId": "22",
+                            "cliMsgId": "22",
+                            "msgType": "webchat",
+                            "uidFrom": "88001",
+                            "idTo": "0",
+                            "ts": 1700000011,
+                            "content": "Mixed oa"
+                        }],
+                        "groupMsgs": [{
+                            "msgId": "23",
+                            "cliMsgId": "23",
+                            "msgType": "webchat",
+                            "uidFrom": "30003",
+                            "idTo": "90001",
+                            "ts": 1700000012,
+                            "content": "Mixed grp"
+                        }],
+                        "clearUnreads": [{ "idTo": "90001", "lastMsgId": "23" }]
+                    }
+                }).to_string()
+            }),
+        );
+        handle_binary_frame(
+            &frame_711,
+            &cfg,
+            &mut cipher_key,
+            &mut ping_active,
+            &callbacks,
+            &ev_tx,
+            &mut dup,
+            &mut retries,
+        )
+        .unwrap();
+        match ev_rx.try_recv().unwrap() {
+            WsEvent::OldMessagesPage {
+                thread_type,
+                cmd,
+                sub_cmd,
+                messages,
+                last_action_id,
+                queue_last_id,
+                reset_last_action_id,
+                oa_thread_ids,
+                clear_unreads,
+                ..
+            } => {
+                assert_eq!(thread_type, ThreadType::Group);
+                assert_eq!((cmd, sub_cmd), (711, 1));
+                assert_eq!(messages.len(), 3);
+                assert_eq!(messages[0].thread_type, ThreadType::User);
+                assert_eq!(messages[1].thread_type, ThreadType::User);
+                assert_eq!(messages[2].thread_type, ThreadType::Group);
+                assert_eq!(oa_thread_ids, vec!["88001"]);
+                assert_eq!(last_action_id.as_deref(), Some("444"));
+                assert_eq!(queue_last_id, None);
+                assert_eq!(reset_last_action_id.as_deref(), Some("0"));
+                assert_eq!(clear_unreads, vec![("90001".to_string(), 1, "23".to_string())]);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let frame_533 = make_frame(
+            1,
+            533,
+            0,
+            &serde_json::json!({
+                "encrypt": 0,
+                "data": serde_json::json!({
+                    "data": {
+                        "queueId": { "cmd": 511, "subCmd": 0 },
+                        "ids": [
+                            { "actionId": 801, "msgId": "901" },
+                            { "actionId": "", "msgId": "" },
+                            { "actionId": "802", "msgId": 902 }
+                        ]
+                    }
+                }).to_string()
+            }),
+        );
+        handle_binary_frame(
+            &frame_533,
+            &cfg,
+            &mut cipher_key,
+            &mut ping_active,
+            &callbacks,
+            &ev_tx,
+            &mut dup,
+            &mut retries,
+        )
+        .unwrap();
+        match ev_rx.try_recv().unwrap() {
+            WsEvent::HasMessages {
+                queue_id,
+                cmd,
+                sub_cmd,
+                ids,
+            } => {
+                assert_eq!(queue_id, serde_json::json!({ "cmd": 511, "subCmd": 0 }));
+                assert_eq!((cmd, sub_cmd), (511, 0));
+                assert_eq!(
+                    ids,
+                    vec![
+                        WsHasMessageId { action_id: "801".into(), msg_id: "901".into() },
+                        WsHasMessageId { action_id: "802".into(), msg_id: "902".into() },
+                    ]
+                );
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let frame_570 = make_frame(
+            1,
+            570,
+            0,
+            &serde_json::json!({
+                "encrypt": 0,
+                "data": serde_json::json!({
+                    "data": {
+                        "msgs": [{
+                            "msgId": "901",
+                            "cliMsgId": "901",
+                            "msgType": "webchat",
+                            "uidFrom": "20002",
+                            "idTo": "0",
+                            "ts": 1700000020,
+                            "content": "Missed user msg"
+                        }],
+                        "groupMsgs": [{
+                            "msgId": "902",
+                            "cliMsgId": "902",
+                            "msgType": "webchat",
+                            "uidFrom": "30003",
+                            "idTo": "90001",
+                            "ts": 1700000021,
+                            "content": "Missed grp msg"
+                        }],
+                        "clearUnreads": [
+                            { "idTo": "20002", "lastMsgId": "901", "isGroup": 0 },
+                            { "idTo": "90001", "lastMsgId": "902", "isGroup": 1 },
+                            { "idTo": "20009", "lastMsgId": "0", "isGroup": 0 }
+                        ],
+                        "delivereds": [{ "msgId": "901", "deliveredUids": ["20002"] }],
+                        "seens": [{ "msgId": "902", "groupId": "90001", "seenUids": ["30003"] }],
+                        "queueStatus": { "710_1": { "lastId": "8801" } }
+                    }
+                }).to_string()
+            }),
+        );
+        handle_binary_frame(
+            &frame_570,
+            &cfg,
+            &mut cipher_key,
+            &mut ping_active,
+            &callbacks,
+            &ev_tx,
+            &mut dup,
+            &mut retries,
+        )
+        .unwrap();
+        assert!(matches!(ev_rx.try_recv().unwrap(), WsEvent::Message(m) if m.msg_id == "901"));
+        assert!(matches!(ev_rx.try_recv().unwrap(), WsEvent::Message(m) if m.msg_id == "902"));
+        assert!(matches!(
+            ev_rx.try_recv().unwrap(),
+            WsEvent::ControlSync(ControlSyncEvent::UnreadsCleared {
+                thread_type: ThreadType::User,
+                thread_ids,
+            }) if thread_ids == vec!["20002"]
+        ));
+        assert!(matches!(
+            ev_rx.try_recv().unwrap(),
+            WsEvent::ControlSync(ControlSyncEvent::UnreadsCleared {
+                thread_type: ThreadType::Group,
+                thread_ids,
+            }) if thread_ids == vec!["90001"]
+        ));
+        assert!(matches!(ev_rx.try_recv().unwrap(), WsEvent::DeliveredMessages(_)));
+        assert!(matches!(ev_rx.try_recv().unwrap(), WsEvent::SeenMessages(_)));
+        assert!(matches!(
+            ev_rx.try_recv().unwrap(),
+            WsEvent::QueueStatusUpdated { cmd: 710, sub_cmd: 1, last_id: Some(ref id), .. } if id == "8801"
+        ));
+
+        let frame_534 = make_frame(
+            1,
+            534,
+            0,
+            &serde_json::json!({
+                "encrypt": 0,
+                "data": serde_json::json!({
+                    "data": {
+                        "pageMsgs": [{
+                            "msgId": "903",
+                            "cliMsgId": "903",
+                            "msgType": "webchat",
+                            "uidFrom": "88001",
+                            "idTo": "0",
+                            "ts": 1700000022,
+                            "content": "Pushed missed OA"
+                        }]
+                    }
+                }).to_string()
+            }),
+        );
+        handle_binary_frame(
+            &frame_534,
+            &cfg,
+            &mut cipher_key,
+            &mut ping_active,
+            &callbacks,
+            &ev_tx,
+            &mut dup,
+            &mut retries,
+        )
+        .unwrap();
+        assert!(matches!(ev_rx.try_recv().unwrap(), WsEvent::Message(m) if m.msg_id == "903"));
+
+        for err_val in [0i64, 1, -1] {
+            let frame_532 = make_frame(
+                1,
+                532,
+                0,
+                &serde_json::json!({
+                    "encrypt": 0,
+                    "data": serde_json::json!({ "error": err_val }).to_string()
+                }),
+            );
+            handle_binary_frame(
+                &frame_532,
+                &cfg,
+                &mut cipher_key,
+                &mut ping_active,
+                &callbacks,
+                &ev_tx,
+                &mut dup,
+                &mut retries,
+            )
+            .unwrap();
+        }
+        assert!(ev_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn e2ee_handlers_extract_queue_status_cursors() {
+        let cfg = WsConfig {
+            uid: "10001".into(),
+            urls: vec!["wss://ws1-msg.chat.zalo.me".into()],
+            socket_settings: SocketSettings::default(),
+            self_listen: false,
+            retry_on_close: false,
+        };
+        let callbacks: UploadCallbacksMap = Arc::new(Mutex::new(HashMap::new()));
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let mut cipher_key = None;
+        let mut ping_active = false;
+        let mut dup = false;
+        let mut retries = HashMap::new();
+
+        let frame_515 = make_frame(
+            1,
+            515,
+            1,
+            &serde_json::json!({
+                "encrypt": 0,
+                "data": serde_json::json!({
+                    "data": {
+                        "more": false,
+                        "lastActionId": "100",
+                        "queueStatus": { "515_1": { "lastId": "550" } },
+                        "msgs": []
+                    }
+                }).to_string()
+            }),
+        );
+        let frame_558 = make_frame(
+            1,
+            558,
+            0,
+            &serde_json::json!({
+                "encrypt": 0,
+                "data": serde_json::json!({
+                    "data": {
+                        "more": true,
+                        "queueStatus": { "558_0": { "lastId": "660" } },
+                        "delivereds": []
+                    }
+                }).to_string()
+            }),
+        );
+        let frame_516 = make_frame(
+            1,
+            516,
+            1,
+            &serde_json::json!({
+                "encrypt": 0,
+                "data": serde_json::json!({
+                    "data": {
+                        "more": false,
+                        "queueStatus": { "516_1": { "lastId": "770" } },
+                        "eesession": []
+                    }
+                }).to_string()
+            }),
+        );
+
+        for frame in [&frame_515, &frame_558, &frame_516] {
+            handle_binary_frame(
+                frame,
+                &cfg,
+                &mut cipher_key,
+                &mut ping_active,
+                &callbacks,
+                &ev_tx,
+                &mut dup,
+                &mut retries,
+            )
+            .unwrap();
+        }
+
+        assert!(matches!(
+            ev_rx.try_recv().unwrap(),
+            WsEvent::E2eeMessages { cmd: 515, last_action_id: Some(ref id), .. } if id == "550"
+        ));
+        assert!(matches!(
+            ev_rx.try_recv().unwrap(),
+            WsEvent::E2eeDeliveryAcks { cmd: 558, last_action_id: Some(ref id), .. } if id == "660"
+        ));
+        assert!(matches!(
+            ev_rx.try_recv().unwrap(),
+            WsEvent::E2eeControlSessions { cmd: 516, last_action_id: Some(ref id), .. } if id == "770"
+        ));
+        assert!(ev_rx.try_recv().is_err());
     }
 }

@@ -282,6 +282,7 @@ struct E2eeMemoryCache {
     sent_group_order: VecDeque<(String, i64)>,
     next_opk_offset: u32,
     offline_cursors: HashMap<(u16, u8), String>,
+    ack_delete_page_counts: HashMap<(u16, u8), u8>,
 }
 
 impl E2eeMemoryCache {
@@ -298,6 +299,7 @@ impl E2eeMemoryCache {
         self.sent_group_order.clear();
         self.next_opk_offset = 0;
         self.offline_cursors.clear();
+        self.ack_delete_page_counts.clear();
     }
 
     fn shrink_to_fit(&mut self) {
@@ -306,6 +308,7 @@ impl E2eeMemoryCache {
         self.sent_group_messages.shrink_to_fit();
         self.sent_group_order.shrink_to_fit();
         self.offline_cursors.shrink_to_fit();
+        self.ack_delete_page_counts.shrink_to_fit();
     }
 
     fn insert_sent(&mut self, entry: CachedSentMessage, now_ms: i64) {
@@ -700,11 +703,26 @@ impl E2eeService {
         matches!(cmd, 513 | 514 | 515 | 516 | 517 | 518 | 519 | 713 | 715)
     }
 
+    fn load_offline_queue_cursor(&self, cmd: u16, sub_cmd: u8) -> Option<String> {
+        if matches!(cmd, 518 | 519) {
+            None
+        } else {
+            self.inner
+                .db
+                .get_kv(&format!("ws_q_{cmd}_{sub_cmd}"))
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && s != "0")
+        }
+    }
+
     /// Requests the initial page for platform-specific and group E2EE offline queues advertised by the server.
     pub fn sync_advertised_offline_queues(&self, server_queues: &[(u16, u8)]) -> Result<usize> {
         {
             let mut cache = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
             cache.offline_cursors.clear();
+            cache.ack_delete_page_counts.clear();
         }
         let [msg_cmd, extra_msg_cmd, ctrl_cmd] = self.offline_queue_commands();
         let mut selected: Vec<(u16, u8)> = Vec::new();
@@ -734,17 +752,7 @@ impl E2eeService {
         let mut sent = 0usize;
         let mut last_err: Option<ZaloError> = None;
         for &(cmd, sub_cmd) in &selected {
-            let cursor = if matches!(cmd, 518 | 519) {
-                None
-            } else {
-                self.inner
-                    .db
-                    .get_kv(&format!("ws_q_{cmd}_{sub_cmd}"))
-                    .ok()
-                    .flatten()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty() && s != "0")
-            };
+            let cursor = self.load_offline_queue_cursor(cmd, sub_cmd);
             match ws.request_offline_queue(cmd, sub_cmd, true, cursor.as_deref()) {
                 Ok(()) => {
                     sent += 1;
@@ -776,16 +784,18 @@ impl E2eeService {
     }
 
     /// Requests the initial page for all platform-specific E2EE offline queues (`513/713/516` or
-    /// `515/715/517`) plus delivery ACK queue `518`.
+    /// `515/715/517`), group E2EE queue `514`, and delivery ACK queues `518`/`519`.
     pub fn sync_offline_queues(&self) -> Result<()> {
         {
             let mut cache = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
             cache.offline_cursors.clear();
+            cache.ack_delete_page_counts.clear();
         }
         let [msg_cmd, extra_msg_cmd, ctrl_cmd] = self.offline_queue_commands();
         let ws = self.ws();
-        for cmd in [ctrl_cmd, msg_cmd, extra_msg_cmd, 518] {
-            ws.request_offline_queue(cmd, 0, true, None)?;
+        for cmd in [ctrl_cmd, msg_cmd, extra_msg_cmd, 514, 518, 519] {
+            let cursor = self.load_offline_queue_cursor(cmd, 0);
+            ws.request_offline_queue(cmd, 0, true, cursor.as_deref())?;
         }
         Ok(())
     }
@@ -817,11 +827,37 @@ impl E2eeService {
         last_action_id: Option<&str>,
         persist_cursor_now: bool,
     ) -> Result<bool> {
+        let cursor_key = (cmd, sub_cmd);
+        if matches!(cmd, 518 | 519) {
+            if !more {
+                let mut cache = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
+                cache.ack_delete_page_counts.remove(&cursor_key);
+                cache.offline_cursors.remove(&cursor_key);
+                return Ok(false);
+            }
+            {
+                let mut cache = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
+                let count = cache.ack_delete_page_counts.entry(cursor_key).or_insert(0);
+                if *count >= 50 {
+                    cache.ack_delete_page_counts.remove(&cursor_key);
+                    tracing::warn!(
+                        cmd,
+                        sub_cmd,
+                        max_pages = 50,
+                        "E2EE ACK-delete offline queue hit max follow-up pages; stopping pagination"
+                    );
+                    return Ok(false);
+                }
+                *count += 1;
+            }
+            self.ws()
+                .request_offline_queue(cmd, sub_cmd, false, Some("1"))?;
+            return Ok(true);
+        }
         let trimmed_cursor = normalize_offline_cursor(last_action_id);
         if persist_cursor_now {
             self.commit_offline_queue_cursor(cmd, sub_cmd, trimmed_cursor);
         }
-        let cursor_key = (cmd, sub_cmd);
         if !more {
             let mut cache = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
             cache.offline_cursors.remove(&cursor_key);
@@ -12938,5 +12974,156 @@ mod tests {
             pc_sync_order,
             vec![(516, 0), (513, 0), (713, 0), (514, 0), (519, 0)]
         );
+    }
+
+    #[tokio::test]
+    async fn ack_delete_offline_queues_518_519_paginate_up_to_50_pages_and_reset() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<(u16, u8, serde_json::Value)>::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 4096];
+            let n = sock.read(&mut req_buf).await.unwrap();
+            let req = String::from_utf8_lossy(&req_buf[..n]).to_string();
+            let ws_key = req
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_string())
+                })
+                .unwrap();
+            let accept = sha1_ws_accept(&ws_key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+
+            let key_frame =
+                zalo_proto::ws::encode_ws_frame(1, 1, 1, &serde_json::json!({ "key": "k" }))
+                    .unwrap();
+            write_mock_ws_binary(&mut sock, &key_frame).await;
+
+            loop {
+                let Some((opcode, payload)) = read_mock_ws_frame(&mut sock).await else {
+                    break;
+                };
+                if opcode == 0x8 {
+                    break;
+                }
+                if opcode == 0x2 && payload.len() >= 4 {
+                    let cmd = u16::from_le_bytes([payload[1], payload[2]]);
+                    let sub_cmd = payload[3];
+                    if cmd != 2 {
+                        let body: serde_json::Value =
+                            serde_json::from_slice(&payload[4..]).unwrap_or_default();
+                        captured_srv.lock().unwrap().push((cmd, sub_cmd, body));
+                    }
+                    if captured_srv.lock().unwrap().len() >= 61 {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let db = ZaloDb::open_in_memory().unwrap();
+        db.set_kv("ws_q_513_0", "111").unwrap();
+        db.set_kv("ws_q_514_0", "222").unwrap();
+        db.set_kv("ws_q_518_0", "999").unwrap();
+        db.set_kv("ws_q_519_0", "888").unwrap();
+        let client = test_client_for_uid("111111", "http://127.0.0.1:1", DESKTOP_WIN_API_TYPE);
+        let ws = test_ws_handle_with_url(&client, &format!("ws://{addr}/ws"));
+        let svc = E2eeService::new(db.clone(), client, ws.clone());
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        svc.sync_offline_queues().unwrap();
+
+        for page in 1..=50 {
+            let arg = if page % 2 == 0 { None } else { Some("same-cursor") };
+            assert!(
+                svc.request_next_offline_page(518, 0, true, arg).unwrap(),
+                "518 page {page} should paginate"
+            );
+        }
+        assert!(
+            !svc.request_next_offline_page(518, 0, true, Some("same-cursor"))
+                .unwrap(),
+            "518 page 51 must stop"
+        );
+        assert!(
+            !svc.inner
+                .cache
+                .lock()
+                .unwrap()
+                .ack_delete_page_counts
+                .contains_key(&(518, 0))
+        );
+
+        assert!(svc.request_next_offline_page(519, 0, true, None).unwrap());
+        assert!(svc.request_next_offline_page(519, 0, true, Some("1")).unwrap());
+        assert_eq!(
+            svc.inner
+                .cache
+                .lock()
+                .unwrap()
+                .ack_delete_page_counts
+                .get(&(519, 0))
+                .copied(),
+            Some(2)
+        );
+        assert!(!svc.request_next_offline_page(519, 0, false, Some("1")).unwrap());
+        assert!(
+            !svc.inner
+                .cache
+                .lock()
+                .unwrap()
+                .ack_delete_page_counts
+                .contains_key(&(519, 0))
+        );
+
+        for _ in 0..3 {
+            assert!(svc.request_next_offline_page(519, 0, true, None).unwrap());
+        }
+        assert_eq!(
+            svc.inner
+                .cache
+                .lock()
+                .unwrap()
+                .ack_delete_page_counts
+                .get(&(519, 0))
+                .copied(),
+            Some(3)
+        );
+
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), srv).await;
+        ws.stop();
+
+        let frames = captured.lock().unwrap().clone();
+        assert_eq!(frames.len(), 61);
+        let init_cmds: Vec<(u16, u8)> = frames[..6].iter().map(|(c, s, _)| (*c, *s)).collect();
+        assert_eq!(
+            init_cmds,
+            vec![(516, 0), (513, 0), (713, 0), (514, 0), (518, 0), (519, 0)]
+        );
+        assert_eq!(frames[1].2["lastId"], "111");
+        assert_eq!(frames[3].2["lastId"], "222");
+        assert_eq!(frames[4].2["lastId"], 1);
+        assert_eq!(frames[5].2["lastId"], 1);
+
+        for frame in &frames[6..56] {
+            assert_eq!((frame.0, frame.1), (518, 0));
+            assert_eq!(frame.2["first"], false);
+            assert_eq!(frame.2["lastId"], "1");
+        }
+        for frame in &frames[56..61] {
+            assert_eq!((frame.0, frame.1), (519, 0));
+            assert_eq!(frame.2["first"], false);
+            assert_eq!(frame.2["lastId"], "1");
+        }
     }
 }

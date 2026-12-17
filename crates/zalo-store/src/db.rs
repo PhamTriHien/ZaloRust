@@ -425,6 +425,20 @@ const INSERT_CONVERSATION_IF_MISSING_SQL: &str = "
     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
 ";
 
+const UPSERT_CONVERSATION_METADATA_SQL: &str = "
+    INSERT INTO conversations (
+        thread_id, thread_type, title, avatar,
+        last_msg_id, last_msg_preview, last_msg_sender, last_msg_ts,
+        unread_count, is_pinned, is_muted, is_cloud, labels_json, updated_at,
+        is_hidden, is_archived, auto_delete_ttl, unread_mentions, last_msg_sender_uid
+    ) VALUES (?1, ?2, ?3, ?4, '', '', '', 0, 0, 0, 0, ?5, '[]', ?6, 0, 0, 0, 0, '')
+    ON CONFLICT(thread_id, thread_type) DO UPDATE SET
+        title = CASE WHEN excluded.title != '' THEN excluded.title ELSE conversations.title END,
+        avatar = CASE WHEN excluded.avatar != '' THEN excluded.avatar ELSE conversations.avatar END,
+        is_cloud = MAX(conversations.is_cloud, excluded.is_cloud),
+        updated_at = excluded.updated_at
+";
+
 const UPSERT_QUICK_MESSAGE_SQL: &str = "
     INSERT INTO quick_messages (id, keyword, message, msg_type, updated_at, media_json)
     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -1812,6 +1826,60 @@ impl ZaloDb {
         Ok(changed > 0)
     }
 
+    /// Inserts a conversation or updates only `title`, `avatar`, `is_cloud`, and `updated_at` on conflict,
+    /// never overwriting existing `last_msg_*` previews, unread counts, or local flags.
+    pub fn upsert_conversation_metadata(
+        &self,
+        thread_id: &str,
+        thread_type: i32,
+        title: &str,
+        avatar: &str,
+        is_cloud: bool,
+        updated_at: i64,
+    ) -> Result<()> {
+        if thread_id.trim().is_empty() {
+            return Ok(());
+        }
+        let conn = self.lock()?;
+        conn.execute(
+            UPSERT_CONVERSATION_METADATA_SQL,
+            params![
+                thread_id,
+                thread_type,
+                title,
+                avatar,
+                i32::from(is_cloud),
+                updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Updates non-empty `title`, non-empty `avatar`, and `updated_at` on an existing conversation row,
+    /// returning `true` when updated and never inserting a missing row or overwriting previews/unread/flags.
+    pub fn update_conversation_metadata_if_exists(
+        &self,
+        thread_id: &str,
+        thread_type: i32,
+        title: &str,
+        avatar: &str,
+        updated_at: i64,
+    ) -> Result<bool> {
+        if thread_id.trim().is_empty() {
+            return Ok(false);
+        }
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE conversations \
+             SET title = CASE WHEN ?3 != '' THEN ?3 ELSE title END, \
+                 avatar = CASE WHEN ?4 != '' THEN ?4 ELSE avatar END, \
+                 updated_at = ?5 \
+             WHERE thread_id = ?1 AND thread_type = ?2",
+            params![thread_id, thread_type, title, avatar, updated_at],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// Ensures a conversation row exists without clobbering existing title or local flags.
     pub fn ensure_conversation_exists(
         &self,
@@ -2997,6 +3065,26 @@ impl ZaloDb {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         Ok((oldest_ts, usize::try_from(cnt.max(0)).unwrap_or(0)))
+    }
+
+    /// Returns the newest message timestamp (`MAX(ts)`) for a thread among non-deleted,
+    /// non-preload (`raw_cmd != 122`) messages, or `None` when none match.
+    pub fn get_latest_non_preview_message_ts(
+        &self,
+        thread_id: &str,
+        thread_type: i32,
+    ) -> Result<Option<i64>> {
+        if thread_id.trim().is_empty() {
+            return Ok(None);
+        }
+        let conn = self.lock()?;
+        let max_ts: Option<i64> = conn.query_row(
+            "SELECT MAX(ts) FROM messages \
+             WHERE thread_id = ?1 AND thread_type = ?2 AND is_deleted = 0 AND raw_cmd != 122",
+            params![thread_id, thread_type],
+            |row| row.get(0),
+        )?;
+        Ok(max_ts)
     }
 
     /// Returns the oldest non-deleted, non-empty/non-zero ASCII-numeric server `msg_id` for a thread (`ORDER BY ts ASC, id ASC LIMIT 1`).
@@ -4296,6 +4384,33 @@ impl ZaloDb {
         refresh_conversation_last_preview_tx(&tx, thread_id, thread_type)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Recomputes `last_msg_*` preview fields for every conversation that has a non-deleted
+    /// message newer than `conversations.last_msg_ts`, returning the number of repaired rows.
+    pub fn reconcile_stale_conversation_previews(&self) -> Result<usize> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let stale: Vec<(String, i32)> = {
+            let mut stmt = tx.prepare(
+                "SELECT c.thread_id, c.thread_type \
+                 FROM conversations c \
+                 WHERE EXISTS ( \
+                     SELECT 1 FROM messages m \
+                     WHERE m.thread_id = c.thread_id \
+                       AND m.thread_type = c.thread_type \
+                       AND m.is_deleted = 0 \
+                       AND m.ts > c.last_msg_ts \
+                 )",
+            )?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            collect_rows(rows)?
+        };
+        for (tid, ttype) in &stale {
+            refresh_conversation_last_preview_tx(&tx, tid, *ttype)?;
+        }
+        tx.commit()?;
+        Ok(stale.len())
     }
 
     /// Inserts or updates cached sticker metadata entries.
@@ -21009,6 +21124,363 @@ mod tests {
             db.find_message_by_url_global("https://f20-zpc.zdn.vn/nested/img_999%_test.jpg")
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn upsert_conversation_metadata_preserves_previews_unread_and_flags() {
+        let db = ZaloDb::open_in_memory().expect("open memory db");
+
+        db.upsert_conversation_metadata("   ", thread_type::USER, "Ignored", "https://a.jpg", false, 100)
+            .unwrap();
+        assert!(db.list_conversations().unwrap().is_empty());
+
+        db.upsert_conversation_metadata(
+            "u_meta_new",
+            thread_type::USER,
+            "New Contact",
+            "https://cdn.example/new.jpg",
+            false,
+            1_000,
+        )
+        .unwrap();
+        let inserted = db
+            .get_conversation("u_meta_new", thread_type::USER)
+            .unwrap()
+            .unwrap();
+        assert_eq!(inserted.title, "New Contact");
+        assert_eq!(inserted.avatar, "https://cdn.example/new.jpg");
+        assert!(!inserted.is_cloud);
+        assert_eq!(inserted.updated_at, 1_000);
+        assert_eq!(inserted.last_msg_id, "");
+        assert_eq!(inserted.last_msg_preview, "");
+        assert_eq!(inserted.last_msg_ts, 0);
+        assert_eq!(inserted.unread_count, 0);
+        assert_eq!(inserted.labels_json, "[]");
+
+        let seeded = DbConversation {
+            thread_id: "u_meta_keep".to_string(),
+            thread_type: thread_type::USER,
+            title: "Original Name".to_string(),
+            avatar: "https://cdn.example/orig.jpg".to_string(),
+            last_msg_id: "msg_99".to_string(),
+            last_msg_preview: "Existing preview".to_string(),
+            last_msg_sender: "Alice".to_string(),
+            last_msg_ts: 9_000,
+            unread_count: 4,
+            is_pinned: true,
+            is_muted: true,
+            is_cloud: true,
+            labels_json: r#"["work"]"#.to_string(),
+            updated_at: 9_500,
+            is_hidden: true,
+            is_archived: true,
+            auto_delete_ttl: 7_200,
+            unread_mentions: 3,
+            last_msg_sender_uid: "u_sender".to_string(),
+        };
+        db.upsert_conversation(&seeded).unwrap();
+
+        db.upsert_conversation_metadata(
+            "u_meta_keep",
+            thread_type::USER,
+            "Updated Name",
+            "",
+            false,
+            12_000,
+        )
+        .unwrap();
+        let after_title_update = db
+            .get_conversation("u_meta_keep", thread_type::USER)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_title_update.title, "Updated Name");
+        assert_eq!(after_title_update.avatar, "https://cdn.example/orig.jpg");
+        assert!(after_title_update.is_cloud);
+        assert_eq!(after_title_update.updated_at, 12_000);
+        assert_eq!(after_title_update.last_msg_id, "msg_99");
+        assert_eq!(after_title_update.last_msg_preview, "Existing preview");
+        assert_eq!(after_title_update.last_msg_sender, "Alice");
+        assert_eq!(after_title_update.last_msg_sender_uid, "u_sender");
+        assert_eq!(after_title_update.last_msg_ts, 9_000);
+        assert_eq!(after_title_update.unread_count, 4);
+        assert_eq!(after_title_update.unread_mentions, 3);
+        assert!(after_title_update.is_pinned);
+        assert!(after_title_update.is_muted);
+        assert_eq!(after_title_update.labels_json, r#"["work"]"#);
+        assert!(after_title_update.is_hidden);
+        assert!(after_title_update.is_archived);
+        assert_eq!(after_title_update.auto_delete_ttl, 7_200);
+
+        db.upsert_conversation_metadata(
+            "u_meta_keep",
+            thread_type::USER,
+            "",
+            "https://cdn.example/updated.jpg",
+            false,
+            13_000,
+        )
+        .unwrap();
+        let after_avatar_update = db
+            .get_conversation("u_meta_keep", thread_type::USER)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_avatar_update.title, "Updated Name");
+        assert_eq!(after_avatar_update.avatar, "https://cdn.example/updated.jpg");
+        assert_eq!(after_avatar_update.updated_at, 13_000);
+
+        db.upsert_conversation_metadata(
+            "u_meta_new",
+            thread_type::USER,
+            "",
+            "",
+            true,
+            2_000,
+        )
+        .unwrap();
+        let upgraded_cloud = db
+            .get_conversation("u_meta_new", thread_type::USER)
+            .unwrap()
+            .unwrap();
+        assert_eq!(upgraded_cloud.title, "New Contact");
+        assert_eq!(upgraded_cloud.avatar, "https://cdn.example/new.jpg");
+        assert!(upgraded_cloud.is_cloud);
+        assert_eq!(upgraded_cloud.updated_at, 2_000);
+    }
+
+    #[test]
+    fn update_conversation_metadata_if_exists_only_updates_existing_rows() {
+        let db = ZaloDb::open_in_memory().expect("open memory db");
+
+        assert!(
+            !db.update_conversation_metadata_if_exists(
+                " ",
+                thread_type::USER,
+                "Blank",
+                "https://cdn.example/blank.jpg",
+                1_000,
+            )
+            .unwrap()
+        );
+        assert!(
+            !db.update_conversation_metadata_if_exists(
+                "missing_conv",
+                thread_type::USER,
+                "Missing",
+                "https://cdn.example/missing.jpg",
+                1_000,
+            )
+            .unwrap()
+        );
+        assert!(
+            db.get_conversation("missing_conv", thread_type::USER)
+                .unwrap()
+                .is_none()
+        );
+
+        let seeded = DbConversation {
+            thread_id: "g_meta".to_string(),
+            thread_type: thread_type::GROUP,
+            title: "Old Group".to_string(),
+            avatar: "https://cdn.example/g_old.jpg".to_string(),
+            last_msg_id: "m_10".to_string(),
+            last_msg_preview: "Group preview".to_string(),
+            last_msg_sender: "Bob".to_string(),
+            last_msg_ts: 5_000,
+            unread_count: 2,
+            is_pinned: true,
+            is_muted: true,
+            is_cloud: false,
+            labels_json: r#"["team"]"#.to_string(),
+            updated_at: 5_100,
+            is_hidden: false,
+            is_archived: true,
+            auto_delete_ttl: 600,
+            unread_mentions: 1,
+            last_msg_sender_uid: "u_bob".to_string(),
+        };
+        db.upsert_conversation(&seeded).unwrap();
+
+        assert!(
+            db.update_conversation_metadata_if_exists(
+                "g_meta",
+                thread_type::GROUP,
+                "Renamed Group",
+                "",
+                6_000,
+            )
+            .unwrap()
+        );
+        let updated = db
+            .get_conversation("g_meta", thread_type::GROUP)
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.title, "Renamed Group");
+        assert_eq!(updated.avatar, "https://cdn.example/g_old.jpg");
+        assert_eq!(updated.updated_at, 6_000);
+        assert_eq!(updated.last_msg_id, "m_10");
+        assert_eq!(updated.last_msg_preview, "Group preview");
+        assert_eq!(updated.last_msg_sender, "Bob");
+        assert_eq!(updated.last_msg_sender_uid, "u_bob");
+        assert_eq!(updated.last_msg_ts, 5_000);
+        assert_eq!(updated.unread_count, 2);
+        assert_eq!(updated.unread_mentions, 1);
+        assert!(updated.is_pinned);
+        assert!(updated.is_muted);
+        assert_eq!(updated.labels_json, r#"["team"]"#);
+        assert!(updated.is_archived);
+        assert_eq!(updated.auto_delete_ttl, 600);
+    }
+
+    #[test]
+    fn reconcile_stale_conversation_previews_repairs_only_stale_non_deleted_threads() {
+        let db = ZaloDb::open_in_memory().expect("open memory db");
+
+        db.upsert_conversation(&DbConversation {
+            thread_id: "u_stale".to_string(),
+            thread_type: thread_type::USER,
+            title: "Stale User".to_string(),
+            last_msg_id: "m_old".to_string(),
+            last_msg_preview: "Old preview".to_string(),
+            last_msg_sender: "Alice".to_string(),
+            last_msg_ts: 1_000,
+            ..Default::default()
+        })
+        .unwrap();
+        db.upsert_conversation(&DbConversation {
+            thread_id: "g_fresh".to_string(),
+            thread_type: thread_type::GROUP,
+            title: "Fresh Group".to_string(),
+            last_msg_id: "m_cur".to_string(),
+            last_msg_preview: "Current preview".to_string(),
+            last_msg_sender: "Bob".to_string(),
+            last_msg_ts: 2_000,
+            ..Default::default()
+        })
+        .unwrap();
+        db.upsert_conversation(&DbConversation {
+            thread_id: "u_zero".to_string(),
+            thread_type: thread_type::USER,
+            title: "Metadata Only".to_string(),
+            last_msg_ts: 0,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let mut stale_older = sample_msg("cli_s1", "m_old", 1_000, "Old preview");
+        stale_older.thread_id = "u_stale".to_string();
+        let mut stale_newer = sample_msg("cli_s2", "m_new", 3_000, "Newest offline message");
+        stale_newer.thread_id = "u_stale".to_string();
+        stale_newer.is_self = true;
+        stale_newer.uid_from = "u_me".to_string();
+        let mut stale_deleted_newest = sample_msg("cli_s3", "m_del", 4_000, "Deleted newer");
+        stale_deleted_newest.thread_id = "u_stale".to_string();
+        stale_deleted_newest.is_deleted = true;
+
+        let mut fresh_msg = sample_msg("cli_f1", "m_cur", 2_000, "Current preview");
+        fresh_msg.thread_id = "g_fresh".to_string();
+        fresh_msg.thread_type = thread_type::GROUP;
+        fresh_msg.sender_name = "Bob".to_string();
+        let mut fresh_deleted_newer = sample_msg("cli_f2", "m_fdel", 5_000, "Deleted in fresh");
+        fresh_deleted_newer.thread_id = "g_fresh".to_string();
+        fresh_deleted_newer.thread_type = thread_type::GROUP;
+        fresh_deleted_newer.is_deleted = true;
+
+        let mut zero_msg = sample_msg("cli_z1", "m_zero_1", 1_500, "Recovered message");
+        zero_msg.thread_id = "u_zero".to_string();
+        zero_msg.uid_from = "u_zero".to_string();
+        zero_msg.sender_name = "Metadata Only".to_string();
+
+        db.upsert_messages_batch(&[
+            stale_older,
+            stale_newer,
+            stale_deleted_newest,
+            fresh_msg,
+            fresh_deleted_newer,
+            zero_msg,
+        ])
+        .unwrap();
+
+        let repaired = db.reconcile_stale_conversation_previews().unwrap();
+        assert_eq!(repaired, 2);
+
+        let stale_conv = db
+            .get_conversation("u_stale", thread_type::USER)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stale_conv.last_msg_id, "m_new");
+        assert_eq!(stale_conv.last_msg_preview, "Newest offline message");
+        assert_eq!(stale_conv.last_msg_sender, "Bạn");
+        assert_eq!(stale_conv.last_msg_sender_uid, "u_me");
+        assert_eq!(stale_conv.last_msg_ts, 3_000);
+
+        let fresh_conv = db
+            .get_conversation("g_fresh", thread_type::GROUP)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fresh_conv.last_msg_id, "m_cur");
+        assert_eq!(fresh_conv.last_msg_preview, "Current preview");
+        assert_eq!(fresh_conv.last_msg_ts, 2_000);
+
+        let zero_conv = db
+            .get_conversation("u_zero", thread_type::USER)
+            .unwrap()
+            .unwrap();
+        assert_eq!(zero_conv.last_msg_id, "m_zero_1");
+        assert_eq!(zero_conv.last_msg_preview, "Recovered message");
+        assert_eq!(zero_conv.last_msg_ts, 1_500);
+
+        assert_eq!(db.reconcile_stale_conversation_previews().unwrap(), 0);
+    }
+
+    #[test]
+    fn get_latest_non_preview_message_ts_ignores_122_and_deleted_rows() {
+        let db = ZaloDb::open_in_memory().expect("open memory db");
+
+        assert_eq!(
+            db.get_latest_non_preview_message_ts("   ", thread_type::USER)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            db.get_latest_non_preview_message_ts("u_empty", thread_type::USER)
+                .unwrap(),
+            None
+        );
+
+        let mut msg_old = sample_msg("cli_1", "m_1", 1_000, "Old continuous");
+        msg_old.raw_cmd = 0;
+        let mut msg_real = sample_msg("cli_2", "m_2", 2_500, "Real continuous");
+        msg_real.raw_cmd = 501;
+        let mut msg_preload = sample_msg("cli_3", "m_3", 4_000, "Singleton preview");
+        msg_preload.raw_cmd = 122;
+        let mut msg_deleted = sample_msg("cli_4", "m_4", 5_000, "Deleted continuous");
+        msg_deleted.raw_cmd = 501;
+        msg_deleted.is_deleted = true;
+
+        let mut group_preload_only = sample_msg("cli_g1", "mg_1", 9_000, "Group preload");
+        group_preload_only.thread_id = "u1".to_string();
+        group_preload_only.thread_type = thread_type::GROUP;
+        group_preload_only.raw_cmd = 122;
+
+        db.upsert_messages_batch(&[
+            msg_old,
+            msg_real,
+            msg_preload,
+            msg_deleted,
+            group_preload_only,
+        ])
+        .unwrap();
+
+        assert_eq!(
+            db.get_latest_non_preview_message_ts("u1", thread_type::USER)
+                .unwrap(),
+            Some(2_500)
+        );
+        assert_eq!(
+            db.get_latest_non_preview_message_ts("u1", thread_type::GROUP)
+                .unwrap(),
+            None
         );
     }
 }
