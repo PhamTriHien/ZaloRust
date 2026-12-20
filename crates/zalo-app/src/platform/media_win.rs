@@ -54,10 +54,12 @@ use windows::Win32::Media::Audio::{
     waveInUnprepareHeader,
 };
 use windows::Win32::Media::MediaFoundation::{
-    CLSID_MSH264DecoderMFT, CLSID_MSH264EncoderMFT, CODECAPI_AVEncCommonRateControlMode,
+    CLSID_MSH264DecoderMFT, CLSID_MSH264EncoderMFT, CODECAPI_AVEncCommonBufferSize,
+    CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
+    CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncCommonRealTime, CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
-    CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMF2DBuffer,
-    IMFActivate, IMFAttributes, IMFMediaBuffer,
+    CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVEncVideoMaxQP, CODECAPI_AVLowLatencyMode,
+    ICodecAPI, IMF2DBuffer, IMF2DBuffer2, IMFActivate, IMFAttributes, IMFMediaBuffer,
     IMFMediaSource, IMFMediaType, IMFSample, IMFSinkWriter, IMFSourceReader, IMFTransform,
     MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
@@ -74,13 +76,13 @@ use windows::Win32::Media::MediaFoundation::{
     MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
     MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
     MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_TRANSCODE_CONTAINERTYPE,
-    MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFAudioFormat_AAC,
-    MFAudioFormat_Float, MFAudioFormat_PCM, MFCreateAttributes, MFCreateMediaType,
-    MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
+    MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MF2DBuffer_LockFlags_Read,
+    MFAudioFormat_AAC, MFAudioFormat_Float, MFAudioFormat_PCM, MFCreateAttributes,
+    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
     MFCreateSourceReaderFromMediaSource, MFCreateSourceReaderFromURL, MFEnumDeviceSources,
     MFMediaType_Audio, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup,
-    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
     MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
     MFT_OUTPUT_STREAM_INFO, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO,
@@ -4262,12 +4264,298 @@ fn bgra_stride_to_rgba(
     Ok(rgba)
 }
 
+pub(crate) fn infer_nv12_layout(
+    buf_len: usize,
+    coded_w: u32,
+    coded_h: u32,
+    default_abs_stride: usize,
+) -> (usize, usize) {
+    let w = coded_w as usize;
+    let h = coded_h as usize;
+    let aligned_h = (h + 15) & !15;
+    let stride = if default_abs_stride >= w
+        && buf_len >= default_abs_stride.saturating_mul(h).saturating_mul(3) / 2
+    {
+        default_abs_stride
+    } else {
+        w
+    };
+    let y_plane_height = if aligned_h > h
+        && buf_len == stride.saturating_mul(aligned_h).saturating_mul(3) / 2
+    {
+        aligned_h
+    } else {
+        h
+    };
+    (stride, y_plane_height)
+}
+
+fn read_mf_nv12_sample(
+    sample: &IMFSample,
+    coded_w: u32,
+    coded_h: u32,
+    default_abs_stride: usize,
+) -> Result<(Vec<u8>, usize, usize), String> {
+    if unsafe { sample.GetBufferCount() }.unwrap_or(0) == 1
+        && let Ok(buf) = unsafe { sample.GetBufferByIndex(0) }
+    {
+        if let Ok(buf2d2) = buf.cast::<IMF2DBuffer2>() {
+            let mut scanline0: *mut u8 = std::ptr::null_mut();
+            let mut pitch: i32 = 0;
+            let mut buf_start: *mut u8 = std::ptr::null_mut();
+            let mut buf_len: u32 = 0;
+            if unsafe {
+                buf2d2.Lock2DSize(
+                    MF2DBuffer_LockFlags_Read,
+                    &mut scanline0,
+                    &mut pitch,
+                    &mut buf_start,
+                    &mut buf_len,
+                )
+            }
+            .is_ok()
+            {
+                let _guard = MediaBuffer2DLockGuard { buf: &buf2d2 };
+                if pitch > 0 && !scanline0.is_null() && !buf_start.is_null() && buf_len > 0 {
+                    let start_addr = buf_start as usize;
+                    let scan_addr = scanline0 as usize;
+                    let total_len = buf_len as usize;
+                    if scan_addr >= start_addr && scan_addr < start_addr.saturating_add(total_len) {
+                        let avail_len = total_len - (scan_addr - start_addr);
+                        let abs_pitch = pitch.unsigned_abs() as usize;
+                        let min_needed = abs_pitch
+                            .saturating_mul(coded_h as usize)
+                            .saturating_mul(3)
+                            / 2;
+                        if abs_pitch >= coded_w as usize && avail_len >= min_needed {
+                            let copied =
+                                unsafe { std::slice::from_raw_parts(scanline0, avail_len) }
+                                    .to_vec();
+                            let (stride, y_plane_height) =
+                                infer_nv12_layout(copied.len(), coded_w, coded_h, abs_pitch);
+                            return Ok((copied, stride, y_plane_height));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Ok(buf2d) = buf.cast::<IMF2DBuffer>() {
+            let mut scanline0: *mut u8 = std::ptr::null_mut();
+            let mut pitch: i32 = 0;
+            if unsafe { buf2d.Lock2D(&mut scanline0, &mut pitch) }.is_ok() {
+                let _guard = MediaBuffer2DLockGuard { buf: &buf2d };
+                if pitch > 0 && !scanline0.is_null() {
+                    let abs_pitch = pitch.unsigned_abs() as usize;
+                    let min_needed = abs_pitch
+                        .saturating_mul(coded_h as usize)
+                        .saturating_mul(3)
+                        / 2;
+                    if abs_pitch >= coded_w as usize
+                        && let Ok(contig_len) = unsafe { buf2d.GetContiguousLength() }
+                        && (contig_len as usize) >= min_needed
+                    {
+                        let copied = unsafe {
+                            std::slice::from_raw_parts(scanline0, contig_len as usize)
+                        }
+                        .to_vec();
+                        let (stride, y_plane_height) =
+                            infer_nv12_layout(copied.len(), coded_w, coded_h, abs_pitch);
+                        return Ok((copied, stride, y_plane_height));
+                    }
+                }
+            }
+        }
+    }
+
+    let buffer = unsafe { sample.ConvertToContiguousBuffer() }
+        .map_err(|e| format!("Không chuyển đổi được bộ đệm NV12: {e}"))?;
+    let mut ptr: *mut u8 = std::ptr::null_mut();
+    let mut cur_len = 0u32;
+    unsafe { buffer.Lock(&mut ptr, None, Some(&mut cur_len)) }
+        .map_err(|e| format!("Không khóa được bộ đệm NV12: {e}"))?;
+    let _lock_guard = MediaBufferLockGuard { buf: &buffer };
+    if ptr.is_null() || cur_len == 0 {
+        return Ok((Vec::new(), coded_w as usize, coded_h as usize));
+    }
+    let copied = unsafe { std::slice::from_raw_parts(ptr, cur_len as usize) }.to_vec();
+    let (stride, y_plane_height) =
+        infer_nv12_layout(copied.len(), coded_w, coded_h, default_abs_stride);
+    Ok((copied, stride, y_plane_height))
+}
+
+/// Computes aspect-preserving even dimensions that fit within `max_w x max_h`.
+pub fn fit_voip_encode_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    let limit_w = (max_w & !1).max(2);
+    let limit_h = (max_h & !1).max(2);
+    if src_w < 2 || src_h < 2 {
+        return (
+            (src_w.clamp(2, limit_w) & !1).max(2),
+            (src_h.clamp(2, limit_h) & !1).max(2),
+        );
+    }
+    if src_w <= limit_w && src_h <= limit_h {
+        return ((src_w & !1).max(2), (src_h & !1).max(2));
+    }
+
+    let scale = (f64::from(limit_w) / f64::from(src_w))
+        .min(f64::from(limit_h) / f64::from(src_h));
+    let snap = |raw: f64, limit: u32| -> u32 {
+        let nearest_even = (((raw / 2.0).round() as u32).saturating_mul(2)).clamp(2, limit);
+        let rounded_16 = ((raw / 16.0).round() as u32).saturating_mul(16);
+        if rounded_16 >= 128
+            && rounded_16 <= limit
+            && (f64::from(rounded_16) - raw).abs() <= 8.0
+        {
+            rounded_16
+        } else {
+            nearest_even
+        }
+    };
+    (
+        snap(f64::from(src_w) * scale, limit_w),
+        snap(f64::from(src_h) * scale, limit_h),
+    )
+}
+
+struct BilinearTap {
+    i0: usize,
+    i1: usize,
+    w0: u32,
+    w1: u32,
+}
+
+fn build_bilinear_taps(src_len: usize, dst_len: usize) -> Vec<BilinearTap> {
+    let max_idx = src_len - 1;
+    let ratio = src_len as f64 / dst_len as f64;
+    (0..dst_len)
+        .map(|d| {
+            let pos = (((d as f64) + 0.5) * ratio - 0.5).clamp(0.0, max_idx as f64);
+            let pos_fp = (pos * 256.0).round() as usize;
+            let i0 = (pos_fp >> 8).min(max_idx);
+            let i1 = (i0 + 1).min(max_idx);
+            let w1 = (pos_fp & 255) as u32;
+            BilinearTap {
+                i0,
+                i1,
+                w0: 256 - w1,
+                w1,
+            }
+        })
+        .collect()
+}
+
+/// Resizes a tightly packed NV12 frame using fixed-point bilinear interpolation.
+pub fn scale_nv12_bilinear(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Result<Vec<u8>, String> {
+    if src_w < 2
+        || src_h < 2
+        || dst_w < 2
+        || dst_h < 2
+        || !src_w.is_multiple_of(2)
+        || !src_h.is_multiple_of(2)
+        || !dst_w.is_multiple_of(2)
+        || !dst_h.is_multiple_of(2)
+    {
+        return Err(format!(
+            "Kích thước co giãn NV12 phải là số chẵn >= 2 (nhận {src_w}x{src_h} -> {dst_w}x{dst_h})"
+        ));
+    }
+
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let src_y_len = sw
+        .checked_mul(sh)
+        .ok_or_else(|| "Kích thước nguồn NV12 bị tràn".to_string())?;
+    let src_len = src_y_len
+        .checked_mul(3)
+        .map(|n| n / 2)
+        .ok_or_else(|| "Kích thước bộ đệm nguồn NV12 bị tràn".to_string())?;
+    if src.len() < src_len {
+        return Err(format!(
+            "Bộ đệm nguồn NV12 quá ngắn ({} < {src_len})",
+            src.len()
+        ));
+    }
+    if sw == dw && sh == dh {
+        return Ok(src[..src_len].to_vec());
+    }
+
+    let dst_y_len = dw
+        .checked_mul(dh)
+        .ok_or_else(|| "Kích thước đích NV12 bị tràn".to_string())?;
+    let dst_len = dst_y_len
+        .checked_mul(3)
+        .map(|n| n / 2)
+        .ok_or_else(|| "Kích thước bộ đệm đích NV12 bị tràn".to_string())?;
+    let mut dst = vec![0u8; dst_len];
+
+    let y_x_taps = build_bilinear_taps(sw, dw);
+    let y_y_taps = build_bilinear_taps(sh, dh);
+    for (dy, yt) in y_y_taps.iter().enumerate() {
+        let row0 = &src[yt.i0 * sw..(yt.i0 + 1) * sw];
+        let row1 = &src[yt.i1 * sw..(yt.i1 + 1) * sw];
+        let out_row = &mut dst[dy * dw..(dy + 1) * dw];
+        for (dst_px, xt) in out_row.iter_mut().zip(y_x_taps.iter()) {
+            let top = u32::from(row0[xt.i0]) * xt.w0 + u32::from(row0[xt.i1]) * xt.w1;
+            let bot = u32::from(row1[xt.i0]) * xt.w0 + u32::from(row1[xt.i1]) * xt.w1;
+            *dst_px = ((top * yt.w0 + bot * yt.w1 + 32_768) >> 16) as u8;
+        }
+    }
+
+    let src_uv_w = sw / 2;
+    let src_uv_h = sh / 2;
+    let dst_uv_w = dw / 2;
+    let dst_uv_h = dh / 2;
+    let src_uv = &src[src_y_len..src_len];
+    let dst_uv = &mut dst[dst_y_len..dst_len];
+    let uv_x_taps = build_bilinear_taps(src_uv_w, dst_uv_w);
+    let uv_y_taps = build_bilinear_taps(src_uv_h, dst_uv_h);
+    for (dy, yt) in uv_y_taps.iter().enumerate() {
+        let row0 = &src_uv[yt.i0 * sw..(yt.i0 + 1) * sw];
+        let row1 = &src_uv[yt.i1 * sw..(yt.i1 + 1) * sw];
+        let out_row = &mut dst_uv[dy * dw..(dy + 1) * dw];
+        for (dx, xt) in uv_x_taps.iter().enumerate() {
+            let s0 = xt.i0 * 2;
+            let s1 = xt.i1 * 2;
+            let top_u = u32::from(row0[s0]) * xt.w0 + u32::from(row0[s1]) * xt.w1;
+            let bot_u = u32::from(row1[s0]) * xt.w0 + u32::from(row1[s1]) * xt.w1;
+            let top_v = u32::from(row0[s0 + 1]) * xt.w0 + u32::from(row0[s1 + 1]) * xt.w1;
+            let bot_v = u32::from(row1[s0 + 1]) * xt.w0 + u32::from(row1[s1 + 1]) * xt.w1;
+            out_row[dx * 2] = ((top_u * yt.w0 + bot_u * yt.w1 + 32_768) >> 16) as u8;
+            out_row[dx * 2 + 1] = ((top_v * yt.w0 + bot_v * yt.w1 + 32_768) >> 16) as u8;
+        }
+    }
+
+    Ok(dst)
+}
+
 fn nv12_to_rgba(raw: &[u8], width: u32, height: u32, stride: usize) -> Result<Vec<u8>, String> {
+    nv12_to_rgba_with_plane_height(raw, width, height, stride, height as usize)
+}
+
+pub(crate) fn nv12_to_rgba_with_plane_height(
+    raw: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    y_plane_height: usize,
+) -> Result<Vec<u8>, String> {
     if width == 0 || height == 0 {
         return Err("Kích thước khung hình NV12 không hợp lệ".to_string());
     }
     let w = width as usize;
     let h = height as usize;
+    if y_plane_height < h {
+        return Err("Chiều cao mặt phẳng Y NV12 nhỏ hơn chiều cao khung hình".to_string());
+    }
     let min_uv_row_bytes = w
         .div_ceil(2)
         .checked_mul(2)
@@ -4276,7 +4564,7 @@ fn nv12_to_rgba(raw: &[u8], width: u32, height: u32, stride: usize) -> Result<Ve
         return Err("Stride khung hình NV12 nhỏ hơn yêu cầu".to_string());
     }
     let y_plane_bytes = stride
-        .checked_mul(h)
+        .checked_mul(y_plane_height)
         .ok_or_else(|| "Kích thước mặt phẳng Y NV12 bị tràn".to_string())?;
     let uv_rows = h.div_ceil(2);
     let required = y_plane_bytes
@@ -4569,6 +4857,22 @@ fn negotiate_webcam_stream_format(
     read_webcam_stream_format(reader)
 }
 
+fn voip_webcam_candidate_rank(
+    width: u32,
+    height: u32,
+    fps: f64,
+    target_w: u32,
+    target_h: u32,
+    format_rank: u8,
+) -> (u8, u8, i64, u8, i64) {
+    let low_fps_penalty = u8::from(fps < 14.5);
+    let undersize_penalty = u8::from(width < target_w || height < target_h);
+    let size_diff = (i64::from(width) - i64::from(target_w)).abs()
+        + (i64::from(height) - i64::from(target_h)).abs();
+    let fps_neg = -((fps.min(120.0) * 100.0) as i64);
+    (low_fps_penalty, undersize_penalty, size_diff, format_rank, fps_neg)
+}
+
 fn negotiate_voip_webcam_stream_format(
     reader: &IMFSourceReader,
     target_w: u32,
@@ -4580,11 +4884,7 @@ fn negotiate_voip_webcam_stream_format(
         width: u32,
         height: u32,
         packed_fps: Option<u64>,
-        low_fps_penalty: u8,
-        size_diff: i64,
-        format_rank: u8,
-        undersize_penalty: u8,
-        fps_neg: i64,
+        rank: (u8, u8, i64, u8, i64),
     }
 
     let mut candidates = Vec::new();
@@ -4627,11 +4927,7 @@ fn negotiate_voip_webcam_stream_format(
         } else {
             3
         };
-        let low_fps_penalty = u8::from(fps < 14.5);
-        let size_diff = (i64::from(width) - i64::from(target_w)).abs()
-            + (i64::from(height) - i64::from(target_h)).abs();
-        let undersize_penalty = u8::from(width < target_w || height < target_h);
-        let fps_neg = -((fps.min(120.0) * 100.0) as i64);
+        let rank = voip_webcam_candidate_rank(width, height, fps, target_w, target_h, format_rank);
 
         candidates.push(NativeCandidate {
             native_type,
@@ -4639,23 +4935,11 @@ fn negotiate_voip_webcam_stream_format(
             width,
             height,
             packed_fps,
-            low_fps_penalty,
-            size_diff,
-            format_rank,
-            undersize_penalty,
-            fps_neg,
+            rank,
         });
     }
 
-    candidates.sort_by_key(|c| {
-        (
-            c.low_fps_penalty,
-            c.size_diff,
-            c.format_rank,
-            c.undersize_penalty,
-            c.fps_neg,
-        )
-    });
+    candidates.sort_by_key(|c| c.rank);
 
     for cand in &candidates {
         if let Ok(nv12_type) = unsafe { MFCreateMediaType() } {
@@ -4710,11 +4994,22 @@ fn negotiate_voip_webcam_stream_format(
     negotiate_webcam_stream_format(reader, true)
 }
 
+#[cfg(test)]
 fn extract_packed_nv12_even(
     raw: &[u8],
     width: u32,
     height: u32,
     stride: usize,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    extract_packed_nv12_even_with_plane_height(raw, width, height, stride, height as usize)
+}
+
+fn extract_packed_nv12_even_with_plane_height(
+    raw: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    y_plane_height: usize,
 ) -> Result<(u32, u32, Vec<u8>), String> {
     let even_w = (width & !1) as usize;
     let even_h = (height & !1) as usize;
@@ -4723,12 +5018,15 @@ fn extract_packed_nv12_even(
     }
     let w = width as usize;
     let h = height as usize;
+    if y_plane_height < h {
+        return Err("Chiều cao mặt phẳng Y NV12 nhỏ hơn chiều cao khung hình".to_string());
+    }
     let min_uv_row_bytes = w.div_ceil(2) * 2;
     if stride < w || stride < min_uv_row_bytes {
         return Err("Stride khung hình NV12 nhỏ hơn yêu cầu".to_string());
     }
     let y_plane_bytes = stride
-        .checked_mul(h)
+        .checked_mul(y_plane_height)
         .ok_or_else(|| "Kích thước mặt phẳng Y NV12 bị tràn".to_string())?;
     let uv_rows = h.div_ceil(2);
     let required = y_plane_bytes
@@ -4742,7 +5040,7 @@ fn extract_packed_nv12_even(
     let out_y_bytes = even_w * even_h;
     let out_uv_rows = even_h / 2;
     let out_len = out_y_bytes + out_uv_rows * even_w;
-    if stride == even_w && h == even_h {
+    if stride == even_w && h == even_h && y_plane_height == even_h {
         return Ok((even_w as u32, even_h as u32, raw[..out_len].to_vec()));
     }
 
@@ -5296,26 +5594,50 @@ fn run_webcam_capture_loop(
             if stopped.load(Ordering::Acquire) {
                 break;
             }
-            let Ok(buffer) = (unsafe { sample.ConvertToContiguousBuffer() }) else {
-                continue;
-            };
-            let mut ptr: *mut u8 = std::ptr::null_mut();
-            let mut cur_len = 0u32;
-            if unsafe { buffer.Lock(&mut ptr, None, Some(&mut cur_len)) }.is_err() {
-                continue;
-            }
-            let lock_guard = MediaBufferLockGuard { buf: &buffer };
-            if ptr.is_null() || cur_len == 0 {
-                continue;
-            }
-            let raw = unsafe { std::slice::from_raw_parts(ptr, cur_len as usize) };
-            let voip_nv12 = if voip_nv12_tx.is_some() && fmt.pixel_format == WebcamPixelFormat::Nv12 {
-                extract_packed_nv12_even(raw, fmt.width, fmt.height, fmt.abs_stride).ok()
+            let (voip_nv12, decoded) = if fmt.pixel_format == WebcamPixelFormat::Nv12 {
+                let Ok((raw, stride, y_plane_height)) =
+                    read_mf_nv12_sample(&sample, fmt.width, fmt.height, fmt.abs_stride)
+                else {
+                    continue;
+                };
+                let voip_nv12 = if voip_nv12_tx.is_some() {
+                    extract_packed_nv12_even_with_plane_height(
+                        &raw,
+                        fmt.width,
+                        fmt.height,
+                        stride,
+                        y_plane_height,
+                    )
+                    .ok()
+                } else {
+                    None
+                };
+                let decoded = nv12_to_rgba_with_plane_height(
+                    &raw,
+                    fmt.width,
+                    fmt.height,
+                    stride,
+                    y_plane_height,
+                );
+                (voip_nv12, decoded)
             } else {
-                None
+                let Ok(buffer) = (unsafe { sample.ConvertToContiguousBuffer() }) else {
+                    continue;
+                };
+                let mut ptr: *mut u8 = std::ptr::null_mut();
+                let mut cur_len = 0u32;
+                if unsafe { buffer.Lock(&mut ptr, None, Some(&mut cur_len)) }.is_err() {
+                    continue;
+                }
+                let lock_guard = MediaBufferLockGuard { buf: &buffer };
+                if ptr.is_null() || cur_len == 0 {
+                    continue;
+                }
+                let raw = unsafe { std::slice::from_raw_parts(ptr, cur_len as usize) };
+                let decoded = decode_webcam_buffer_to_rgba(raw, fmt);
+                drop(lock_guard);
+                (None, decoded)
             };
-            let decoded = decode_webcam_buffer_to_rgba(raw, fmt);
-            drop(lock_guard);
 
             let Ok(rgba) = decoded else {
                 continue;
@@ -6167,6 +6489,7 @@ pub struct VoipH264Encoder {
     height: u32,
     fps: u32,
     bitrate: u32,
+    profile: u32,
     frame_duration_100ns: i64,
     out_info: MFT_OUTPUT_STREAM_INFO,
     cached_sps: Option<Vec<u8>>,
@@ -6201,7 +6524,17 @@ impl VoipH264Encoder {
             let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonRealTime, &real_time.0) };
             let cbr = make_variant_u32(eAVEncCommonRateControlMode_CBR.0 as u32);
             let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &cbr.0) };
-            let gop = make_variant_u32(30);
+            let mean_br = make_variant_u32(safe_bitrate);
+            let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &mean_br.0) };
+            let max_br = make_variant_u32((safe_bitrate.saturating_mul(3) / 2).min(12_000_000));
+            let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &max_br.0) };
+            let buf_size = make_variant_u32((safe_bitrate / 8).clamp(32_768, 524_288));
+            let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonBufferSize, &buf_size.0) };
+            let qvs = make_variant_u32(70);
+            let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &qvs.0) };
+            let max_qp = make_variant_u32(40);
+            let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncVideoMaxQP, &max_qp.0) };
+            let gop = make_variant_u32((safe_fps * 10).clamp(120, 300));
             let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &gop.0) };
             let b_frames = make_variant_u32(0);
             let _ = unsafe {
@@ -6211,20 +6544,22 @@ impl VoipH264Encoder {
 
         let (in_stream_id, out_stream_id) = resolve_mft_stream_ids(&mft);
 
+        let mut profile = eAVEncH264VProfile_Base.0 as u32;
         let base_out_type = configure_h264_output_type_with_profile(
             width,
             height,
             safe_fps,
             safe_bitrate,
-            eAVEncH264VProfile_Base.0 as u32,
+            profile,
         )?;
         if let Err(base_err) = unsafe { mft.SetOutputType(out_stream_id, &base_out_type, 0) } {
+            profile = eAVEncH264VProfile_Main.0 as u32;
             let main_out_type = configure_h264_output_type_with_profile(
                 width,
                 height,
                 safe_fps,
                 safe_bitrate,
-                eAVEncH264VProfile_Main.0 as u32,
+                profile,
             )?;
             unsafe { mft.SetOutputType(out_stream_id, &main_out_type, 0) }.map_err(|_| {
                 anyhow::anyhow!("Bộ mã hóa H.264 không chấp nhận kiểu đầu ra: {base_err}")
@@ -6256,6 +6591,7 @@ impl VoipH264Encoder {
             height,
             fps: safe_fps,
             bitrate: safe_bitrate,
+            profile,
             frame_duration_100ns: (10_000_000i64 / i64::from(safe_fps)).max(1),
             out_info,
             cached_sps: None,
@@ -6263,6 +6599,23 @@ impl VoipH264Encoder {
             _mf: mf,
             _mta: mta,
         })
+    }
+
+    /// Updates encoder CBR bitrate dynamically when the clamped target changes by at least 10%.
+    pub fn set_bitrate(&mut self, bitrate: u32) {
+        let clamped = bitrate.clamp(150_000, 2_000_000);
+        if clamped.abs_diff(self.bitrate).saturating_mul(10) < self.bitrate {
+            return;
+        }
+        self.bitrate = clamped;
+        if let Ok(codec_api) = self.mft.cast::<ICodecAPI>() {
+            let mean_br = make_variant_u32(clamped);
+            let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &mean_br.0) };
+            let max_br = make_variant_u32((clamped.saturating_mul(3) / 2).min(12_000_000));
+            let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &max_br.0) };
+            let buf_size = make_variant_u32((clamped / 8).clamp(32_768, 524_288));
+            let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonBufferSize, &buf_size.0) };
+        }
     }
 
     /// Encodes a tightly packed NV12 frame into one or more Annex-B H.264 byte packets.
@@ -6371,25 +6724,12 @@ impl VoipH264Encoder {
                         }
                     }
                     if format_changed {
-                        if let Ok(new_type) =
-                            unsafe { self.mft.GetOutputAvailableType(self.out_stream_id, 0) }
-                        {
-                            let _ = unsafe { self.mft.SetOutputType(self.out_stream_id, &new_type, 0) };
-                        }
-                        self.out_info =
-                            unsafe { self.mft.GetOutputStreamInfo(self.out_stream_id) }
-                                .unwrap_or_default();
+                        self.reapply_output_type();
                     }
                 }
                 Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                    if let Ok(new_type) =
-                        unsafe { self.mft.GetOutputAvailableType(self.out_stream_id, 0) }
-                    {
-                        let _ = unsafe { self.mft.SetOutputType(self.out_stream_id, &new_type, 0) };
-                    }
-                    self.out_info = unsafe { self.mft.GetOutputStreamInfo(self.out_stream_id) }
-                        .unwrap_or_default();
+                    self.reapply_output_type();
                 }
                 Err(e) => {
                     return Err(anyhow::anyhow!("Lỗi xuất gói H.264 từ MFT: {e}"));
@@ -6397,6 +6737,27 @@ impl VoipH264Encoder {
             }
         }
         Ok(())
+    }
+
+    fn reapply_output_type(&mut self) {
+        let applied = configure_h264_output_type_with_profile(
+            self.width,
+            self.height,
+            self.fps,
+            self.bitrate,
+            self.profile,
+        )
+        .ok()
+        .is_some_and(|out_type| {
+            unsafe { self.mft.SetOutputType(self.out_stream_id, &out_type, 0) }.is_ok()
+        });
+        if !applied
+            && let Ok(new_type) = unsafe { self.mft.GetOutputAvailableType(self.out_stream_id, 0) }
+        {
+            let _ = unsafe { self.mft.SetOutputType(self.out_stream_id, &new_type, 0) };
+        }
+        self.out_info =
+            unsafe { self.mft.GetOutputStreamInfo(self.out_stream_id) }.unwrap_or_default();
     }
 }
 
@@ -6423,9 +6784,13 @@ fn ensure_sps_pps_on_idr(
         framed
     };
 
-    let mut has_sps = false;
-    let mut has_pps = false;
+    let mut inband_sps = Vec::new();
+    let mut inband_pps = Vec::new();
+    let mut others = Vec::new();
     let mut has_idr = false;
+    let mut saw_pps = false;
+    let mut saw_non_param = false;
+    let mut out_of_order = false;
 
     for nalu in zalo_proto::rtp::split_annex_b_nalus(&annex_b) {
         if nalu.is_empty() {
@@ -6433,15 +6798,29 @@ fn ensure_sps_pps_on_idr(
         }
         match nalu[0] & 0x1f {
             7 => {
-                has_sps = true;
+                if saw_pps || saw_non_param {
+                    out_of_order = true;
+                }
                 *cached_sps = Some(frame_nalu(nalu));
+                inband_sps.push(nalu);
             }
             8 => {
-                has_pps = true;
+                if saw_non_param {
+                    out_of_order = true;
+                }
+                saw_pps = true;
                 *cached_pps = Some(frame_nalu(nalu));
+                inband_pps.push(nalu);
             }
-            5 => has_idr = true,
-            _ => {}
+            5 => {
+                has_idr = true;
+                saw_non_param = true;
+                others.push(nalu);
+            }
+            _ => {
+                saw_non_param = true;
+                others.push(nalu);
+            }
         }
     }
 
@@ -6449,21 +6828,33 @@ fn ensure_sps_pps_on_idr(
         return annex_b;
     }
 
-    let prepend_sps = if has_sps { None } else { cached_sps.as_deref() };
-    let prepend_pps = if has_pps { None } else { cached_pps.as_deref() };
-    if prepend_sps.is_none() && prepend_pps.is_none() {
+    let need_sps = inband_sps.is_empty() && cached_sps.is_some();
+    let need_pps = inband_pps.is_empty() && cached_pps.is_some();
+    if !need_sps && !need_pps && !out_of_order {
         return annex_b;
     }
 
-    let extra_len = prepend_sps.map_or(0, |s| s.len()) + prepend_pps.map_or(0, |p| p.len());
-    let mut out = Vec::with_capacity(extra_len + annex_b.len());
-    if let Some(sps) = prepend_sps {
+    let mut out = Vec::with_capacity(annex_b.len() + 64);
+    if !inband_sps.is_empty() {
+        for sps in inband_sps {
+            out.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+            out.extend_from_slice(sps);
+        }
+    } else if let Some(sps) = cached_sps.as_deref() {
         out.extend_from_slice(sps);
     }
-    if let Some(pps) = prepend_pps {
+    if !inband_pps.is_empty() {
+        for pps in inband_pps {
+            out.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+            out.extend_from_slice(pps);
+        }
+    } else if let Some(pps) = cached_pps.as_deref() {
         out.extend_from_slice(pps);
     }
-    out.extend_from_slice(&annex_b);
+    for nalu in others {
+        out.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+        out.extend_from_slice(nalu);
+    }
     out
 }
 
@@ -6584,8 +6975,11 @@ impl VoipH264Decoder {
             let _ = unsafe { attrs.SetUINT32(&MF_LOW_LATENCY, 1) };
         }
         if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
-            let low_lat = make_variant_bool(true);
-            let _ = unsafe { codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &low_lat.0) };
+            let low_lat_u32 = make_variant_u32(1);
+            if unsafe { codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &low_lat_u32.0) }.is_err() {
+                let low_lat_bool = make_variant_bool(true);
+                let _ = unsafe { codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &low_lat_bool.0) };
+            }
         }
 
         let (in_stream_id, out_stream_id) = resolve_mft_stream_ids(&mft);
@@ -6659,6 +7053,11 @@ impl VoipH264Decoder {
         Ok(latest_rgba)
     }
 
+    /// Flushes buffered reference frames and pending samples from the decoder MFT.
+    pub fn flush(&mut self) {
+        let _ = unsafe { self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) };
+    }
+
     fn refresh_output_format(&mut self) -> anyhow::Result<()> {
         self.out_fmt = select_decoder_nv12_output_type(&self.mft, self.out_stream_id)?;
         self.out_info = unsafe { self.mft.GetOutputStreamInfo(self.out_stream_id) }
@@ -6701,37 +7100,58 @@ impl VoipH264Decoder {
                     let format_changed =
                         (out_buf.0.dwStatus & MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE.0 as u32) != 0;
                     let sample_opt = out_buf.0.pSample.take();
-                    if format_changed {
-                        self.refresh_output_format()?;
-                    }
                     if let Some(sample) = sample_opt {
-                        let raw = read_contiguous_sample_bytes(&sample)?;
-                        if !raw.is_empty() {
-                            let coded_w = self.out_fmt.coded_w;
-                            let coded_h = self.out_fmt.coded_h;
-                            let stride_needed = self
-                                .out_fmt
-                                .abs_stride
-                                .saturating_mul(coded_h as usize)
-                                .saturating_mul(3)
-                                / 2;
-                            let stride = if raw.len() >= stride_needed
-                                && self.out_fmt.abs_stride >= coded_w as usize
-                            {
-                                self.out_fmt.abs_stride
-                            } else {
-                                coded_w as usize
-                            };
-                            if let Ok(rgba) = nv12_to_rgba(&raw, coded_w, coded_h, stride) {
-                                let (out_w, out_h, out_rgba) = crop_decoded_rgba(
-                                    rgba,
+                        let coded_w = self.out_fmt.coded_w;
+                        let coded_h = self.out_fmt.coded_h;
+                        match read_mf_nv12_sample(
+                            &sample,
+                            coded_w,
+                            coded_h,
+                            self.out_fmt.abs_stride,
+                        ) {
+                            Ok((raw, stride, y_plane_height)) if !raw.is_empty() => {
+                                match nv12_to_rgba_with_plane_height(
+                                    &raw,
                                     coded_w,
-                                    self.out_fmt.crop,
                                     coded_h,
+                                    stride,
+                                    y_plane_height,
+                                ) {
+                                    Ok(rgba) => {
+                                        let (out_w, out_h, out_rgba) = crop_decoded_rgba(
+                                            rgba,
+                                            coded_w,
+                                            self.out_fmt.crop,
+                                            coded_h,
+                                        );
+                                        *latest_rgba = Some((out_w, out_h, out_rgba));
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            error = %err,
+                                            coded_w,
+                                            coded_h,
+                                            stride,
+                                            y_plane_height,
+                                            raw_len = raw.len(),
+                                            "VoipH264Decoder NV12-to-RGBA conversion failed"
+                                        );
+                                    }
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    coded_w,
+                                    coded_h,
+                                    "VoipH264Decoder failed to read NV12 output sample"
                                 );
-                                *latest_rgba = Some((out_w, out_h, out_rgba));
                             }
                         }
+                    }
+                    if format_changed {
+                        self.refresh_output_format()?;
                     }
                 }
                 Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
@@ -7768,7 +8188,7 @@ mod tests {
             Some(&[&[0x00, 0x00, 0x00, 0x01][..], &updated_sps[..]].concat())
         );
 
-        // IDR carrying SPS only gets missing cached PPS prepended.
+        // IDR carrying SPS only gets [SPS, PPS, IDR] ordering using cached PPS.
         let sps_idr = [
             &[0x00, 0x00, 0x00, 0x01][..],
             &updated_sps[..],
@@ -7776,9 +8196,145 @@ mod tests {
             &idr[..],
         ]
         .concat();
+        let expected_updated_sps = [&[0x00, 0x00, 0x00, 0x01][..], &updated_sps[..]].concat();
+        let framed_idr = [&[0x00, 0x00, 0x00, 0x01][..], &idr[..]].concat();
         assert_eq!(
-            ensure_sps_pps_on_idr(sps_idr.clone(), &mut cached_sps, &mut cached_pps),
-            [&expected_pps[..], &sps_idr[..]].concat()
+            ensure_sps_pps_on_idr(sps_idr, &mut cached_sps, &mut cached_pps),
+            [&expected_updated_sps[..], &expected_pps[..], &framed_idr[..]].concat()
         );
+
+        // IDR carrying PPS only gets [SPS, PPS, IDR] ordering using cached SPS.
+        let pps_idr = [
+            &[0x00, 0x00, 0x00, 0x01][..],
+            &pps[..],
+            &[0x00, 0x00, 0x00, 0x01][..],
+            &idr[..],
+        ]
+        .concat();
+        assert_eq!(
+            ensure_sps_pps_on_idr(pps_idr, &mut cached_sps, &mut cached_pps),
+            [&expected_updated_sps[..], &expected_pps[..], &framed_idr[..]].concat()
+        );
+
+        // Out-of-order [PPS, SPS, IDR] is normalized to [SPS, PPS, IDR].
+        let reversed_idr = [
+            &[0x00, 0x00, 0x00, 0x01][..],
+            &pps[..],
+            &[0x00, 0x00, 0x00, 0x01][..],
+            &updated_sps[..],
+            &[0x00, 0x00, 0x00, 0x01][..],
+            &idr[..],
+        ]
+        .concat();
+        assert_eq!(
+            ensure_sps_pps_on_idr(reversed_idr, &mut cached_sps, &mut cached_pps),
+            [&expected_updated_sps[..], &expected_pps[..], &framed_idr[..]].concat()
+        );
+    }
+
+    #[test]
+    fn voip_webcam_candidate_rank_prefers_non_undersized_over_tiny_formats() {
+        for (target_w, target_h) in [(1280, 720), (640, 480)] {
+            let r_720p = voip_webcam_candidate_rank(1280, 720, 30.0, target_w, target_h, 0);
+            let r_240p = voip_webcam_candidate_rank(320, 240, 30.0, target_w, target_h, 0);
+            let r_120p = voip_webcam_candidate_rank(160, 120, 30.0, target_w, target_h, 0);
+            assert!(r_720p < r_240p, "720p must beat 240p for {target_w}x{target_h}");
+            assert!(r_720p < r_120p, "720p must beat 120p for {target_w}x{target_h}");
+            assert!(r_240p < r_120p, "240p must beat 120p for {target_w}x{target_h}");
+        }
+        let r_low_fps = voip_webcam_candidate_rank(1280, 720, 10.0, 1280, 720, 0);
+        let r_good_fps = voip_webcam_candidate_rank(640, 480, 30.0, 1280, 720, 0);
+        assert!(r_good_fps < r_low_fps);
+    }
+
+    #[test]
+    fn fit_voip_encode_dimensions_and_scale_nv12_bilinear_preserve_geometry_and_planes() {
+        assert_eq!(fit_voip_encode_dimensions(1280, 720, 1280, 720), (1280, 720));
+        assert_eq!(fit_voip_encode_dimensions(1920, 1080, 1280, 720), (1280, 720));
+        assert_eq!(fit_voip_encode_dimensions(1280, 720, 640, 368), (640, 368));
+        assert_eq!(fit_voip_encode_dimensions(1280, 720, 640, 360), (640, 360));
+        assert_eq!(fit_voip_encode_dimensions(0, 0, 640, 480), (2, 2));
+        assert_eq!(fit_voip_encode_dimensions(641, 361, 1280, 720), (640, 360));
+        let (fw, fh) = fit_voip_encode_dimensions(1000, 563, 640, 480);
+        assert!(fw <= 640 && fh <= 480 && fw >= 2 && fh >= 2);
+        assert!(fw.is_multiple_of(2) && fh.is_multiple_of(2));
+        let src_ar = 1000.0f64 / 563.0;
+        let dst_ar = f64::from(fw) / f64::from(fh);
+        assert!((src_ar - dst_ar).abs() < 0.08, "aspect ratio drift too large: {src_ar} vs {dst_ar}");
+
+        // Reject invalid inputs.
+        assert!(scale_nv12_bilinear(&[], 3, 2, 2, 2).is_err());
+        assert!(scale_nv12_bilinear(&[0u8; 6], 4, 4, 2, 2).is_err());
+
+        // Uniform Y/U/V plane stays exact across downscaling.
+        let src_w = 8u32;
+        let src_h = 6u32;
+        let mut uniform = vec![142u8; (src_w * src_h) as usize];
+        for _ in 0..(src_w * src_h / 4) {
+            uniform.push(97);
+            uniform.push(211);
+        }
+        let scaled_uniform = scale_nv12_bilinear(&uniform, src_w, src_h, 4, 4).expect("scale uniform");
+        assert_eq!(scaled_uniform.len(), 24);
+        assert!(scaled_uniform[..16].iter().all(|&y| y == 142));
+        for pair in scaled_uniform[16..].as_chunks::<2>().0 {
+            assert_eq!(pair, &[97, 211]);
+        }
+
+        // Smooth horizontal gradient remains monotonically increasing after downscale.
+        let mut grad = vec![0u8; 16 * 8 * 3 / 2];
+        for row in 0..8usize {
+            for col in 0..16usize {
+                grad[row * 16 + col] = (col * 16) as u8;
+            }
+        }
+        for row in 0..4usize {
+            for col in 0..8usize {
+                let idx = 16 * 8 + row * 16 + col * 2;
+                grad[idx] = (64 + col * 20) as u8;
+                grad[idx + 1] = (220 - col * 18) as u8;
+            }
+        }
+        let out_grad = scale_nv12_bilinear(&grad, 16, 8, 8, 4).expect("scale gradient");
+        assert_eq!(out_grad.len(), 8 * 4 * 3 / 2);
+        for row in 0..4usize {
+            let line = &out_grad[row * 8..(row + 1) * 8];
+            assert!(line.windows(2).all(|w| w[0] < w[1]), "Y gradient not monotonic: {line:?}");
+        }
+        let uv_line = &out_grad[32..40];
+        assert!(uv_line.as_chunks::<2>().0.windows(2).all(|w| w[0][0] < w[1][0] && w[0][1] > w[1][1]));
+    }
+
+    #[test]
+    fn infer_nv12_layout_and_conversion_handle_16_row_y_plane_padding() {
+        let coded_w = 640u32;
+        let coded_h = 360u32;
+        let padded_len = (coded_w as usize) * 368 * 3 / 2;
+        let unpadded_len = (coded_w as usize) * (coded_h as usize) * 3 / 2;
+        assert_eq!(infer_nv12_layout(padded_len, coded_w, coded_h, 640), (640, 368));
+        assert_eq!(infer_nv12_layout(unpadded_len, coded_w, coded_h, 640), (640, 360));
+        assert_eq!(infer_nv12_layout(unpadded_len, coded_w, coded_h, 768), (640, 360));
+
+        // 4x360 frame with 16-row padded Y plane (y_plane_height = 368) reads UV from row 368.
+        let w = 4u32;
+        let h = 360u32;
+        let y_plane_h = 368usize;
+        let mut raw = vec![16u8; (w as usize) * y_plane_h * 3 / 2];
+        // Fill visible Y rows with 81, padding rows (360..368) with 235 to verify they are skipped.
+        raw[..(w as usize) * (h as usize)].fill(81);
+        raw[(w as usize) * (h as usize)..(w as usize) * y_plane_h].fill(235);
+        // Set UV at the padded offset (row 368) to neutral red-ish (U=90, V=240).
+        let uv_start = (w as usize) * y_plane_h;
+        for pair in raw[uv_start..].as_chunks_mut::<2>().0 {
+            pair[0] = 90;
+            pair[1] = 240;
+        }
+        let rgba = nv12_to_rgba_with_plane_height(&raw, w, h, w as usize, y_plane_h)
+            .expect("padded Y-plane NV12 converts cleanly");
+        assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
+        let expected = yuv_bt601_to_rgba(81, 90, 240);
+        assert_eq!(&rgba[..4], &expected);
+        assert_eq!(&rgba[rgba.len() - 4..], &expected);
+        assert!(nv12_to_rgba_with_plane_height(&raw, w, h, w as usize, 359).is_err());
     }
 }

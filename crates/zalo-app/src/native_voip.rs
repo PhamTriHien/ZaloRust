@@ -13,8 +13,10 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{Notify, mpsc};
 use zalo_proto::ZaloClient;
 use zalo_proto::rtp::{
-    H264Depacketizer, RtpPacket, alaw_decode, alaw_encode, build_rtcp_pli, build_rtcp_rr,
-    build_rtcp_sr, packetize_h264_annex_b, ulaw_decode, ulaw_encode,
+    H264Depacketizer, RtpPacket, VideoReorderBuffer, VideoReorderPoll, VideoReorderStats,
+    alaw_decode, alaw_encode, build_compound_rtcp, build_rtcp_nack, build_rtcp_pli,
+    build_rtcp_remb, build_rtcp_rr, build_rtcp_rr_full, build_rtcp_sdes_cname, build_rtcp_sr,
+    packetize_h264_annex_b, parse_rtcp_feedback, ulaw_decode, ulaw_encode,
 };
 use zalo_proto::srtp::{SrtpConfig, SrtpContext, SrtpMode};
 use zalo_proto::zrtc::{
@@ -25,6 +27,7 @@ use zalo_store::ZaloDb;
 use crate::audio::AudioEngine;
 use crate::platform::media_win::{
     VoipH264Decoder, VoipH264Encoder, VoipPcmCapture, WebcamCaptureSession,
+    fit_voip_encode_dimensions, scale_nv12_bilinear,
 };
 use crate::state::{AppEvent, VoipCallPhase};
 
@@ -44,12 +47,18 @@ const GROUP_PING_INTERVAL: Duration = Duration::from_secs(5);
 const OUTGOING_RING_TIMEOUT: Duration = Duration::from_secs(45);
 const INCOMING_OFFER_MAX_AGE_MS: i64 = 60_000;
 const RINGBACK_VOLUME: f32 = 0.72;
-const VIDEO_TARGET_WIDTH: u32 = 640;
-const VIDEO_TARGET_HEIGHT: u32 = 480;
-const VIDEO_TARGET_FPS: u32 = 20;
-const VIDEO_TARGET_BITRATE: u32 = 550_000;
-const VIDEO_FRAME_INTERVAL: Duration = Duration::from_millis(50);
-const PLI_THROTTLE_INTERVAL: Duration = Duration::from_secs(1);
+const VIDEO_CAPTURE_WIDTH: u32 = 1280;
+const VIDEO_CAPTURE_HEIGHT: u32 = 720;
+const VIDEO_TARGET_FPS: u32 = 24;
+const VIDEO_FRAME_INTERVAL: Duration = Duration::from_nanos(41_666_667);
+const VIDEO_PREVIEW_INTERVAL: Duration = Duration::from_millis(50);
+const VIDEO_INITIAL_BITRATE: u32 = 950_000;
+const VIDEO_MIN_BITRATE: u32 = 200_000;
+const VIDEO_MAX_BITRATE: u32 = 1_500_000;
+const VIDEO_SENT_CACHE_CAPACITY: usize = 600;
+const PLI_THROTTLE_INTERVAL: Duration = Duration::from_millis(750);
+const INCOMING_PLI_COOLDOWN: Duration = Duration::from_millis(500);
+const UDP_SOCKET_BUFFER_BYTES: i32 = 512 * 1024;
 
 const CALLER_CODEC_OFFER_JSON: &str = r#"[{"name":"opus/16000/1","payload":112,"frmPtime":20,"dynamicFptime":0},{"name":"opus/48000/2","payload":113,"frmPtime":20,"dynamicFptime":0}]"#;
 
@@ -644,6 +653,11 @@ struct ZrtpSignalingConfig {
     force_tcp: bool,
     pub tcp_servers: Vec<ZrtpRelayServerInfo>,
     pub p2p: bool,
+    video_h264_pt: u8,
+    video_max_bitrate_bps: Option<u32>,
+    video_max_width: Option<u32>,
+    video_max_height: Option<u32>,
+    video_max_fps: Option<u32>,
 }
 
 impl Default for ZrtpSignalingConfig {
@@ -659,6 +673,11 @@ impl Default for ZrtpSignalingConfig {
             force_tcp: false,
             tcp_servers: Vec::new(),
             p2p: false,
+            video_h264_pt: H264_PAYLOAD_TYPE,
+            video_max_bitrate_bps: None,
+            video_max_width: None,
+            video_max_height: None,
+            video_max_fps: None,
         }
     }
 }
@@ -717,12 +736,13 @@ impl ZrtpRelayHandle {
         let raw = pkt.encode()?;
         match &self.transport {
             RelaySendTransport::Udp(sock) => {
-                let _ = sock.try_send(&raw);
+                sock.try_send(&raw)?;
                 Ok(())
             }
             RelaySendTransport::Tcp(tx) => {
                 let framed = encode_tcp_frame(&raw)?;
-                let _ = tx.try_send(framed);
+                tx.try_send(framed)
+                    .map_err(|err| anyhow::anyhow!("ZRTC TCP writer channel error: {err}"))?;
                 Ok(())
             }
         }
@@ -1120,6 +1140,17 @@ async fn try_udp_init_zrtp(
     let sock = UdpSocket::bind(bind_addr)
         .await
         .map_err(|e| UdpInitError::Transport(e.into()))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows::Win32::Networking::WinSock::{
+            SO_RCVBUF, SO_SNDBUF, SOCKET, SOL_SOCKET, setsockopt,
+        };
+        let raw = SOCKET(sock.as_raw_socket() as usize);
+        let buf_bytes = UDP_SOCKET_BUFFER_BYTES.to_ne_bytes();
+        let _ = unsafe { setsockopt(raw, SOL_SOCKET, SO_RCVBUF, Some(&buf_bytes)) };
+        let _ = unsafe { setsockopt(raw, SOL_SOCKET, SO_SNDBUF, Some(&buf_bytes)) };
+    }
     sock.connect(addr)
         .await
         .map_err(|e| UdpInitError::Transport(e.into()))?;
@@ -1264,6 +1295,68 @@ struct AudioInputSettings {
     mic_rev: Arc<AtomicU64>,
 }
 
+struct SentVideoPacketCache {
+    capacity: usize,
+    order: VecDeque<u16>,
+    packets: HashMap<u16, Vec<u8>>,
+}
+
+impl SentVideoPacketCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            order: VecDeque::with_capacity(capacity),
+            packets: HashMap::with_capacity(capacity),
+        }
+    }
+
+    fn insert(&mut self, seq: u16, protected: Vec<u8>) {
+        if self.capacity == 0 {
+            return;
+        }
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.packets.entry(seq) {
+            e.insert(protected);
+            return;
+        }
+        while self.order.len() >= self.capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.packets.remove(&oldest);
+            }
+        }
+        self.order.push_back(seq);
+        self.packets.insert(seq, protected);
+    }
+
+    fn get(&self, seq: u16) -> Option<&[u8]> {
+        self.packets.get(&seq).map(Vec::as_slice)
+    }
+}
+
+#[derive(Clone)]
+struct VideoTxSessionState {
+    rtp_srtp: Arc<Mutex<SrtpContext>>,
+    rtcp_srtp: Arc<Mutex<SrtpContext>>,
+    seq: Arc<AtomicU32>,
+    rtp_ts_offset: u32,
+    base_instant: Instant,
+    sent_cache: Arc<Mutex<SentVideoPacketCache>>,
+    target_bitrate_bps: Arc<AtomicU32>,
+    last_peer_pli_at: Arc<Mutex<Option<Instant>>>,
+    tx_packets: Arc<AtomicU32>,
+    tx_octets: Arc<AtomicU32>,
+    h264_pt: u8,
+    cname: String,
+    max_bitrate_bps: u32,
+    max_width: Option<u32>,
+    max_height: Option<u32>,
+    max_fps: Option<u32>,
+}
+
+enum VideoDecMsg {
+    Frame { ssrc: u32, annex_b: Vec<u8> },
+    Flush { ssrc: u32 },
+}
+
 struct VideoTxControl {
     stop_flag: Arc<AtomicBool>,
     force_keyframe: Arc<AtomicBool>,
@@ -1308,7 +1401,7 @@ struct ActiveCallContext {
     cancel_notify: Arc<Notify>,
     signal_tx: mpsc::UnboundedSender<WsVoipSignal>,
     relay_handle: Mutex<Option<Arc<ZrtpRelayHandle>>>,
-    video_srtp_cfg: Mutex<Option<SrtpConfig>>,
+    video_tx_state: Mutex<Option<VideoTxSessionState>>,
     local_video_ssrc: u32,
     video_tx: Mutex<Option<VideoTxControl>>,
     media_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
@@ -1553,7 +1646,7 @@ impl NativeVoipController {
             cancel_notify: Arc::new(Notify::new()),
             signal_tx,
             relay_handle: Mutex::new(None),
-            video_srtp_cfg: Mutex::new(None),
+            video_tx_state: Mutex::new(None),
             local_video_ssrc: generate_random_u32(),
             video_tx: Mutex::new(None),
             media_threads: Mutex::new(Vec::new()),
@@ -1675,7 +1768,7 @@ impl NativeVoipController {
             cancel_notify: Arc::new(Notify::new()),
             signal_tx,
             relay_handle: Mutex::new(None),
-            video_srtp_cfg: Mutex::new(None),
+            video_tx_state: Mutex::new(None),
             local_video_ssrc: generate_random_u32(),
             video_tx: Mutex::new(None),
             media_threads: Mutex::new(Vec::new()),
@@ -2180,7 +2273,7 @@ impl NativeVoipController {
             cancel_notify: Arc::new(Notify::new()),
             signal_tx,
             relay_handle: Mutex::new(None),
-            video_srtp_cfg: Mutex::new(None),
+            video_tx_state: Mutex::new(None),
             local_video_ssrc: generate_random_u32(),
             video_tx: Mutex::new(None),
             media_threads: Mutex::new(Vec::new()),
@@ -2390,8 +2483,8 @@ impl NativeVoipController {
 
         if target_enabled {
             let relay_opt = ctx.relay_handle.lock().ok().and_then(|g| g.clone());
-            let srtp_opt = ctx.video_srtp_cfg.lock().ok().and_then(|g| g.clone());
-            if let (Some(relay), Some(srtp_cfg)) = (relay_opt, srtp_opt) {
+            let tx_state_opt = ctx.video_tx_state.lock().ok().and_then(|g| g.clone());
+            if let (Some(relay), Some(tx_shared)) = (relay_opt, tx_state_opt) {
                 let video_dev = self
                     .inner
                     .audio_settings
@@ -2401,7 +2494,7 @@ impl NativeVoipController {
                 match start_video_tx_worker(
                     Arc::clone(&ctx),
                     relay,
-                    srtp_cfg,
+                    tx_shared,
                     video_dev,
                     self.inner.event_tx.clone(),
                     self.inner.egui_ctx.clone(),
@@ -3291,8 +3384,34 @@ async fn activate_and_run_media(
         }
     };
 
-    if let Ok(mut vcfg) = ctx.video_srtp_cfg.lock() {
-        *vcfg = Some(video_srtp_cfg.clone());
+    let max_video_bitrate_bps = sig_cfg
+        .video_max_bitrate_bps
+        .unwrap_or(VIDEO_MAX_BITRATE)
+        .clamp(VIDEO_MIN_BITRATE, 2_000_000);
+    let init_video_bitrate_bps = VIDEO_INITIAL_BITRATE.clamp(VIDEO_MIN_BITRATE, max_video_bitrate_bps);
+    let video_tx_shared = VideoTxSessionState {
+        rtp_srtp: Arc::new(Mutex::new(SrtpContext::new(video_srtp_cfg.clone()))),
+        rtcp_srtp: Arc::new(Mutex::new(SrtpContext::new(video_srtp_cfg.clone()))),
+        seq: Arc::new(AtomicU32::new(generate_random_u32() & 0xffff)),
+        rtp_ts_offset: generate_random_u32(),
+        base_instant: Instant::now(),
+        sent_cache: Arc::new(Mutex::new(SentVideoPacketCache::new(
+            VIDEO_SENT_CACHE_CAPACITY,
+        ))),
+        target_bitrate_bps: Arc::new(AtomicU32::new(init_video_bitrate_bps)),
+        last_peer_pli_at: Arc::new(Mutex::new(None)),
+        tx_packets: Arc::new(AtomicU32::new(0)),
+        tx_octets: Arc::new(AtomicU32::new(0)),
+        h264_pt: sig_cfg.video_h264_pt,
+        cname: format!("zalo-rust-{}", ctx.local_video_ssrc),
+        max_bitrate_bps: max_video_bitrate_bps,
+        max_width: sig_cfg.video_max_width,
+        max_height: sig_cfg.video_max_height,
+        max_fps: sig_cfg.video_max_fps,
+    };
+
+    if let Ok(mut vstate) = ctx.video_tx_state.lock() {
+        *vstate = Some(video_tx_shared.clone());
     }
 
     inner.audio.start_voip_playback(
@@ -3326,7 +3445,7 @@ async fn activate_and_run_media(
         match start_video_tx_worker(
             Arc::clone(&ctx),
             relay.handle(),
-            video_srtp_cfg.clone(),
+            video_tx_shared.clone(),
             video_dev,
             inner.event_tx.clone(),
             inner.egui_ctx.clone(),
@@ -3344,19 +3463,19 @@ async fn activate_and_run_media(
         }
     }
 
-    let (video_dec_tx, video_dec_rx) = std::sync::mpsc::sync_channel::<(u32, Vec<u8>)>(8);
+    let (video_dec_tx, video_dec_rx) = std::sync::mpsc::sync_channel::<VideoDecMsg>(24);
+    let (dec_pli_tx, mut dec_pli_rx) = mpsc::unbounded_channel::<u32>();
     start_video_rx_decoder_worker(
         Arc::clone(&inner),
         Arc::clone(&ctx),
         video_dec_rx,
+        dec_pli_tx,
     );
 
     let mut audio_rx_srtp = SrtpContext::new(audio_srtp_cfg);
-    let mut video_rx_srtp = SrtpContext::new(video_srtp_cfg.clone());
-    let mut video_rtcp_tx_srtp = SrtpContext::new(video_srtp_cfg);
+    let mut video_rx_srtp = SrtpContext::new(video_srtp_cfg);
     let mut audio_streams: HashMap<u32, AudioRxStream> = HashMap::new();
     let mut video_streams: HashMap<u32, VideoRxStream> = HashMap::new();
-    let mut last_pli_sent: Option<Instant> = None;
     let mut audio_srtp_err_count: u64 = 0;
     let mut audio_srtcp_err_count: u64 = 0;
     let mut video_srtp_err_count: u64 = 0;
@@ -3367,6 +3486,9 @@ async fn activate_and_run_media(
 
     let mut playout_tick = tokio::time::interval(Duration::from_millis(20));
     playout_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut video_rtcp_tick = tokio::time::interval(Duration::from_millis(20));
+    video_rtcp_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let mut group_ping_tick = tokio::time::interval(GROUP_PING_INTERVAL);
     group_ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -3501,6 +3623,84 @@ async fn activate_and_run_media(
                     });
                 }
             }
+            Some(ssrc) = dec_pli_rx.recv() => {
+                if let Some(stream) = video_streams.get_mut(&ssrc) {
+                    stream.depacketizer.request_keyframe_gate();
+                    maybe_send_video_pli(
+                        &relay,
+                        &video_tx_shared.rtcp_srtp,
+                        ctx.local_video_ssrc,
+                        ssrc,
+                        &video_tx_shared.cname,
+                        stream,
+                        Instant::now(),
+                        false,
+                    );
+                }
+            }
+            _ = video_rtcp_tick.tick() => {
+                let now = Instant::now();
+                let stale_video_ssrcs: Vec<u32> = video_streams
+                    .iter()
+                    .filter(|(_, s)| now.saturating_duration_since(s.last_pkt_at) > Duration::from_secs(10))
+                    .map(|(&ssrc, _)| ssrc)
+                    .collect();
+                for ssrc in stale_video_ssrcs {
+                    if video_streams.len() > 1 {
+                        video_streams.remove(&ssrc);
+                    }
+                }
+                for (&media_ssrc, stream) in &mut video_streams {
+                    let polled = stream.reorder.poll(now);
+                    process_video_reorder_poll(
+                        &relay,
+                        &video_tx_shared.rtcp_srtp,
+                        ctx.local_video_ssrc,
+                        media_ssrc,
+                        &video_tx_shared.cname,
+                        stream,
+                        polled,
+                        &video_dec_tx,
+                        now,
+                    );
+                    let rr_interval =
+                        if now.saturating_duration_since(stream.created_at) < Duration::from_secs(3)
+                        {
+                            Duration::from_millis(500)
+                        } else {
+                            Duration::from_millis(1000)
+                        };
+                    let rr_due = stream
+                        .last_rr_sent_at
+                        .is_none_or(|t| now.saturating_duration_since(t) >= rr_interval);
+                    if rr_due {
+                        let stats = stream.reorder.take_rr_stats(now);
+                        stream.last_rr_stats = stats;
+                        stream.last_rr_sent_at = Some(now);
+                        let (lsr, dlsr) = compute_lsr_dlsr(
+                            stream.last_sr_ntp_mid32,
+                            stream.last_sr_received_at,
+                            now,
+                        );
+                        let rr = build_rtcp_rr_full(
+                            ctx.local_video_ssrc,
+                            media_ssrc,
+                            stats.fraction_lost,
+                            stats.cumulative_lost,
+                            stats.highest_seq_ext,
+                            stats.jitter,
+                            lsr,
+                            dlsr,
+                        );
+                        let sdes =
+                            build_rtcp_sdes_cname(ctx.local_video_ssrc, &video_tx_shared.cname);
+                        let remb =
+                            build_rtcp_remb(ctx.local_video_ssrc, stats.remb_bps, &[media_ssrc]);
+                        let compound = build_compound_rtcp(&[&rr, &sdes, &remb]);
+                        send_video_compound_rtcp(&relay, &video_tx_shared.rtcp_srtp, &compound);
+                    }
+                }
+            }
             pkt_res = relay.recv_packet() => {
                 match pkt_res {
                     Ok(ZrtpPacket::RelayRtpIn { is_video: false, is_aux: false, payload }) => {
@@ -3537,38 +3737,44 @@ async fn activate_and_run_media(
                         match video_rx_srtp.unprotect_rtp(&payload) {
                             Ok(plain) => {
                                 if let Ok(rtp) = RtpPacket::parse(&plain) {
-                                    let stream = video_streams
-                                        .entry(rtp.ssrc)
-                                        .or_insert_with(VideoRxStream::new);
-                                    let is_dup_or_stale = stream.last_seq.is_some_and(|prev| {
-                                        let delta = seq_diff(rtp.sequence_number, prev);
-                                        prev == rtp.sequence_number || (delta <= 0 && delta > -1000)
-                                    });
-                                    if !is_dup_or_stale {
-                                        let has_gap = stream
-                                            .last_seq
-                                            .is_some_and(|prev| rtp.sequence_number != prev.wrapping_add(1));
-                                        stream.last_seq = Some(rtp.sequence_number);
-
-                                        if has_gap
-                                            && last_pli_sent
-                                                .is_none_or(|t| t.elapsed() >= PLI_THROTTLE_INTERVAL)
-                                        {
-                                            last_pli_sent = Some(Instant::now());
-                                            let pli = build_rtcp_pli(ctx.local_video_ssrc, rtp.ssrc);
-                                            if let Ok(protected) = video_rtcp_tx_srtp.protect_rtcp(&pli) {
-                                                let _ = relay.handle().try_send_packet(&ZrtpPacket::RelayMediaOut {
-                                                    media_type: RelayMediaOutKind::VideoRtcp,
-                                                    token: relay.token(),
-                                                    payload: protected,
-                                                });
-                                            }
-                                        }
-
-                                        if let Some(annex_b) = stream.depacketizer.push_rtp(&rtp) {
-                                            let _ = video_dec_tx.try_send((rtp.ssrc, annex_b));
-                                        }
+                                    let negotiated_pt = video_tx_shared.h264_pt;
+                                    let pt_ok = rtp.payload_type == negotiated_pt
+                                        || rtp.payload_type == H264_PAYLOAD_TYPE
+                                        || rtp.payload_type == 100;
+                                    if rtp.payload.is_empty() || !pt_ok {
+                                        continue;
                                     }
+                                    let now = Instant::now();
+                                    let ssrc = rtp.ssrc;
+                                    let is_new = !video_streams.contains_key(&ssrc);
+                                    let stream = video_streams
+                                        .entry(ssrc)
+                                        .or_insert_with(|| VideoRxStream::new(now));
+                                    if is_new {
+                                        maybe_send_video_pli(
+                                            &relay,
+                                            &video_tx_shared.rtcp_srtp,
+                                            ctx.local_video_ssrc,
+                                            ssrc,
+                                            &video_tx_shared.cname,
+                                            stream,
+                                            now,
+                                            true,
+                                        );
+                                    }
+                                    stream.last_pkt_at = now;
+                                    let polled = stream.reorder.push(rtp, now);
+                                    process_video_reorder_poll(
+                                        &relay,
+                                        &video_tx_shared.rtcp_srtp,
+                                        ctx.local_video_ssrc,
+                                        ssrc,
+                                        &video_tx_shared.cname,
+                                        stream,
+                                        polled,
+                                        &video_dec_tx,
+                                        now,
+                                    );
                                 }
                             }
                             Err(err) => {
@@ -3600,11 +3806,92 @@ async fn activate_and_run_media(
                     Ok(ZrtpPacket::RelayRtcpIn { is_video: true, payload, .. }) => {
                         match video_rx_srtp.unprotect_rtcp(&payload) {
                             Ok(plain) => {
-                                if is_rtcp_keyframe_request(&plain)
-                                    && let Ok(mut guard) = ctx.video_tx.lock()
-                                    && let Some(ctrl) = guard.as_mut()
-                                {
-                                    ctrl.force_keyframe.store(true, Ordering::Release);
+                                let fb = parse_rtcp_feedback(&plain);
+                                let now = Instant::now();
+                                if let Some(mid32) = fb.sr_ntp_mid32 {
+                                    if let Some(sr_ssrc) = fb.sr_sender_ssrc
+                                        && let Some(stream) = video_streams.get_mut(&sr_ssrc)
+                                    {
+                                        stream.last_sr_ntp_mid32 = Some(mid32);
+                                        stream.last_sr_received_at = Some(now);
+                                    } else if video_streams.len() == 1
+                                        && let Some(stream) = video_streams.values_mut().next()
+                                    {
+                                        stream.last_sr_ntp_mid32 = Some(mid32);
+                                        stream.last_sr_received_at = Some(now);
+                                    }
+                                }
+                                if !fb.nack_seqs.is_empty() {
+                                    let retransmits: Vec<Vec<u8>> = video_tx_shared
+                                        .sent_cache
+                                        .lock()
+                                        .map(|cache| {
+                                            fb.nack_seqs
+                                                .iter()
+                                                .filter_map(|&seq| cache.get(seq).map(<[u8]>::to_vec))
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
+                                    for protected in retransmits {
+                                        let _ = relay.handle().try_send_packet(
+                                            &ZrtpPacket::RelayMediaOut {
+                                                media_type: RelayMediaOutKind::VideoRtp,
+                                                token: relay.token(),
+                                                payload: protected,
+                                            },
+                                        );
+                                    }
+                                }
+                                let max_bps = video_tx_shared.max_bitrate_bps;
+                                if let Some(remb) = fb.remb_bitrate_bps {
+                                    let next = remb
+                                        .min(u64::from(max_bps))
+                                        .max(u64::from(VIDEO_MIN_BITRATE))
+                                        as u32;
+                                    video_tx_shared
+                                        .target_bitrate_bps
+                                        .store(next, Ordering::Release);
+                                } else if let Some(loss) = fb.rr_fraction_lost {
+                                    let cur = video_tx_shared
+                                        .target_bitrate_bps
+                                        .load(Ordering::Acquire);
+                                    let next = if loss >= 25 {
+                                        (cur.saturating_mul(85) / 100).max(VIDEO_MIN_BITRATE)
+                                    } else if loss <= 5 {
+                                        let cap = max_bps.min(1_200_000);
+                                        if cur < cap {
+                                            (cur.saturating_mul(110) / 100).min(cap)
+                                        } else {
+                                            cur
+                                        }
+                                    } else {
+                                        cur
+                                    };
+                                    video_tx_shared
+                                        .target_bitrate_bps
+                                        .store(next, Ordering::Release);
+                                }
+                                if fb.keyframe_requested {
+                                    let allow_kf = video_tx_shared
+                                        .last_peer_pli_at
+                                        .lock()
+                                        .map(|mut last| {
+                                            let ok = last.is_none_or(|t| {
+                                                now.saturating_duration_since(t)
+                                                    >= INCOMING_PLI_COOLDOWN
+                                            });
+                                            if ok {
+                                                *last = Some(now);
+                                            }
+                                            ok
+                                        })
+                                        .unwrap_or(false);
+                                    if allow_kf
+                                        && let Ok(mut guard) = ctx.video_tx.lock()
+                                        && let Some(ctrl) = guard.as_mut()
+                                    {
+                                        ctrl.force_keyframe.store(true, Ordering::Release);
+                                    }
                                 }
                             }
                             Err(err) => {
@@ -3673,16 +3960,186 @@ impl AudioRxStream {
 }
 
 struct VideoRxStream {
+    reorder: VideoReorderBuffer,
     depacketizer: H264Depacketizer,
-    last_seq: Option<u16>,
+    last_pli_sent: Option<Instant>,
+    last_sr_ntp_mid32: Option<u32>,
+    last_sr_received_at: Option<Instant>,
+    last_pkt_at: Instant,
+    last_rr_sent_at: Option<Instant>,
+    created_at: Instant,
+    last_rr_stats: VideoReorderStats,
 }
 
 impl VideoRxStream {
-    fn new() -> Self {
+    fn new(now: Instant) -> Self {
         Self {
-            depacketizer: H264Depacketizer::new(),
-            last_seq: None,
+            reorder: VideoReorderBuffer::new(),
+            depacketizer: H264Depacketizer::new_strict(),
+            last_pli_sent: None,
+            last_sr_ntp_mid32: None,
+            last_sr_received_at: None,
+            last_pkt_at: now,
+            last_rr_sent_at: None,
+            created_at: now,
+            last_rr_stats: VideoReorderStats::default(),
         }
+    }
+}
+
+fn compute_lsr_dlsr(
+    last_sr_ntp_mid32: Option<u32>,
+    last_sr_received_at: Option<Instant>,
+    now: Instant,
+) -> (u32, u32) {
+    let (Some(lsr), Some(recv_at)) = (last_sr_ntp_mid32, last_sr_received_at) else {
+        return (0, 0);
+    };
+    let dlsr_f = now.saturating_duration_since(recv_at).as_secs_f64() * 65_536.0;
+    let dlsr = if dlsr_f >= f64::from(u32::MAX) {
+        u32::MAX
+    } else {
+        dlsr_f.round() as u32
+    };
+    (lsr, dlsr)
+}
+
+fn select_video_encode_tier(bitrate_bps: u32) -> (u32, u32) {
+    if bitrate_bps >= 900_000 {
+        (1280, 720)
+    } else if bitrate_bps >= 500_000 {
+        (848, 480)
+    } else {
+        (640, 368)
+    }
+}
+
+fn send_video_compound_rtcp(
+    relay: &ZrtpRelaySession,
+    rtcp_srtp: &Arc<Mutex<SrtpContext>>,
+    compound: &[u8],
+) {
+    if compound.is_empty() {
+        return;
+    }
+    let protected_opt = rtcp_srtp
+        .lock()
+        .ok()
+        .and_then(|mut srtp| srtp.protect_rtcp(compound).ok());
+    if let Some(protected) = protected_opt {
+        let _ = relay.handle().try_send_packet(&ZrtpPacket::RelayMediaOut {
+            media_type: RelayMediaOutKind::VideoRtcp,
+            token: relay.token(),
+            payload: protected,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_send_video_pli(
+    relay: &ZrtpRelaySession,
+    rtcp_srtp: &Arc<Mutex<SrtpContext>>,
+    local_ssrc: u32,
+    media_ssrc: u32,
+    cname: &str,
+    stream: &mut VideoRxStream,
+    now: Instant,
+    force_immediate: bool,
+) {
+    if !force_immediate
+        && stream
+            .last_pli_sent
+            .is_some_and(|t| now.saturating_duration_since(t) < PLI_THROTTLE_INTERVAL)
+    {
+        return;
+    }
+    stream.last_pli_sent = Some(now);
+    let (lsr, dlsr) = compute_lsr_dlsr(stream.last_sr_ntp_mid32, stream.last_sr_received_at, now);
+    let stats = stream.last_rr_stats;
+    let rr = build_rtcp_rr_full(
+        local_ssrc,
+        media_ssrc,
+        stats.fraction_lost,
+        stats.cumulative_lost,
+        stats.highest_seq_ext,
+        stats.jitter,
+        lsr,
+        dlsr,
+    );
+    let sdes = build_rtcp_sdes_cname(local_ssrc, cname);
+    let pli = build_rtcp_pli(local_ssrc, media_ssrc);
+    let compound = build_compound_rtcp(&[&rr, &sdes, &pli]);
+    send_video_compound_rtcp(relay, rtcp_srtp, &compound);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_video_reorder_poll(
+    relay: &ZrtpRelaySession,
+    rtcp_srtp: &Arc<Mutex<SrtpContext>>,
+    local_ssrc: u32,
+    media_ssrc: u32,
+    cname: &str,
+    stream: &mut VideoRxStream,
+    polled: VideoReorderPoll,
+    video_dec_tx: &std::sync::mpsc::SyncSender<VideoDecMsg>,
+    now: Instant,
+) {
+    let mut need_flush_pli = polled.unrecoverable_gap;
+    if polled.unrecoverable_gap {
+        stream.depacketizer.request_keyframe_gate();
+        let _ = video_dec_tx.try_send(VideoDecMsg::Flush { ssrc: media_ssrc });
+    }
+    let mut overflowed = false;
+    for pkt in polled.ready_packets {
+        if let Some(annex_b) = stream.depacketizer.push_rtp(&pkt) {
+            match video_dec_tx.try_send(VideoDecMsg::Frame {
+                ssrc: media_ssrc,
+                annex_b,
+            }) {
+                Ok(()) => {}
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    overflowed = true;
+                    break;
+                }
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {}
+            }
+        }
+    }
+    if overflowed {
+        stream.depacketizer.request_keyframe_gate();
+        let _ = video_dec_tx.try_send(VideoDecMsg::Flush { ssrc: media_ssrc });
+        need_flush_pli = true;
+    }
+    if need_flush_pli {
+        maybe_send_video_pli(
+            relay,
+            rtcp_srtp,
+            local_ssrc,
+            media_ssrc,
+            cname,
+            stream,
+            now,
+            false,
+        );
+    }
+    if !polled.nack_seqs.is_empty() {
+        let (lsr, dlsr) =
+            compute_lsr_dlsr(stream.last_sr_ntp_mid32, stream.last_sr_received_at, now);
+        let stats = stream.last_rr_stats;
+        let rr = build_rtcp_rr_full(
+            local_ssrc,
+            media_ssrc,
+            stats.fraction_lost,
+            stats.cumulative_lost,
+            stats.highest_seq_ext,
+            stats.jitter,
+            lsr,
+            dlsr,
+        );
+        let sdes = build_rtcp_sdes_cname(local_ssrc, cname);
+        let nack = build_rtcp_nack(local_ssrc, media_ssrc, &polled.nack_seqs);
+        let compound = build_compound_rtcp(&[&rr, &sdes, &nack]);
+        send_video_compound_rtcp(relay, rtcp_srtp, &compound);
     }
 }
 
@@ -4011,7 +4468,7 @@ fn start_audio_tx_worker(
 fn start_video_tx_worker(
     ctx: Arc<ActiveCallContext>,
     relay: Arc<ZrtpRelayHandle>,
-    srtp_cfg: SrtpConfig,
+    tx_shared: VideoTxSessionState,
     video_device_name: Option<String>,
     event_tx: mpsc::UnboundedSender<AppEvent>,
     egui_ctx: egui::Context,
@@ -4019,8 +4476,8 @@ fn start_video_tx_worker(
     let (nv12_tx, nv12_rx) = std::sync::mpsc::sync_channel::<(u32, u32, Vec<u8>)>(2);
     let webcam = WebcamCaptureSession::start_for_voip(
         video_device_name.as_deref(),
-        VIDEO_TARGET_WIDTH,
-        VIDEO_TARGET_HEIGHT,
+        VIDEO_CAPTURE_WIDTH,
+        VIDEO_CAPTURE_HEIGHT,
         nv12_tx,
     )?;
 
@@ -4033,21 +4490,58 @@ fn start_video_tx_worker(
     let worker = std::thread::Builder::new()
         .name("zalo-voip-vid-tx".to_string())
         .spawn(move || {
-            let mut encoder: Option<VoipH264Encoder> = None;
-            let mut tx_srtp = SrtpContext::new(srtp_cfg);
-            let mut seq: u16 = (generate_random_u32() & 0xffff) as u16;
-            let started = Instant::now();
-            let mut last_encode: Option<Instant> = None;
+            let mut encoder: Option<(u32, u32, VoipH264Encoder)> = None;
+            let target_fps = tx_shared
+                .max_fps
+                .map_or(VIDEO_TARGET_FPS, |f| f.clamp(10, VIDEO_TARGET_FPS));
+            let frame_interval = if target_fps == VIDEO_TARGET_FPS {
+                VIDEO_FRAME_INTERVAL
+            } else {
+                Duration::from_secs_f64(1.0 / f64::from(target_fps))
+            };
+            let au_ts_step = 90_000 / target_fps.max(1);
+            let mut next_encode_at = Instant::now();
             let mut last_preview: Option<Instant> = None;
+            let mut last_sr_sent = Instant::now();
+            let mut last_rtp_ts = tx_shared.rtp_ts_offset;
+            let init_bitrate = tx_shared.target_bitrate_bps.load(Ordering::Acquire);
+            let (mut active_tier_w, mut active_tier_h) = select_video_encode_tier(init_bitrate);
+            let mut last_tier_change = Instant::now();
             let mut encode_err_count: u64 = 0;
 
             while !stop_w.load(Ordering::Acquire) && !ctx.cancelled.load(Ordering::Acquire) {
                 if webcam.is_disconnected() {
                     break;
                 }
+                if last_sr_sent.elapsed() >= RELAY_KEEPALIVE_INTERVAL {
+                    last_sr_sent = Instant::now();
+                    let (ntp_sec, ntp_frac) = current_ntp_timestamp();
+                    let sr = build_rtcp_sr(
+                        local_ssrc,
+                        ntp_sec,
+                        ntp_frac,
+                        last_rtp_ts,
+                        tx_shared.tx_packets.load(Ordering::Relaxed),
+                        tx_shared.tx_octets.load(Ordering::Relaxed),
+                    );
+                    let sdes = build_rtcp_sdes_cname(local_ssrc, &tx_shared.cname);
+                    let compound = build_compound_rtcp(&[&sr, &sdes]);
+                    let protected_opt = tx_shared
+                        .rtcp_srtp
+                        .lock()
+                        .ok()
+                        .and_then(|mut srtp| srtp.protect_rtcp(&compound).ok());
+                    if let Some(protected) = protected_opt {
+                        let _ = relay.try_send_packet(&ZrtpPacket::RelayMediaOut {
+                            media_type: RelayMediaOutKind::VideoRtcp,
+                            token: relay.token(),
+                            payload: protected,
+                        });
+                    }
+                }
                 match nv12_rx.recv_timeout(Duration::from_millis(25)) {
                     Ok((w, h, nv12)) => {
-                        if last_preview.is_none_or(|t| t.elapsed() >= VIDEO_FRAME_INTERVAL)
+                        if last_preview.is_none_or(|t| t.elapsed() >= VIDEO_PREVIEW_INTERVAL)
                             && let Some((pw, ph, rgba)) = webcam.latest_frame()
                         {
                             last_preview = Some(Instant::now());
@@ -4060,60 +4554,133 @@ fn start_video_tx_worker(
                             egui_ctx.request_repaint();
                         }
 
-                        if last_encode.is_some_and(|t| t.elapsed() < VIDEO_FRAME_INTERVAL) {
+                        let now = Instant::now();
+                        if now < next_encode_at {
                             continue;
                         }
-                        last_encode = Some(Instant::now());
+                        next_encode_at += frame_interval;
+                        if now > next_encode_at + frame_interval * 2 {
+                            next_encode_at = now;
+                        }
 
-                        let enc = match encoder.as_mut() {
-                            Some(e) => e,
-                            None => {
-                                match VoipH264Encoder::new(
-                                    w,
-                                    h,
-                                    VIDEO_TARGET_FPS,
-                                    VIDEO_TARGET_BITRATE,
-                                ) {
-                                    Ok(created) => encoder.insert(created),
-                                    Err(err) => {
-                                        tracing::warn!(error = %err, "Failed to init VoIP H.264 encoder");
-                                        break;
-                                    }
+                        let cur_bitrate = tx_shared.target_bitrate_bps.load(Ordering::Acquire);
+                        let desired_tier = select_video_encode_tier(cur_bitrate);
+                        if desired_tier != (active_tier_w, active_tier_h)
+                            && last_tier_change.elapsed() >= Duration::from_secs(4)
+                        {
+                            active_tier_w = desired_tier.0;
+                            active_tier_h = desired_tier.1;
+                            last_tier_change = now;
+                        }
+                        let cap_w = tx_shared
+                            .max_width
+                            .filter(|&mw| mw >= 160)
+                            .map_or(active_tier_w, |mw| active_tier_w.min(mw));
+                        let cap_h = tx_shared
+                            .max_height
+                            .filter(|&mh| mh >= 120)
+                            .map_or(active_tier_h, |mh| active_tier_h.min(mh));
+                        let (enc_w, enc_h) = fit_voip_encode_dimensions(w, h, cap_w, cap_h);
+                        let scaled_buf;
+                        let (src_nv12, src_w, src_h): (&[u8], u32, u32) = if enc_w != w || enc_h != h
+                        {
+                            match scale_nv12_bilinear(&nv12, w, h, enc_w, enc_h) {
+                                Ok(buf) => {
+                                    scaled_buf = buf;
+                                    (&scaled_buf, enc_w, enc_h)
                                 }
+                                Err(_) => (&nv12, w, h),
                             }
+                        } else {
+                            (&nv12, w, h)
                         };
 
-                        let force_kf = kf_w.swap(false, Ordering::AcqRel);
-                        let elapsed = started.elapsed();
-                        let pts_100ns = (elapsed.as_nanos() / 100) as i64;
-                        let rtp_ts = (elapsed.as_secs_f64() * 90_000.0) as u32;
+                        let need_recreate =
+                            !matches!(encoder, Some((ew, eh, _)) if ew == src_w && eh == src_h);
+                        if need_recreate {
+                            match VoipH264Encoder::new(src_w, src_h, target_fps, cur_bitrate) {
+                                Ok(created) => {
+                                    encoder = Some((src_w, src_h, created));
+                                    kf_w.store(true, Ordering::Release);
+                                }
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "Failed to init VoIP H.264 encoder");
+                                    break;
+                                }
+                            }
+                        }
+                        let Some((_, _, enc)) = encoder.as_mut() else {
+                            break;
+                        };
+                        enc.set_bitrate(cur_bitrate);
 
-                        match enc.encode_nv12(&nv12, w, h, pts_100ns, force_kf) {
+                        let force_kf = kf_w.swap(false, Ordering::AcqRel);
+                        let elapsed = tx_shared.base_instant.elapsed();
+                        let pts_100ns = (elapsed.as_nanos() / 100) as i64;
+                        let base_rtp_ts = tx_shared
+                            .rtp_ts_offset
+                            .wrapping_add((elapsed.as_secs_f64() * 90_000.0) as u32);
+
+                        match enc.encode_nv12(src_nv12, src_w, src_h, pts_100ns, force_kf) {
                             Ok(annex_b_pkts) => {
-                                for au in annex_b_pkts {
-                                    let rtp_fragments = packetize_h264_annex_b(&au, MAX_H264_RTP_PAYLOAD);
-                                    for (marker, payload) in rtp_fragments {
+                                for (au_idx, au) in annex_b_pkts.into_iter().enumerate() {
+                                    let au_rtp_ts = base_rtp_ts
+                                        .wrapping_add((au_idx as u32).saturating_mul(au_ts_step));
+                                    last_rtp_ts = au_rtp_ts;
+                                    let rtp_fragments =
+                                        packetize_h264_annex_b(&au, MAX_H264_RTP_PAYLOAD);
+                                    let frag_len = rtp_fragments.len();
+                                    for (frag_idx, (marker, payload)) in
+                                        rtp_fragments.into_iter().enumerate()
+                                    {
+                                        let pkt_seq = (tx_shared
+                                            .seq
+                                            .fetch_add(1, Ordering::AcqRel)
+                                            & 0xffff)
+                                            as u16;
+                                        let payload_len = payload.len() as u32;
                                         let rtp = RtpPacket {
                                             version: 2,
                                             padding: false,
                                             extension: false,
                                             marker,
-                                            payload_type: H264_PAYLOAD_TYPE,
-                                            sequence_number: seq,
-                                            timestamp: rtp_ts,
+                                            payload_type: tx_shared.h264_pt,
+                                            sequence_number: pkt_seq,
+                                            timestamp: au_rtp_ts,
                                             ssrc: local_ssrc,
                                             csrc: Vec::new(),
                                             extension_profile: 0,
                                             extension_data: Vec::new(),
                                             payload,
                                         };
-                                        seq = seq.wrapping_add(1);
-                                        if let Ok(protected) = tx_srtp.protect_rtp(&rtp.encode()) {
-                                            let _ = relay.try_send_packet(&ZrtpPacket::RelayMediaOut {
+                                        let protected_opt = tx_shared
+                                            .rtp_srtp
+                                            .lock()
+                                            .ok()
+                                            .and_then(|mut srtp| srtp.protect_rtp(&rtp.encode()).ok());
+                                        if let Some(protected) = protected_opt {
+                                            if let Ok(mut cache) = tx_shared.sent_cache.lock() {
+                                                cache.insert(pkt_seq, protected.clone());
+                                            }
+                                            let out_pkt = ZrtpPacket::RelayMediaOut {
                                                 media_type: RelayMediaOutKind::VideoRtp,
                                                 token: relay.token(),
                                                 payload: protected,
-                                            });
+                                            };
+                                            if relay.try_send_packet(&out_pkt).is_err() {
+                                                std::thread::sleep(Duration::from_millis(1));
+                                                let _ = relay.try_send_packet(&out_pkt);
+                                            }
+                                            tx_shared.tx_packets.fetch_add(1, Ordering::Relaxed);
+                                            tx_shared
+                                                .tx_octets
+                                                .fetch_add(payload_len, Ordering::Relaxed);
+                                        }
+                                        if frag_len > 4
+                                            && (frag_idx + 1).is_multiple_of(4)
+                                            && frag_idx + 1 < frag_len
+                                        {
+                                            std::thread::sleep(Duration::from_millis(1));
                                         }
                                     }
                                 }
@@ -4124,8 +4691,8 @@ fn start_video_tx_worker(
                                     tracing::warn!(
                                         count = encode_err_count,
                                         error = %err,
-                                        width = w,
-                                        height = h,
+                                        width = src_w,
+                                        height = src_h,
                                         "VoIP H.264 encode_nv12 failed"
                                     );
                                 }
@@ -4149,7 +4716,8 @@ fn start_video_tx_worker(
 fn start_video_rx_decoder_worker(
     inner: Arc<NativeVoipInner>,
     ctx: Arc<ActiveCallContext>,
-    rx: std::sync::mpsc::Receiver<(u32, Vec<u8>)>,
+    rx: std::sync::mpsc::Receiver<VideoDecMsg>,
+    pli_tx: mpsc::UnboundedSender<u32>,
 ) {
     let ctx_for_guard = Arc::clone(&ctx);
     let Ok(handle) = std::thread::Builder::new()
@@ -4158,12 +4726,21 @@ fn start_video_rx_decoder_worker(
             let mut decoders: HashMap<u32, VoipH264Decoder> = HashMap::new();
             let mut decode_err_count: u64 = 0;
             while !ctx.cancelled.load(Ordering::Acquire) {
-                let Ok((ssrc, annex_b)) = rx.recv() else {
+                let Ok(msg) = rx.recv() else {
                     break;
                 };
                 if ctx.cancelled.load(Ordering::Acquire) {
                     break;
                 }
+                let (ssrc, annex_b) = match msg {
+                    VideoDecMsg::Flush { ssrc } => {
+                        if let Some(dec) = decoders.get_mut(&ssrc) {
+                            dec.flush();
+                        }
+                        continue;
+                    }
+                    VideoDecMsg::Frame { ssrc, annex_b } => (ssrc, annex_b),
+                };
                 let dec = match decoders.entry(ssrc) {
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::hash_map::Entry::Vacant(e) => {
@@ -4199,6 +4776,8 @@ fn start_video_rx_decoder_worker(
                     }
                     Ok(None) => {}
                     Err(err) => {
+                        dec.flush();
+                        let _ = pli_tx.send(ssrc);
                         decode_err_count = decode_err_count.wrapping_add(1);
                         if decode_err_count == 1 || decode_err_count.is_multiple_of(100) {
                             tracing::warn!(
@@ -4578,6 +5157,26 @@ fn parse_zrtc_and_extend_only(
         if let Some(ts_val) = z.get("tcpServers").or_else(|| z.get("tcp_servers")) {
             cfg.tcp_servers = parse_tcp_servers_list(ts_val);
         }
+        if let Some(max_kbps) = pick_u32(&[Some(z)], &["maxBitrate", "max_bitrate"])
+            && max_kbps > 0
+        {
+            cfg.video_max_bitrate_bps = Some(max_kbps.saturating_mul(1_000));
+        }
+        if let Some(max_w) = pick_u32(&[Some(z)], &["maxWidth", "max_width"])
+            && max_w > 0
+        {
+            cfg.video_max_width = Some(max_w);
+        }
+        if let Some(max_h) = pick_u32(&[Some(z)], &["maxHeight", "max_height"])
+            && max_h > 0
+        {
+            cfg.video_max_height = Some(max_h);
+        }
+        if let Some(max_fps) = pick_u32(&[Some(z)], &["codecMaxFps", "codec_max_fps"])
+            && max_fps > 0
+        {
+            cfg.video_max_fps = Some(max_fps);
+        }
     }
     apply_peer_extend_data(extend_raw, &mut cfg);
     (zrtc_obj, cfg)
@@ -4601,6 +5200,25 @@ fn apply_peer_extend_data(extend_raw: Option<&serde_json::Value>, cfg: &mut Zrtp
     if let Some(force) = pick_bool_or_int(&[Some(ext)], &["forceTCP", "forceTcp"]) {
         cfg.force_tcp = force;
     }
+    if let Some(codecs) = ext
+        .get("video")
+        .and_then(|v| v.get("codec"))
+        .and_then(|c| c.as_array())
+    {
+        for entry in codecs {
+            let is_h264 = entry
+                .get("name")
+                .and_then(|n| n.as_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("h264"));
+            if is_h264
+                && let Some(pt) = entry.get("payload").and_then(|p| p.as_u64())
+                && (96..=127).contains(&pt)
+            {
+                cfg.video_h264_pt = pt as u8;
+                break;
+            }
+        }
+    }
 }
 
 fn build_extend_data_json(
@@ -4617,6 +5235,11 @@ fn build_extend_data_json(
     obj.insert("srtpMode".into(), serde_json::json!(cfg.srtp_mode));
     obj.insert("srtcp".into(), serde_json::json!(cfg.srtcp));
     obj.insert("sP2P".into(), serde_json::json!(0));
+    obj.insert("gccMode".into(), serde_json::json!(0));
+    obj.insert("gccAudio".into(), serde_json::json!(0));
+    obj.insert("gccSVLR".into(), serde_json::json!(0));
+    obj.insert("gccEarlyCall".into(), serde_json::json!(0));
+    obj.insert("fecTP".into(), serde_json::json!(0));
     obj.insert(
         "tpType".into(),
         serde_json::json!(if is_tcp { 1 } else { server.tp_type }),
@@ -4629,13 +5252,14 @@ fn build_extend_data_json(
         obj.insert(
             "video".into(),
             serde_json::json!({
-                "codec": [{ "name": "h264", "payload": H264_PAYLOAD_TYPE }]
+                "codec": [{ "name": "h264", "payload": cfg.video_h264_pt }]
             }),
         );
     }
     serde_json::Value::Object(obj).to_string()
 }
 
+#[cfg(test)]
 fn is_rtcp_keyframe_request(rtcp: &[u8]) -> bool {
     let mut offset = 0usize;
     while offset + 4 <= rtcp.len() {
@@ -5527,6 +6151,111 @@ mod tests {
         let mut rr_nack = build_rtcp_rr(1, 2, 10, 0, 0, 0);
         rr_nack.extend_from_slice(&[0x81, 205, 0x00, 0x02, 0, 0, 0, 1, 0, 0, 0, 2]);
         assert!(!is_rtcp_keyframe_request(&rr_nack));
+    }
+
+    #[test]
+    fn extend_data_emits_gcc_fec_disabled_and_negotiated_h264_pt() {
+        let cfg = ZrtpSignalingConfig {
+            video_h264_pt: 102,
+            ..ZrtpSignalingConfig::default()
+        };
+        let srv = ZrtpRelayServerInfo::default();
+        let ext: serde_json::Value =
+            serde_json::from_str(&build_extend_data_json(&cfg, &srv, false, true)).unwrap();
+        assert_eq!(ext["gccMode"], 0);
+        assert_eq!(ext["gccAudio"], 0);
+        assert_eq!(ext["gccSVLR"], 0);
+        assert_eq!(ext["gccEarlyCall"], 0);
+        assert_eq!(ext["fecTP"], 0);
+        assert_eq!(ext["video"]["codec"][0]["name"], "h264");
+        assert_eq!(ext["video"]["codec"][0]["payload"], 102);
+
+        let audio_ext: serde_json::Value =
+            serde_json::from_str(&build_extend_data_json(&cfg, &srv, false, false)).unwrap();
+        assert_eq!(audio_ext["gccMode"], 0);
+        assert_eq!(audio_ext["fecTP"], 0);
+        assert!(audio_ext.get("video").is_none());
+    }
+
+    #[test]
+    fn peer_extend_and_zrtc_config_parse_video_codec_and_caps() {
+        let zrtc = serde_json::json!({
+            "maxBitrate": 1200,
+            "maxWidth": 1280,
+            "maxHeight": 720,
+            "codecMaxFps": 24,
+        });
+        let ext = serde_json::json!({
+            "video": {
+                "codec": [
+                    { "name": "hevc", "payload": 98 },
+                    { "name": "H264", "payload": 100 }
+                ]
+            }
+        });
+        let (_, cfg) = parse_zrtc_and_extend_only(Some(&zrtc), Some(&ext));
+        assert_eq!(cfg.video_h264_pt, 100);
+        assert_eq!(cfg.video_max_bitrate_bps, Some(1_200_000));
+        assert_eq!(cfg.video_max_width, Some(1280));
+        assert_eq!(cfg.video_max_height, Some(720));
+        assert_eq!(cfg.video_max_fps, Some(24));
+
+        let mut unchanged = ZrtpSignalingConfig::default();
+        let bad_ext = serde_json::json!({
+            "video": {
+                "codec": [
+                    { "name": "vp8", "payload": 99 },
+                    { "name": "h264", "payload": 95 },
+                    { "name": "h264", "payload": 128 }
+                ]
+            }
+        });
+        apply_peer_extend_data(Some(&bad_ext), &mut unchanged);
+        assert_eq!(unchanged.video_h264_pt, H264_PAYLOAD_TYPE);
+
+        let zero_caps = serde_json::json!({
+            "maxBitrate": 0,
+            "maxWidth": 0,
+            "maxHeight": 0,
+            "codecMaxFps": 0,
+        });
+        let (_, zero_cfg) = parse_zrtc_and_extend_only(Some(&zero_caps), None);
+        assert_eq!(zero_cfg.video_max_bitrate_bps, None);
+        assert_eq!(zero_cfg.video_max_width, None);
+        assert_eq!(zero_cfg.video_max_height, None);
+        assert_eq!(zero_cfg.video_max_fps, None);
+    }
+
+    #[test]
+    fn sent_video_packet_cache_evicts_oldest_past_capacity() {
+        let mut cache = SentVideoPacketCache::new(VIDEO_SENT_CACHE_CAPACITY);
+        for seq in 0u16..(VIDEO_SENT_CACHE_CAPACITY as u16 + 5) {
+            cache.insert(seq, seq.to_be_bytes().to_vec());
+        }
+        for evicted in 0u16..5 {
+            assert!(cache.get(evicted).is_none());
+        }
+        assert_eq!(cache.get(5), Some([0u8, 5u8].as_slice()));
+        let last = VIDEO_SENT_CACHE_CAPACITY as u16 + 4;
+        assert_eq!(cache.get(last), Some(last.to_be_bytes().as_slice()));
+    }
+
+    #[test]
+    fn video_encode_tier_and_lsr_dlsr_helpers() {
+        assert_eq!(select_video_encode_tier(900_000), (1280, 720));
+        assert_eq!(select_video_encode_tier(1_500_000), (1280, 720));
+        assert_eq!(select_video_encode_tier(899_999), (848, 480));
+        assert_eq!(select_video_encode_tier(500_000), (848, 480));
+        assert_eq!(select_video_encode_tier(499_999), (640, 368));
+        assert_eq!(select_video_encode_tier(200_000), (640, 368));
+
+        let now = Instant::now();
+        assert_eq!(compute_lsr_dlsr(None, None, now), (0, 0));
+        assert_eq!(compute_lsr_dlsr(Some(0x1234_5678), None, now), (0, 0));
+        let earlier = now.checked_sub(Duration::from_millis(500)).unwrap();
+        let (lsr, dlsr) = compute_lsr_dlsr(Some(0xabcd_1234), Some(earlier), now);
+        assert_eq!(lsr, 0xabcd_1234);
+        assert_eq!(dlsr, 32_768);
     }
 
     #[tokio::test]
