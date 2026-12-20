@@ -4280,8 +4280,9 @@ pub(crate) fn infer_nv12_layout(
     } else {
         w
     };
+    let aligned_bytes = stride.saturating_mul(aligned_h).saturating_mul(3) / 2;
     let y_plane_height = if aligned_h > h
-        && buf_len == stride.saturating_mul(aligned_h).saturating_mul(3) / 2
+        && (aligned_bytes..=aligned_bytes.saturating_add(4096)).contains(&buf_len)
     {
         aligned_h
     } else {
@@ -6518,8 +6519,11 @@ impl VoipH264Encoder {
             let _ = unsafe { attrs.SetUINT32(&MF_LOW_LATENCY, 1) };
         }
         if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
-            let low_lat = make_variant_bool(true);
-            let _ = unsafe { codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &low_lat.0) };
+            let low_lat_u32 = make_variant_u32(1);
+            if unsafe { codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &low_lat_u32.0) }.is_err() {
+                let low_lat_bool = make_variant_bool(true);
+                let _ = unsafe { codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &low_lat_bool.0) };
+            }
             let real_time = make_variant_bool(true);
             let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonRealTime, &real_time.0) };
             let cbr = make_variant_u32(eAVEncCommonRateControlMode_CBR.0 as u32);
@@ -6530,11 +6534,11 @@ impl VoipH264Encoder {
             let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &max_br.0) };
             let buf_size = make_variant_u32((safe_bitrate / 8).clamp(32_768, 524_288));
             let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonBufferSize, &buf_size.0) };
-            let qvs = make_variant_u32(70);
+            let qvs = make_variant_u32(35);
             let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &qvs.0) };
             let max_qp = make_variant_u32(40);
             let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncVideoMaxQP, &max_qp.0) };
-            let gop = make_variant_u32((safe_fps * 10).clamp(120, 300));
+            let gop = make_variant_u32((safe_fps * 3).clamp(45, 90));
             let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &gop.0) };
             let b_frames = make_variant_u32(0);
             let _ = unsafe {
@@ -7056,6 +7060,7 @@ impl VoipH264Decoder {
     /// Flushes buffered reference frames and pending samples from the decoder MFT.
     pub fn flush(&mut self) {
         let _ = unsafe { self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) };
+        let _ = unsafe { self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0) };
     }
 
     fn refresh_output_format(&mut self) -> anyhow::Result<()> {
@@ -8312,6 +8317,8 @@ mod tests {
         let padded_len = (coded_w as usize) * 368 * 3 / 2;
         let unpadded_len = (coded_w as usize) * (coded_h as usize) * 3 / 2;
         assert_eq!(infer_nv12_layout(padded_len, coded_w, coded_h, 640), (640, 368));
+        assert_eq!(infer_nv12_layout(padded_len + 512, coded_w, coded_h, 640), (640, 368));
+        assert_eq!(infer_nv12_layout(padded_len + 65536, coded_w, coded_h, 640), (640, 360));
         assert_eq!(infer_nv12_layout(unpadded_len, coded_w, coded_h, 640), (640, 360));
         assert_eq!(infer_nv12_layout(unpadded_len, coded_w, coded_h, 768), (640, 360));
 

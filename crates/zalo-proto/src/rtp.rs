@@ -172,6 +172,36 @@ impl RtpPacket {
     }
 }
 
+/// Unwraps an RFC 2198 RED payload, returning `(primary_pt, primary_payload)`.
+///
+/// Returns `None` if the headers are truncated or declared redundant lengths exceed `payload`.
+pub fn unwrap_rtp_red(payload: &[u8]) -> Option<(u8, &[u8])> {
+    if payload.is_empty() {
+        return None;
+    }
+    let mut pos = 0usize;
+    let mut redundant_bytes = 0usize;
+    while (payload[pos] & 0x80) != 0 {
+        if pos + 4 > payload.len() {
+            return None;
+        }
+        let block_len =
+            (usize::from(payload[pos + 2] & 0x03) << 8) | usize::from(payload[pos + 3]);
+        redundant_bytes = redundant_bytes.checked_add(block_len)?;
+        pos += 4;
+        if pos >= payload.len() {
+            return None;
+        }
+    }
+    let primary_pt = payload[pos] & 0x7f;
+    pos += 1;
+    let data_start = pos.checked_add(redundant_bytes)?;
+    if data_start > payload.len() {
+        return None;
+    }
+    Some((primary_pt, &payload[data_start..]))
+}
+
 /// Builds a 32-byte RFC 3550 RTCP Receiver Report (`PT = 201`, `RC = 1`) including loss metrics.
 #[allow(clippy::too_many_arguments)]
 pub fn build_rtcp_rr_full(
@@ -709,6 +739,7 @@ impl H264Depacketizer {
         self.awaiting_keyframe = true;
         self.reset_incomplete();
         self.cur_timestamp = None;
+        self.last_seq = None;
     }
 
     /// Returns `true` when the depacketizer is waiting for an IDR keyframe before emitting output.
@@ -723,14 +754,20 @@ impl H264Depacketizer {
     }
 
     /// Feeds an [`RtpPacket`] into the depacketizer, flushing complete access units across RTP
-    /// timestamp transitions as well as on `marker == true`.
+    /// timestamp transitions as well as on `marker == true`, returning the first completed AU.
     pub fn push_rtp(&mut self, pkt: &RtpPacket) -> Option<Vec<u8>> {
+        self.push_rtp_all(pkt).into_iter().next()
+    }
+
+    /// Feeds an [`RtpPacket`] into the depacketizer and returns all completed Annex-B access units
+    /// in order (a flushed previous AU on timestamp transition followed by the current AU).
+    pub fn push_rtp_all(&mut self, pkt: &RtpPacket) -> Vec<Vec<u8>> {
         if pkt.payload.is_empty() {
             self.handle_seq(pkt.sequence_number);
-            return None;
+            return Vec::new();
         }
 
-        let mut emitted_prev = None;
+        let mut emitted = Vec::new();
         if let Some(prev_ts) = self.cur_timestamp
             && pkt.timestamp != prev_ts
         {
@@ -739,18 +776,22 @@ impl H264Depacketizer {
                 .is_some_and(|prev| pkt.sequence_number != prev.wrapping_add(1));
             if seq_gap {
                 self.reset_incomplete();
-                self.au_corrupted = true;
                 if self.require_keyframe {
                     self.awaiting_keyframe = true;
                 }
-            } else {
-                emitted_prev = self.finish_au();
+                self.last_seq = None;
+            } else if let Some(prev_au) = self.finish_au() {
+                emitted.push(prev_au);
             }
         }
         self.cur_timestamp = Some(pkt.timestamp);
 
-        let emitted_cur = self.push_packet_inner(pkt.sequence_number, pkt.marker, &pkt.payload);
-        emitted_cur.or(emitted_prev)
+        if let Some(cur_au) =
+            self.push_packet_inner(pkt.sequence_number, pkt.marker, &pkt.payload)
+        {
+            emitted.push(cur_au);
+        }
+        emitted
     }
 
     fn push_packet_inner(&mut self, seq: u16, marker: bool, payload: &[u8]) -> Option<Vec<u8>> {
@@ -1677,6 +1718,123 @@ mod tests {
         assert!(depkt.push_rtp(&make_rtp(22, 48000, true, p_frame)).is_none());
         assert!(depkt.push_rtp(&make_rtp(23, 51000, true, idr)).is_some());
         assert!(!depkt.is_awaiting_keyframe());
+    }
+
+    #[test]
+    fn h264_depacketizer_recovers_after_gate_and_timestamp_seq_gap() {
+        let sps = [0x67, 0x42, 0xe0, 0x1e];
+        let pps = [0x68, 0xce, 0x38, 0x80];
+        let mut stap_a = vec![0x78];
+        stap_a.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+        stap_a.extend_from_slice(&sps);
+        stap_a.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+        stap_a.extend_from_slice(&pps);
+        let fu_start = vec![0x7c, 0x85, 0x88, 0x84];
+        let fu_end = vec![0x7c, 0x45, 0x01, 0x02];
+        let expected_idr = [
+            &ANNEX_B_START_CODE[..],
+            &sps[..],
+            &ANNEX_B_START_CODE[..],
+            &pps[..],
+            &ANNEX_B_START_CODE[..],
+            &[0x65, 0x88, 0x84, 0x01, 0x02][..],
+        ]
+        .concat();
+        let p_frame = vec![0x41, 0x9a, 0x02, 0x03];
+        let orphan_fu_mid = vec![0x7c, 0x05, 0xaa, 0xbb];
+        let orphan_fu_end = vec![0x7c, 0x45, 0xcc, 0xdd];
+
+        let mut depkt = H264Depacketizer::new_strict();
+        assert!(depkt.push_rtp(&make_rtp(1, 9000, false, stap_a.clone())).is_none());
+        assert!(depkt.push_rtp(&make_rtp(2, 9000, false, fu_start.clone())).is_none());
+        assert_eq!(
+            depkt.push_rtp(&make_rtp(3, 9000, true, fu_end.clone())).unwrap(),
+            expected_idr
+        );
+        assert!(!depkt.is_awaiting_keyframe());
+
+        depkt.request_keyframe_gate();
+        assert!(depkt.is_awaiting_keyframe());
+        assert!(depkt.push_rtp(&make_rtp(10, 18000, false, stap_a.clone())).is_none());
+        assert!(depkt.push_rtp(&make_rtp(11, 18000, false, fu_start.clone())).is_none());
+        assert_eq!(
+            depkt.push_rtp(&make_rtp(12, 18000, true, fu_end.clone())).unwrap(),
+            expected_idr
+        );
+        assert!(!depkt.is_awaiting_keyframe());
+
+        assert!(depkt.push_rtp(&make_rtp(13, 21000, false, p_frame.clone())).is_none());
+        assert!(depkt.push_rtp(&make_rtp(20, 27000, false, stap_a.clone())).is_none());
+        assert!(depkt.push_rtp(&make_rtp(21, 27000, false, fu_start.clone())).is_none());
+        assert_eq!(
+            depkt.push_rtp(&make_rtp(22, 27000, true, fu_end.clone())).unwrap(),
+            expected_idr
+        );
+        assert!(!depkt.is_awaiting_keyframe());
+
+        assert!(depkt.push_rtp_all(&make_rtp(30, 36000, false, orphan_fu_mid)).is_empty());
+        assert!(depkt.is_awaiting_keyframe());
+        assert!(depkt.push_rtp_all(&make_rtp(31, 36000, true, orphan_fu_end)).is_empty());
+        assert!(depkt.is_awaiting_keyframe());
+
+        assert!(depkt.push_rtp(&make_rtp(32, 39000, false, stap_a)).is_none());
+        assert!(depkt.push_rtp(&make_rtp(33, 39000, false, fu_start)).is_none());
+        assert_eq!(depkt.push_rtp(&make_rtp(34, 39000, true, fu_end)).unwrap(), expected_idr);
+        assert!(!depkt.is_awaiting_keyframe());
+
+        assert!(depkt.push_rtp_all(&make_rtp(40, 45000, true, p_frame)).is_empty());
+        assert!(depkt.is_awaiting_keyframe());
+    }
+
+    #[test]
+    fn h264_depacketizer_push_rtp_all_emits_unmarked_idr_and_marked_p_frame() {
+        let sps = vec![0x67, 0x42, 0xe0, 0x1e];
+        let pps = vec![0x68, 0xce, 0x38, 0x80];
+        let idr = vec![0x65, 0x88, 0x84, 0x01];
+        let p_frame = vec![0x41, 0x9a, 0x02, 0x03];
+
+        let mut depkt = H264Depacketizer::new_strict();
+        assert!(depkt.push_rtp_all(&make_rtp(1, 9000, false, sps.clone())).is_empty());
+        assert!(depkt.push_rtp_all(&make_rtp(2, 9000, false, pps.clone())).is_empty());
+        assert!(depkt.push_rtp_all(&make_rtp(3, 9000, false, idr.clone())).is_empty());
+
+        let emitted = depkt.push_rtp_all(&make_rtp(4, 12000, true, p_frame.clone()));
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(
+            emitted[0],
+            [
+                &ANNEX_B_START_CODE[..],
+                &sps[..],
+                &ANNEX_B_START_CODE[..],
+                &pps[..],
+                &ANNEX_B_START_CODE[..],
+                &idr[..],
+            ]
+            .concat()
+        );
+        assert_eq!(emitted[1], [&ANNEX_B_START_CODE[..], &p_frame[..]].concat());
+        assert!(!depkt.is_awaiting_keyframe());
+    }
+
+    #[test]
+    fn unwrap_rtp_red_handles_primary_redundant_and_malformed_inputs() {
+        assert_eq!(unwrap_rtp_red(&[96, 0x65, 0x88]), Some((96, &[0x65, 0x88][..])));
+        assert_eq!(unwrap_rtp_red(&[97]), Some((97, &[][..])));
+        assert_eq!(
+            unwrap_rtp_red(&[0x80 | 100, 0x12, 0xfc, 0x02, 96, 0xaa, 0xbb, 0x65, 0x88, 0x84]),
+            Some((96, &[0x65, 0x88, 0x84][..]))
+        );
+
+        let mut two_blocks = vec![0x80 | 100, 0x00, 0x01, 0x02, 0x80 | 101, 0x00, 0x00, 0x03, 96];
+        two_blocks.resize(two_blocks.len() + 258, 0x11);
+        two_blocks.extend_from_slice(&[0x22, 0x33, 0x44]);
+        two_blocks.extend_from_slice(&[0x65, 0x01, 0x02]);
+        assert_eq!(unwrap_rtp_red(&two_blocks), Some((96, &[0x65, 0x01, 0x02][..])));
+
+        assert_eq!(unwrap_rtp_red(&[]), None);
+        assert_eq!(unwrap_rtp_red(&[0x80 | 100, 0x00, 0x00]), None);
+        assert_eq!(unwrap_rtp_red(&[0x80 | 100, 0x00, 0x00, 0x01]), None);
+        assert_eq!(unwrap_rtp_red(&[0x80 | 100, 0x00, 0x00, 0x05, 96, 0xaa, 0xbb]), None);
     }
 
     #[test]

@@ -16,7 +16,7 @@ use zalo_proto::rtp::{
     H264Depacketizer, RtpPacket, VideoReorderBuffer, VideoReorderPoll, VideoReorderStats,
     alaw_decode, alaw_encode, build_compound_rtcp, build_rtcp_nack, build_rtcp_pli,
     build_rtcp_remb, build_rtcp_rr, build_rtcp_rr_full, build_rtcp_sdes_cname, build_rtcp_sr,
-    packetize_h264_annex_b, parse_rtcp_feedback, ulaw_decode, ulaw_encode,
+    packetize_h264_annex_b, parse_rtcp_feedback, ulaw_decode, ulaw_encode, unwrap_rtp_red,
 };
 use zalo_proto::srtp::{SrtpConfig, SrtpContext, SrtpMode};
 use zalo_proto::zrtc::{
@@ -38,6 +38,9 @@ const PCMU_PAYLOAD_TYPE: u8 = 0;
 const PCMA_PAYLOAD_TYPE: u8 = 8;
 const DUMMY_AUDIO_PAYLOAD_TYPE: u8 = 101;
 const H264_PAYLOAD_TYPE: u8 = 97;
+const RED_VIDEO_PAYLOAD_TYPE: u8 = 118;
+const ULPFEC_VIDEO_PAYLOAD_TYPE: u8 = 119;
+const HEVC_VIDEO_PAYLOAD_TYPE: u8 = 123;
 const MAX_H264_RTP_PAYLOAD: usize = 1180;
 const ECHO_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 const INIT_ZRTP_RETRY_DELAY: Duration = Duration::from_millis(450);
@@ -664,7 +667,7 @@ impl Default for ZrtpSignalingConfig {
     fn default() -> Self {
         Self {
             srtp_mode: 1,
-            srtcp: 1,
+            srtcp: 0,
             srtp_key: String::new(),
             srtp_no_seq: false,
             aud_srtp_no_seq: false,
@@ -907,6 +910,15 @@ impl ZrtpRelaySession {
                             is_tcp: false,
                             transport: RelaySendTransport::Udp(Arc::clone(&sock)),
                         });
+                        tracing::info!(
+                            addr = %addr,
+                            rtp_addr = %info.rtp_addr,
+                            is_tcp = false,
+                            token,
+                            is_caller,
+                            is_group,
+                            "Connected ZRTC relay session"
+                        );
                         return Ok(Self {
                             handle,
                             recv_transport: RelayRecvTransport::Udp(
@@ -970,6 +982,15 @@ impl ZrtpRelaySession {
                         is_tcp: true,
                         transport: RelaySendTransport::Tcp(tx),
                     });
+                    tracing::info!(
+                        addr = %addr,
+                        rtp_addr = %info.rtp_addr,
+                        is_tcp = true,
+                        token,
+                        is_caller,
+                        is_group,
+                        "Connected ZRTC relay session"
+                    );
                     return Ok(Self {
                         handle,
                         recv_transport: RelayRecvTransport::Tcp(rx),
@@ -2718,7 +2739,7 @@ async fn run_outgoing_1v1_call(
         "Initiating outgoing 1:1 ZRTC relay connection"
     );
 
-    let relay = match ZrtpRelaySession::connect(
+    let mut relay = match ZrtpRelaySession::connect(
         &servers,
         &sig_cfg.tcp_servers,
         sig_cfg.force_tcp,
@@ -2774,7 +2795,6 @@ async fn run_outgoing_1v1_call(
             &serde_json::json!({
                 "calleeId": peer_uid,
                 "callId": call_id_str,
-                "callType": call_type,
                 "session": sess_id,
                 "rtpAddress": relay.server_info().rtp_addr,
                 "rtcpAddress": relay.server_info().rtcp_addr,
@@ -2789,16 +2809,34 @@ async fn run_outgoing_1v1_call(
         teardown_active_call(&inner, ctx.call_seq, format!("Không gửi được yêu cầu gọi: {err}"), true).await;
         return;
     }
+    tracing::info!(
+        call_id = %call_id_str,
+        rtp_addr = %relay.server_info().rtp_addr,
+        is_tcp = relay.is_tcp(),
+        srtp_mode = sig_cfg.srtp_mode,
+        srtcp = sig_cfg.srtcp,
+        video_h264_pt = sig_cfg.video_h264_pt,
+        is_video = ctx.is_video,
+        "Sent outgoing VoIP 416 invite"
+    );
 
     let deadline = tokio::time::Instant::now() + OUTGOING_RING_TIMEOUT;
+    let mut ring_keepalive_tick = tokio::time::interval(RELAY_KEEPALIVE_INTERVAL);
+    ring_keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut relay_alive = true;
+
     let answer_raw = loop {
         if ctx.cancelled.load(Ordering::Acquire) {
-            let _ = relay.send_end_call().await;
+            if relay_alive {
+                let _ = relay.send_end_call().await;
+            }
             return;
         }
         let now = tokio::time::Instant::now();
         if now >= deadline {
-            let _ = relay.send_end_call().await;
+            if relay_alive {
+                let _ = relay.send_end_call().await;
+            }
             let _ = inner
                 .client
                 .send_voip_ipc_signal(
@@ -2817,8 +2855,39 @@ async fn run_outgoing_1v1_call(
         let rem = deadline.saturating_duration_since(now);
         tokio::select! {
             _ = ctx.cancel_notify.notified() => {
-                let _ = relay.send_end_call().await;
+                if relay_alive {
+                    let _ = relay.send_end_call().await;
+                }
                 return;
+            }
+            _ = ring_keepalive_tick.tick(), if relay_alive => {
+                if let Err(err) = relay.handle().send_relay_ping().await {
+                    tracing::debug!(error = %err, "Ringing RelayPing send failed");
+                }
+            }
+            pkt_res = relay.recv_packet(), if relay_alive => {
+                match pkt_res {
+                    Ok(ZrtpPacket::InCallPingPong { seq, sub_cmd: 11, body, .. }) => {
+                        let pong = ZrtpPacket::InCallPingPong {
+                            seq,
+                            user_id: relay.handle().user_id,
+                            token: relay.token(),
+                            sub_cmd: 16,
+                            body,
+                        };
+                        let _ = relay.handle().try_send_packet(&pong);
+                    }
+                    Ok(ZrtpPacket::EndCallReq { .. }) => {
+                        tracing::info!(call_id = %call_id_str, "Received ZRTC EndCallReq while ringing");
+                        teardown_active_call(&inner, ctx.call_seq, "Cuộc gọi đã kết thúc.".to_string(), false).await;
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(call_id = %call_id_str, error = %err, "ZRTC relay receive error during ringing");
+                        relay_alive = false;
+                    }
+                }
             }
             ev = tokio::time::timeout(rem, signal_rx.recv()) => {
                 match ev {
@@ -2838,12 +2907,16 @@ async fn run_outgoing_1v1_call(
                     }
                     Ok(Some(WsVoipSignal::AnswerAck)) => {}
                     Ok(Some(WsVoipSignal::Terminate(reason))) => {
-                        let _ = relay.send_end_call().await;
+                        if relay_alive {
+                            let _ = relay.send_end_call().await;
+                        }
                         teardown_active_call(&inner, ctx.call_seq, reason, false).await;
                         return;
                     }
                     Ok(None) | Err(_) => {
-                        let _ = relay.send_end_call().await;
+                        if relay_alive {
+                            let _ = relay.send_end_call().await;
+                        }
                         let _ = inner
                             .client
                             .send_voip_ipc_signal(
@@ -2875,16 +2948,76 @@ async fn run_outgoing_1v1_call(
             3 => "Cuộc gọi bị từ chối.",
             _ => "Cuộc gọi không được trả lời.",
         };
-        let _ = relay.send_end_call().await;
+        if relay_alive {
+            let _ = relay.send_end_call().await;
+        }
         teardown_active_call(&inner, ctx.call_seq, msg.to_string(), false).await;
         return;
     }
 
     let codec = negotiate_audio_codec(pick_sources_val(&ans_sources, &["codec"]));
     let mut final_cfg = sig_cfg.clone();
-    apply_peer_extend_data(
-        pick_sources_val(&ans_sources, &["extendData"]),
-        &mut final_cfg,
+    let ans_extend = pick_sources_val(&ans_sources, &["extendData"]);
+    apply_peer_extend_data(ans_extend, &mut final_cfg);
+
+    let peer_servers = extract_peer_answer_servers(&ans_sources, ans_extend);
+    let peer_first_server = peer_servers
+        .first()
+        .map(|s| s.rtp_addr.as_str())
+        .unwrap_or("");
+    let mut switched_relay = false;
+    if let Some(first_peer_srv) = peer_servers.first()
+        && (!relay_alive
+            || !relay_matches_peer_server(
+                relay.server_info(),
+                relay.server_addr(),
+                relay.is_tcp(),
+                first_peer_srv,
+                final_cfg.force_tcp,
+            ))
+    {
+        let switch_force_tcp = final_cfg.force_tcp || first_peer_srv.tp_type == 1;
+        match ZrtpRelaySession::connect(
+            &peer_servers,
+            &final_cfg.tcp_servers,
+            switch_force_tcp,
+            true,
+            false,
+            my_uid_u32,
+            call_id_u32,
+            partner_i32,
+            sess_id.clone(),
+        )
+        .await
+        {
+            Ok(new_relay) => {
+                if let Ok(mut rh) = ctx.relay_handle.lock() {
+                    *rh = Some(new_relay.handle());
+                }
+                relay = new_relay;
+                switched_relay = true;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    call_id = %call_id_str,
+                    error = %err,
+                    "Relay switch on answer failed; keeping current relay"
+                );
+            }
+        }
+    }
+    tracing::info!(
+        call_id = %call_id_str,
+        status,
+        codec_pt = codec.payload_type,
+        peer_servers_len = peer_servers.len(),
+        peer_first_server,
+        switched_relay,
+        final_srtp_mode = final_cfg.srtp_mode,
+        final_srtcp = final_cfg.srtcp,
+        final_h264_pt = final_cfg.video_h264_pt,
+        force_tcp = final_cfg.force_tcp,
+        "Processed outgoing VoIP answer"
     );
 
     if let Err(err) = inner
@@ -3423,6 +3556,8 @@ async fn activate_and_run_media(
     let local_audio_ssrc = generate_random_u32();
     let local_mic_level_bits = Arc::new(AtomicU32::new(0));
     let remote_audio_level_bits = Arc::new(AtomicU32::new(0));
+    let audio_tx_packets = Arc::new(AtomicU32::new(0));
+    let video_decoded_frames = Arc::new(AtomicU32::new(0));
     let audio_rtcp_tx_srtp = Arc::new(Mutex::new(SrtpContext::new(audio_srtp_cfg.clone())));
 
     start_audio_tx_worker(
@@ -3434,6 +3569,7 @@ async fn activate_and_run_media(
         codec.clone(),
         local_audio_ssrc,
         Arc::clone(&local_mic_level_bits),
+        Arc::clone(&audio_tx_packets),
     );
 
     if ctx.is_video && ctx.camera_enabled.load(Ordering::Acquire) {
@@ -3463,6 +3599,20 @@ async fn activate_and_run_media(
         }
     }
 
+    tracing::info!(
+        server_addr = %relay.server_addr(),
+        rtp_addr = %relay.server_info().rtp_addr,
+        is_tcp = relay.is_tcp(),
+        is_video = ctx.is_video,
+        is_group,
+        srtp_mode = sig_cfg.srtp_mode,
+        protect_rtcp,
+        audio_pt = codec.payload_type,
+        video_h264_pt = sig_cfg.video_h264_pt,
+        camera_started = ctx.camera_enabled.load(Ordering::Acquire),
+        "Activated VoIP media session"
+    );
+
     let (video_dec_tx, video_dec_rx) = std::sync::mpsc::sync_channel::<VideoDecMsg>(24);
     let (dec_pli_tx, mut dec_pli_rx) = mpsc::unbounded_channel::<u32>();
     start_video_rx_decoder_worker(
@@ -3470,12 +3620,18 @@ async fn activate_and_run_media(
         Arc::clone(&ctx),
         video_dec_rx,
         dec_pli_tx,
+        Arc::clone(&video_decoded_frames),
     );
 
     let mut audio_rx_srtp = SrtpContext::new(audio_srtp_cfg);
     let mut video_rx_srtp = SrtpContext::new(video_srtp_cfg);
     let mut audio_streams: HashMap<u32, AudioRxStream> = HashMap::new();
     let mut video_streams: HashMap<u32, VideoRxStream> = HashMap::new();
+    let mut logged_video_pts: HashSet<u8> = HashSet::new();
+    let mut audio_rx_packets: u64 = 0;
+    let mut video_rx_packets: u64 = 0;
+    let mut audio_rtcp_rx_packets: u64 = 0;
+    let mut video_rtcp_rx_packets: u64 = 0;
     let mut audio_srtp_err_count: u64 = 0;
     let mut audio_srtcp_err_count: u64 = 0;
     let mut video_srtp_err_count: u64 = 0;
@@ -3511,6 +3667,10 @@ async fn activate_and_run_media(
                 if let Err(err) = relay.handle().send_relay_ping().await {
                     tracing::debug!(error = %err, "RelayPing send failed");
                 }
+                let _ = relay.handle().try_send_packet(&ZrtpPacket::Echo {
+                    seq: ECHO_SEQ.fetch_add(1, Ordering::Relaxed),
+                    timestamp_ascii: Utc::now().timestamp_millis().to_string(),
+                });
                 for (&media_ssrc, stream) in &audio_streams {
                     let Some(highest_seq) = stream.highest_seq else {
                         continue;
@@ -3707,6 +3867,16 @@ async fn activate_and_run_media(
                         match audio_rx_srtp.unprotect_rtp(&payload) {
                             Ok(plain) => {
                                 if let Ok(rtp) = RtpPacket::parse(&plain) {
+                                    audio_rx_packets = audio_rx_packets.wrapping_add(1);
+                                    if audio_rx_packets == 1 {
+                                        tracing::info!(
+                                            ssrc = rtp.ssrc,
+                                            pt = rtp.payload_type,
+                                            seq = rtp.sequence_number,
+                                            len = rtp.payload.len(),
+                                            "Received first audio RTP packet"
+                                        );
+                                    }
                                     let stream = audio_streams
                                         .entry(rtp.ssrc)
                                         .or_insert_with(|| AudioRxStream::new(&codec));
@@ -3736,21 +3906,81 @@ async fn activate_and_run_media(
                     Ok(ZrtpPacket::RelayRtpIn { is_video: true, is_aux: false, payload }) => {
                         match video_rx_srtp.unprotect_rtp(&payload) {
                             Ok(plain) => {
-                                if let Ok(rtp) = RtpPacket::parse(&plain) {
+                                if let Ok(mut rtp) = RtpPacket::parse(&plain) {
+                                    video_rx_packets = video_rx_packets.wrapping_add(1);
+                                    if video_rx_packets == 1 {
+                                        tracing::info!(
+                                            ssrc = rtp.ssrc,
+                                            pt = rtp.payload_type,
+                                            seq = rtp.sequence_number,
+                                            ts = rtp.timestamp,
+                                            marker = rtp.marker,
+                                            padding = rtp.padding,
+                                            payload_len = rtp.payload.len(),
+                                            "Received first video RTP packet"
+                                        );
+                                    }
+                                    if rtp.payload_type == RED_VIDEO_PAYLOAD_TYPE {
+                                        let unwrapped = unwrap_rtp_red(&rtp.payload)
+                                            .map(|(inner_pt, inner)| (inner_pt, inner.to_vec()));
+                                        if let Some((inner_pt, inner)) = unwrapped {
+                                            rtp.payload_type = inner_pt;
+                                            rtp.payload = inner;
+                                        } else {
+                                            rtp.payload.clear();
+                                        }
+                                    }
                                     let negotiated_pt = video_tx_shared.h264_pt;
-                                    let pt_ok = rtp.payload_type == negotiated_pt
-                                        || rtp.payload_type == H264_PAYLOAD_TYPE
-                                        || rtp.payload_type == 100;
-                                    if rtp.payload.is_empty() || !pt_ok {
-                                        continue;
+                                    if rtp.payload.is_empty()
+                                        || rtp.payload_type == ULPFEC_VIDEO_PAYLOAD_TYPE
+                                        || rtp.payload_type == DUMMY_AUDIO_PAYLOAD_TYPE
+                                    {
+                                        rtp.payload.clear();
+                                    } else if rtp.payload_type == HEVC_VIDEO_PAYLOAD_TYPE {
+                                        if logged_video_pts.insert(rtp.payload_type) {
+                                            tracing::warn!(
+                                                pt = rtp.payload_type,
+                                                ssrc = rtp.ssrc,
+                                                "Received unsupported HEVC video RTP payload; ignoring media bytes"
+                                            );
+                                        }
+                                        rtp.payload.clear();
+                                    } else if rtp.payload_type != negotiated_pt
+                                        && rtp.payload_type != H264_PAYLOAD_TYPE
+                                        && rtp.payload_type != 100
+                                    {
+                                        if looks_like_h264_rtp_payload(&rtp.payload) {
+                                            if logged_video_pts.insert(rtp.payload_type) {
+                                                tracing::info!(
+                                                    pt = rtp.payload_type,
+                                                    ssrc = rtp.ssrc,
+                                                    negotiated_pt,
+                                                    "Accepting alternate H.264 video RTP payload type"
+                                                );
+                                            }
+                                        } else {
+                                            if logged_video_pts.insert(rtp.payload_type) {
+                                                tracing::warn!(
+                                                    pt = rtp.payload_type,
+                                                    ssrc = rtp.ssrc,
+                                                    negotiated_pt,
+                                                    "Ignoring non-H.264 video RTP payload bytes"
+                                                );
+                                            }
+                                            rtp.payload.clear();
+                                        }
                                     }
                                     let now = Instant::now();
+                                    let first_seq = rtp.sequence_number;
                                     let ssrc = rtp.ssrc;
                                     let is_new = !video_streams.contains_key(&ssrc);
                                     let stream = video_streams
                                         .entry(ssrc)
                                         .or_insert_with(|| VideoRxStream::new(now));
+                                    stream.last_pkt_at = now;
+                                    let polled = stream.reorder.push(rtp, now);
                                     if is_new {
+                                        stream.last_rr_stats.highest_seq_ext = u32::from(first_seq);
                                         maybe_send_video_pli(
                                             &relay,
                                             &video_tx_shared.rtcp_srtp,
@@ -3762,8 +3992,6 @@ async fn activate_and_run_media(
                                             true,
                                         );
                                     }
-                                    stream.last_pkt_at = now;
-                                    let polled = stream.reorder.push(rtp, now);
                                     process_video_reorder_poll(
                                         &relay,
                                         &video_tx_shared.rtcp_srtp,
@@ -3791,21 +4019,33 @@ async fn activate_and_run_media(
                         }
                     }
                     Ok(ZrtpPacket::RelayRtcpIn { is_video: false, payload, .. }) => {
-                        if let Err(err) = audio_rx_srtp.unprotect_rtcp(&payload) {
-                            audio_srtcp_err_count = audio_srtcp_err_count.wrapping_add(1);
-                            if audio_srtcp_err_count == 1 || audio_srtcp_err_count.is_multiple_of(100) {
-                                tracing::warn!(
-                                    count = audio_srtcp_err_count,
-                                    error = %err,
-                                    payload_len = payload.len(),
-                                    "Audio SRTCP unprotect_rtcp failed"
-                                );
+                        match audio_rx_srtp.unprotect_rtcp(&payload) {
+                            Ok(_) => {
+                                audio_rtcp_rx_packets = audio_rtcp_rx_packets.wrapping_add(1);
+                            }
+                            Err(err) => {
+                                audio_srtcp_err_count = audio_srtcp_err_count.wrapping_add(1);
+                                if audio_srtcp_err_count == 1 || audio_srtcp_err_count.is_multiple_of(100) {
+                                    tracing::warn!(
+                                        count = audio_srtcp_err_count,
+                                        error = %err,
+                                        payload_len = payload.len(),
+                                        "Audio SRTCP unprotect_rtcp failed"
+                                    );
+                                }
                             }
                         }
                     }
                     Ok(ZrtpPacket::RelayRtcpIn { is_video: true, payload, .. }) => {
                         match video_rx_srtp.unprotect_rtcp(&payload) {
                             Ok(plain) => {
+                                video_rtcp_rx_packets = video_rtcp_rx_packets.wrapping_add(1);
+                                if video_rtcp_rx_packets == 1 {
+                                    tracing::info!(
+                                        payload_len = plain.len(),
+                                        "Received first video RTCP packet"
+                                    );
+                                }
                                 let fb = parse_rtcp_feedback(&plain);
                                 let now = Instant::now();
                                 if let Some(mid32) = fb.sr_ntp_mid32 {
@@ -3937,6 +4177,20 @@ async fn activate_and_run_media(
 
     drop(video_dec_tx);
     let _ = relay.send_end_call().await;
+    tracing::info!(
+        audio_rx_packets,
+        video_rx_packets,
+        audio_rtcp_rx_packets,
+        video_rtcp_rx_packets,
+        audio_tx_packets = audio_tx_packets.load(Ordering::Relaxed),
+        video_tx_packets = video_tx_shared.tx_packets.load(Ordering::Relaxed),
+        video_decoded_frames = video_decoded_frames.load(Ordering::Relaxed),
+        audio_srtp_err_count,
+        video_srtp_err_count,
+        audio_srtcp_err_count,
+        video_srtcp_err_count,
+        "VoIP media session teardown summary"
+    );
     teardown_active_call(&inner, ctx.call_seq, termination_reason, false).await;
 }
 
@@ -4090,8 +4344,8 @@ fn process_video_reorder_poll(
         let _ = video_dec_tx.try_send(VideoDecMsg::Flush { ssrc: media_ssrc });
     }
     let mut overflowed = false;
-    for pkt in polled.ready_packets {
-        if let Some(annex_b) = stream.depacketizer.push_rtp(&pkt) {
+    'packets: for pkt in polled.ready_packets {
+        for annex_b in stream.depacketizer.push_rtp_all(&pkt) {
             match video_dec_tx.try_send(VideoDecMsg::Frame {
                 ssrc: media_ssrc,
                 annex_b,
@@ -4099,7 +4353,7 @@ fn process_video_reorder_poll(
                 Ok(()) => {}
                 Err(std::sync::mpsc::TrySendError::Full(_)) => {
                     overflowed = true;
-                    break;
+                    break 'packets;
                 }
                 Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {}
             }
@@ -4214,6 +4468,108 @@ fn decode_g711_resampled(
     written
 }
 
+fn encode_audio_frame(
+    encoder: &mut Option<OpusEncoder>,
+    frame_f32: &[f32],
+    codec: &NegotiatedAudioCodec,
+    opus_out: &mut [u8],
+) -> Option<Vec<u8>> {
+    match codec.kind {
+        AudioCodecKind::Opus16kMono | AudioCodecKind::Opus48kStereo => {
+            let enc = encoder.as_mut()?;
+            enc.encode(frame_f32, codec.frame_samples, opus_out)
+                .ok()
+                .map(|len| opus_out[..len].to_vec())
+        }
+        AudioCodecKind::Pcmu => Some(
+            frame_f32
+                .iter()
+                .map(|&s| {
+                    let sample = (s.clamp(-1.0, 1.0) * 32_767.0) as i16;
+                    ulaw_encode(sample)
+                })
+                .collect(),
+        ),
+        AudioCodecKind::Pcma => Some(
+            frame_f32
+                .iter()
+                .map(|&s| {
+                    let sample = (s.clamp(-1.0, 1.0) * 32_767.0) as i16;
+                    alaw_encode(sample)
+                })
+                .collect(),
+        ),
+    }
+}
+
+fn try_send_audio_rtp(
+    relay: &ZrtpRelayHandle,
+    tx_srtp: &mut SrtpContext,
+    local_ssrc: u32,
+    payload_type: u8,
+    seq: u16,
+    rtp_ts: u32,
+    payload: Vec<u8>,
+) -> Option<usize> {
+    let payload_len = payload.len();
+    let rtp = RtpPacket {
+        version: 2,
+        padding: false,
+        extension: false,
+        marker: false,
+        payload_type,
+        sequence_number: seq,
+        timestamp: rtp_ts,
+        ssrc: local_ssrc,
+        csrc: Vec::new(),
+        extension_profile: 0,
+        extension_data: Vec::new(),
+        payload,
+    };
+    let protected = tx_srtp.protect_rtp(&rtp.encode()).ok()?;
+    let _ = relay.try_send_packet(&ZrtpPacket::RelayMediaOut {
+        media_type: RelayMediaOutKind::AudioRtp,
+        token: relay.token(),
+        payload: protected,
+    });
+    Some(payload_len)
+}
+
+fn maybe_send_audio_sr(
+    relay: &ZrtpRelayHandle,
+    audio_rtcp_tx_srtp: &Arc<Mutex<SrtpContext>>,
+    local_ssrc: u32,
+    rtp_ts: u32,
+    pkt_count: u32,
+    octet_count: u32,
+    last_sr: &mut Instant,
+) {
+    if last_sr.elapsed() < RELAY_KEEPALIVE_INTERVAL {
+        return;
+    }
+    *last_sr = Instant::now();
+    let (ntp_sec, ntp_frac) = current_ntp_timestamp();
+    let sr = build_rtcp_sr(
+        local_ssrc,
+        ntp_sec,
+        ntp_frac,
+        rtp_ts,
+        pkt_count,
+        octet_count,
+    );
+    let protected_rtcp = audio_rtcp_tx_srtp
+        .lock()
+        .ok()
+        .and_then(|mut rtcp_srtp| rtcp_srtp.protect_rtcp(&sr).ok());
+    if let Some(protected_rtcp) = protected_rtcp {
+        let _ = relay.try_send_packet(&ZrtpPacket::RelayMediaOut {
+            media_type: RelayMediaOutKind::AudioRtcp,
+            token: relay.token(),
+            payload: protected_rtcp,
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn start_audio_tx_worker(
     inner: Arc<NativeVoipInner>,
@@ -4224,6 +4580,7 @@ fn start_audio_tx_worker(
     codec: NegotiatedAudioCodec,
     local_ssrc: u32,
     local_mic_level_bits: Arc<AtomicU32>,
+    audio_tx_packets: Arc<AtomicU32>,
 ) {
     let ctx_for_guard = Arc::clone(&ctx);
     let Ok(handle) = std::thread::Builder::new()
@@ -4307,8 +4664,18 @@ fn start_audio_tx_worker(
             let mut pkt_count: u32 = 0;
             let mut octet_count: u32 = 0;
             let mut last_sr = Instant::now();
+            let mut last_audio_tx_at = Instant::now();
 
             while !ctx.cancelled.load(Ordering::Acquire) {
+                maybe_send_audio_sr(
+                    &relay,
+                    &audio_rtcp_tx_srtp,
+                    local_ssrc,
+                    rtp_ts,
+                    pkt_count,
+                    octet_count,
+                    &mut last_sr,
+                );
                 let cur_rev = mic_rev_atomic.load(Ordering::Acquire);
                 if cur_rev != last_mic_rev {
                     last_mic_rev = cur_rev;
@@ -4342,6 +4709,34 @@ fn start_audio_tx_worker(
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                         if capture.is_none() {
+                            local_mic_level_bits.store(0.0f32.to_bits(), Ordering::Release);
+                            if last_audio_tx_at.elapsed() >= Duration::from_millis(200) {
+                                frame_f32.clear();
+                                frame_f32.resize(frame_total_samples, 0.0);
+                                if let Some(payload) = encode_audio_frame(
+                                    &mut encoder,
+                                    &frame_f32,
+                                    &codec,
+                                    &mut opus_out,
+                                ) {
+                                    if let Some(len) = try_send_audio_rtp(
+                                        &relay,
+                                        &mut tx_srtp,
+                                        local_ssrc,
+                                        codec.payload_type,
+                                        seq,
+                                        rtp_ts,
+                                        payload,
+                                    ) {
+                                        pkt_count = pkt_count.wrapping_add(1);
+                                        octet_count = octet_count.wrapping_add(len as u32);
+                                        audio_tx_packets.fetch_add(1, Ordering::Relaxed);
+                                        last_audio_tx_at = Instant::now();
+                                    }
+                                    seq = seq.wrapping_add(1);
+                                }
+                                rtp_ts = rtp_ts.wrapping_add(codec.frame_samples as u32);
+                            }
                             std::thread::sleep(Duration::from_millis(20));
                         }
                         continue;
@@ -4363,95 +4758,77 @@ fn start_audio_tx_worker(
                     let mic_muted = ctx.mic_muted.load(Ordering::Acquire);
                     if mic_muted {
                         local_mic_level_bits.store(0.0f32.to_bits(), Ordering::Release);
+                        if last_audio_tx_at.elapsed() >= Duration::from_millis(200) {
+                            frame_f32.clear();
+                            frame_f32.resize(frame_total_samples, 0.0);
+                            if let Some(payload) = encode_audio_frame(
+                                &mut encoder,
+                                &frame_f32,
+                                &codec,
+                                &mut opus_out,
+                            ) {
+                                if let Some(len) = try_send_audio_rtp(
+                                    &relay,
+                                    &mut tx_srtp,
+                                    local_ssrc,
+                                    codec.payload_type,
+                                    seq,
+                                    rtp_ts,
+                                    payload,
+                                ) {
+                                    pkt_count = pkt_count.wrapping_add(1);
+                                    octet_count = octet_count.wrapping_add(len as u32);
+                                    audio_tx_packets.fetch_add(1, Ordering::Relaxed);
+                                    last_audio_tx_at = Instant::now();
+                                }
+                                seq = seq.wrapping_add(1);
+                            }
+                        }
                         rtp_ts = rtp_ts.wrapping_add(codec.frame_samples as u32);
+                        maybe_send_audio_sr(
+                            &relay,
+                            &audio_rtcp_tx_srtp,
+                            local_ssrc,
+                            rtp_ts,
+                            pkt_count,
+                            octet_count,
+                            &mut last_sr,
+                        );
                         continue;
                     }
 
                     let level = dsp.process_i16_frame(&drain_frame, &mut frame_f32);
                     local_mic_level_bits.store(level.to_bits(), Ordering::Release);
 
-                    let encoded_payload: Option<Vec<u8>> = match codec.kind {
-                        AudioCodecKind::Opus16kMono | AudioCodecKind::Opus48kStereo => {
-                            if let Some(enc) = encoder.as_mut() {
-                                enc.encode(&frame_f32, codec.frame_samples, &mut opus_out)
-                                    .ok()
-                                    .map(|len| opus_out[..len].to_vec())
-                            } else {
-                                None
-                            }
-                        }
-                        AudioCodecKind::Pcmu => Some(
-                            frame_f32
-                                .iter()
-                                .map(|&s| {
-                                    let sample = (s.clamp(-1.0, 1.0) * 32_767.0) as i16;
-                                    ulaw_encode(sample)
-                                })
-                                .collect(),
-                        ),
-                        AudioCodecKind::Pcma => Some(
-                            frame_f32
-                                .iter()
-                                .map(|&s| {
-                                    let sample = (s.clamp(-1.0, 1.0) * 32_767.0) as i16;
-                                    alaw_encode(sample)
-                                })
-                                .collect(),
-                        ),
-                    };
-
-                    if let Some(payload) = encoded_payload {
-                        let rtp = RtpPacket {
-                            version: 2,
-                            padding: false,
-                            extension: false,
-                            marker: false,
-                            payload_type: codec.payload_type,
-                            sequence_number: seq,
-                            timestamp: rtp_ts,
-                            ssrc: local_ssrc,
-                            csrc: Vec::new(),
-                            extension_profile: 0,
-                            extension_data: Vec::new(),
+                    if let Some(payload) =
+                        encode_audio_frame(&mut encoder, &frame_f32, &codec, &mut opus_out)
+                    {
+                        if let Some(len) = try_send_audio_rtp(
+                            &relay,
+                            &mut tx_srtp,
+                            local_ssrc,
+                            codec.payload_type,
+                            seq,
+                            rtp_ts,
                             payload,
-                        };
-                        let rtp_wire = rtp.encode();
-                        if let Ok(protected) = tx_srtp.protect_rtp(&rtp_wire) {
-                            let _ = relay.try_send_packet(&ZrtpPacket::RelayMediaOut {
-                                media_type: RelayMediaOutKind::AudioRtp,
-                                token: relay.token(),
-                                payload: protected,
-                            });
+                        ) {
                             pkt_count = pkt_count.wrapping_add(1);
-                            octet_count = octet_count.wrapping_add(rtp.payload.len() as u32);
+                            octet_count = octet_count.wrapping_add(len as u32);
+                            audio_tx_packets.fetch_add(1, Ordering::Relaxed);
+                            last_audio_tx_at = Instant::now();
                         }
                         seq = seq.wrapping_add(1);
                     }
                     rtp_ts = rtp_ts.wrapping_add(codec.frame_samples as u32);
-
-                    if last_sr.elapsed() >= RELAY_KEEPALIVE_INTERVAL {
-                        last_sr = Instant::now();
-                        let (ntp_sec, ntp_frac) = current_ntp_timestamp();
-                        let sr = build_rtcp_sr(
-                            local_ssrc,
-                            ntp_sec,
-                            ntp_frac,
-                            rtp_ts,
-                            pkt_count,
-                            octet_count,
-                        );
-                        let protected_rtcp = audio_rtcp_tx_srtp
-                            .lock()
-                            .ok()
-                            .and_then(|mut rtcp_srtp| rtcp_srtp.protect_rtcp(&sr).ok());
-                        if let Some(protected_rtcp) = protected_rtcp {
-                            let _ = relay.try_send_packet(&ZrtpPacket::RelayMediaOut {
-                                media_type: RelayMediaOutKind::AudioRtcp,
-                                token: relay.token(),
-                                payload: protected_rtcp,
-                            });
-                        }
-                    }
+                    maybe_send_audio_sr(
+                        &relay,
+                        &audio_rtcp_tx_srtp,
+                        local_ssrc,
+                        rtp_ts,
+                        pkt_count,
+                        octet_count,
+                        &mut last_sr,
+                    );
                 }
             }
             drop(capture);
@@ -4508,6 +4885,9 @@ fn start_video_tx_worker(
             let (mut active_tier_w, mut active_tier_h) = select_video_encode_tier(init_bitrate);
             let mut last_tier_change = Instant::now();
             let mut encode_err_count: u64 = 0;
+            let mut first_encoded_at: Option<Instant> = None;
+            let mut sent_backup_kf = false;
+            let mut logged_first_tx_frame = false;
 
             while !stop_w.load(Ordering::Acquire) && !ctx.cancelled.load(Ordering::Acquire) {
                 if webcam.is_disconnected() {
@@ -4614,6 +4994,21 @@ fn start_video_tx_worker(
                         };
                         enc.set_bitrate(cur_bitrate);
 
+                        if !sent_backup_kf
+                            && first_encoded_at
+                                .is_some_and(|t| t.elapsed() >= Duration::from_millis(1500))
+                        {
+                            let no_peer_pli = tx_shared
+                                .last_peer_pli_at
+                                .lock()
+                                .map(|g| g.is_none())
+                                .unwrap_or(false);
+                            if no_peer_pli {
+                                kf_w.store(true, Ordering::Release);
+                            }
+                            sent_backup_kf = true;
+                        }
+
                         let force_kf = kf_w.swap(false, Ordering::AcqRel);
                         let elapsed = tx_shared.base_instant.elapsed();
                         let pts_100ns = (elapsed.as_nanos() / 100) as i64;
@@ -4623,6 +5018,12 @@ fn start_video_tx_worker(
 
                         match enc.encode_nv12(src_nv12, src_w, src_h, pts_100ns, force_kf) {
                             Ok(annex_b_pkts) => {
+                                if !annex_b_pkts.is_empty() && first_encoded_at.is_none() {
+                                    first_encoded_at = Some(Instant::now());
+                                }
+                                let frame_annex_b_bytes: usize =
+                                    annex_b_pkts.iter().map(Vec::len).sum();
+                                let mut frame_rtp_frags: usize = 0;
                                 for (au_idx, au) in annex_b_pkts.into_iter().enumerate() {
                                     let au_rtp_ts = base_rtp_ts
                                         .wrapping_add((au_idx as u32).saturating_mul(au_ts_step));
@@ -4630,6 +5031,7 @@ fn start_video_tx_worker(
                                     let rtp_fragments =
                                         packetize_h264_annex_b(&au, MAX_H264_RTP_PAYLOAD);
                                     let frag_len = rtp_fragments.len();
+                                    frame_rtp_frags += frag_len;
                                     for (frag_idx, (marker, payload)) in
                                         rtp_fragments.into_iter().enumerate()
                                     {
@@ -4668,7 +5070,7 @@ fn start_video_tx_worker(
                                                 payload: protected,
                                             };
                                             if relay.try_send_packet(&out_pkt).is_err() {
-                                                std::thread::sleep(Duration::from_millis(1));
+                                                std::thread::yield_now();
                                                 let _ = relay.try_send_packet(&out_pkt);
                                             }
                                             tx_shared.tx_packets.fetch_add(1, Ordering::Relaxed);
@@ -4676,13 +5078,25 @@ fn start_video_tx_worker(
                                                 .tx_octets
                                                 .fetch_add(payload_len, Ordering::Relaxed);
                                         }
-                                        if frag_len > 4
-                                            && (frag_idx + 1).is_multiple_of(4)
+                                        if frag_len > 16
+                                            && (frag_idx + 1).is_multiple_of(16)
                                             && frag_idx + 1 < frag_len
                                         {
-                                            std::thread::sleep(Duration::from_millis(1));
+                                            std::thread::yield_now();
                                         }
                                     }
+                                }
+                                if !logged_first_tx_frame && frame_annex_b_bytes > 0 {
+                                    logged_first_tx_frame = true;
+                                    tracing::info!(
+                                        width = src_w,
+                                        height = src_h,
+                                        annex_b_bytes = frame_annex_b_bytes,
+                                        rtp_frags = frame_rtp_frags,
+                                        pt = tx_shared.h264_pt,
+                                        bitrate_bps = cur_bitrate,
+                                        "Sent first local VoIP video frame"
+                                    );
                                 }
                             }
                             Err(err) => {
@@ -4718,6 +5132,7 @@ fn start_video_rx_decoder_worker(
     ctx: Arc<ActiveCallContext>,
     rx: std::sync::mpsc::Receiver<VideoDecMsg>,
     pli_tx: mpsc::UnboundedSender<u32>,
+    decoded_frames: Arc<AtomicU32>,
 ) {
     let ctx_for_guard = Arc::clone(&ctx);
     let Ok(handle) = std::thread::Builder::new()
@@ -4763,6 +5178,15 @@ fn start_video_rx_decoder_worker(
                 };
                 match dec.decode_annex_b(&annex_b) {
                     Ok(Some((width, height, rgba))) => {
+                        let count = decoded_frames.fetch_add(1, Ordering::Relaxed) + 1;
+                        if count == 1 {
+                            tracing::info!(
+                                ssrc,
+                                width,
+                                height,
+                                "Decoded first remote VoIP video frame"
+                            );
+                        }
                         if !ctx.remote_camera_enabled.swap(true, Ordering::AcqRel) {
                             emit_call_state_inner(&inner, &ctx);
                         }
@@ -5182,36 +5606,225 @@ fn parse_zrtc_and_extend_only(
     (zrtc_obj, cfg)
 }
 
+fn looks_like_h264_rtp_payload(payload: &[u8]) -> bool {
+    !payload.is_empty()
+        && (payload[0] & 0x80) == 0
+        && matches!(payload[0] & 0x1f, 1..=23 | 24 | 28)
+}
+
+fn parse_server_info_map(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    default_tp_type: i32,
+) -> Option<ZrtpRelayServerInfo> {
+    let rtp_addr = pick_map_str(
+        obj,
+        &["rtp", "rtpaddr", "rtpAddress", "rtp_address", "rtpIP", "rtpIp"],
+    );
+    let rtcp_addr = pick_map_str(
+        obj,
+        &["rtcp", "rtcpaddr", "rtcpAddress", "rtcp_address", "rtcpIP", "rtcpIp"],
+    );
+    let rtp_ipv6 = pick_map_str(obj, &["rtpIPv6", "rtpIpv6"]);
+    let rtcp_ipv6 = pick_map_str(obj, &["rtcpIPv6", "rtcpIpv6"]);
+    if rtp_addr.is_empty() && rtp_ipv6.is_empty() {
+        return None;
+    }
+    let resolved_rtcp = if rtcp_addr.is_empty() {
+        rtp_addr.clone()
+    } else {
+        rtcp_addr
+    };
+    Some(ZrtpRelayServerInfo {
+        rtp_addr,
+        rtcp_addr: resolved_rtcp,
+        rtp_ipv6,
+        rtcp_ipv6,
+        sp_tcp: pick_map_i32(obj, &["spTcp", "sp_tcp"]).unwrap_or(1),
+        tp_type: pick_map_i32(obj, &["tpType", "tp_type"]).unwrap_or(default_tp_type),
+    })
+}
+
+fn extract_peer_answer_servers(
+    sources: &[Option<&serde_json::Value>],
+    extend_raw: Option<&serde_json::Value>,
+) -> Vec<ZrtpRelayServerInfo> {
+    let mut out: Vec<ZrtpRelayServerInfo> = Vec::new();
+    let mut seen: HashSet<(String, i32)> = HashSet::new();
+    let mut push_unique = |srv: ZrtpRelayServerInfo| {
+        let key_addr = if srv.rtp_addr.is_empty() {
+            srv.rtp_ipv6.clone()
+        } else {
+            srv.rtp_addr.clone()
+        };
+        if key_addr.is_empty() {
+            return;
+        }
+        if seen.insert((key_addr, srv.tp_type)) {
+            out.push(srv);
+        }
+    };
+
+    let ext_obj = parse_nested_json_value(extend_raw).or_else(|| extend_raw.cloned());
+    if let Some(ref ext) = ext_obj {
+        let ext_tp_type = pick_i32(&[Some(ext)], &["tpType", "tp_type"]).unwrap_or(0);
+        let ext_sp_tcp = pick_i32(&[Some(ext)], &["spTcp", "sp_tcp"]).unwrap_or(1);
+        if let Some(sa_raw) = ext.get("serverAddr") {
+            let parsed_sa = parse_nested_json_value(Some(sa_raw));
+            match parsed_sa.as_ref().unwrap_or(sa_raw) {
+                serde_json::Value::Array(arr) => {
+                    for entry in arr {
+                        if let Some(obj) = entry.as_object() {
+                            if let Some(srv) = parse_server_info_map(obj, ext_tp_type) {
+                                push_unique(srv);
+                            }
+                        } else if let Some(s) = entry.as_str() {
+                            let addr = s.trim();
+                            if !addr.is_empty() {
+                                push_unique(ZrtpRelayServerInfo {
+                                    rtp_addr: addr.to_string(),
+                                    rtcp_addr: addr.to_string(),
+                                    rtp_ipv6: String::new(),
+                                    rtcp_ipv6: String::new(),
+                                    sp_tcp: ext_sp_tcp,
+                                    tp_type: ext_tp_type,
+                                });
+                            }
+                        }
+                    }
+                }
+                serde_json::Value::Object(obj) => {
+                    if let Some(srv) = parse_server_info_map(obj, ext_tp_type) {
+                        push_unique(srv);
+                    }
+                }
+                serde_json::Value::String(s) => {
+                    let addr = s.trim();
+                    if !addr.is_empty() {
+                        push_unique(ZrtpRelayServerInfo {
+                            rtp_addr: addr.to_string(),
+                            rtcp_addr: addr.to_string(),
+                            rtp_ipv6: String::new(),
+                            rtcp_ipv6: String::new(),
+                            sp_tcp: ext_sp_tcp,
+                            tp_type: ext_tp_type,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for src in sources.iter().flatten() {
+        if let Some(raw_servers) = src.get("servers") {
+            let servers_val =
+                parse_nested_json_value(Some(raw_servers)).unwrap_or_else(|| raw_servers.clone());
+            if let Some(arr) = servers_val.as_array() {
+                for entry in arr {
+                    if let Some(obj) = entry.as_object()
+                        && let Some(srv) = parse_server_info_map(obj, 0)
+                    {
+                        push_unique(srv);
+                    }
+                }
+            }
+        }
+    }
+
+    let top_rtp = pick_str(
+        sources,
+        &["rtpAddress", "rtpIP", "rtpIp", "rtp", "rtpaddr", "rtp_address"],
+    );
+    if !top_rtp.is_empty() {
+        let top_rtcp = opt_non_empty(pick_str(
+            sources,
+            &["rtcpAddress", "rtcpIP", "rtcpIp", "rtcp", "rtcpaddr", "rtcp_address"],
+        ))
+        .unwrap_or_else(|| top_rtp.clone());
+        push_unique(ZrtpRelayServerInfo {
+            rtp_addr: top_rtp,
+            rtcp_addr: top_rtcp,
+            rtp_ipv6: String::new(),
+            rtcp_ipv6: String::new(),
+            sp_tcp: pick_i32(sources, &["spTcp", "sp_tcp"]).unwrap_or(1),
+            tp_type: pick_i32(sources, &["tpType", "tp_type"]).unwrap_or(0),
+        });
+    }
+
+    out
+}
+
+fn relay_matches_peer_server(
+    cur_info: &ZrtpRelayServerInfo,
+    cur_addr: SocketAddr,
+    cur_is_tcp: bool,
+    peer_srv: &ZrtpRelayServerInfo,
+    force_tcp: bool,
+) -> bool {
+    if (force_tcp || peer_srv.tp_type == 1) && !cur_is_tcp {
+        return false;
+    }
+    let peer_rtp = peer_srv.rtp_addr.trim();
+    if !peer_rtp.is_empty() {
+        let cur_rtp = cur_info.rtp_addr.trim();
+        let str_eq = !cur_rtp.is_empty() && cur_rtp.eq_ignore_ascii_case(peer_rtp);
+        let sock_eq = peer_rtp.parse::<SocketAddr>().ok().is_some_and(|a| a == cur_addr);
+        return str_eq || sock_eq;
+    }
+    let peer_v6 = peer_srv.rtp_ipv6.trim();
+    if !peer_v6.is_empty() {
+        let cur_v6 = cur_info.rtp_ipv6.trim();
+        let str_eq = !cur_v6.is_empty() && cur_v6.eq_ignore_ascii_case(peer_v6);
+        let sock_eq = peer_v6.parse::<SocketAddr>().ok().is_some_and(|a| a == cur_addr);
+        return str_eq || sock_eq;
+    }
+    false
+}
+
 fn apply_peer_extend_data(extend_raw: Option<&serde_json::Value>, cfg: &mut ZrtpSignalingConfig) {
     let ext_obj = parse_nested_json_value(extend_raw).or_else(|| extend_raw.cloned());
     let Some(ref ext) = ext_obj else {
         return;
     };
-    if let Some(m) = pick_i32(&[Some(ext)], &["srtpMode", "srtp_mode"]) {
-        cfg.srtp_mode = m;
-    }
-    if let Some(s) = pick_bool_or_int(&[Some(ext)], &["srtcp", "srtpRTCP", "srtp_rtcp"]) {
-        cfg.srtcp = i32::from(s);
-    }
+    let peer_srtp = pick_i32(&[Some(ext)], &["srtpMode", "srtp_mode"]).unwrap_or(0);
+    cfg.srtp_mode = if cfg.srtp_mode == peer_srtp { cfg.srtp_mode } else { 0 };
+    let peer_srtcp = i32::from(
+        pick_bool_or_int(&[Some(ext)], &["srtcp", "srtpRTCP", "srtp_rtcp"]).unwrap_or(false),
+    );
+    cfg.srtcp = if cfg.srtp_mode > 0 && cfg.srtcp == peer_srtcp {
+        cfg.srtcp
+    } else {
+        0
+    };
     let k = pick_str(&[Some(ext)], &["srtpKey", "srtp_key"]);
     if !k.is_empty() {
         cfg.srtp_key = k;
     }
     if let Some(force) = pick_bool_or_int(&[Some(ext)], &["forceTCP", "forceTcp"]) {
-        cfg.force_tcp = force;
+        cfg.force_tcp |= force;
     }
-    if let Some(codecs) = ext
-        .get("video")
-        .and_then(|v| v.get("codec"))
-        .and_then(|c| c.as_array())
+    if let Some(video_val) = parse_nested_json_value(ext.get("video"))
+        && let Some(codec_val) = parse_nested_json_value(video_val.get("codec"))
     {
-        for entry in codecs {
-            let is_h264 = entry
-                .get("name")
-                .and_then(|n| n.as_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case("h264"));
+        let entries: Vec<&serde_json::Value> = if let Some(arr) = codec_val.as_array() {
+            arr.iter().collect()
+        } else if codec_val.is_object() {
+            vec![&codec_val]
+        } else {
+            Vec::new()
+        };
+        for entry in entries {
+            let is_h264 = entry.get("name").and_then(|n| n.as_str()).is_some_and(|n| {
+                let trimmed = n.trim();
+                trimmed.eq_ignore_ascii_case("h264")
+                    || trimmed.to_ascii_lowercase().starts_with("h264/")
+            });
+            let pt_opt = entry.get("payload").and_then(|p| {
+                p.as_u64()
+                    .or_else(|| p.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            });
             if is_h264
-                && let Some(pt) = entry.get("payload").and_then(|p| p.as_u64())
+                && let Some(pt) = pt_opt
                 && (96..=127).contains(&pt)
             {
                 cfg.video_h264_pt = pt as u8;
@@ -5247,7 +5860,23 @@ fn build_extend_data_json(
     obj.insert("spTcp".into(), serde_json::json!(server.sp_tcp));
     obj.insert("supportCallBusy".into(), serde_json::json!(1));
     obj.insert("supportHevcDecode".into(), serde_json::json!(0));
-    obj.insert("serverAddr".into(), serde_json::json!(server.rtp_addr));
+    let mut srv_obj = serde_json::Map::new();
+    srv_obj.insert("rtp".into(), serde_json::json!(server.rtp_addr));
+    srv_obj.insert("rtcp".into(), serde_json::json!(server.rtcp_addr));
+    srv_obj.insert(
+        "tpType".into(),
+        serde_json::json!(if is_tcp { 1 } else { server.tp_type }),
+    );
+    if !server.rtp_ipv6.is_empty() {
+        srv_obj.insert("rtpIPv6".into(), serde_json::json!(server.rtp_ipv6));
+    }
+    if !server.rtcp_ipv6.is_empty() {
+        srv_obj.insert("rtcpIPv6".into(), serde_json::json!(server.rtcp_ipv6));
+    }
+    obj.insert(
+        "serverAddr".into(),
+        serde_json::Value::Array(vec![serde_json::Value::Object(srv_obj)]),
+    );
     if is_video {
         obj.insert(
             "video".into(),
@@ -5954,6 +6583,7 @@ mod tests {
 
     #[test]
     fn incoming_1v1_video_offer_params_and_numeric_id_parsing() {
+        assert_eq!(ZrtpSignalingConfig::default().srtcp, 0);
         let raw = serde_json::json!({
             "act": "req",
             "data": {
@@ -5976,6 +6606,8 @@ mod tests {
                     }).to_string(),
                     "extendData": serde_json::json!({
                         "callType": 1,
+                        "srtpMode": 1,
+                        "srtcp": 1,
                         "video": {"codec": [{"name": "h264", "payload": 97}]}
                     }).to_string()
                 }).to_string()
@@ -6008,6 +6640,7 @@ mod tests {
         assert_eq!(servers.len(), 1);
         assert_eq!(servers[0].rtp_addr, "120.138.69.10:3015");
         assert_eq!(servers[0].rtcp_addr, "120.138.69.10:3016");
+        assert_eq!(cfg.srtp_mode, 1);
         assert_eq!(cfg.srtcp, 1);
         assert!(cfg.p2p);
         assert_eq!(cfg.tcp_servers.len(), 2);
@@ -6094,24 +6727,71 @@ mod tests {
             pick_sources_val(&ans_sources, &["extendData"]),
             &mut final_cfg,
         );
-        assert_eq!(final_cfg.srtp_mode, 2);
-        assert_eq!(final_cfg.srtcp, 1);
+        assert_eq!(final_cfg.srtp_mode, 0);
+        assert_eq!(final_cfg.srtcp, 0);
         assert!(final_cfg.force_tcp);
+
+        let mut match_1_0 = ZrtpSignalingConfig {
+            srtp_mode: 1,
+            srtcp: 0,
+            force_tcp: true,
+            ..ZrtpSignalingConfig::default()
+        };
+        apply_peer_extend_data(
+            Some(&serde_json::json!({ "srtpMode": 1, "srtcp": 0, "forceTCP": 0 })),
+            &mut match_1_0,
+        );
+        assert_eq!(match_1_0.srtp_mode, 1);
+        assert_eq!(match_1_0.srtcp, 0);
+        assert!(match_1_0.force_tcp);
+
+        let mut match_1_1 = ZrtpSignalingConfig {
+            srtp_mode: 1,
+            srtcp: 1,
+            ..ZrtpSignalingConfig::default()
+        };
+        apply_peer_extend_data(
+            Some(&serde_json::json!({ "srtpMode": 1, "srtcp": 1 })),
+            &mut match_1_1,
+        );
+        assert_eq!(match_1_1.srtp_mode, 1);
+        assert_eq!(match_1_1.srtcp, 1);
     }
 
     #[test]
     fn extend_data_call_type_terminal_actions_and_remote_video_state() {
         let cfg = ZrtpSignalingConfig::default();
-        let srv = ZrtpRelayServerInfo::default();
+        assert_eq!(cfg.srtcp, 0);
+        let srv = ZrtpRelayServerInfo {
+            rtp_addr: "120.138.69.88:3015".to_string(),
+            rtcp_addr: "120.138.69.88:3016".to_string(),
+            rtp_ipv6: "[2001:db8::1]:3015".to_string(),
+            rtcp_ipv6: "[2001:db8::1]:3016".to_string(),
+            sp_tcp: 1,
+            tp_type: 0,
+        };
         let video_ext: serde_json::Value =
             serde_json::from_str(&build_extend_data_json(&cfg, &srv, false, true)).unwrap();
         assert_eq!(video_ext["callType"], 1);
+        assert_eq!(video_ext["srtcp"], 0);
         assert!(video_ext.get("video").is_some());
+        let sa = video_ext["serverAddr"].as_array().expect("serverAddr array");
+        assert_eq!(sa.len(), 1);
+        assert_eq!(sa[0]["rtp"], "120.138.69.88:3015");
+        assert_eq!(sa[0]["rtcp"], "120.138.69.88:3016");
+        assert_eq!(sa[0]["tpType"], 0);
+        assert_eq!(sa[0]["rtpIPv6"], "[2001:db8::1]:3015");
+        assert_eq!(sa[0]["rtcpIPv6"], "[2001:db8::1]:3016");
 
+        let srv_v4_only = ZrtpRelayServerInfo::default();
         let audio_ext: serde_json::Value =
-            serde_json::from_str(&build_extend_data_json(&cfg, &srv, false, false)).unwrap();
+            serde_json::from_str(&build_extend_data_json(&cfg, &srv_v4_only, true, false)).unwrap();
         assert_eq!(audio_ext["callType"], 0);
         assert!(audio_ext.get("video").is_none());
+        let sa_tcp = audio_ext["serverAddr"].as_array().expect("serverAddr array");
+        assert_eq!(sa_tcp[0]["tpType"], 1);
+        assert!(sa_tcp[0].get("rtpIPv6").is_none());
+        assert!(sa_tcp[0].get("rtcpIPv6").is_none());
 
         assert!(is_voip_terminal_act("end_call"));
         assert!(is_voip_terminal_act("group_end_call"));
@@ -6169,6 +6849,8 @@ mod tests {
         assert_eq!(ext["fecTP"], 0);
         assert_eq!(ext["video"]["codec"][0]["name"], "h264");
         assert_eq!(ext["video"]["codec"][0]["payload"], 102);
+        assert_eq!(ext["serverAddr"][0]["rtp"], srv.rtp_addr);
+        assert_eq!(ext["serverAddr"][0]["rtcp"], srv.rtcp_addr);
 
         let audio_ext: serde_json::Value =
             serde_json::from_str(&build_extend_data_json(&cfg, &srv, false, false)).unwrap();
@@ -6200,6 +6882,29 @@ mod tests {
         assert_eq!(cfg.video_max_height, Some(720));
         assert_eq!(cfg.video_max_fps, Some(24));
 
+        let mut nested_cfg = ZrtpSignalingConfig::default();
+        let nested_ext = serde_json::json!({
+            "video": serde_json::json!({
+                "codec": serde_json::json!({
+                    "name": "H264/90000",
+                    "payload": "104"
+                }).to_string()
+            }).to_string()
+        });
+        apply_peer_extend_data(Some(&nested_ext), &mut nested_cfg);
+        assert_eq!(nested_cfg.video_h264_pt, 104);
+
+        let mut str_pt_cfg = ZrtpSignalingConfig::default();
+        let str_pt_ext = serde_json::json!({
+            "video": {
+                "codec": [
+                    { "name": "h264/90000", "payload": "100" }
+                ]
+            }
+        });
+        apply_peer_extend_data(Some(&str_pt_ext), &mut str_pt_cfg);
+        assert_eq!(str_pt_cfg.video_h264_pt, 100);
+
         let mut unchanged = ZrtpSignalingConfig::default();
         let bad_ext = serde_json::json!({
             "video": {
@@ -6224,6 +6929,95 @@ mod tests {
         assert_eq!(zero_cfg.video_max_width, None);
         assert_eq!(zero_cfg.video_max_height, None);
         assert_eq!(zero_cfg.video_max_fps, None);
+    }
+
+    #[test]
+    fn extract_and_match_peer_answer_servers() {
+        let ext_arr = serde_json::json!({
+            "tpType": 1,
+            "serverAddr": [
+                {
+                    "rtp": "10.0.0.5:3015",
+                    "rtcp": "10.0.0.5:3016",
+                    "spTcp": 1
+                },
+                {
+                    "rtp": "10.0.0.5:3015",
+                    "rtcp": "10.0.0.5:3016",
+                    "tpType": 1
+                }
+            ]
+        });
+        let top = serde_json::json!({
+            "rtpAddress": "10.0.0.6:3015",
+            "rtcpAddress": "10.0.0.6:3016",
+            "servers": [
+                { "rtp": "10.0.0.5:3015", "rtcp": "10.0.0.5:3016", "tpType": 1 },
+                { "rtp": "10.0.0.7:3015", "rtcp": "10.0.0.7:3016", "tpType": 0 }
+            ]
+        });
+        let parsed = extract_peer_answer_servers(&[Some(&top)], Some(&ext_arr));
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].rtp_addr, "10.0.0.5:3015");
+        assert_eq!(parsed[0].tp_type, 1);
+        assert_eq!(parsed[1].rtp_addr, "10.0.0.7:3015");
+        assert_eq!(parsed[2].rtp_addr, "10.0.0.6:3015");
+
+        let ext_str = serde_json::json!({
+            "tpType": 0,
+            "serverAddr": "10.0.0.9:3015"
+        });
+        let parsed_str = extract_peer_answer_servers(&[], Some(&ext_str));
+        assert_eq!(parsed_str.len(), 1);
+        assert_eq!(parsed_str[0].rtp_addr, "10.0.0.9:3015");
+        assert_eq!(parsed_str[0].rtcp_addr, "10.0.0.9:3015");
+        assert_eq!(parsed_str[0].tp_type, 0);
+
+        let cur_udp = ZrtpRelayServerInfo {
+            rtp_addr: "10.0.0.9:3015".to_string(),
+            rtcp_addr: "10.0.0.9:3016".to_string(),
+            rtp_ipv6: String::new(),
+            rtcp_ipv6: String::new(),
+            sp_tcp: 1,
+            tp_type: 0,
+        };
+        let cur_addr: SocketAddr = "10.0.0.9:3015".parse().unwrap();
+        assert!(relay_matches_peer_server(
+            &cur_udp,
+            cur_addr,
+            false,
+            &parsed_str[0],
+            false
+        ));
+        assert!(!relay_matches_peer_server(
+            &cur_udp,
+            cur_addr,
+            false,
+            &parsed[0],
+            false
+        ));
+        assert!(!relay_matches_peer_server(
+            &cur_udp,
+            cur_addr,
+            false,
+            &parsed_str[0],
+            true
+        ));
+        let cur_tcp_same = ZrtpRelayServerInfo {
+            rtp_addr: "10.0.0.5:3015".to_string(),
+            rtcp_addr: "10.0.0.5:3016".to_string(),
+            rtp_ipv6: String::new(),
+            rtcp_ipv6: String::new(),
+            sp_tcp: 1,
+            tp_type: 1,
+        };
+        assert!(relay_matches_peer_server(
+            &cur_tcp_same,
+            "10.0.0.5:3015".parse().unwrap(),
+            true,
+            &parsed[0],
+            true
+        ));
     }
 
     #[test]
