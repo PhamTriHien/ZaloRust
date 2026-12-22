@@ -158,6 +158,8 @@ fn draw_self_account_menu(
 ) {
     let lang_owned = state.settings.ui_language.clone();
     let lang = lang_owned.as_str();
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+    ui.set_min_width(180.0);
     ui.label(theme::semibold(self_name, 14.0, pal.text_primary));
     ui.separator();
     if ui.button(tr(lang, "Hồ sơ của bạn")).clicked() {

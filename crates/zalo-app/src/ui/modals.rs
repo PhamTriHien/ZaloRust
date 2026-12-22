@@ -30,7 +30,7 @@ use crate::state::{
     AppState, AttachmentRenderKind, CallSignalingAction, ConfirmAction, DocumentPreviewMeta,
     GroupMgmtTab, LightboxGalleryItem, MobileSyncPhase, ModalKind, NavTab, OcrResultState,
     RightDrawerMediaTab, SettingsTab, StatusBadgeTone, ThreadKey, TodoFilterTab, UiCommand,
-    USER_MODE_AVAILABLE, USER_MODE_AWAY, USER_MODE_BUSY, USER_MODE_INVISIBLE, UserPresenceStatus,
+    USER_MODE_AVAILABLE, USER_MODE_INVISIBLE, UserPresenceStatus,
     UserStatusBadge, VideoPlayerState, WsConnectionStatus, ZCloudMediaFilter, ZCloudTab,
     format_file_size, format_last_online_i18n, format_short_time, format_user_presence_label,
     parse_message_attachment, presence_dot_color, presence_status_color,
@@ -2497,8 +2497,16 @@ fn draw_self_profile_body(
         resolve_self_profile_snapshot(state);
 
     let self_online = matches!(state.ws_status, WsConnectionStatus::Connected);
-    let hide_online =
-        user_mode == USER_MODE_INVISIBLE || (state.account_settings_loaded && state.account_settings.show_online_status == 0);
+    let hide_online = if state.account_settings_loaded {
+        state.account_settings.show_online_status == 0
+    } else {
+        user_mode == USER_MODE_INVISIBLE
+    };
+    let effective_mode = if hide_online {
+        USER_MODE_INVISIBLE
+    } else {
+        USER_MODE_AVAILABLE
+    };
     let presence = if !self_online {
         UserPresenceStatus::Unknown
     } else if hide_online {
@@ -2507,7 +2515,7 @@ fn draw_self_profile_body(
         UserPresenceStatus::Online {
             on_pc: true,
             on_web: false,
-            user_mode,
+            user_mode: effective_mode,
         }
     };
     let (status_txt, status_col) = if !self_online {
@@ -2515,12 +2523,10 @@ fn draw_self_profile_body(
     } else if hide_online {
         (tr(&lang, "Đang ẩn trạng thái truy cập"), pal.text_muted)
     } else {
-        let lbl = match user_mode {
-            USER_MODE_AWAY => tr(&lang, "Tạm vắng"),
-            USER_MODE_BUSY => tr(&lang, "Đang bận"),
-            _ => tr(&lang, "Đang hoạt động"),
-        };
-        (lbl, presence_status_color(&presence, pal))
+        (
+            tr(&lang, "Đang hoạt động"),
+            presence_status_color(&presence, pal),
+        )
     };
 
     let self_badges = state.collect_user_status_badges(&self_uid, false, false, &lang);
@@ -2569,22 +2575,27 @@ fn draw_self_profile_body(
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-            for (mode, label) in [
-                (USER_MODE_AVAILABLE, tr(&lang, "Đang hoạt động")),
-                (USER_MODE_AWAY, tr(&lang, "Tạm vắng")),
-                (USER_MODE_BUSY, tr(&lang, "Đang bận")),
-                (USER_MODE_INVISIBLE, tr(&lang, "Ẩn truy cập")),
+            for (target_val, label) in [
+                (1_i64, tr(&lang, "Đang hoạt động")),
+                (0_i64, tr(&lang, "Ẩn truy cập")),
             ] {
-                if draw_pill_tab_button(ui, pal, label, user_mode == mode).clicked()
-                    && user_mode != mode
+                let want_hide = target_val == 0;
+                if draw_pill_tab_button(ui, pal, label, want_hide == hide_online).clicked()
+                    && want_hide != hide_online
                 {
+                    state.account_settings_loaded = true;
+                    send_account_setting_update(state, runtime, "show_online_status", target_val);
+                    let synced_mode = if want_hide {
+                        USER_MODE_INVISIBLE
+                    } else {
+                        USER_MODE_AVAILABLE
+                    };
                     if let Some(me) = &mut state.self_user {
-                        me.user_mode = mode;
+                        me.user_mode = synced_mode;
                     }
                     if let Some(u) = state.users.get_mut(&self_uid) {
-                        u.user_mode = mode;
+                        u.user_mode = synced_mode;
                     }
-                    runtime.send(UiCommand::UpdateSelfUserMode(mode));
                 }
             }
         });
@@ -2710,6 +2721,9 @@ fn draw_profile_modal(
         }
         if !state.user_qr_codes.contains_key(&state.self_uid) {
             runtime.send(UiCommand::FetchUserQrCodeSilent(state.self_uid.clone()));
+        }
+        if !state.account_settings_loaded {
+            runtime.send(UiCommand::LoadAccountSettings);
         }
     }
 
@@ -12121,14 +12135,40 @@ fn status_badge_tone_color(pal: &ZaloPalette, tone: StatusBadgeTone) -> Color32 
     }
 }
 
+fn paint_status_pill_badge(
+    ui: &mut egui::Ui,
+    text: &str,
+    fg_color: Color32,
+    bg_color: Color32,
+) {
+    let galley = ui.painter().layout_no_wrap(
+        text.to_string(),
+        egui::FontId::new(
+            theme::scaled_size(11.5),
+            egui::FontFamily::Name(theme::FONT_SEMIBOLD.into()),
+        ),
+        fg_color,
+    );
+    let (rect, _) = ui.allocate_exact_size(
+        Vec2::new(galley.size().x + 16.0, (galley.size().y + 4.0).max(20.0)),
+        Sense::hover(),
+    );
+    if ui.is_rect_visible(rect) {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(10), bg_color);
+        ui.painter().galley(
+            egui::pos2(
+                rect.center().x - galley.size().x * 0.5,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            fg_color,
+        );
+    }
+}
+
 fn draw_toned_status_badge(ui: &mut egui::Ui, label: &str, accent: Color32) {
-    Frame::new()
-        .fill(accent.gamma_multiply(0.14))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(8, 2))
-        .show(ui, |ui| {
-            ui.add(Label::new(theme::semibold(label, 11.5, accent)).selectable(false));
-        });
+    paint_status_pill_badge(ui, label, accent, accent.gamma_multiply(0.14));
 }
 
 fn draw_user_status_badges_row(ui: &mut egui::Ui, pal: &ZaloPalette, badges: &[UserStatusBadge]) {
@@ -12221,13 +12261,7 @@ fn draw_emoji_status_row(
 }
 
 fn draw_status_badge(ui: &mut egui::Ui, pal: &ZaloPalette, text: &str) {
-    Frame::new()
-        .fill(pal.selected_bg)
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(8, 2))
-        .show(ui, |ui| {
-            ui.label(theme::semibold(text, 11.5, pal.accent_blue));
-        });
+    paint_status_pill_badge(ui, text, pal.accent_blue, pal.selected_bg);
 }
 
 fn profile_info_row(ui: &mut egui::Ui, pal: &ZaloPalette, label: &str, value: &str) {

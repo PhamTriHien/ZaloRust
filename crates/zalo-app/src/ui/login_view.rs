@@ -1074,7 +1074,7 @@ fn draw_qr_phase(
                 .inner_margin(Margin::symmetric(14, 5))
                 .stroke(Stroke::new(1.0, pill_stroke))
                 .show(ui, |ui| {
-                    ui.label(theme::semibold(pill_text, 12.5, pill_fg));
+                    ui.add(Label::new(theme::semibold(pill_text, 12.5, pill_fg)).extend());
                 });
 
             ui.add_space(12.0);

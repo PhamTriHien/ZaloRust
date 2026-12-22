@@ -653,14 +653,60 @@ fn status_badge_tone_color(pal: &ZaloPalette, tone: StatusBadgeTone) -> Color32 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_inline_pill_badge(
+    ui: &mut egui::Ui,
+    text: &str,
+    font_size: f32,
+    semibold: bool,
+    fg: Color32,
+    bg: Color32,
+    rounding: u8,
+    pad_x: f32,
+    pad_y: f32,
+) {
+    let font = if semibold {
+        FontId::new(
+            theme::scaled_size(font_size),
+            egui::FontFamily::Name(theme::FONT_SEMIBOLD.into()),
+        )
+    } else {
+        FontId::proportional(theme::scaled_size(font_size))
+    };
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, fg);
+    let (rect, _) = ui.allocate_exact_size(
+        Vec2::new(
+            galley.size().x + pad_x * 2.0,
+            galley.size().y + pad_y * 2.0,
+        ),
+        Sense::hover(),
+    );
+    if ui.is_rect_visible(rect) {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(rounding), bg);
+        ui.painter().galley(
+            Pos2::new(
+                rect.center().x - galley.size().x * 0.5,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            fg,
+        );
+    }
+}
+
 fn draw_status_badge_pill(ui: &mut egui::Ui, label: &str, accent: Color32) {
-    Frame::new()
-        .fill(accent.gamma_multiply(0.14))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(6, 2))
-        .show(ui, |ui| {
-            ui.add(Label::new(theme::semibold(label, 10.5, accent)).selectable(false));
-        });
+    draw_inline_pill_badge(
+        ui,
+        label,
+        10.5,
+        true,
+        accent,
+        accent.gamma_multiply(0.14),
+        6,
+        6.0,
+        2.0,
+    );
 }
 
 fn draw_centered_status_badge_rows(
@@ -2103,17 +2149,17 @@ fn draw_board_limit_toggle(
 }
 
 fn draw_pinned_pill_badge(ui: &mut egui::Ui, pal: &ZaloPalette, lang: &str) {
-    Frame::new()
-        .fill(pal.pin_amber.gamma_multiply(0.16))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(6, 1))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new(tr(lang, "Đã ghim"))
-                    .size(theme::scaled_size(10.5))
-                    .color(pal.pin_amber),
-            );
-        });
+    draw_inline_pill_badge(
+        ui,
+        tr(lang, "Đã ghim"),
+        10.5,
+        false,
+        pal.pin_amber,
+        pal.pin_amber.gamma_multiply(0.16),
+        6,
+        6.0,
+        1.0,
+    );
 }
 
 fn draw_board_notes_tab(
@@ -3170,17 +3216,17 @@ fn draw_reminder_card(
                                 draw_pinned_pill_badge(ui, pal, &lang);
                             }
                             if let Some(rep) = repeat_badge {
-                                Frame::new()
-                                    .fill(pal.selected_bg)
-                                    .corner_radius(CornerRadius::same(6))
-                                    .inner_margin(Margin::symmetric(6, 1))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(tr(&lang, rep))
-                                                .size(theme::scaled_size(10.5))
-                                                .color(pal.accent_blue),
-                                        );
-                                    });
+                                draw_inline_pill_badge(
+                                    ui,
+                                    tr(&lang, rep),
+                                    10.5,
+                                    false,
+                                    pal.accent_blue,
+                                    pal.selected_bg,
+                                    6,
+                                    6.0,
+                                    1.0,
+                                );
                             }
                         });
                         let mut meta_parts = Vec::new();

@@ -1988,6 +1988,7 @@ pub struct AppState {
     pub messages_by_thread: HashMap<String, Vec<DbMessage>>,
     pub thread_msg_revs: HashMap<String, u64>,
     pub background_messages_evicted: bool,
+    pub thread_awaiting_reload: HashSet<ThreadKey>,
     pub thread_has_more: HashMap<String, bool>,
     pub thread_pending_unreads: HashMap<String, i32>,
     pub loading_history_thread: Option<String>,
@@ -2291,6 +2292,7 @@ impl AppState {
             messages_by_thread: HashMap::new(),
             thread_msg_revs: HashMap::new(),
             background_messages_evicted: false,
+            thread_awaiting_reload: HashSet::new(),
             thread_has_more: HashMap::new(),
             thread_pending_unreads: HashMap::new(),
             loading_history_thread: None,
@@ -3633,6 +3635,7 @@ impl AppState {
         self.selected_thread = None;
         self.messages_by_thread.clear();
         self.background_messages_evicted = false;
+        self.thread_awaiting_reload.clear();
         self.thread_has_more.clear();
         self.thread_pending_unreads.clear();
         self.loading_history_thread = None;

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -1577,6 +1577,42 @@ fn sanitize_and_escape_xml(raw: &str) -> String {
     out
 }
 
+fn ensure_toast_image_with_extension(path: &Path) -> Option<PathBuf> {
+    if !path.is_file() {
+        return None;
+    }
+    if path.extension().is_some() {
+        return Some(path.to_path_buf());
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = [0u8; 64];
+    let mut n = 0usize;
+    while n < buf.len() {
+        match file.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(read) => n += read,
+            Err(_) => return None,
+        }
+    }
+    let ext = match image::guess_format(&buf[..n]).ok()? {
+        ImageFormat::Png => "png",
+        ImageFormat::Jpeg => "jpg",
+        ImageFormat::Gif => "gif",
+        ImageFormat::WebP => "webp",
+        ImageFormat::Bmp => "bmp",
+        ImageFormat::Ico => "ico",
+        _ => return None,
+    };
+    let stem = path.file_stem()?.to_string_lossy();
+    let dir = std::env::temp_dir().join("ZaloRust-toast-img");
+    let dst = dir.join(format!("{stem}.{ext}"));
+    if !dst.is_file() {
+        std::fs::create_dir_all(&dir).ok()?;
+        std::fs::copy(path, &dst).ok()?;
+    }
+    Some(dst)
+}
+
 fn path_to_file_uri(path: &Path) -> Option<String> {
     if !path.is_file() {
         return None;
@@ -1690,14 +1726,16 @@ fn build_winrt_toast_xml_with_launch(
     let esc_title = sanitize_and_escape_xml(title);
     let esc_body = sanitize_and_escape_xml(body);
     let avatar_xml = avatar_path
-        .and_then(path_to_file_uri)
+        .and_then(ensure_toast_image_with_extension)
+        .and_then(|p| path_to_file_uri(&p))
         .map(|uri| {
             let esc = sanitize_and_escape_xml(&uri);
             format!(r#"<image placement="appLogoOverride" hint-crop="circle" src="{esc}"/>"#)
         })
         .unwrap_or_default();
     let hero_xml = image_path
-        .and_then(path_to_file_uri)
+        .and_then(ensure_toast_image_with_extension)
+        .and_then(|p| path_to_file_uri(&p))
         .map(|uri| {
             let esc = sanitize_and_escape_xml(&uri);
             format!(r#"<image placement="hero" src="{esc}"/>"#)
@@ -6082,6 +6120,39 @@ mod tests {
 
         let _ = std::fs::remove_file(&avt_path);
         let _ = std::fs::remove_file(&img_path);
+        let _ = std::fs::remove_dir(&base);
+    }
+
+    #[test]
+    fn winrt_toast_xml_adds_png_extension_for_extensionless_cache_file() {
+        let base = std::env::temp_dir().join(format!(
+            "zalorust_toast_extless_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&base);
+        let stem = format!("a1b2c3d4e5f6{:020x}", std::process::id());
+        let extless_path = base.join(&stem);
+
+        let mut png_bytes = Vec::new();
+        let img = RgbaImage::from_pixel(2, 2, image::Rgba([0, 104, 255, 255]));
+        img.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+            .expect("encode png");
+        std::fs::write(&extless_path, &png_bytes).expect("write extensionless png");
+
+        let xml = build_winrt_toast_xml("Title", "Body", Some(&extless_path), Some(&extless_path));
+        let expected_suffix = format!("ZaloRust-toast-img/{stem}.png\"");
+        assert!(xml.contains(r#"placement="appLogoOverride" hint-crop="circle" src="file:///"#));
+        assert!(xml.contains(r#"placement="hero" src="file:///"#));
+        assert_eq!(xml.matches(&expected_suffix).count(), 2);
+
+        let copied_path = std::env::temp_dir()
+            .join("ZaloRust-toast-img")
+            .join(format!("{stem}.png"));
+        assert!(copied_path.is_file());
+
+        let _ = std::fs::remove_file(&copied_path);
+        let _ = std::fs::remove_dir(std::env::temp_dir().join("ZaloRust-toast-img"));
+        let _ = std::fs::remove_file(&extless_path);
         let _ = std::fs::remove_dir(&base);
     }
 

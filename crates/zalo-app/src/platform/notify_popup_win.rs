@@ -575,7 +575,8 @@ fn decode_circle_avatar(path: &Path, diameter: i32) -> Option<DecodedAvatar> {
     if diameter <= 0 || !path.is_file() {
         return None;
     }
-    let img = image::open(path).ok()?;
+    let bytes = std::fs::read(path).ok()?;
+    let img = image::load_from_memory(&bytes).ok()?;
     let rgba = img.to_rgba8();
     let (sw, sh) = rgba.dimensions();
     if sw == 0 || sh == 0 {
@@ -1680,8 +1681,9 @@ fn run_popup_message_loop(shared: Arc<PopupShared>, ready_tx: mpsc::SyncSender<b
 mod tests {
     use super::{
         DARK_POPUP_PALETTE, POPUP_BASE_H, POPUP_BASE_W, composite_circle_avatar, compute_popup_rect,
-        fill_background_and_border, flatten_notification_body, is_point_in_close_button,
-        popup_enter_offset_and_alpha, popup_exit_offset_and_alpha, split_urgency_prefix,
+        decode_circle_avatar, fill_background_and_border, flatten_notification_body,
+        is_point_in_close_button, popup_enter_offset_and_alpha, popup_exit_offset_and_alpha,
+        split_urgency_prefix,
     };
     use windows::Win32::Foundation::RECT;
 
@@ -1790,5 +1792,53 @@ mod tests {
         let (mid_exit_dx, mid_exit_alpha) = popup_exit_offset_and_alpha(0.5, 1.0);
         assert_eq!(mid_exit_dx, 2);
         assert!(mid_exit_alpha >= 220);
+    }
+
+    #[test]
+    fn decode_circle_avatar_loads_extensionless_cache_files() {
+        let base = std::env::temp_dir().join(format!(
+            "zalorust_extless_avatar_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&base);
+        let png_path = base.join("0123456789abcdef0123456789abcdef");
+        let jpg_path = base.join("fedcba9876543210fedcba9876543210");
+
+        let mut png_bytes = Vec::new();
+        let png_img = image::RgbaImage::from_pixel(8, 8, image::Rgba([20, 120, 240, 255]));
+        png_img
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .expect("encode png");
+        std::fs::write(&png_path, &png_bytes).expect("write extensionless png");
+
+        let mut jpg_bytes = Vec::new();
+        let jpg_img = image::RgbImage::from_pixel(8, 8, image::Rgb([230, 80, 40]));
+        jpg_img
+            .write_to(&mut std::io::Cursor::new(&mut jpg_bytes), image::ImageFormat::Jpeg)
+            .expect("encode jpeg");
+        std::fs::write(&jpg_path, &jpg_bytes).expect("write extensionless jpeg");
+
+        let decoded_png =
+            decode_circle_avatar(&png_path, 52).expect("decode extensionless png avatar");
+        assert_eq!(decoded_png.diameter, 52);
+        assert_eq!(decoded_png.rgba.len(), 52 * 52 * 4);
+        let center = (26 * 52 + 26) * 4;
+        assert_eq!(decoded_png.rgba[center], 20);
+        assert_eq!(decoded_png.rgba[center + 1], 120);
+        assert_eq!(decoded_png.rgba[center + 2], 240);
+        assert_eq!(decoded_png.rgba[center + 3], 255);
+
+        let decoded_jpg =
+            decode_circle_avatar(&jpg_path, 52).expect("decode extensionless jpeg avatar");
+        assert_eq!(decoded_jpg.diameter, 52);
+        assert_eq!(decoded_jpg.rgba.len(), 52 * 52 * 4);
+        assert!(decoded_jpg.rgba[center] > 180);
+        assert!(decoded_jpg.rgba[center + 1] < 130);
+        assert!(decoded_jpg.rgba[center + 2] < 90);
+        assert_eq!(decoded_jpg.rgba[center + 3], 255);
+
+        let _ = std::fs::remove_file(&png_path);
+        let _ = std::fs::remove_file(&jpg_path);
+        let _ = std::fs::remove_dir(&base);
     }
 }

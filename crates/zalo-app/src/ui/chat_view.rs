@@ -5847,6 +5847,9 @@ fn draw_messages(
     paint_chat_wallpaper(ui, state, pal, bg_rect);
     let effect_now_ms = Utc::now().timestamp_millis();
     paint_active_message_effect(ui, state, pal, bg_rect, effect_now_ms);
+    if bg_rect.width() < 64.0 || bg_rect.height() < 64.0 {
+        return;
+    }
 
     let has_more = state
         .thread_has_more
@@ -5854,6 +5857,26 @@ fn draw_messages(
         .copied()
         .unwrap_or(false);
     let messages = cached_thread_messages_snapshot(ui.ctx(), state, thread_map_key);
+    let scroll_mem_id = Id::unique(("chat_scroll_mem", thread_map_key, is_popout));
+    if messages.is_empty() && state.thread_awaiting_reload.contains(thread) {
+        let pinned = if is_popout {
+            state.popout_pinned_to_bottom.contains(thread)
+        } else {
+            state.thread_pinned_to_bottom.contains(thread)
+        };
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                scroll_mem_id,
+                ChatScrollMemory {
+                    thread_key: thread_map_key.to_string(),
+                    was_near_bottom: pinned,
+                    was_at_exact_bottom: pinned,
+                    ..Default::default()
+                },
+            );
+        });
+        return;
+    }
     let parsed_atts: Vec<Arc<ParsedMessageAttachment>> = messages
         .iter()
         .map(|m| state.cached_parsed_attachment(m))
@@ -5880,7 +5903,6 @@ fn draw_messages(
         None => None,
     };
 
-    let scroll_mem_id = Id::unique(("chat_scroll_mem", thread_map_key, is_popout));
     let mut mem = ui
         .ctx()
         .data(|d| d.get_temp::<ChatScrollMemory>(scroll_mem_id))
@@ -5980,10 +6002,21 @@ fn draw_messages(
         && !needs_unread_scroll
         && !in_history_window
         && (scroll_bottom_pending || mem.was_at_exact_bottom);
+    let sa_salt = ("chat_messages", thread_map_key, is_popout);
+    let snap_instant = (scroll_bottom_pending && state.scroll_to_msg_id.is_none())
+        || has_pending_override
+        || did_prepend;
+    if snap_instant {
+        let sa_id = ui.make_persistent_id(sa_salt);
+        ui.ctx().data_mut(|d| {
+            d.remove::<egui::scroll_area::State>(sa_id);
+        });
+    }
     let mut scroll_area = ScrollArea::vertical()
-        .id_salt(("chat_messages", thread_map_key, is_popout))
+        .id_salt(sa_salt)
         .stick_to_bottom(sticky)
-        .auto_shrink([false, false]);
+        .auto_shrink([false, false])
+        .animated(!snap_instant);
 
     if let Some(override_y) = mem.pending_offset_override.take() {
         scroll_area = scroll_area.vertical_scroll_offset(override_y);
@@ -6476,7 +6509,7 @@ fn draw_messages(
                     });
                 }
 
-                if scroll_bottom_pending && state.scroll_to_msg_id.is_none() {
+                if scroll_bottom_pending && state.scroll_to_msg_id.is_none() && !messages.is_empty() {
                     ui.scroll_to_cursor(Some(Align::BOTTOM));
                     let _ = state.take_scroll_to_bottom(thread);
                     scrolled_to_bottom_now = true;
@@ -6550,6 +6583,8 @@ fn draw_messages(
         && (max_offset_y > 1.0 || scroll_up_intent)
         && !did_prepend
         && now_ms - mem.last_auto_load_ms > 900
+        && !messages.is_empty()
+        && !state.thread_awaiting_reload.contains(thread)
     {
         state.loading_history_thread = Some(thread_map_key.to_string());
         mem.last_auto_load_ms = now_ms;
@@ -6575,6 +6610,8 @@ fn draw_messages(
         && mem.pending_offset_override.is_none()
         && !reloading_history
         && !pending_reload_latest
+        && !messages.is_empty()
+        && !state.thread_awaiting_reload.contains(thread)
     {
         let saved_y = if scrolled_to_bottom_now {
             max_offset_y
@@ -6847,10 +6884,24 @@ fn draw_sticky_floating_date_pill(
     label: &str,
     pill_t: f32,
 ) {
-    let anchor = pos2(viewport_rect.center().x, viewport_rect.top() + 10.0);
+    if viewport_rect.width() < 64.0 || label.trim().is_empty() {
+        return;
+    }
+    let galley = ctx.fonts_mut(|f| {
+        f.layout_no_wrap(
+            label.to_string(),
+            FontId::proportional(theme::scaled_size(11.5)),
+            Color32::WHITE,
+        )
+    });
+    let pill_w = (galley.size().x + 24.0).min((viewport_rect.width() - 16.0).max(40.0));
+    let pill_h = (galley.size().y + 6.0).max(22.0);
+    let anchor = pos2(
+        viewport_rect.center().x - pill_w * 0.5,
+        viewport_rect.top() + 10.0,
+    );
     let area_resp = egui::Area::new(Id::unique(("chat_sticky_date_pill", thread_map_key, is_popout)))
         .fixed_pos(anchor)
-        .pivot(Align2::CENTER_TOP)
         .order(Order::Foreground)
         .interactable(false)
         .constrain_to(viewport_rect)
@@ -6858,15 +6909,17 @@ fn draw_sticky_floating_date_pill(
             if pill_t < 0.999 {
                 ui.multiply_opacity(pill_t);
             }
-            Frame::new()
-                .fill(pal.timestamp_pill_bg)
-                .corner_radius(CornerRadius::same(11))
-                .inner_margin(Margin::symmetric(12, 3))
-                .show(ui, |ui| {
-                    ui.add(
-                        Label::new(theme::regular(label, 11.5, Color32::WHITE)).selectable(false),
-                    );
-                });
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(pill_w, pill_h), Sense::hover());
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(11), pal.timestamp_pill_bg);
+            ui.painter().with_clip_rect(rect).galley(
+                pos2(
+                    rect.center().x - galley.size().x * 0.5,
+                    rect.center().y - galley.size().y * 0.5,
+                ),
+                galley,
+                Color32::WHITE,
+            );
         });
     motion::apply_layer_enter_transform(
         ctx,
@@ -7740,6 +7793,7 @@ fn draw_poll_row_context_menu(
     now_ms: i64,
     lang: &str,
 ) {
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
     let (can_view, can_refresh) = poll_row_context_menu_flags(state, poll_id, now_ms);
     if can_view
         && ui
@@ -9945,6 +9999,7 @@ fn draw_floating_hover_bar_and_reactions(
                                 .on_disabled_hover_text(tr_tip);
                             if !e2ee_active {
                                 let tr_popup = egui::Popup::menu(&tr_btn).show(|ui| {
+                                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                                     if is_translated {
                                         if ui
                                             .button(crate::i18n::tr(&ui_lang, "Ẩn bản dịch"))
@@ -10984,6 +11039,9 @@ fn measure_self_bubble_width(
             .contains_key(&first_url)
             .hash(&mut hasher);
     }
+    let avail = ui.available_rect_before_wrap();
+    let max_outer_w = (style.max_bubble_w + 26.0).min(avail.width().max(26.0));
+    max_outer_w.round().to_bits().hash(&mut hasher);
     let sig_hash = hasher.finish();
 
     let width_id = ui.scope_id().with("self_bubble_w");
@@ -10993,8 +11051,6 @@ fn measure_self_bubble_width(
         return cached_w;
     }
 
-    let avail = ui.available_rect_before_wrap();
-    let max_outer_w = (style.max_bubble_w + 26.0).min(avail.width().max(26.0));
     let measure_rect =
         Rect::from_min_size(avail.min, Vec2::new(max_outer_w, avail.height().max(400.0)));
     let mut measure_ui = ui.new_child(
@@ -11009,8 +11065,10 @@ fn measure_self_bubble_width(
     let width = (measured_resp.rect.width() + 1.0)
         .ceil()
         .clamp(max_outer_w.min(40.0), max_outer_w);
-    ui.ctx()
-        .data_mut(|d| d.insert_temp(width_id, (sig_hash, width)));
+    if avail.width() >= 64.0 {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(width_id, (sig_hash, width)));
+    }
     width
 }
 
@@ -15372,7 +15430,8 @@ fn draw_todo_card(
                         .show(ui, |ui| {
                             ui.add(
                                 Label::new(theme::regular(status_label, 11.0, status_color))
-                                    .selectable(false),
+                                    .selectable(false)
+                                    .extend(),
                             );
                         });
                 });
@@ -16084,7 +16143,8 @@ fn draw_poll_detail_body(
                 .show(ui, |ui| {
                     ui.add(
                         Label::new(theme::regular(status_text, 11.0, status_color))
-                            .selectable(false),
+                            .selectable(false)
+                            .extend(),
                     );
                 });
             if !multi_select
@@ -17977,6 +18037,7 @@ fn draw_message_context_menu(
     item: &BubbleItemContext<'_>,
     batch_msgs: &[DbMessage],
 ) {
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
     let thread = item.thread;
     let msg = item.msg;
     let att = item.att;
@@ -19439,7 +19500,8 @@ fn draw_voice_recorder_bar(
                             11.0,
                             pal.pin_amber,
                         ))
-                        .selectable(false),
+                        .selectable(false)
+                        .extend(),
                     );
                 });
         }
@@ -20068,23 +20130,24 @@ fn draw_composer_translate_suggest_banner(
                     {
                         apply_replace = true;
                     }
-                });
 
-                let text_w = ui.available_width().max(80.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(text_w, 0.0),
-                    Layout::top_down(Align::LEFT),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.add(
-                            Label::new(theme::semibold(&header_label, 11.5, pal.accent_blue))
-                                .selectable(false),
-                        );
-                        ui.add(
-                            Label::new(theme::regular(&suggested, 12.0, pal.text_primary)).wrap(),
-                        );
-                    },
-                );
+                    let text_w = ui.available_width().max(80.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(text_w, 0.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.add(
+                                Label::new(theme::semibold(&header_label, 11.5, pal.accent_blue))
+                                    .selectable(false),
+                            );
+                            ui.add(
+                                Label::new(theme::regular(&suggested, 12.0, pal.text_primary))
+                                    .wrap(),
+                            );
+                        },
+                    );
+                });
             });
         });
     ui.add_space(4.0);
@@ -27739,7 +27802,7 @@ fn draw_account_badge_pill(ui: &mut egui::Ui, pal: &ZaloPalette, label: &str, ac
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(5, 1))
         .show(ui, |ui| {
-            ui.label(theme::semibold(label, 10.5, accent));
+            ui.add(Label::new(theme::semibold(label, 10.5, accent)).extend());
         });
 }
 

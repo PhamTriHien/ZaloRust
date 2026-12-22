@@ -141,6 +141,7 @@ fn apply_thread_messages_loaded(
             state.thread_has_more.insert(key.clone(), has_more);
             updated_existing = true;
         }
+        state.thread_awaiting_reload.remove(&thread);
         if updated_existing {
             state.bump_thread_msg_rev(&key);
         }
@@ -152,6 +153,7 @@ fn apply_thread_messages_loaded(
         state.sync_failed_send_ids_for_thread(&messages);
         state.invalidate_thread_attachment_cache(&thread.thread_id);
         state.messages_by_thread.insert(key.clone(), messages);
+        state.thread_awaiting_reload.remove(&thread);
         state.bump_thread_msg_rev(&key);
         state.thread_has_more.insert(key.clone(), has_more);
         state.thread_has_newer_window.remove(&thread);
@@ -198,6 +200,7 @@ fn apply_older_thread_messages_loaded(
         return;
     }
     state.messages_by_thread.insert(key.clone(), messages);
+    state.thread_awaiting_reload.remove(&thread);
     state.bump_thread_msg_rev(&key);
     state.thread_has_more.insert(key.clone(), has_more);
     if state.loading_history_thread.as_deref() == Some(key.as_str()) {
@@ -5247,6 +5250,7 @@ impl ZaloApp {
         ) {
             let preserve_scroll = !self.state.thread_pinned_to_bottom.contains(&tk)
                 || self.state.thread_viewing_history.contains(&tk);
+            self.state.thread_awaiting_reload.insert(tk.clone());
             self.runtime.send(UiCommand::ReloadThreadFromDb {
                 thread: tk,
                 preserve_scroll,
@@ -5372,6 +5376,10 @@ impl ZaloApp {
                                 NavTab::Messages
                             };
                             self.state.scroll_to_selected_conv = true;
+                            let map_key = AppState::thread_map_key(&key.thread_id, key.thread_type);
+                            if !self.state.messages_by_thread.contains_key(&map_key) {
+                                self.state.thread_awaiting_reload.insert(key.clone());
+                            }
                             self.runtime.send(UiCommand::SelectConversation(key));
                         } else {
                             self.reload_active_thread_if_evicted();
@@ -7359,6 +7367,10 @@ impl eframe::App for ZaloApp {
                                 NavTab::Messages
                             };
                             self.state.scroll_to_selected_conv = true;
+                            let map_key = AppState::thread_map_key(&key.thread_id, key.thread_type);
+                            if !self.state.messages_by_thread.contains_key(&map_key) {
+                                self.state.thread_awaiting_reload.insert(key.clone());
+                            }
                             self.runtime.send(UiCommand::SelectConversation(key));
                         }
                     }
@@ -9035,6 +9047,71 @@ mod tests {
             Some(hidden_th)
         );
         assert!(!dirty);
+    }
+
+    #[test]
+    fn reload_after_eviction_tracks_awaiting_reload_and_preserves_scroll_state() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new(ThemeMode::Light);
+        let mut dirty = false;
+        let th = ThreadKey::user("u1");
+        let tkey = AppState::thread_map_key(&th.thread_id, th.thread_type);
+
+        state.auth_phase = AuthPhase::Authenticated;
+        state.selected_thread = Some(th.clone());
+        state
+            .messages_by_thread
+            .insert(tkey.clone(), vec![test_db_msg(1, "101", "c101", 100, "msg-1")]);
+        state.thread_scroll_offsets.insert(th.clone(), 240.0);
+        state.thread_pinned_to_bottom.insert(th.clone());
+
+        state.enter_background_low_ram_mode(&ctx);
+        assert!(state.messages_by_thread.is_empty());
+        assert_eq!(state.thread_scroll_offsets.get(&th), Some(&240.0));
+        assert!(state.thread_pinned_to_bottom.contains(&th));
+
+        let to_reload = active_thread_to_reload_after_restore(&state, &mut dirty, 1_000);
+        assert_eq!(to_reload, Some(th.clone()));
+        if let Some(tk) = to_reload {
+            state.thread_awaiting_reload.insert(tk);
+        }
+        assert!(state.thread_awaiting_reload.contains(&th));
+
+        apply_thread_messages_loaded(
+            &mut state,
+            &mut dirty,
+            true,
+            th.clone(),
+            vec![test_db_msg(1, "101", "c101", 100, "msg-1")],
+            false,
+            false,
+            None,
+        );
+        assert!(state.thread_awaiting_reload.contains(&th));
+        assert!(!state.messages_by_thread.contains_key(&tkey));
+
+        state.background_messages_evicted = false;
+        apply_thread_messages_loaded(
+            &mut state,
+            &mut dirty,
+            false,
+            th.clone(),
+            vec![
+                test_db_msg(1, "101", "c101", 100, "msg-1"),
+                test_db_msg(2, "102", "c102", 200, "msg-2"),
+            ],
+            false,
+            false,
+            None,
+        );
+        assert!(!state.thread_awaiting_reload.contains(&th));
+        assert_eq!(state.messages_by_thread.get(&tkey).map(Vec::len), Some(2));
+        assert_eq!(state.thread_scroll_offsets.get(&th), Some(&240.0));
+        assert!(state.thread_pinned_to_bottom.contains(&th));
+
+        state.thread_awaiting_reload.insert(th.clone());
+        state.reset_for_logout();
+        assert!(state.thread_awaiting_reload.is_empty());
     }
 
     #[test]

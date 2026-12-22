@@ -3049,10 +3049,18 @@ fn format_incoming_notification_text(
     (title, body)
 }
 
+fn is_usable_avatar_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    !trimmed.is_empty() && !trimmed.ends_with("/default") && !trimmed.contains("/default?")
+}
+
+static NOTIFY_POPUP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 #[allow(clippy::too_many_arguments)]
 fn maybe_notify_incoming_message(
     db: &ZaloDb,
     media_cache: &MediaCache,
+    client: &ZaloClient,
     audio: &AudioEngine,
     sound_throttle: &Arc<std::sync::Mutex<NotificationSoundThrottle>>,
     settings: &AppSettings,
@@ -3120,21 +3128,39 @@ fn maybe_notify_incoming_message(
         mention_kind,
         urgency,
     );
-    let (avatar_path, hero_path) = if hide_preview {
-        (None, None)
+    let (avatar_url, cached_avatar_path, hero_path) = if hide_preview {
+        (None, None, None)
     } else {
-        let conv_avatar_url = conv_opt
+        let url = conv_opt
             .map(|c| c.avatar.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let avatar_url = conv_avatar_url.or_else(|| {
-            db.get_user(&db_msg.uid_from)
-                .ok()
-                .flatten()
-                .map(|u| u.avatar)
-                .filter(|s| !s.is_empty())
-        });
-        let avt = avatar_url
+            .filter(|u| is_usable_avatar_url(u))
+            .map(|u| u.trim().to_string())
+            .or_else(|| {
+                db.get_user(&db_msg.uid_from)
+                    .ok()
+                    .flatten()
+                    .map(|u| u.avatar)
+                    .filter(|u| is_usable_avatar_url(u))
+                    .map(|u| u.trim().to_string())
+            })
+            .or_else(|| {
+                if is_group {
+                    db.get_group(&db_msg.thread_id)
+                        .ok()
+                        .flatten()
+                        .map(|g| g.avatar)
+                        .filter(|u| is_usable_avatar_url(u))
+                        .map(|u| u.trim().to_string())
+                } else {
+                    db.get_user(&db_msg.thread_id)
+                        .ok()
+                        .flatten()
+                        .map(|u| u.avatar)
+                        .filter(|u| is_usable_avatar_url(u))
+                        .map(|u| u.trim().to_string())
+                }
+            });
+        let cached = url
             .as_deref()
             .map(|u| media_cache.cached_path(u))
             .filter(|p| p.is_file());
@@ -3151,13 +3177,69 @@ fn maybe_notify_incoming_message(
         } else {
             None
         };
-        (avt, hero)
+        (url, cached, hero)
     };
+    let needs_async_avatar = !hide_preview
+        && ((avatar_url.is_some() && cached_avatar_path.is_none())
+            || (!is_group && avatar_url.is_none() && !db_msg.uid_from.is_empty()));
+    if needs_async_avatar {
+        let seq = NOTIFY_POPUP_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+        let db_bg = db.clone();
+        let cache_bg = media_cache.clone();
+        let client_bg = client.clone();
+        let lookup_uid = db_msg.uid_from.clone();
+        let thread_target =
+            (!is_locked).then(|| (db_msg.thread_id.clone(), db_msg.thread_type as u8));
+        tokio::spawn(async move {
+            let fetched_avatar = tokio::time::timeout(Duration::from_millis(1200), async {
+                let mut target_url = avatar_url;
+                if !is_group
+                    && target_url.is_none()
+                    && !lookup_uid.is_empty()
+                    && let Ok(info) = client_bg
+                        .get_user_info(&[lookup_uid.as_str()], AvatarSize::Small)
+                        .await
+                    && let Some(u) = info.find_profile(&lookup_uid)
+                {
+                    let du = proto_user_to_db(u, false, Utc::now().timestamp_millis());
+                    if is_usable_avatar_url(&du.avatar) {
+                        target_url = Some(du.avatar.trim().to_string());
+                    }
+                    log_db_err(db_bg.upsert_users(&[du]), "notify_incoming upsert user");
+                }
+                if let Some(url) = target_url {
+                    cache_bg
+                        .fetch_to_path_or_cached(&url)
+                        .await
+                        .ok()
+                        .filter(|p| p.is_file())
+                } else {
+                    None
+                }
+            })
+            .await
+            .ok()
+            .flatten();
+            if NOTIFY_POPUP_SEQ.load(Ordering::Acquire) == seq {
+                let thread_ref = thread_target.as_ref().map(|(tid, tt)| (tid.as_str(), *tt));
+                platform::notify_incoming_message_for_thread_with_options(
+                    &title,
+                    &body,
+                    thread_ref,
+                    fetched_avatar.as_deref(),
+                    hero_path.as_deref(),
+                    true,
+                );
+            }
+        });
+        return;
+    }
+    NOTIFY_POPUP_SEQ.fetch_add(1, Ordering::AcqRel);
     platform::notify_incoming_message_for_thread_with_options(
         &title,
         &body,
         (!is_locked).then_some((db_msg.thread_id.as_str(), db_msg.thread_type as u8)),
-        avatar_path.as_deref(),
+        cached_avatar_path.as_deref(),
         hero_path.as_deref(),
         !hide_preview,
     );
@@ -19656,6 +19738,7 @@ async fn handle_ws_event(
                     maybe_notify_incoming_message(
                         db,
                         media_cache,
+                        &sess.client,
                         audio,
                         &sess.notification_sound_throttle,
                         &current_settings_msg,
@@ -20366,6 +20449,7 @@ async fn handle_ws_event(
                     maybe_notify_incoming_message(
                         db,
                         media_cache,
+                        &sess.client,
                         audio,
                         &sess.notification_sound_throttle,
                         &current_settings_page,
@@ -21532,12 +21616,29 @@ async fn handle_ws_event(
                 if allow_desktop_notif && (!need_lookup || hide_preview) {
                     let avatar_path = if hide_preview {
                         None
-                    } else {
-                        db.get_user(&from_uid)
+                    } else if let Some(avt_url) = db
+                        .get_user(&from_uid)
+                        .ok()
+                        .flatten()
+                        .map(|u| u.avatar)
+                        .filter(|u| is_usable_avatar_url(u))
+                    {
+                        let trimmed = avt_url.trim();
+                        let cached = media_cache.cached_path(trimmed);
+                        if cached.is_file() {
+                            Some(cached)
+                        } else {
+                            tokio::time::timeout(
+                                Duration::from_millis(1200),
+                                media_cache.fetch_to_path_or_cached(trimmed),
+                            )
+                            .await
                             .ok()
-                            .flatten()
-                            .map(|u| media_cache.cached_path(&u.avatar))
+                            .and_then(|r| r.ok())
                             .filter(|p| p.is_file())
+                        }
+                    } else {
+                        None
                     };
                     emit_friend_request_notification(
                         audio,
@@ -23329,6 +23430,7 @@ async fn handle_ws_event(
                         maybe_notify_incoming_message(
                             &db_bg,
                             &cache_bg,
+                            &client_bg,
                             &audio_bg,
                             &sound_throttle_bg,
                             &current_settings,
@@ -31504,6 +31606,7 @@ async fn handle_authenticated_cmd(
                         }
                     }
                     Err(err) => {
+                        tracing::warn!(mode, error = %err, "update_user_mode failed");
                         if let Ok(Some(local_me)) = db_clone.get_user(client.uid()) {
                             let _ = tx_clone.send(AppEvent::SelfProfileUpdated(local_me));
                         }
@@ -31872,6 +31975,7 @@ async fn handle_authenticated_cmd(
                         }
                     }
                     Err(err) => {
+                        tracing::warn!(key = %key, value, error = %err, "update_account_settings failed");
                         let _ = tx_clone.send(AppEvent::AccountSettingUpdateFailed {
                             key,
                             old_value,
@@ -44394,6 +44498,22 @@ async fn update_conv_from_msg(
             existing.last_msg_sender = final_sender;
             existing.last_msg_sender_uid = msg.uid_from.clone();
             existing.last_msg_ts = msg.ts;
+        }
+        if existing.avatar.is_empty() {
+            let backfilled = if msg.thread_type == ThreadType::Group {
+                db.get_group(&msg.thread_id)
+                    .ok()
+                    .flatten()
+                    .map(|g| g.avatar)
+            } else {
+                db.get_user(&msg.thread_id)
+                    .ok()
+                    .flatten()
+                    .map(|u| u.avatar)
+            };
+            if let Some(avt) = backfilled.filter(|u| is_usable_avatar_url(u)) {
+                existing.avatar = avt;
+            }
         }
         if increment_unread {
             existing.unread_count += 1;

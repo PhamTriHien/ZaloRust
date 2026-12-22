@@ -2227,21 +2227,44 @@ fn draw_requests_tab(
                                         state.modal = ModalKind::UserProfile(req.uid.clone());
                                     }
                                     if is_new_req {
-                                        Frame::new()
-                                            .fill(pal.accent_blue.gamma_multiply(0.16))
-                                            .corner_radius(CornerRadius::same(6))
-                                            .inner_margin(Margin::symmetric(6, 1))
-                                            .stroke(Stroke::new(
-                                                1.0,
-                                                pal.accent_blue.gamma_multiply(0.45),
-                                            ))
-                                            .show(ui, |ui| {
-                                                ui.label(theme::semibold(
-                                                    tr(&lang, "Mới"),
-                                                    10.5,
-                                                    pal.accent_blue,
-                                                ));
-                                            });
+                                        let fg = pal.accent_blue;
+                                        let bg = pal.accent_blue.gamma_multiply(0.16);
+                                        let font = FontId::new(
+                                            theme::scaled_size(10.5),
+                                            FontFamily::Name(theme::FONT_SEMIBOLD.into()),
+                                        );
+                                        let galley = ui.painter().layout_no_wrap(
+                                            tr(&lang, "Mới").to_string(),
+                                            font,
+                                            fg,
+                                        );
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            Vec2::new(
+                                                galley.size().x + 12.0,
+                                                galley.size().y + 2.0,
+                                            ),
+                                            Sense::hover(),
+                                        );
+                                        if ui.is_rect_visible(rect) {
+                                            ui.painter().rect(
+                                                rect,
+                                                CornerRadius::same(6),
+                                                bg,
+                                                Stroke::new(
+                                                    1.0,
+                                                    pal.accent_blue.gamma_multiply(0.45),
+                                                ),
+                                                StrokeKind::Inside,
+                                            );
+                                            ui.painter().galley(
+                                                Pos2::new(
+                                                    rect.center().x - galley.size().x * 0.5,
+                                                    rect.center().y - galley.size().y * 0.5,
+                                                ),
+                                                galley,
+                                                fg,
+                                            );
+                                        }
                                     }
                                     if !ts_str.is_empty() {
                                         ui.label(
@@ -2913,20 +2936,39 @@ fn draw_official_accounts_tab(
                                             .selectable(false),
                                         );
                                         if oa.verified {
-                                            Frame::new()
-                                                .fill(pal.selected_bg)
-                                                .corner_radius(CornerRadius::same(6))
-                                                .inner_margin(Margin::symmetric(6, 2))
-                                                .show(ui, |ui| {
-                                                    ui.add(
-                                                        Label::new(theme::semibold(
-                                                            tr(&lang, "Đã xác thực"),
-                                                            11.0,
-                                                            pal.accent_blue,
-                                                        ))
-                                                        .selectable(false),
-                                                    );
-                                                });
+                                            let fg = pal.accent_blue;
+                                            let bg = pal.selected_bg;
+                                            let font = FontId::new(
+                                                theme::scaled_size(11.0),
+                                                FontFamily::Name(theme::FONT_SEMIBOLD.into()),
+                                            );
+                                            let galley = ui.painter().layout_no_wrap(
+                                                tr(&lang, "Đã xác thực").to_string(),
+                                                font,
+                                                fg,
+                                            );
+                                            let (rect, _) = ui.allocate_exact_size(
+                                                Vec2::new(
+                                                    galley.size().x + 12.0,
+                                                    galley.size().y + 4.0,
+                                                ),
+                                                Sense::hover(),
+                                            );
+                                            if ui.is_rect_visible(rect) {
+                                                ui.painter().rect_filled(
+                                                    rect,
+                                                    CornerRadius::same(6),
+                                                    bg,
+                                                );
+                                                ui.painter().galley(
+                                                    Pos2::new(
+                                                        rect.center().x - galley.size().x * 0.5,
+                                                        rect.center().y - galley.size().y * 0.5,
+                                                    ),
+                                                    galley,
+                                                    fg,
+                                                );
+                                            }
                                         }
                                     });
                                     if oa.is_blocked {
