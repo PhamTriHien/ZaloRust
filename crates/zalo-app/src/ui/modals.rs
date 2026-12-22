@@ -8414,18 +8414,19 @@ fn draw_mobile_sync_card(
                     sync.phase,
                     MobileSyncPhase::DownloadingMetadata | MobileSyncPhase::ImportingConversations
                 );
-                let determinate_frac = if conv_stage && sync.conversations_total > 0 {
-                    Some(
-                        (sync.conversations_done as f32 / sync.conversations_total as f32)
-                            .clamp(0.0, 1.0),
-                    )
+                let determinate_frac = if conv_stage {
+                    if sync.conversations_total > 0
+                        && sync.conversations_done < sync.conversations_total
+                    {
+                        Some(
+                            (sync.conversations_done as f32 / sync.conversations_total as f32)
+                                .clamp(0.0, 1.0),
+                        )
+                    } else {
+                        None
+                    }
                 } else if sync.batches_total > 0 {
                     Some((sync.batches_done as f32 / sync.batches_total as f32).clamp(0.0, 1.0))
-                } else if sync.conversations_total > 0 {
-                    Some(
-                        (sync.conversations_done as f32 / sync.conversations_total as f32)
-                            .clamp(0.0, 1.0),
-                    )
                 } else {
                     None
                 };

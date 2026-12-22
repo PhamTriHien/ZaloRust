@@ -1014,7 +1014,7 @@ impl ZaloClient {
         Ok(())
     }
 
-    /// Batch-encrypts noise user IDs into global IDs in chunks of 200 (`GET /api/gid/encrypt`).
+    /// Batch-encrypts noise user IDs into global IDs in chunks of 50 (`GET /api/gid/encrypt`).
     pub async fn encrypt_global_noise_ids(
         &self,
         noise_uids: &[String],
@@ -1030,15 +1030,43 @@ impl ZaloClient {
         let base = ZpwServiceMap::pick(&self.service_map().profile, "profile")?;
         let url_str = format!("{base}/api/gid/encrypt");
         let mut out = HashMap::new();
+        let mut succeeded_chunks = 0usize;
+        let mut first_err: Option<ZaloError> = None;
         for chunk in clean_uids.chunks(GID_CHUNK_SIZE) {
             let params = build_encrypt_global_noise_ids_params(chunk);
-            let val = self.get_encrypted_value(&url_str, &params, &[]).await?;
-            merge_gid_map(val, &mut out)?;
+            let result = match self.get_encrypted_value(&url_str, &params, &[]).await {
+                Ok(val) => Ok(val),
+                Err(_) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    self.get_encrypted_value(&url_str, &params, &[]).await
+                }
+            };
+            match result {
+                Ok(val) => {
+                    merge_gid_map(val, &mut out)?;
+                    succeeded_chunks += 1;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        chunk_len = chunk.len(),
+                        error = %err,
+                        "Failed to encrypt global noise ID chunk"
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if succeeded_chunks == 0
+            && let Some(err) = first_err
+        {
+            return Err(err);
         }
         Ok(out)
     }
 
-    /// Batch-decrypts global user IDs into noise IDs in chunks of 200 (`GET /api/gid/decrypt`).
+    /// Batch-decrypts global user IDs into noise IDs in chunks of 50 (`GET /api/gid/decrypt`).
     pub async fn decrypt_global_noise_ids(
         &self,
         global_uids: &[String],
@@ -1054,10 +1082,38 @@ impl ZaloClient {
         let base = ZpwServiceMap::pick(&self.service_map().profile, "profile")?;
         let url_str = format!("{base}/api/gid/decrypt");
         let mut out = HashMap::new();
+        let mut succeeded_chunks = 0usize;
+        let mut first_err: Option<ZaloError> = None;
         for chunk in clean_uids.chunks(GID_CHUNK_SIZE) {
             let params = build_decrypt_global_noise_ids_params(chunk)?;
-            let val = self.get_encrypted_value(&url_str, &params, &[]).await?;
-            merge_gid_map(val, &mut out)?;
+            let result = match self.get_encrypted_value(&url_str, &params, &[]).await {
+                Ok(val) => Ok(val),
+                Err(_) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    self.get_encrypted_value(&url_str, &params, &[]).await
+                }
+            };
+            match result {
+                Ok(val) => {
+                    merge_gid_map(val, &mut out)?;
+                    succeeded_chunks += 1;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        chunk_len = chunk.len(),
+                        error = %err,
+                        "Failed to decrypt global noise ID chunk"
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if succeeded_chunks == 0
+            && let Some(err) = first_err
+        {
+            return Err(err);
         }
         Ok(out)
     }
@@ -1622,7 +1678,7 @@ fn merge_enterprise_profiles(
     Ok(())
 }
 
-const GID_CHUNK_SIZE: usize = 200;
+const GID_CHUNK_SIZE: usize = 50;
 
 fn profile_os_code_for_target(target_os: &str) -> &'static str {
     match target_os {
@@ -2928,7 +2984,7 @@ mod tests {
         let key_srv = key_b64.clone();
 
         let srv = tokio::spawn(async move {
-            for _ in 0..9 {
+            for _ in 0..15 {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let mut buf = Vec::with_capacity(8192);
                 let mut tmp = [0u8; 4096];
@@ -3095,7 +3151,7 @@ mod tests {
 
         let global_uids: Vec<String> = (1..=205).map(|i| format!("g{i}")).collect();
         let decrypted = client.decrypt_global_noise_ids(&global_uids).await.unwrap();
-        assert_eq!(decrypted.len(), 201);
+        assert_eq!(decrypted.len(), 195);
         assert!(!decrypted.contains_key("g1"));
         assert!(!decrypted.contains_key("g2"));
         assert_eq!(decrypted.get("g3").map(String::as_str), Some("noise_g3"));
@@ -3103,7 +3159,7 @@ mod tests {
 
         {
             let log = captured.lock().unwrap();
-            assert_eq!(log.len(), 9);
+            assert_eq!(log.len(), 15);
             assert_eq!(log[0].0, "/api/social/profile/me-v2");
             assert_eq!(
                 log[0].1.get("os").map(String::as_str),
@@ -3116,19 +3172,28 @@ mod tests {
             assert_eq!(log[4].0, "/api/social/profile/mode");
             assert_eq!(log[4].2.as_ref().unwrap()["mode"], 2);
 
-            let enc_chunk1 = log[5].2.as_ref().unwrap()["noiseUids"].as_array().unwrap();
-            let enc_chunk2 = log[6].2.as_ref().unwrap()["noiseUids"].as_array().unwrap();
-            assert_eq!(enc_chunk1.len(), 200);
-            assert_eq!(enc_chunk2.len(), 5);
+            let enc_lens: Vec<usize> = log[5..10]
+                .iter()
+                .map(|entry| {
+                    entry.2.as_ref().unwrap()["noiseUids"]
+                        .as_array()
+                        .unwrap()
+                        .len()
+                })
+                .collect();
+            assert_eq!(enc_lens, vec![50, 50, 50, 50, 5]);
 
-            let dec_chunk1: Vec<String> =
-                serde_json::from_str(log[7].2.as_ref().unwrap()["globalUids"].as_str().unwrap())
-                    .unwrap();
-            let dec_chunk2: Vec<String> =
-                serde_json::from_str(log[8].2.as_ref().unwrap()["globalUids"].as_str().unwrap())
-                    .unwrap();
-            assert_eq!(dec_chunk1.len(), 200);
-            assert_eq!(dec_chunk2.len(), 5);
+            let dec_lens: Vec<usize> = log[10..15]
+                .iter()
+                .map(|entry| {
+                    serde_json::from_str::<Vec<String>>(
+                        entry.2.as_ref().unwrap()["globalUids"].as_str().unwrap(),
+                    )
+                    .unwrap()
+                    .len()
+                })
+                .collect();
+            assert_eq!(dec_lens, vec![50, 50, 50, 50, 5]);
         }
 
         let _ = srv.await;

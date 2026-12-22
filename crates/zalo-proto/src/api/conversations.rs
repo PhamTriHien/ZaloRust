@@ -1967,31 +1967,63 @@ impl ZaloClient {
                 parsed.scheme()
             )));
         }
-        let resp = self
-            .http()
-            .get_with_timeout(parsed, None, std::time::Duration::from_secs(60))
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(ZaloError::Crypto(format!(
-                "sync2 batch download failed with HTTP {status}"
-            )));
+        let mut last_err = None;
+        for attempt in 1..=3 {
+            let resp = match self
+                .http()
+                .get_with_timeout(parsed.clone(), None, std::time::Duration::from_secs(60))
+                .await
+            {
+                Ok(resp) => resp,
+                Err(err) => {
+                    last_err = Some(err);
+                    if attempt < 3 {
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        continue;
+                    }
+                    break;
+                }
+            };
+            let status = resp.status();
+            if !status.is_success() {
+                let err = ZaloError::Crypto(format!(
+                    "sync2 batch download failed with HTTP {status}"
+                ));
+                if attempt < 3 && (status.as_u16() == 429 || status.is_server_error()) {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    continue;
+                }
+                return Err(err);
+            }
+            if let Some(len) = resp.content_length()
+                && len > max_bytes as u64
+            {
+                return Err(ZaloError::Crypto(format!(
+                    "sync2 batch size {len} exceeds limit {max_bytes}"
+                )));
+            }
+            let bytes = match resp.bytes().await {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    last_err = Some(ZaloError::from(err));
+                    if attempt < 3 {
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        continue;
+                    }
+                    break;
+                }
+            };
+            if bytes.len() > max_bytes {
+                return Err(ZaloError::Crypto(format!(
+                    "sync2 batch payload {} exceeds limit {max_bytes}",
+                    bytes.len()
+                )));
+            }
+            return Ok(bytes.to_vec());
         }
-        if let Some(len) = resp.content_length()
-            && len > max_bytes as u64
-        {
-            return Err(ZaloError::Crypto(format!(
-                "sync2 batch size {len} exceeds limit {max_bytes}"
-            )));
-        }
-        let bytes = resp.bytes().await?;
-        if bytes.len() > max_bytes {
-            return Err(ZaloError::Crypto(format!(
-                "sync2 batch payload {} exceeds limit {max_bytes}",
-                bytes.len()
-            )));
-        }
-        Ok(bytes.to_vec())
+        Err(last_err.unwrap_or_else(|| {
+            ZaloError::Crypto("sync2 batch download failed after retries".into())
+        }))
     }
 
     /// Cancels an active mobile message pull session (`/api/message/cancel_pull_mobile_msg`).

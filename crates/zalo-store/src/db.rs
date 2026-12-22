@@ -1986,8 +1986,16 @@ impl ZaloDb {
                )",
             [],
         )?;
+        let deleted_unresolved = delete_unresolved_sync2_conversations(&tx)?;
         tx.commit()?;
-        Ok(deleted_groups + deleted_users)
+        Ok(deleted_groups + deleted_users + deleted_unresolved)
+    }
+
+    /// Removes unresolved 32-character non-numeric sync2 user conversations with empty previews,
+    /// no messages, and no corresponding user row.
+    pub fn cleanup_unresolved_sync2_conversations(&self) -> Result<usize> {
+        let conn = self.lock()?;
+        Ok(delete_unresolved_sync2_conversations(&conn)?)
     }
 
     /// Removes a conversation row and marks its messages as locally deleted (`is_deleted = 1`).
@@ -7496,6 +7504,26 @@ impl ZaloDb {
         tx.commit()?;
         Ok(())
     }
+}
+
+fn delete_unresolved_sync2_conversations(conn: &Connection) -> rusqlite::Result<usize> {
+    conn.execute(
+        "DELETE FROM conversations \
+         WHERE thread_type = 0 \
+           AND is_cloud = 0 \
+           AND length(thread_id) = 32 \
+           AND thread_id GLOB '*[^0-9]*' \
+           AND last_msg_preview = '' \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM messages m \
+               WHERE m.thread_id = conversations.thread_id AND m.thread_type = 0 \
+           ) \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM users u \
+               WHERE u.uid = conversations.thread_id \
+           )",
+        [],
+    )
 }
 
 fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
@@ -13797,6 +13825,74 @@ mod tests {
                 .title,
             "Explicit Friend"
         );
+    }
+
+    #[test]
+    fn cleanup_unresolved_sync2_conversations_removes_only_empty_32char_global_ids() {
+        let db = ZaloDb::open_in_memory().expect("open memory db");
+
+        let unresolved = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let numeric_short = "1234567890";
+        let numeric_32 = "12345678901234567890123456789012";
+        let cloud_32 = "b1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let with_msg_32 = "c1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let with_user_32 = "d1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let with_preview_32 = "e1b2c3d4e5f60718293a4b5c6d7e8f90";
+
+        db.upsert_users(&[sample_user(with_user_32, "Resolved User", false)])
+            .unwrap();
+
+        let mut msg = sample_msg("s2m-1", "ms2-1", 1_700_000_000_100, "hello");
+        msg.thread_id = with_msg_32.to_string();
+        msg.thread_type = thread_type::USER;
+        msg.uid_from = with_msg_32.to_string();
+        db.upsert_messages_batch(&[msg]).unwrap();
+
+        let seed_convs = [
+            (unresolved, false, ""),
+            (numeric_short, false, ""),
+            (numeric_32, false, ""),
+            (cloud_32, true, ""),
+            (with_msg_32, false, ""),
+            (with_user_32, false, ""),
+            (with_preview_32, false, "Last message"),
+        ];
+        for (tid, is_cloud, preview) in seed_convs {
+            db.upsert_conversation(&DbConversation {
+                thread_id: tid.to_string(),
+                thread_type: thread_type::USER,
+                title: tid.to_string(),
+                last_msg_preview: preview.to_string(),
+                last_msg_ts: 1_700_000_000_000,
+                is_cloud,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+
+        let removed = db.cleanup_unresolved_sync2_conversations().unwrap();
+        assert_eq!(removed, 1);
+        assert!(
+            db.get_conversation(unresolved, thread_type::USER)
+                .unwrap()
+                .is_none()
+        );
+
+        for tid in [
+            numeric_short,
+            numeric_32,
+            cloud_32,
+            with_msg_32,
+            with_user_32,
+            with_preview_32,
+        ] {
+            assert!(
+                db.get_conversation(tid, thread_type::USER)
+                    .unwrap()
+                    .is_some(),
+                "expected {tid} preserved"
+            );
+        }
     }
 
     #[test]

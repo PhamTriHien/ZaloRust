@@ -542,6 +542,14 @@ impl ZaloApp {
             .and_then(|s| s.resolve_active_db_path())
             .or_else(|_| zalo_store::paths::db_path())?;
         let db = ZaloDb::open(db_path)?;
+        if let Ok(removed) = db.cleanup_unresolved_sync2_conversations()
+            && removed > 0
+        {
+            tracing::info!(
+                removed,
+                "Cleaned unresolved sync2 global-id conversations from DB"
+            );
+        }
         let initial_geometry = db
             .get_kv(crate::platform::WINDOW_GEOMETRY_KV_KEY)
             .ok()
