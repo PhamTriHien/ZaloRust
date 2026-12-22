@@ -38,7 +38,8 @@ const SYNC2_SINGLE_THREAD_BACKFILL_THRESHOLD: usize = 150;
 const SYNC2_CONVERSATIONS_TO_MAX_SAFE: u64 = 9_007_199_254_740_991;
 const SYNC2_MAX_PENDING_BATCHES: usize = 512;
 const SYNC2_USER_LOOKUP_CHUNK_SIZE: usize = 50;
-const SYNC2_STAGE2_MAX_QUERIES_PER_SESSION: usize = 30;
+const SYNC2_STAGE2_MAX_QUERIES_PER_SESSION: usize = 10;
+const SYNC2_MAX_WS_FRAME_BYTES: usize = 1_536;
 const SYNC2_HTTP_FALLBACK_MAX_PAYLOAD_BYTES: usize = 4_500;
 const SYNC2_INITIAL_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
 const SYNC2_BATCH_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
@@ -316,7 +317,11 @@ impl MobileSyncCoordinator {
             0,
         );
 
-        tracing::info!(sync_id = %sync_id, "Starting full mobile sync stage 1 (conversations)");
+        tracing::info!(
+            sync_id = %sync_id,
+            frame_bytes = sync2_ws_frame_len(&payload),
+            "Starting full mobile sync stage 1 (conversations)"
+        );
         match send_sync_request_with_fallback(&ws, &client, &sync_id, &payload).await {
             Ok(resp) => {
                 self.apply_request_ack_response(sync_gen, &sync_id, &resp);
@@ -491,6 +496,7 @@ impl MobileSyncCoordinator {
             from = 0u64,
             to = to_ts,
             limit = SYNC2_SINGLE_THREAD_MSG_LIMIT,
+            frame_bytes = sync2_ws_frame_len(&payload),
             "Starting single-thread mobile sync"
         );
         match send_sync_request_with_fallback(&ws, &client, &sync_id, &payload).await {
@@ -2554,6 +2560,7 @@ impl MobileSyncCoordinator {
             ussidx,
             chunk = chunk_num,
             total_chunks,
+            frame_bytes = sync2_ws_frame_len(&payload),
             "Starting full mobile sync stage 2 chunk"
         );
         let client = self.client();
@@ -2773,10 +2780,14 @@ impl MobileSyncCoordinator {
                     "Đã hoàn tất đồng bộ danh sách cuộc trò chuyện.".to_string();
                 Stage2Prep::Done(st.progress.clone())
             } else {
-                let mut chunks: VecDeque<Vec<Sync2Query>> = queries
-                    .chunks(SYNC2_STAGE2_MAX_QUERIES_PER_SESSION)
-                    .map(|chunk| chunk.to_vec())
-                    .collect();
+                let mut chunks: VecDeque<Vec<Sync2Query>> = chunk_stage2_queries(
+                    queries,
+                    &desktop_computer_name(),
+                    SYNC2_STAGE2_MAX_QUERIES_PER_SESSION,
+                    SYNC2_MAX_WS_FRAME_BYTES,
+                )
+                .into_iter()
+                .collect();
                 let chunk0 = chunks.pop_front().unwrap_or_default();
                 let total_chunks = chunks.len() + 1;
                 let now = Instant::now();
@@ -2861,6 +2872,7 @@ impl MobileSyncCoordinator {
             ussidx = 1u32,
             chunk = 1usize,
             total_chunks,
+            frame_bytes = sync2_ws_frame_len(&payload),
             "Starting full mobile sync stage 2 (messages)"
         );
         match send_sync_request_with_fallback(&ws, &client, &stage2_sync_id, &payload).await {
@@ -3308,14 +3320,67 @@ pub fn sync2_message_preview(
     }
 }
 
+fn sync2_ws_frame_len(payload: &serde_json::Value) -> usize {
+    let envelope = serde_json::json!({
+        "data": payload,
+        "reqId": "req_9999999",
+    });
+    serde_json::to_vec(&envelope)
+        .map(|b| 4 + b.len())
+        .unwrap_or(usize::MAX)
+}
+
+fn chunk_stage2_queries(
+    queries: Vec<Sync2Query>,
+    device_name: &str,
+    max_queries: usize,
+    max_frame_bytes: usize,
+) -> Vec<Vec<Sync2Query>> {
+    let cap = max_queries.max(1);
+    let dummy_sync_id = "0".repeat(32);
+    let dummy_key = [0u8; 33];
+    let mut chunks = Vec::new();
+    let mut current: Vec<Sync2Query> = Vec::new();
+
+    for query in queries {
+        if !current.is_empty() {
+            let mut candidate = current.clone();
+            candidate.push(query.clone());
+            let probe = build_sync2_request_payload(
+                &dummy_sync_id,
+                SYNC2_SYNC_FULL,
+                &dummy_key,
+                &dummy_key,
+                "",
+                device_name,
+                "message",
+                0,
+                &candidate,
+                SYNC2_MESSAGE_BATCH_SIZE,
+                999,
+            );
+            if current.len() >= cap || sync2_ws_frame_len(&probe) > max_frame_bytes {
+                chunks.push(current);
+                current = Vec::new();
+            }
+        }
+        current.push(query);
+    }
+
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
 async fn send_sync_request_with_fallback(
     ws: &WsHandle,
     client: &ZaloClient,
     req_id: &str,
     payload: &serde_json::Value,
 ) -> Result<serde_json::Value> {
-    match ws.send_mobile_sync_request(payload.clone()).await {
-        Ok(resp) if !has_nonzero_api_error(&resp) => Ok(resp),
+    let last_ws_err: anyhow::Error = match ws.send_mobile_sync_request(payload.clone()).await {
+        Ok(resp) if !has_nonzero_api_error(&resp) => return Ok(resp),
         Ok(resp) => {
             if extract_api_error_code(&resp) == Some(211) {
                 return Err(anyhow!(
@@ -3323,30 +3388,71 @@ async fn send_sync_request_with_fallback(
                 ));
             }
             tracing::warn!(req_id = %req_id, resp = %resp, "WS mobile sync request returned error; trying HTTP fallback");
-            send_sync_request_http_fallback(client, req_id, payload).await
+            anyhow!("WS mobile sync request returned error: {resp}")
         }
         Err(ws_err) => {
-            if !ws_err.to_string().contains("WebSocket disconnected") {
-                tracing::warn!(req_id = %req_id, error = %ws_err, "WS mobile sync request failed; retrying once after 1000ms");
-                tokio::time::sleep(Duration::from_millis(1000)).await;
-                match ws.send_mobile_sync_request(payload.clone()).await {
-                    Ok(resp) if !has_nonzero_api_error(&resp) => return Ok(resp),
-                    Ok(resp) => {
-                        if extract_api_error_code(&resp) == Some(211) {
-                            return Err(anyhow!(
-                                "Phiên bản Zalo trên điện thoại chưa hỗ trợ đồng bộ. Vui lòng cập nhật ứng dụng Zalo."
-                            ));
+            let is_stopped = ws_err
+                .to_string()
+                .contains("WebSocket listener task is closed");
+            let mut err: anyhow::Error = ws_err.into();
+            if !is_stopped {
+                for (attempt, delay_ms) in [1500u64, 2500u64].into_iter().enumerate() {
+                    tracing::warn!(
+                        req_id = %req_id,
+                        attempt = attempt + 2,
+                        delay_ms,
+                        error = %err,
+                        "WS mobile sync request failed; retrying over WS"
+                    );
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    match ws.send_mobile_sync_request(payload.clone()).await {
+                        Ok(resp) if !has_nonzero_api_error(&resp) => return Ok(resp),
+                        Ok(resp) => {
+                            if extract_api_error_code(&resp) == Some(211) {
+                                return Err(anyhow!(
+                                    "Phiên bản Zalo trên điện thoại chưa hỗ trợ đồng bộ. Vui lòng cập nhật ứng dụng Zalo."
+                                ));
+                            }
+                            tracing::warn!(req_id = %req_id, resp = %resp, "WS mobile sync retry returned error; trying HTTP fallback");
+                            err = anyhow!("WS mobile sync request returned error: {resp}");
+                            break;
                         }
-                        tracing::warn!(req_id = %req_id, resp = %resp, "WS mobile sync retry returned error; trying HTTP fallback");
-                    }
-                    Err(retry_err) => {
-                        tracing::warn!(req_id = %req_id, error = %retry_err, "WS mobile sync retry failed; falling back to HTTP");
+                        Err(retry_err) => {
+                            let retry_stopped = retry_err
+                                .to_string()
+                                .contains("WebSocket listener task is closed");
+                            err = retry_err.into();
+                            if retry_stopped {
+                                break;
+                            }
+                        }
                     }
                 }
             } else {
-                tracing::warn!(req_id = %req_id, error = %ws_err, "WS mobile sync request failed; falling back to HTTP");
+                tracing::warn!(
+                    req_id = %req_id,
+                    error = %err,
+                    "WS mobile sync request failed; falling back to HTTP"
+                );
             }
-            send_sync_request_http_fallback(client, req_id, payload).await
+            err
+        }
+    };
+
+    match send_sync_request_http_fallback(client, req_id, payload).await {
+        Ok(resp) => Ok(resp),
+        Err(http_err) => {
+            let err_str = http_err.to_string();
+            if err_str.contains("Some(404)") || err_str.contains("404 Not Found") {
+                tracing::warn!(
+                    req_id = %req_id,
+                    http_error = %http_err,
+                    ws_error = %last_ws_err,
+                    "HTTP sync fallback returned 404; preserving underlying WS error"
+                );
+                return Err(last_ws_err);
+            }
+            Err(http_err)
         }
     }
 }
@@ -6289,13 +6395,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stage2_chunks_large_conversation_list_into_30_query_sessions_with_incrementing_ussidx() {
+    async fn stage2_chunks_large_conversation_list_within_ws_frame_budget_and_increments_ussidx() {
         let (addr, captured_requests, srv) =
             spawn_mock_sync2_http_server(3, serde_json::json!({})).await;
         let db = ZaloDb::open_in_memory().unwrap();
         let mut n2g = HashMap::new();
         let mut g2n = HashMap::new();
-        for i in 0..65usize {
+        for i in 0..25usize {
             let uid = format!("{}", 10_001 + i);
             let gid = format!("gid_{uid}");
             db.upsert_conversation_if_missing(&DbConversation {
@@ -6368,7 +6474,7 @@ mod tests {
                 .iter()
                 .map(Vec::len)
                 .collect();
-            assert_eq!(pending_lens, vec![30, 5]);
+            assert_eq!(pending_lens, vec![10, 5]);
             assert_eq!(active.stage2_chunks_done, 0);
             assert_eq!(active.stage2_chunks_total, 3);
             assert_eq!(active.next_ussidx, 2);
@@ -6434,13 +6540,53 @@ mod tests {
         let _ = srv.await;
         let reqs = captured_requests.lock().unwrap();
         assert_eq!(reqs.len(), 3);
-        let expected = [(1u64, 30usize), (2, 30), (3, 5)];
+        let expected = [(1u64, 10usize), (2, 10), (3, 5)];
         for ((path, body), (exp_ussidx, exp_len)) in reqs.iter().zip(expected) {
             assert_eq!(path, "/api/transfer-sync-v2/request-sync");
             let payload: serde_json::Value =
                 serde_json::from_str(body["data"].as_str().unwrap()).unwrap();
             assert_eq!(payload["ussidx"], exp_ussidx);
             assert_eq!(payload["req"]["queries"].as_array().unwrap().len(), exp_len);
+            assert!(sync2_ws_frame_len(&payload) <= SYNC2_MAX_WS_FRAME_BYTES);
+        }
+    }
+
+    #[test]
+    fn chunk_stage2_queries_enforces_ws_frame_byte_cap_with_long_global_ids_and_device_name() {
+        let queries: Vec<Sync2Query> = (0..15)
+            .map(|i| Sync2Query {
+                partition: format!("oneone/4CG4BTG4R5D3S1M5B50DTU1J2DM723{i:02}"),
+                from: 0,
+                to: 1_797_969_089_139,
+                limit: SYNC2_PER_THREAD_MSG_LIMIT,
+            })
+            .collect();
+        let device_name = "D".repeat(64);
+        let chunks = chunk_stage2_queries(
+            queries,
+            &device_name,
+            SYNC2_STAGE2_MAX_QUERIES_PER_SESSION,
+            SYNC2_MAX_WS_FRAME_BYTES,
+        );
+        assert!(chunks.len() >= 2);
+        let total: usize = chunks.iter().map(Vec::len).sum();
+        assert_eq!(total, 15);
+        for chunk in chunks {
+            assert!(chunk.len() <= SYNC2_STAGE2_MAX_QUERIES_PER_SESSION);
+            let payload = build_sync2_request_payload(
+                &"0".repeat(32),
+                SYNC2_SYNC_FULL,
+                &[0u8; 33],
+                &[0u8; 33],
+                "",
+                &device_name,
+                "message",
+                0,
+                &chunk,
+                SYNC2_MESSAGE_BATCH_SIZE,
+                999,
+            );
+            assert!(sync2_ws_frame_len(&payload) <= SYNC2_MAX_WS_FRAME_BYTES);
         }
     }
 
