@@ -4,37 +4,61 @@ Native cross-platform desktop client for Zalo (`chat.zalo.me`) built in pure Rus
 
 ## Screenshots
 
-> *User avatars, contact names, custom labels, and message contents are blurred for privacy.*
+> *Screenshots rendered offscreen with synthetic demo users, avatars, media, and conversations.*
 
-### Main Chat
+### Authentication
 
-![Main Chat](docs/screenshots/01-chat-main.png)
+![QR Code Login](docs/screenshots/01-login-qr.png)
 
-### Conversation Info & In-Chat Search
+### Main Chat (Dark & Light Themes)
 
-| Conversation Info Drawer | In-Chat Search & Filters |
+![Main Chat - Dark Theme](docs/screenshots/02-chat-main-dark.png)
+
+![Main Chat - Light Theme](docs/screenshots/03-chat-main-light.png)
+
+### End-to-End Encryption, Search & Emoji Picker
+
+| E2EE Chat & Info Drawer | In-Chat Search & Filters |
 | :---: | :---: |
-| ![Conversation Info Drawer](docs/screenshots/02-chat-info-drawer.png) | ![In-Chat Search & Filters](docs/screenshots/03-in-chat-search.png) |
+| ![E2EE Chat and Info Drawer](docs/screenshots/04-chat-e2ee-drawer.png) | ![In-Chat Search](docs/screenshots/05-in-chat-search.png) |
 
-### Contacts, To-Do & Cloud
+![Emoji Picker](docs/screenshots/06-emoji-sticker-picker.png)
 
-| Contacts & Groups | To-Do (Tasks) |
+### Contacts, Groups, To-Do & My Cloud
+
+| Contacts Directory | Groups & Communities |
 | :---: | :---: |
-| ![Contacts & Groups](docs/screenshots/04-contacts.png) | ![To-Do](docs/screenshots/05-todo.png) |
+| ![Contacts Directory](docs/screenshots/07-contacts-friends.png) | ![Groups Directory](docs/screenshots/08-contacts-groups.png) |
 
-![My Cloud](docs/screenshots/06-cloud.png)
-
-### Modals & Tools
-
-| Create Group | Quick Text File Editor |
+| To-Do Workspace | My Cloud |
 | :---: | :---: |
-| ![Create Group](docs/screenshots/07-create-group.png) | ![Quick Text File Editor](docs/screenshots/08-text-editor.png) |
+| ![To-Do Workspace](docs/screenshots/09-todo-workspace.png) | ![My Cloud](docs/screenshots/10-cloud-workspace.png) |
 
-### Settings & Keyboard Shortcuts
+### Pure-Rust Native Video Call
 
-| General Settings | Keyboard Shortcuts |
+![Native Video Call](docs/screenshots/11-native-video-call.png)
+
+### Profile & Productivity Modals
+
+| Account Profile | Create Group |
 | :---: | :---: |
-| ![General Settings](docs/screenshots/09-settings.png) | ![Keyboard Shortcuts](docs/screenshots/10-settings-shortcuts.png) |
+| ![Account Profile](docs/screenshots/12-profile-modal.png) | ![Create Group](docs/screenshots/13-create-group.png) |
+
+| Create Poll | Quick Text File Editor |
+| :---: | :---: |
+| ![Create Poll](docs/screenshots/14-create-poll.png) | ![Quick Text File Editor](docs/screenshots/15-text-file-editor.png) |
+
+### Settings & Sync
+
+| Appearance | Privacy & Security |
+| :---: | :---: |
+| ![Settings - Appearance](docs/screenshots/16-settings-appearance.png) | ![Settings - Privacy](docs/screenshots/17-settings-privacy.png) |
+
+| Storage & Cache | Keyboard Shortcuts |
+| :---: | :---: |
+| ![Settings - Storage](docs/screenshots/18-settings-storage.png) | ![Settings - Shortcuts](docs/screenshots/19-settings-shortcuts.png) |
+
+![Settings - Account & Mobile Sync](docs/screenshots/20-settings-account-sync.png)
 
 ## Workspace Architecture
 
