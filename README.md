@@ -2,6 +2,40 @@
 
 Native cross-platform desktop client for Zalo (`chat.zalo.me`) built in pure Rust (`eframe`/`egui` + `wgpu`), communicating directly with Zalo's HTTP/HTTPS endpoints and binary WebSocket servers.
 
+## Screenshots
+
+> *User avatars, contact names, custom labels, and message contents are blurred for privacy.*
+
+### Main Chat
+
+![Main Chat](docs/screenshots/01-chat-main.png)
+
+### Conversation Info & In-Chat Search
+
+| Conversation Info Drawer | In-Chat Search & Filters |
+| :---: | :---: |
+| ![Conversation Info Drawer](docs/screenshots/02-chat-info-drawer.png) | ![In-Chat Search & Filters](docs/screenshots/03-in-chat-search.png) |
+
+### Contacts, To-Do & Cloud
+
+| Contacts & Groups | To-Do (Tasks) |
+| :---: | :---: |
+| ![Contacts & Groups](docs/screenshots/04-contacts.png) | ![To-Do](docs/screenshots/05-todo.png) |
+
+![My Cloud](docs/screenshots/06-cloud.png)
+
+### Modals & Tools
+
+| Create Group | Quick Text File Editor |
+| :---: | :---: |
+| ![Create Group](docs/screenshots/07-create-group.png) | ![Quick Text File Editor](docs/screenshots/08-text-editor.png) |
+
+### Settings & Keyboard Shortcuts
+
+| General Settings | Keyboard Shortcuts |
+| :---: | :---: |
+| ![General Settings](docs/screenshots/09-settings.png) | ![Keyboard Shortcuts](docs/screenshots/10-settings-shortcuts.png) |
+
 ## Workspace Architecture
 
 The workspace (`edition = "2024"`, `rust-version = "1.95"`) is organized into three crates:
