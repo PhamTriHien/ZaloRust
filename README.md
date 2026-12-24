@@ -2,6 +2,22 @@
 
 Native cross-platform desktop client for Zalo (`chat.zalo.me`) built in pure Rust (`eframe`/`egui` + `wgpu`), communicating directly with Zalo's HTTP/HTTPS endpoints and binary WebSocket servers.
 
+## Performance Comparison
+
+![ZaloRust vs Official Zalo PC Performance Comparison](docs/screenshots/00-performance-comparison.png)
+
+| Metric | Official Zalo PC v26.12.10 *(Electron 43, hidden offline)* | ZaloRust v1.1.8 *(Active, 1,323 chats)* | ZaloRust v1.1.8 *(System Tray Idle)* |
+| :--- | :---: | :---: | :---: |
+| **Private RAM** (`WorkingSetPrivate`) | 930.6 MB | 222.6 MB *(-76.1%)* | **5.6 MB** *(-99.4% · 166× less)* |
+| **Total Working Set** | 1,478.5 MB | 297.7 MB *(-79.9%)* | **11.8 MB** *(-99.2% · 125× less)* |
+| **Private Commit** | 1,430.6 MB | 301.3 MB *(-78.9%)* | **249.5 MB** *(-82.6% · 5.7× less)* |
+| **Install Size** *(1 version)* | 738.9 MB *(199 files)* | **67.5 MB** *(1 standalone `.exe`, -90.9% · 10.9× smaller)* | **67.5 MB** *(1 file)* |
+| **OS Processes** | 9 | **1** *(-88.9% · 9× fewer)* | **1** *(-88.9% · 9× fewer)* |
+| **OS Threads** | 302 | 40 *(-86.8% · 7.6× fewer)* | **30** *(-90.1% · 10.1× fewer)* |
+| **OS Handles** | 4,982 | 1,310 *(-73.7% · 3.8× fewer)* | **1,245** *(-75.0% · 4× fewer)* |
+
+> *Measured live on Windows 11 Home Single Language (Build 26300), AMD Ryzen 5 7640HS, 15.3 GB RAM. Official Zalo PC v26.12.10 was launched offline with `--hidden` (15s post-launch across all 9 processes; all 3 installed versions on disk total 1,914.9 MB). ZaloRust v1.1.8 was sampled while logged in with a live database.*
+
 ## Screenshots
 
 > *Screenshots rendered offscreen with synthetic demo users, avatars, media, and conversations.*

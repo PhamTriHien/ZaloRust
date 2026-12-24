@@ -4399,7 +4399,18 @@ fn friendly_error_text(prefix: &str, err: &dyn std::fmt::Display) -> String {
         return format!("{prefix}: Kết nối mạng tạm gián đoạn.");
     }
 
-    let has_internal_jargon = [
+    let has_internal_jargon = has_internal_error_jargon(&lower);
+
+    if has_internal_jargon || raw.trim().is_empty() || raw.len() > 140 || raw.is_ascii() {
+        format!("{prefix}: Thao tác chưa hoàn tất, vui lòng thử lại.")
+    } else {
+        format!("{prefix}: {raw}")
+    }
+}
+
+fn has_internal_error_jargon(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
         "sqlite",
         "rusqlite",
         "dpapi",
@@ -4417,12 +4428,148 @@ fn friendly_error_text(prefix: &str, err: &dyn std::fmt::Display) -> String {
         "media foundation",
     ]
     .iter()
-    .any(|kw| lower.contains(kw));
+    .any(|kw| lower.contains(kw))
+}
 
-    if has_internal_jargon || raw.trim().is_empty() || raw.len() > 140 || raw.is_ascii() {
-        format!("{prefix}: Thao tác chưa hoàn tất, vui lòng thử lại.")
-    } else {
-        format!("{prefix}: {raw}")
+fn lookup_group_link_error_text(err: &zalo_proto::ZaloError) -> String {
+    match err.api_code() {
+        Some(227) => "Link tham gia không tồn tại.".into(),
+        Some(228) => "Link tham gia đã hết hạn.".into(),
+        _ => friendly_error_text("Không tra cứu được nhóm", err),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum JoinGroupLinkErrorOutcome {
+    PendingApproval(String),
+    AlreadyMember(String),
+    Failed(String),
+}
+
+fn classify_join_group_link_error(
+    err: &zalo_proto::ZaloError,
+    is_community: bool,
+) -> JoinGroupLinkErrorOutcome {
+    match err.api_code() {
+        Some(240) => JoinGroupLinkErrorOutcome::PendingApproval(
+            if is_community {
+                "Yêu cầu của bạn đã được gửi đến trưởng/phó cộng đồng chờ xét duyệt."
+            } else {
+                "Yêu cầu của bạn đã được gửi đến trưởng/phó nhóm chờ xét duyệt."
+            }
+            .into(),
+        ),
+        Some(178) => JoinGroupLinkErrorOutcome::AlreadyMember(
+            if is_community {
+                "Đã là thành viên của cộng đồng."
+            } else {
+                "Đã là thành viên của nhóm."
+            }
+            .into(),
+        ),
+        Some(227) => JoinGroupLinkErrorOutcome::Failed("Link tham gia không tồn tại.".into()),
+        Some(228) => JoinGroupLinkErrorOutcome::Failed("Link tham gia đã hết hạn.".into()),
+        Some(177) => {
+            JoinGroupLinkErrorOutcome::Failed("Bạn đã vượt quá số nhóm cho phép.".into())
+        }
+        Some(166) => JoinGroupLinkErrorOutcome::Failed(
+            if is_community {
+                "Bạn đã bị trưởng cộng đồng chặn tham gia cộng đồng này."
+            } else {
+                "Bạn đã bị trưởng nhóm chặn tham gia nhóm này."
+            }
+            .into(),
+        ),
+        Some(257) => JoinGroupLinkErrorOutcome::Failed(
+            if is_community {
+                "Bạn không có quyền tham gia cộng đồng vào lúc này."
+            } else {
+                "Bạn không có quyền tham gia nhóm vào lúc này."
+            }
+            .into(),
+        ),
+        Some(259) => JoinGroupLinkErrorOutcome::Failed(
+            if is_community {
+                "Bạn không có quyền thực hiện thay đổi trong cộng đồng vào lúc này."
+            } else {
+                "Bạn không có quyền thực hiện thay đổi trong nhóm vào lúc này."
+            }
+            .into(),
+        ),
+        Some(280 | 282) => JoinGroupLinkErrorOutcome::Failed(
+            if is_community {
+                "Cộng đồng đang bật Tin nhắn tự xóa. Cập nhật Zalo bản mới để tham gia cộng đồng."
+            } else {
+                "Nhóm đang bật Tin nhắn tự xóa. Cập nhật Zalo bản mới để tham gia nhóm."
+            }
+            .into(),
+        ),
+        Some(281) => JoinGroupLinkErrorOutcome::Failed(
+            if is_community {
+                "Không thể tham gia cộng đồng do bạn đã đạt giới hạn trò chuyện có Tin nhắn tự xóa."
+            } else {
+                "Không thể tham gia nhóm do bạn đã đạt giới hạn trò chuyện có Tin nhắn tự xóa."
+            }
+            .into(),
+        ),
+        Some(283) => JoinGroupLinkErrorOutcome::Failed(
+            if is_community {
+                "Không thể tham gia cộng đồng. Liên hệ trưởng hoặc phó cộng đồng để tham gia."
+            } else {
+                "Không thể tham gia nhóm. Liên hệ trưởng hoặc phó nhóm để tham gia."
+            }
+            .into(),
+        ),
+        Some(284) => JoinGroupLinkErrorOutcome::Failed(
+            if is_community {
+                "Cộng đồng đang bật Tin nhắn tự xóa. Cập nhật bản mới Zalo PC và Zalo trên điện thoại để tham gia cộng đồng."
+            } else {
+                "Nhóm đang bật Tin nhắn tự xóa. Cập nhật bản mới Zalo PC và Zalo trên điện thoại để tham gia nhóm."
+            }
+            .into(),
+        ),
+        Some(285) => JoinGroupLinkErrorOutcome::Failed(
+            if is_community {
+                "Cộng đồng đang bật Tin nhắn tự xóa. Cập nhật Zalo PC bản mới để tham gia cộng đồng."
+            } else {
+                "Nhóm đang bật Tin nhắn tự xóa. Cập nhật Zalo PC bản mới để tham gia nhóm."
+            }
+            .into(),
+        ),
+        Some(286) => JoinGroupLinkErrorOutcome::Failed(
+            if is_community {
+                "Cộng đồng đang bật Tin nhắn tự xóa. Cập nhật Zalo bản mới trên điện thoại để tham gia cộng đồng."
+            } else {
+                "Nhóm đang bật Tin nhắn tự xóa. Cập nhật Zalo bản mới trên điện thoại để tham gia nhóm."
+            }
+            .into(),
+        ),
+        Some(833) => JoinGroupLinkErrorOutcome::Failed(
+            if is_community {
+                "Không thể tham gia cộng đồng. Bạn đã đạt giới hạn trò chuyện có Chặn chia sẻ."
+            } else {
+                "Không thể tham gia nhóm. Bạn đã đạt giới hạn trò chuyện có Chặn chia sẻ."
+            }
+            .into(),
+        ),
+        _ => {
+            if let zalo_proto::ZaloError::Api { message, .. } = err {
+                let trimmed = message.trim();
+                if !trimmed.is_empty()
+                    && !trimmed.is_ascii()
+                    && trimmed.len() <= 140
+                    && !has_internal_error_jargon(trimmed)
+                {
+                    return JoinGroupLinkErrorOutcome::Failed(trimmed.to_string());
+                }
+            }
+            let prefix = if is_community {
+                "Không tham gia được cộng đồng"
+            } else {
+                "Không tham gia được nhóm"
+            };
+            JoinGroupLinkErrorOutcome::Failed(friendly_error_text(prefix, err))
+        }
     }
 }
 
@@ -32829,10 +32976,16 @@ async fn handle_authenticated_cmd(
                         }
                     }
                     Err(err) => {
+                        tracing::warn!(
+                            link = %lookup_link,
+                            code = ?err.api_code(),
+                            error = %err,
+                            "get_group_info_by_link failed"
+                        );
                         let _ = tx_clone.send(AppEvent::GroupLinkPreviewResult {
                             link: lookup_link,
                             preview: None,
-                            error: Some(friendly_error_text("Không tra cứu được nhóm", &err)),
+                            error: Some(lookup_group_link_error_text(&err)),
                         });
                     }
                 }
@@ -32847,10 +33000,11 @@ async fn handle_authenticated_cmd(
             let tx_clone = event_tx.clone();
             let ctx_clone = egui_ctx.clone();
             tokio::spawn(async move {
-                let target_gid_opt = client
-                    .get_group_info_by_link(&join_link)
-                    .await
-                    .ok()
+                let preview_opt = client.get_group_info_by_link(&join_link).await.ok();
+                let is_community = preview_opt
+                    .as_ref()
+                    .is_some_and(|info| info.group_type >= 2);
+                let target_gid_opt = preview_opt
                     .map(|info| info.group_id)
                     .filter(|s| !s.is_empty());
                 match client.join_group_by_link(&join_link).await {
@@ -32889,16 +33043,66 @@ async fn handle_authenticated_cmd(
                                 .send(AppEvent::OpenConversationThread(ThreadKey::group(gid)));
                         }
                         let _ = tx_clone.send(AppEvent::Toast {
-                            text: "Đã gửi yêu cầu hoặc tham gia nhóm.".into(),
+                            text: if is_community {
+                                "Đã tham gia cộng đồng."
+                            } else {
+                                "Đã tham gia nhóm."
+                            }
+                            .into(),
                             is_error: false,
                         });
                     }
-                    Err(err) => {
-                        let _ = tx_clone.send(AppEvent::Toast {
-                            text: friendly_error_text("Không tham gia được nhóm", &err),
-                            is_error: true,
-                        });
-                    }
+                    Err(err) => match classify_join_group_link_error(&err, is_community) {
+                        JoinGroupLinkErrorOutcome::PendingApproval(text) => {
+                            tracing::info!(
+                                link = %join_link,
+                                group_id = ?target_gid_opt,
+                                is_community,
+                                "join_group_by_link pending admin approval (code=240)"
+                            );
+                            let _ = tx_clone.send(AppEvent::Toast {
+                                text,
+                                is_error: false,
+                            });
+                        }
+                        JoinGroupLinkErrorOutcome::AlreadyMember(text) => {
+                            tracing::info!(
+                                link = %join_link,
+                                group_id = ?target_gid_opt,
+                                is_community,
+                                "join_group_by_link already member (code=178)"
+                            );
+                            if let Some(gid) = target_gid_opt {
+                                if db_clone.get_group(&gid).ok().flatten().is_none() {
+                                    refresh_single_group(&client, &db_clone, &tx_clone, &gid)
+                                        .await;
+                                }
+                                if db_clone.get_group(&gid).ok().flatten().is_some() {
+                                    let _ = tx_clone.send(AppEvent::OpenConversationThread(
+                                        ThreadKey::group(gid),
+                                    ));
+                                }
+                            }
+                            let _ = tx_clone.send(AppEvent::Toast {
+                                text,
+                                is_error: false,
+                            });
+                        }
+                        JoinGroupLinkErrorOutcome::Failed(text) => {
+                            tracing::warn!(
+                                link = %join_link,
+                                group_id = ?target_gid_opt,
+                                is_community,
+                                code = ?err.api_code(),
+                                error = %err,
+                                "join_group_by_link failed"
+                            );
+                            let _ = tx_clone.send(AppEvent::Toast {
+                                text,
+                                is_error: true,
+                            });
+                        }
+                    },
                 }
                 ctx_clone.request_repaint();
             });
@@ -48722,6 +48926,174 @@ mod tests {
 
         let perm_err = friendly_error_text("Thao tác", &"Zalo API error code 166");
         assert!(perm_err.contains("không có quyền"));
+    }
+
+    #[test]
+    fn join_and_lookup_group_link_error_classification_matches_zalo_pc() {
+        let api_err = |code: i64, msg: &str| zalo_proto::ZaloError::api(Some(code), msg);
+
+        assert_eq!(
+            classify_join_group_link_error(&api_err(240, "pending"), false),
+            JoinGroupLinkErrorOutcome::PendingApproval(
+                "Yêu cầu của bạn đã được gửi đến trưởng/phó nhóm chờ xét duyệt.".into()
+            )
+        );
+        assert_eq!(
+            classify_join_group_link_error(&api_err(240, "pending"), true),
+            JoinGroupLinkErrorOutcome::PendingApproval(
+                "Yêu cầu của bạn đã được gửi đến trưởng/phó cộng đồng chờ xét duyệt.".into()
+            )
+        );
+
+        assert_eq!(
+            classify_join_group_link_error(&api_err(178, "already"), false),
+            JoinGroupLinkErrorOutcome::AlreadyMember("Đã là thành viên của nhóm.".into())
+        );
+        assert_eq!(
+            classify_join_group_link_error(&api_err(178, "already"), true),
+            JoinGroupLinkErrorOutcome::AlreadyMember("Đã là thành viên của cộng đồng.".into())
+        );
+
+        for (code, is_community, expected) in [
+            (227, false, "Link tham gia không tồn tại."),
+            (228, true, "Link tham gia đã hết hạn."),
+            (177, false, "Bạn đã vượt quá số nhóm cho phép."),
+            (
+                166,
+                false,
+                "Bạn đã bị trưởng nhóm chặn tham gia nhóm này.",
+            ),
+            (
+                166,
+                true,
+                "Bạn đã bị trưởng cộng đồng chặn tham gia cộng đồng này.",
+            ),
+            (
+                257,
+                false,
+                "Bạn không có quyền tham gia nhóm vào lúc này.",
+            ),
+            (
+                257,
+                true,
+                "Bạn không có quyền tham gia cộng đồng vào lúc này.",
+            ),
+            (
+                259,
+                false,
+                "Bạn không có quyền thực hiện thay đổi trong nhóm vào lúc này.",
+            ),
+            (
+                259,
+                true,
+                "Bạn không có quyền thực hiện thay đổi trong cộng đồng vào lúc này.",
+            ),
+            (
+                280,
+                false,
+                "Nhóm đang bật Tin nhắn tự xóa. Cập nhật Zalo bản mới để tham gia nhóm.",
+            ),
+            (
+                282,
+                true,
+                "Cộng đồng đang bật Tin nhắn tự xóa. Cập nhật Zalo bản mới để tham gia cộng đồng.",
+            ),
+            (
+                281,
+                false,
+                "Không thể tham gia nhóm do bạn đã đạt giới hạn trò chuyện có Tin nhắn tự xóa.",
+            ),
+            (
+                281,
+                true,
+                "Không thể tham gia cộng đồng do bạn đã đạt giới hạn trò chuyện có Tin nhắn tự xóa.",
+            ),
+            (
+                283,
+                false,
+                "Không thể tham gia nhóm. Liên hệ trưởng hoặc phó nhóm để tham gia.",
+            ),
+            (
+                283,
+                true,
+                "Không thể tham gia cộng đồng. Liên hệ trưởng hoặc phó cộng đồng để tham gia.",
+            ),
+            (
+                284,
+                false,
+                "Nhóm đang bật Tin nhắn tự xóa. Cập nhật bản mới Zalo PC và Zalo trên điện thoại để tham gia nhóm.",
+            ),
+            (
+                284,
+                true,
+                "Cộng đồng đang bật Tin nhắn tự xóa. Cập nhật bản mới Zalo PC và Zalo trên điện thoại để tham gia cộng đồng.",
+            ),
+            (
+                285,
+                false,
+                "Nhóm đang bật Tin nhắn tự xóa. Cập nhật Zalo PC bản mới để tham gia nhóm.",
+            ),
+            (
+                285,
+                true,
+                "Cộng đồng đang bật Tin nhắn tự xóa. Cập nhật Zalo PC bản mới để tham gia cộng đồng.",
+            ),
+            (
+                286,
+                false,
+                "Nhóm đang bật Tin nhắn tự xóa. Cập nhật Zalo bản mới trên điện thoại để tham gia nhóm.",
+            ),
+            (
+                286,
+                true,
+                "Cộng đồng đang bật Tin nhắn tự xóa. Cập nhật Zalo bản mới trên điện thoại để tham gia cộng đồng.",
+            ),
+            (
+                833,
+                false,
+                "Không thể tham gia nhóm. Bạn đã đạt giới hạn trò chuyện có Chặn chia sẻ.",
+            ),
+            (
+                833,
+                true,
+                "Không thể tham gia cộng đồng. Bạn đã đạt giới hạn trò chuyện có Chặn chia sẻ.",
+            ),
+        ] {
+            assert_eq!(
+                classify_join_group_link_error(&api_err(code, "raw"), is_community),
+                JoinGroupLinkErrorOutcome::Failed(expected.into()),
+                "mismatch for code={code} is_community={is_community}"
+            );
+        }
+
+        let localized_err = api_err(999, "Tạm thời không thể tham gia lúc này.");
+        assert_eq!(
+            classify_join_group_link_error(&localized_err, false),
+            JoinGroupLinkErrorOutcome::Failed("Tạm thời không thể tham gia lúc này.".into())
+        );
+
+        let ascii_err = api_err(999, "unexpected backend error");
+        assert_eq!(
+            classify_join_group_link_error(&ascii_err, false),
+            JoinGroupLinkErrorOutcome::Failed(
+                "Không tham gia được nhóm: Thao tác chưa hoàn tất, vui lòng thử lại.".into()
+            )
+        );
+        assert_eq!(
+            classify_join_group_link_error(&ascii_err, true),
+            JoinGroupLinkErrorOutcome::Failed(
+                "Không tham gia được cộng đồng: Thao tác chưa hoàn tất, vui lòng thử lại.".into()
+            )
+        );
+
+        assert_eq!(
+            lookup_group_link_error_text(&api_err(227, "not found")),
+            "Link tham gia không tồn tại."
+        );
+        assert_eq!(
+            lookup_group_link_error_text(&api_err(228, "expired")),
+            "Link tham gia đã hết hạn."
+        );
     }
 
     #[test]

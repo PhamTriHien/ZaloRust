@@ -932,7 +932,22 @@ fn parse_status_response(val: serde_json::Value) -> Result<StatusResponse> {
     let Some(parsed) = parse_value_if_json_str(val)? else {
         return Ok(StatusResponse::default());
     };
-    Ok(serde_json::from_value(parsed)?)
+    match parsed {
+        serde_json::Value::Object(_) => Ok(serde_json::from_value(parsed)?),
+        serde_json::Value::Bool(true)
+        | serde_json::Value::Array(_)
+        | serde_json::Value::Null => Ok(StatusResponse::default()),
+        serde_json::Value::Number(n) => {
+            if let Some(status) = n.as_i64() {
+                Ok(StatusResponse {
+                    status: status as i32,
+                })
+            } else {
+                Ok(serde_json::from_value(serde_json::Value::Number(n))?)
+            }
+        }
+        other => Ok(serde_json::from_value(other)?),
+    }
 }
 
 fn build_create_group_params(
@@ -1330,6 +1345,22 @@ mod tests {
         assert_eq!(
             parse_status_response(serde_json::json!("")).unwrap(),
             StatusResponse { status: 0 }
+        );
+        assert_eq!(
+            parse_status_response(serde_json::json!(true)).unwrap(),
+            StatusResponse { status: 0 }
+        );
+        assert_eq!(
+            parse_status_response(serde_json::json!([])).unwrap(),
+            StatusResponse { status: 0 }
+        );
+        assert_eq!(
+            parse_status_response(serde_json::json!(1)).unwrap(),
+            StatusResponse { status: 1 }
+        );
+        assert_eq!(
+            parse_status_response(serde_json::json!({ "status": 1 })).unwrap(),
+            StatusResponse { status: 1 }
         );
 
         let pending = parse_pending_group_members(serde_json::json!({
