@@ -19065,7 +19065,7 @@ fn draw_video_player_modal(
             .filter(|s| s.x > 0.0 && s.y > 0.0)
             .map(|s| s.x / s.y)
             .or_else(|| {
-                (vp.width > 0 && vp.height > 0).then(|| vp.width as f32 / vp.height as f32)
+                (vp.width > 0 && vp.height > 0).then_some(vp.width as f32 / vp.height as f32)
             })
             .unwrap_or(16.0 / 9.0);
         let mut vw = view_max_w;
