@@ -26,6 +26,8 @@ const KV_RECENT_SEARCH_VERSION: &str = "recent_search_version";
 const KV_BOARD_VERSIONS: &str = "board_versions";
 const KV_GIF_RECENTS: &str = "gif_recents";
 const KV_GIF_FAVORITES: &str = "gif_favorites";
+const KV_RECENT_STICKERS: &str = "recent_stickers";
+const KV_RECENT_STICKERS_TS: &str = "recent_stickers_ts";
 const KV_FAVORITE_STICKERS: &str = "favorite_stickers";
 const KV_CLOUD_CUSTOM_TAGS: &str = "cloud_custom_tags";
 const KV_MEDIA_STORE_TAGS: &str = "media_store_tags_json";
@@ -49,7 +51,8 @@ const BACKUP_SAFE_KV_KEYS: &[&str] = &[
     "window_geometry",
     KV_RECENT_SEARCHES,
     KV_RECENT_SEARCH_VERSION,
-    "recent_stickers",
+    KV_RECENT_STICKERS,
+    KV_RECENT_STICKERS_TS,
     "recent_emojis",
     "conversation_labels",
     "conversation_labels_version",
@@ -6543,6 +6546,49 @@ impl ZaloDb {
         self.save_kv_json(KV_GIF_FAVORITES, items)
     }
 
+    /// Loads recent sticker items from `kv_meta`.
+    pub fn load_recent_stickers(&self) -> Result<Vec<StickerDetail>> {
+        Ok(self.load_kv_json(KV_RECENT_STICKERS)?.unwrap_or_default())
+    }
+
+    /// Persists recent sticker items in `kv_meta`.
+    pub fn save_recent_stickers(&self, items: &[StickerDetail]) -> Result<()> {
+        self.save_kv_json(KV_RECENT_STICKERS, items)
+    }
+
+    /// Loads recent sticker last-used timestamps (epoch ms) keyed by sticker ID from `kv_meta`.
+    pub fn load_recent_sticker_timestamps(&self) -> Result<HashMap<i64, i64>> {
+        Ok(self.load_kv_json(KV_RECENT_STICKERS_TS)?.unwrap_or_default())
+    }
+
+    /// Persists recent sticker last-used timestamps (epoch ms) keyed by sticker ID in `kv_meta`.
+    pub fn save_recent_sticker_timestamps(&self, map: &HashMap<i64, i64>) -> Result<()> {
+        self.save_kv_json(KV_RECENT_STICKERS_TS, map)
+    }
+
+    /// Returns `(content_json, extra_json, ts)` for the newest self-sent non-deleted/non-recalled stickers.
+    pub fn list_recent_self_sticker_messages(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(String, String, i64)>> {
+        let clamped = limit.clamp(1, 500) as i64;
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT content_json, extra_json, ts
+             FROM messages
+             WHERE is_self = 1
+               AND msg_type = 'chat.sticker'
+               AND is_deleted = 0
+               AND is_recalled = 0
+             ORDER BY ts DESC, id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map([clamped], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// Loads favorited sticker items from `kv_meta`.
     pub fn load_favorite_stickers(&self) -> Result<Vec<StickerDetail>> {
         Ok(self.load_kv_json(KV_FAVORITE_STICKERS)?.unwrap_or_default())
@@ -7906,6 +7952,10 @@ fn init_schema(conn: &Connection) -> Result<()> {
 
         CREATE INDEX IF NOT EXISTS idx_messages_thread_type
             ON messages (thread_id, thread_type, msg_type, is_deleted, is_recalled);
+
+        CREATE INDEX IF NOT EXISTS idx_messages_self_stickers
+            ON messages(ts DESC, id DESC)
+            WHERE is_self = 1 AND msg_type = 'chat.sticker' AND is_deleted = 0 AND is_recalled = 0;
 
         CREATE INDEX IF NOT EXISTS idx_messages_msg_id_partial
             ON messages (thread_id, thread_type, msg_id) WHERE msg_id != '';
@@ -12456,6 +12506,7 @@ mod tests {
             for idx in [
                 "idx_conversations_sort",
                 "idx_messages_thread_type",
+                "idx_messages_self_stickers",
                 "idx_messages_msg_id_partial",
                 "idx_messages_starred",
                 "idx_sticker_cache_cate",
@@ -21578,5 +21629,109 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn recent_stickers_timestamps_self_sticker_query_and_zbak_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "zalorust_recent_stickers_zbak_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let zbak_path = dir.join("recent.zbak");
+
+        let db = ZaloDb::open_in_memory().expect("open memory db");
+        assert!(db.load_recent_stickers().unwrap().is_empty());
+        assert!(db.load_recent_sticker_timestamps().unwrap().is_empty());
+
+        let items = vec![
+            StickerDetail {
+                id: 501,
+                cate_id: 10,
+                sticker_type: 7,
+                sticker_url: "https://cdn.example/501.png".to_string(),
+                ..Default::default()
+            },
+            StickerDetail {
+                id: 502,
+                cate_id: 11,
+                sticker_type: 3,
+                sticker_url: "https://cdn.example/502.png".to_string(),
+                ..Default::default()
+            },
+        ];
+        let mut ts_map = HashMap::new();
+        ts_map.insert(501_i64, 1_700_000_500_i64);
+        ts_map.insert(502_i64, 1_700_000_200_i64);
+
+        db.save_recent_stickers(&items).unwrap();
+        db.save_recent_sticker_timestamps(&ts_map).unwrap();
+        assert_eq!(db.load_recent_stickers().unwrap(), items);
+        assert_eq!(db.load_recent_sticker_timestamps().unwrap(), ts_map);
+
+        let mut self_old = sample_msg("s_old", "ms_old", 1_000, "");
+        self_old.is_self = true;
+        self_old.msg_type = "chat.sticker".to_string();
+        self_old.content_json = r#"{"id":101,"catId":1,"type":7}"#.to_string();
+        self_old.extra_json = r#"{"source":"old"}"#.to_string();
+
+        let mut self_new = sample_msg("s_new", "ms_new", 3_000, "");
+        self_new.is_self = true;
+        self_new.msg_type = "chat.sticker".to_string();
+        self_new.content_json = r#"{"id":202,"catId":2,"type":7}"#.to_string();
+        self_new.extra_json = r#"{"source":"new"}"#.to_string();
+
+        let mut peer_sticker = sample_msg("s_peer", "ms_peer", 4_000, "");
+        peer_sticker.is_self = false;
+        peer_sticker.msg_type = "chat.sticker".to_string();
+
+        let mut self_deleted = sample_msg("s_del", "ms_del", 5_000, "");
+        self_deleted.is_self = true;
+        self_deleted.msg_type = "chat.sticker".to_string();
+        self_deleted.is_deleted = true;
+
+        let mut self_recalled = sample_msg("s_rec", "ms_rec", 6_000, "");
+        self_recalled.is_self = true;
+        self_recalled.msg_type = "chat.sticker".to_string();
+        self_recalled.is_recalled = true;
+
+        let mut self_text = sample_msg("s_txt", "ms_txt", 7_000, "hello");
+        self_text.is_self = true;
+        self_text.msg_type = "webchat".to_string();
+
+        db.upsert_messages_batch(&[
+            self_old,
+            self_new,
+            peer_sticker,
+            self_deleted,
+            self_recalled,
+            self_text,
+        ])
+        .unwrap();
+
+        let rows = db.list_recent_self_sticker_messages(10).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, r#"{"id":202,"catId":2,"type":7}"#);
+        assert_eq!(rows[0].1, r#"{"source":"new"}"#);
+        assert_eq!(rows[0].2, 3_000);
+        assert_eq!(rows[1].0, r#"{"id":101,"catId":1,"type":7}"#);
+        assert_eq!(rows[1].1, r#"{"source":"old"}"#);
+        assert_eq!(rows[1].2, 1_000);
+
+        let limited = db.list_recent_self_sticker_messages(0).unwrap();
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].2, 3_000);
+
+        db.export_encrypted_backup(&zbak_path, "Pass-123!")
+            .expect("export zbak");
+        let restored = ZaloDb::open_in_memory().expect("open restored db");
+        restored
+            .import_encrypted_backup(&zbak_path, "Pass-123!")
+            .expect("import zbak");
+        assert_eq!(restored.load_recent_stickers().unwrap(), items);
+        assert_eq!(restored.load_recent_sticker_timestamps().unwrap(), ts_map);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

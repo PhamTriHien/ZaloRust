@@ -105,6 +105,7 @@ struct MobileSyncInner {
     ws: RwLock<WsHandle>,
     event_tx: mpsc::UnboundedSender<AppEvent>,
     egui_ctx: RwLock<Option<egui::Context>>,
+    sticker_meta: RwLock<Option<crate::recent_stickers::StickerMetaMap>>,
     state: Mutex<CoordinatorState>,
     batch_lock: AsyncMutex<()>,
 }
@@ -137,6 +138,7 @@ impl MobileSyncCoordinator {
                 ws: RwLock::new(ws),
                 event_tx,
                 egui_ctx: RwLock::new(None),
+                sticker_meta: RwLock::new(None),
                 state: Mutex::new(CoordinatorState {
                     my_uid,
                     send2me_id,
@@ -153,6 +155,36 @@ impl MobileSyncCoordinator {
     pub fn set_egui_ctx(&self, ctx: egui::Context) {
         let mut guard = self.inner.egui_ctx.write().unwrap_or_else(|e| e.into_inner());
         *guard = Some(ctx);
+    }
+
+    /// Attaches the shared sticker sprite animation metadata map for recent-sticker sync.
+    pub fn set_sticker_meta(&self, meta: crate::recent_stickers::StickerMetaMap) {
+        let mut guard = self.inner.sticker_meta.write().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(meta);
+    }
+
+    fn recent_sticker_sync_ctx(&self) -> crate::recent_stickers::RecentStickerSyncCtx {
+        let egui_ctx = self
+            .inner
+            .egui_ctx
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .cloned();
+        let sticker_meta = self
+            .inner
+            .sticker_meta
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .cloned();
+        crate::recent_stickers::RecentStickerSyncCtx {
+            db: self.inner.db.clone(),
+            client: self.client(),
+            sticker_meta,
+            event_tx: self.inner.event_tx.clone(),
+            egui_ctx,
+        }
     }
 
     /// Rebinds transports on WebSocket reconnect or account switch; clears active session only when `my_uid` changes.
@@ -2244,6 +2276,10 @@ impl MobileSyncCoordinator {
             }
 
             self.inner.db.upsert_messages_batch(&db_msgs)?;
+            crate::recent_stickers::sync_recent_stickers_from_messages(
+                &self.recent_sticker_sync_ctx(),
+                &db_msgs,
+            );
             if let Some(newest) = db_msgs.iter().max_by_key(|m| m.ts) {
                 let _ = self.inner.db.update_conversation_preview_if_newer(
                     &newest.thread_id,
@@ -2408,6 +2444,11 @@ impl MobileSyncCoordinator {
         };
 
         tracing::info!(sync_id = %sync_id, stage = ?stage, total_imported, "Mobile sync completed");
+        if total_imported > 0 {
+            crate::recent_stickers::backfill_recent_stickers_from_db(
+                &self.recent_sticker_sync_ctx(),
+            );
+        }
         self.emit_conversations_snapshot();
         self.emit_progress(progress);
         let toast_text = if total_imported > 0 {

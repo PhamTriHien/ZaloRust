@@ -25707,8 +25707,24 @@ fn draw_picker_sticker_tab(
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::splat(6.0);
                     for sticker in &stickers {
+                        let resolved_sticker = state
+                            .sticker_details_cache
+                            .get(&sticker.id)
+                            .filter(|c| !crate::state::best_sticker_detail_url(c).is_empty())
+                            .cloned();
+                        let sticker = resolved_sticker.as_ref().unwrap_or(sticker);
                         let url = crate::state::best_sticker_detail_url(sticker);
                         if url.is_empty() {
+                            if sticker.id > 0
+                                && !state.requested_sticker_ids.contains(&sticker.id)
+                                && state
+                                    .failed_sticker_ids
+                                    .get(&sticker.id)
+                                    .is_none_or(|&until| now_ms >= until)
+                            {
+                                state.requested_sticker_ids.insert(sticker.id);
+                                runtime.send(UiCommand::ResolveStickerDetail(sticker.id));
+                            }
                             continue;
                         }
                         let is_fav = fav_ids.contains(&sticker.id);

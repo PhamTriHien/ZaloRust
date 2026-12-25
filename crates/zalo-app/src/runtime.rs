@@ -940,7 +940,6 @@ const APP_SETTINGS_KV_KEY: &str = "app_settings";
 const LABELS_KV_KEY: &str = "conversation_labels";
 const LABELS_VERSION_KV_KEY: &str = "conversation_labels_version";
 const ARCHIVED_VERSION_KV_KEY: &str = "archived_chats_version";
-const RECENT_STICKERS_KV_KEY: &str = "recent_stickers";
 const RECENT_EMOJIS_KV_KEY: &str = "recent_emojis";
 const CUSTOM_STICKERS_KV_KEY: &str = "custom_stickers_json";
 const HIDDEN_PIN_MD5_KV_KEY: &str = "hidden_pin_md5";
@@ -1400,8 +1399,8 @@ async fn emit_backup_restored_refresh(
         let _ = tx.send(AppEvent::LabelsLoaded(labels));
     }
     let _ = tx.send(AppEvent::CustomStickersLoaded(load_custom_stickers_from_db(db)));
-    if let Ok(Some(raw)) = db.get_kv(RECENT_STICKERS_KV_KEY)
-        && let Ok(list) = serde_json::from_str::<Vec<StickerDetail>>(&raw)
+    if let Ok(list) = db.load_recent_stickers()
+        && !list.is_empty()
     {
         for st in &list {
             register_sticker_meta(ctx.sticker_meta, st);
@@ -7120,19 +7119,12 @@ async fn run_coordinator(
                     }
                     UiCommand::RecordRecentSticker(sticker) => {
                         if sticker.id > 0 {
-                            let mut list: Vec<StickerDetail> = db
-                                .get_kv(RECENT_STICKERS_KV_KEY)
-                                .ok()
-                                .flatten()
-                                .and_then(|raw| serde_json::from_str(&raw).ok())
-                                .unwrap_or_default();
-                            list.retain(|s| s.id != sticker.id);
-                            list.insert(0, sticker.clone());
-                            list.truncate(24);
-                            if let Ok(json) = serde_json::to_string(&list) {
-                                log_db_err(db.set_kv(RECENT_STICKERS_KV_KEY, &json), "save recent_stickers");
-                            }
-                            register_sticker_meta(&sticker_meta, &sticker);
+                            let list = crate::recent_stickers::record_local_recent_sticker(
+                                &db,
+                                &sticker,
+                                Utc::now().timestamp_millis(),
+                                Some(&sticker_meta),
+                            );
                             emit(AppEvent::RecentStickersLoaded(list));
                         }
                     }
@@ -13092,6 +13084,23 @@ async fn fetch_cloud_page_with_is_old_fallback(
     Ok((resp, next_is_old))
 }
 
+fn make_recent_sticker_ctx(
+    db: &ZaloDb,
+    client: &ZaloClient,
+    sticker_meta: Option<crate::recent_stickers::StickerMetaMap>,
+    event_tx: &mpsc::UnboundedSender<AppEvent>,
+    egui_ctx: &egui::Context,
+) -> crate::recent_stickers::RecentStickerSyncCtx {
+    crate::recent_stickers::RecentStickerSyncCtx {
+        db: db.clone(),
+        client: client.clone(),
+        sticker_meta,
+        event_tx: event_tx.clone(),
+        egui_ctx: Some(egui_ctx.clone()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn sync_recent_cloud_thread_with_gap_fill(
     db: &ZaloDb,
     client: &ZaloClient,
@@ -13100,6 +13109,7 @@ async fn sync_recent_cloud_thread_with_gap_fill(
     is_oa: bool,
     pending_seen: Option<&PendingSeenMap>,
     explicit_anchor: Option<&str>,
+    recent_sync: Option<&crate::recent_stickers::RecentStickerSyncCtx>,
 ) -> zalo_proto::Result<()> {
     let is_cloud = is_cloud_thread_with_db(client, db, key)
         || db
@@ -13157,6 +13167,7 @@ async fn sync_recent_cloud_thread_with_gap_fill(
         is_cloud,
         &mut resp.messages,
         pending_seen,
+        recent_sync,
     )
     .await;
 
@@ -13210,6 +13221,7 @@ async fn sync_recent_cloud_thread_with_gap_fill(
                         is_cloud,
                         &mut page.messages,
                         pending_seen,
+                        recent_sync,
                     )
                     .await;
                     gap_loop_can_continue = page.has_more != 0;
@@ -13311,6 +13323,7 @@ async fn sync_recent_cloud_thread_with_gap_fill(
                         is_cloud,
                         &mut page.messages,
                         pending_seen,
+                        recent_sync,
                     )
                     .await;
                     gap_has_more = page.has_more != 0;
@@ -13741,8 +13754,11 @@ fn spawn_group_overflow_recovery(
                 let d = ov_db.clone();
                 let c = ov_client.clone();
                 let cur = Arc::clone(&ov_cursors);
+                let ov_r_tx = ov_tx.clone();
+                let ov_r_ctx = ov_ctx.clone();
                 join_set.spawn(async move {
                     let _permit = permit;
+                    let rctx = make_recent_sticker_ctx(&d, &c, None, &ov_r_tx, &ov_r_ctx);
                     let _ = sync_recent_cloud_thread_with_gap_fill(
                         &d,
                         &c,
@@ -13751,6 +13767,7 @@ fn spawn_group_overflow_recovery(
                         false,
                         None,
                         anchor.as_deref(),
+                        Some(&rctx),
                     )
                     .await;
                 });
@@ -14097,6 +14114,8 @@ async fn sync_preview_and_stale_cloud_threads(
             if !db_msgs.is_empty() {
                 preview_mutated = true;
                 log_db_err(db.upsert_messages_batch(&db_msgs), "upsert preview messages");
+                let rctx = make_recent_sticker_ctx(db, client, None, event_tx, egui_ctx);
+                crate::recent_stickers::sync_recent_stickers_from_messages(&rctx, &db_msgs);
             }
             for (_, (m, sender_name)) in newest_by_thread {
                 update_conv_from_msg(db, client, &m, sender_name, false).await;
@@ -14175,6 +14194,7 @@ async fn sync_preview_and_stale_cloud_threads(
             true,
             None,
             anchor,
+            Some(&make_recent_sticker_ctx(db, client, None, event_tx, egui_ctx)),
         )
         .await
         {
@@ -14357,6 +14377,13 @@ async fn sync_preview_and_stale_cloud_threads(
                             remaining_empty.push(gid);
                         } else {
                             let key = ThreadKey::group(gid.clone());
+                            let rctx = make_recent_sticker_ctx(
+                                &db_preload,
+                                &client_preload,
+                                None,
+                                &tx_preload,
+                                &ctx_preload,
+                            );
                             persist_thread_messages_and_preview(
                                 &db_preload,
                                 &client_preload,
@@ -14364,6 +14391,7 @@ async fn sync_preview_and_stale_cloud_threads(
                                 false,
                                 &mut msgs,
                                 None,
+                                Some(&rctx),
                             )
                             .await;
                             let ckey = AppState::thread_map_key(&gid, ThreadType::Group);
@@ -14439,8 +14467,11 @@ async fn sync_preview_and_stale_cloud_threads(
                 let c = client_preload.clone();
                 let d = db_preload.clone();
                 let cur = Arc::clone(&cursors_preload);
+                let pr_tx = tx_preload.clone();
+                let pr_ctx = ctx_preload.clone();
                 join_set.spawn(async move {
                     let _permit = permit;
+                    let rctx = make_recent_sticker_ctx(&d, &c, None, &pr_tx, &pr_ctx);
                     let _ = sync_recent_cloud_thread_with_gap_fill(
                         &d,
                         &c,
@@ -14449,6 +14480,7 @@ async fn sync_preview_and_stale_cloud_threads(
                         is_oa,
                         None,
                         anchor.as_deref(),
+                        Some(&rctx),
                     )
                     .await;
                 });
@@ -16004,14 +16036,22 @@ async fn activate_client(
             }
         }
     }
-    if let Ok(Some(raw)) = db.get_kv(RECENT_STICKERS_KV_KEY)
-        && let Ok(list) = serde_json::from_str::<Vec<StickerDetail>>(&raw)
+    if let Ok(list) = db.load_recent_stickers()
+        && !list.is_empty()
     {
         for st in &list {
             register_sticker_meta(sticker_meta, st);
         }
         emit(AppEvent::RecentStickersLoaded(list));
     }
+    let init_recent_ctx = make_recent_sticker_ctx(
+        db,
+        &client,
+        Some(Arc::clone(sticker_meta)),
+        &session_event_tx,
+        egui_ctx,
+    );
+    crate::recent_stickers::backfill_recent_stickers_from_db(&init_recent_ctx);
     if let Ok(Some(raw)) = db.get_kv(RECENT_EMOJIS_KV_KEY)
         && let Ok(list) = serde_json::from_str::<Vec<String>>(&raw)
     {
@@ -16164,6 +16204,7 @@ async fn activate_client(
         session_event_tx.clone(),
     );
     mobile_sync.set_egui_ctx(egui_ctx.clone());
+    mobile_sync.set_sticker_meta(Arc::clone(sticker_meta));
     mobile_sync.rebind_transport(client.clone(), ws.clone(), client.uid());
     emit(AppEvent::MobileSyncProgressUpdated(
         mobile_sync.current_progress(),
@@ -16289,15 +16330,23 @@ async fn activate_client(
     });
 
     let psp_client = client.clone();
+    let psp_db = db.clone();
     let psp_ev_tx = session_event_tx.clone();
     let psp_ctx = egui_ctx.clone();
     tokio::spawn(async move {
         match psp_client.get_personalized_sticker_packs().await {
             Ok(packs) => {
+                let removed = packs.removed_sticker_ids();
                 let _ = psp_ev_tx.send(AppEvent::PersonalizedStickerPacksLoaded {
                     version: packs.version,
                     sticker_cates: packs.sticker_cates,
                 });
+                if !removed.is_empty()
+                    && let Some(pruned) =
+                        crate::recent_stickers::prune_removed_recent_stickers(&psp_db, &removed)
+                {
+                    let _ = psp_ev_tx.send(AppEvent::RecentStickersLoaded(pruned));
+                }
                 psp_ctx.request_repaint();
             }
             Err(err) => {
@@ -17503,7 +17552,14 @@ fn resolve_missing_media_for_messages(msgs: &[DbMessage], deps: MediaResolveDeps
                     if !evict_keys.is_empty() {
                         let _ = event_tx.send(AppEvent::EvictTextureKeys(evict_keys));
                     }
-                    let _ = event_tx.send(AppEvent::StickerDetailResolved(st));
+                    let _ = event_tx.send(AppEvent::StickerDetailResolved(st.clone()));
+                    if let Some(updated) = crate::recent_stickers::apply_resolved_sticker_details(
+                        &db,
+                        &[st],
+                        Some(&sticker_meta),
+                    ) {
+                        let _ = event_tx.send(AppEvent::RecentStickersLoaded(updated));
+                    }
                 }
                 for id in missing {
                     if !resolved_ids.contains(&id) {
@@ -18843,6 +18899,13 @@ async fn handle_ws_event(
                                     is_oa,
                                     Some(&pending_seen_bg),
                                     None,
+                                    Some(&make_recent_sticker_ctx(
+                                        &db_bg,
+                                        &client_bg,
+                                        None,
+                                        &ev_tx_bg,
+                                        &ctx_bg,
+                                    )),
                                 )
                                 .await
                             {
@@ -19887,6 +19950,19 @@ async fn handle_ws_event(
                 }
             }
 
+            if db_msg.is_self && db_msg.msg_type == "chat.sticker" {
+                let rctx = make_recent_sticker_ctx(
+                    db,
+                    &sess.client,
+                    Some(Arc::clone(sticker_meta)),
+                    event_tx,
+                    egui_ctx,
+                );
+                crate::recent_stickers::sync_recent_stickers_from_messages(
+                    &rctx,
+                    std::slice::from_ref(&db_msg),
+                );
+            }
             if is_watched || db_msg.msg_type == "chat.sticker" || db_msg.msg_type == "chat.voice" {
                 resolve_missing_media_for_messages(
                     std::slice::from_ref(&db_msg),
@@ -20545,6 +20621,16 @@ async fn handle_ws_event(
                 }
 
                 log_db_err(db.upsert_messages_batch(&db_msgs), "ws OldMessagesPage upsert batch");
+                {
+                    let rctx = make_recent_sticker_ctx(
+                        db,
+                        &sess.client,
+                        Some(Arc::clone(sticker_meta)),
+                        event_tx,
+                        egui_ctx,
+                    );
+                    crate::recent_stickers::sync_recent_stickers_from_messages(&rctx, &db_msgs);
+                }
                 flush_pending_seen_for_messages(
                     db,
                     &sess.pending_seen_by_msg,
@@ -22537,10 +22623,35 @@ async fn handle_ws_event(
                         version,
                         sticker_cates,
                     } => {
-                        let _ = ev_tx_bg.send(AppEvent::PersonalizedStickerPacksLoaded {
-                            version,
-                            sticker_cates,
-                        });
+                        if sticker_cates.is_empty() {
+                            let c_bg = client_bg.clone();
+                            let d_bg = db_bg.clone();
+                            let tx_bg = ev_tx_bg.clone();
+                            let ctx_repaint = ctx_bg.clone();
+                            tokio::spawn(async move {
+                                if let Ok(packs) = c_bg.get_personalized_sticker_packs().await {
+                                    let removed = packs.removed_sticker_ids();
+                                    let _ = tx_bg.send(AppEvent::PersonalizedStickerPacksLoaded {
+                                        version: packs.version,
+                                        sticker_cates: packs.sticker_cates,
+                                    });
+                                    if !removed.is_empty()
+                                        && let Some(pruned) =
+                                            crate::recent_stickers::prune_removed_recent_stickers(
+                                                &d_bg, &removed,
+                                            )
+                                    {
+                                        let _ = tx_bg.send(AppEvent::RecentStickersLoaded(pruned));
+                                    }
+                                    ctx_repaint.request_repaint();
+                                }
+                            });
+                        } else {
+                            let _ = ev_tx_bg.send(AppEvent::PersonalizedStickerPacksLoaded {
+                                version,
+                                sticker_cates,
+                            });
+                        }
                     }
                     ControlSyncEvent::VoipEvent {
                         uid,
@@ -23473,6 +23584,19 @@ async fn handle_ws_event(
                             && ((active_now.as_ref() == Some(&tk) && win_active)
                                 || popout_now.as_ref() == Some(&tk));
                         if !msg.is_recalled {
+                            if msg.is_self && msg.msg_type == "chat.sticker" {
+                                let rctx = make_recent_sticker_ctx(
+                                    &db_bg,
+                                    &client_bg,
+                                    Some(Arc::clone(&sticker_meta_bg)),
+                                    &ev_tx_bg,
+                                    &ctx_bg,
+                                );
+                                crate::recent_stickers::sync_recent_stickers_from_messages(
+                                    &rctx,
+                                    std::slice::from_ref(&msg),
+                                );
+                            }
                             if is_watched
                                 || msg.msg_type == "chat.sticker"
                                 || msg.msg_type == "chat.voice"
@@ -24968,6 +25092,13 @@ async fn handle_authenticated_cmd(
                 }
 
                 if supports_cloud {
+                    let rctx = make_recent_sticker_ctx(
+                        &db_clone,
+                        &client,
+                        Some(Arc::clone(&sticker_meta_clone)),
+                        &tx_clone,
+                        &ctx_clone,
+                    );
                     match sync_recent_cloud_thread_with_gap_fill(
                         &db_clone,
                         &client,
@@ -24976,6 +25107,7 @@ async fn handle_authenticated_cmd(
                         cloud_is_oa,
                         Some(&pending_seen_bg),
                         None,
+                        Some(&rctx),
                     )
                     .await
                     {
@@ -25165,6 +25297,13 @@ async fn handle_authenticated_cmd(
                 let tx_bg = event_tx.clone();
                 let ctx_bg = egui_ctx.clone();
                 tokio::spawn(async move {
+                    let rctx = make_recent_sticker_ctx(
+                        &db_bg,
+                        &client_bg,
+                        Some(Arc::clone(&sticker_meta_bg)),
+                        &tx_bg,
+                        &ctx_bg,
+                    );
                     if let Err(err) = sync_recent_cloud_thread_with_gap_fill(
                         &db_bg,
                         &client_bg,
@@ -25173,6 +25312,7 @@ async fn handle_authenticated_cmd(
                         cloud_is_oa,
                         Some(&pending_seen_bg),
                         None,
+                        Some(&rctx),
                     )
                     .await
                     {
@@ -25321,6 +25461,13 @@ async fn handle_authenticated_cmd(
                                     is_cloud,
                                     &mut page.messages,
                                     Some(&pending_seen_bg),
+                                    Some(&make_recent_sticker_ctx(
+                                        &db_clone,
+                                        &client,
+                                        Some(Arc::clone(&sticker_meta_clone)),
+                                        &tx_clone,
+                                        &ctx_clone,
+                                    )),
                                 )
                                 .await;
                                 gap_has_more = page.has_more != 0;
@@ -25510,6 +25657,13 @@ async fn handle_authenticated_cmd(
                                         is_cloud,
                                         &mut resp.messages,
                                         Some(&pending_seen_bg),
+                                        Some(&make_recent_sticker_ctx(
+                                            &db_clone,
+                                            &client,
+                                            Some(Arc::clone(&sticker_meta_clone)),
+                                            &tx_clone,
+                                            &ctx_clone,
+                                        )),
                                     )
                                     .await;
                                     let oldest_after = db_clone
@@ -27422,6 +27576,13 @@ async fn handle_authenticated_cmd(
                             is_cloud,
                             &mut resp.messages,
                             Some(&pending_seen_bg),
+                            Some(&make_recent_sticker_ctx(
+                                &db_clone,
+                                &client,
+                                Some(Arc::clone(&sticker_meta_clone)),
+                                &tx_clone,
+                                &ctx_clone,
+                            )),
                         )
                         .await;
                         let mut window = db_clone
@@ -27536,6 +27697,15 @@ async fn handle_authenticated_cmd(
                 return;
             }
             register_sticker_meta(sticker_meta, &sticker);
+            if sticker.id > 0 {
+                let list = crate::recent_stickers::record_local_recent_sticker(
+                    db,
+                    &sticker,
+                    Utc::now().timestamp_millis(),
+                    Some(sticker_meta),
+                );
+                emit(AppEvent::RecentStickersLoaded(list));
+            }
             let client = sess.client.clone();
             let e2ee_svc = sess.e2ee.clone();
             let db_clone = db.clone();
@@ -27760,7 +27930,16 @@ async fn handle_authenticated_cmd(
                             if !evict_keys.is_empty() {
                                 let _ = tx_clone.send(AppEvent::EvictTextureKeys(evict_keys));
                             }
-                            let _ = tx_clone.send(AppEvent::StickerDetailResolved(st));
+                            let _ = tx_clone.send(AppEvent::StickerDetailResolved(st.clone()));
+                            if let Some(updated) =
+                                crate::recent_stickers::apply_resolved_sticker_details(
+                                    &db_clone,
+                                    &[st],
+                                    Some(&sticker_meta_clone),
+                                )
+                            {
+                                let _ = tx_clone.send(AppEvent::RecentStickersLoaded(updated));
+                            }
                         }
                         if !found {
                             let _ = tx_clone.send(AppEvent::StickerDetailFailed(sticker_id));
@@ -38408,6 +38587,13 @@ async fn handle_authenticated_cmd(
                                     is_cloud,
                                     &mut resp.messages,
                                     Some(&pending_seen_bg),
+                                    Some(&make_recent_sticker_ctx(
+                                        &db_clone,
+                                        &client,
+                                        Some(Arc::clone(&sticker_meta_clone)),
+                                        &tx_clone,
+                                        &ctx_clone,
+                                    )),
                                 )
                                 .await;
                             }
@@ -38456,6 +38642,13 @@ async fn handle_authenticated_cmd(
                                     is_cloud,
                                     &mut resp.messages,
                                     Some(&pending_seen_bg),
+                                    Some(&make_recent_sticker_ctx(
+                                        &db_clone,
+                                        &client,
+                                        Some(Arc::clone(&sticker_meta_clone)),
+                                        &tx_clone,
+                                        &ctx_clone,
+                                    )),
                                 )
                                 .await;
                             } else if thread.thread_type == ThreadType::Group
@@ -38477,6 +38670,13 @@ async fn handle_authenticated_cmd(
                                     false,
                                     &mut hist.messages,
                                     Some(&pending_seen_bg),
+                                    Some(&make_recent_sticker_ctx(
+                                        &db_clone,
+                                        &client,
+                                        Some(Arc::clone(&sticker_meta_clone)),
+                                        &tx_clone,
+                                        &ctx_clone,
+                                    )),
                                 )
                                 .await;
                             }
@@ -42640,6 +42840,13 @@ async fn execute_forward_messages(
                         is_starred: false,
                     };
                     log_db_err(db.upsert_message(&dbm), "forward e2ee message upsert");
+                    if dbm.msg_type == "chat.sticker" {
+                        let rctx = make_recent_sticker_ctx(&db, &client, None, &event_tx, &egui_ctx);
+                        crate::recent_stickers::sync_recent_stickers_from_messages(
+                            &rctx,
+                            std::slice::from_ref(&dbm),
+                        );
+                    }
                     log_db_err(
                         db.update_conversation_preview_if_newer(
                             &target.thread_id,
@@ -42732,6 +42939,14 @@ async fn execute_forward_messages(
                             is_starred: false,
                         };
                         log_db_err(db.upsert_message(&dbm), "forward message upsert");
+                        if dbm.msg_type == "chat.sticker" {
+                            let rctx =
+                                make_recent_sticker_ctx(&db, &client, None, &event_tx, &egui_ctx);
+                            crate::recent_stickers::sync_recent_stickers_from_messages(
+                                &rctx,
+                                std::slice::from_ref(&dbm),
+                            );
+                        }
                         log_db_err(
                             db.update_conversation_preview_if_newer(
                                 &target.thread_id,
@@ -44411,6 +44626,13 @@ async fn retry_failed_db_message(
             clear_msg_send_failed(&mut target);
             cleanup_retry_file_for_msg(&mut target);
             log_db_err(db.upsert_message(&target), "retry success upsert");
+            if target.msg_type == "chat.sticker" {
+                let rctx = make_recent_sticker_ctx(db, client, None, event_tx, egui_ctx);
+                crate::recent_stickers::sync_recent_stickers_from_messages(
+                    &rctx,
+                    std::slice::from_ref(&target),
+                );
+            }
             let preview_id = if target.msg_id.is_empty() {
                 target.cli_msg_id.clone()
             } else {
@@ -44644,6 +44866,7 @@ async fn persist_thread_messages_and_preview(
     _is_cloud: bool,
     msgs: &mut [zalo_proto::models::ZaloMessage],
     pending_seen: Option<&PendingSeenMap>,
+    recent_sync: Option<&crate::recent_stickers::RecentStickerSyncCtx>,
 ) {
     if msgs.is_empty() {
         return;
@@ -44709,6 +44932,9 @@ async fn persist_thread_messages_and_preview(
     }
     if !batch.is_empty() {
         log_db_err(db.upsert_messages_batch(&batch), "persist_thread_messages_batch");
+        if let Some(rctx) = recent_sync {
+            crate::recent_stickers::sync_recent_stickers_from_messages(rctx, &batch);
+        }
         if let Some(ps) = pending_seen {
             flush_pending_seen_for_messages(db, ps, client.uid(), &batch);
         }

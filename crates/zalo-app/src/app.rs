@@ -1718,6 +1718,17 @@ impl ZaloApp {
                     if st.id > 0 {
                         self.state.requested_sticker_ids.remove(&st.id);
                         self.state.failed_sticker_ids.remove(&st.id);
+                        if let Some(entry) = self
+                            .state
+                            .recent_stickers
+                            .iter_mut()
+                            .find(|item| item.id == st.id)
+                        {
+                            let keep_anim = entry.total_frames > 1 && st.total_frames <= 1;
+                            if !keep_anim && !crate::state::best_sticker_detail_url(&st).is_empty() {
+                                *entry = st.clone();
+                            }
+                        }
                         self.state.sticker_details_cache.insert(st.id, st);
                     }
                 }

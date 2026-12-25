@@ -4,6 +4,7 @@ pub mod e2ee_service;
 pub mod i18n;
 pub mod mobile_sync;
 pub mod platform;
+pub mod recent_stickers;
 pub mod runtime;
 pub mod state;
 pub mod sticker_maker;

@@ -5518,8 +5518,35 @@ pub struct PersonalizedStickerPacks {
     pub version: i64,
     #[serde(default, deserialize_with = "de_vec_i64_lenient")]
     pub sticker_cates: Vec<i64>,
+    #[serde(default, alias = "removeSticker", alias = "remove_sticker")]
+    pub remove_sticker: Vec<serde_json::Value>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl PersonalizedStickerPacks {
+    /// Extracts positive removed/blacklisted sticker IDs from `removeSticker`.
+    pub fn removed_sticker_ids(&self) -> HashSet<i64> {
+        let mut out = HashSet::new();
+        for entry in &self.remove_sticker {
+            let val = if let Some(obj) = entry.as_object() {
+                obj.get("sticker_id")
+                    .or_else(|| obj.get("stickerId"))
+                    .or_else(|| obj.get("id"))
+            } else {
+                Some(entry)
+            };
+            if let Some(id) = val.and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+            }) && id > 0
+            {
+                out.insert(id);
+            }
+        }
+        out
+    }
 }
 
 /// Group or conversation notice/board topic item from `/api/board/list`.
@@ -9113,5 +9140,32 @@ mod tests {
         let root = extract_biz_profile_from_pkg_json(r#"{"website":"https://zalo.me"}"#)
             .expect("root biz profile");
         assert_eq!(root.website, "https://zalo.me");
+    }
+
+    #[test]
+    fn personalized_sticker_packs_extracts_removed_ids() {
+        let packs: PersonalizedStickerPacks = serde_json::from_value(serde_json::json!({
+            "version": 12,
+            "sticker_cates": [10, 20],
+            "removeSticker": [
+                { "sticker_id": 101 },
+                { "stickerId": "202" },
+                303,
+                { "id": "404" },
+                0,
+                -5,
+                "not_a_number",
+                null
+            ]
+        }))
+        .unwrap();
+        let removed = packs.removed_sticker_ids();
+        assert_eq!(removed.len(), 4);
+        assert!(removed.contains(&101));
+        assert!(removed.contains(&202));
+        assert!(removed.contains(&303));
+        assert!(removed.contains(&404));
+        assert!(!removed.contains(&0));
+        assert!(!removed.contains(&-5));
     }
 }
