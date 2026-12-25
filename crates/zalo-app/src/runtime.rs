@@ -641,6 +641,7 @@ fn is_voip_terminal_action(act: &str) -> bool {
             | "missed"
             | "busy"
             | "timeout"
+            | "finish"
             | "group_end"
             | "group_ended"
             | "group_end_call"
@@ -650,6 +651,30 @@ fn is_voip_terminal_action(act: &str) -> bool {
             | "group_reject"
             | "group_rejected"
             | "group_timeout"
+            | "group_finish"
+    )
+}
+
+fn is_voip_single_member_group_terminal(act: &str) -> bool {
+    matches!(
+        act,
+        "reject"
+            | "rejected"
+            | "decline"
+            | "declined"
+            | "busy"
+            | "miss"
+            | "missed"
+            | "timeout"
+            | "cancel"
+            | "cancelled"
+            | "canceled"
+            | "group_reject"
+            | "group_rejected"
+            | "group_timeout"
+            | "group_cancel"
+            | "group_cancelled"
+            | "group_canceled"
     )
 }
 
@@ -659,10 +684,12 @@ fn is_voip_ringback_action(act: &str) -> bool {
         "ring"
             | "ringing"
             | "ring_ring"
+            | "ringring"
             | "ringback"
             | "group_ring"
             | "group_ringing"
             | "group_ring_ring"
+            | "group_ringring"
     )
 }
 
@@ -675,10 +702,6 @@ fn is_voip_answered_action(act: &str) -> bool {
             | "answered"
             | "connect"
             | "connected"
-            | "hold"
-            | "unhold"
-            | "resume"
-            | "resumed"
             | "group_accept"
             | "group_accepted"
             | "group_answer"
@@ -4840,6 +4863,7 @@ impl ActiveSession {
             .rebind_transport(self.client.clone(), self.ws.clone(), &uid);
         self.mobile_sync
             .rebind_transport(self.client.clone(), self.ws.clone(), &uid);
+        self.voip.rebind_client(self.client.clone());
     }
 }
 
@@ -10694,6 +10718,9 @@ async fn run_coordinator(
                     }
                     UiCommand::DismissIncomingCall => {
                         audio.stop_ringtone();
+                        if let Some(sess) = active.as_ref() {
+                            sess.voip.clear_pending_incoming();
+                        }
                     }
                     UiCommand::ReconnectWs => {
                         if let Some(sess) = active.as_mut() {
@@ -19545,7 +19572,7 @@ async fn handle_ws_event(
         }
         WsEvent::Closed { code, reason } => {
             audio.stop_ringtone();
-            if matches!(code, 1000 | 3000 | 3003) || sess.ws_intentional_stop.load(Ordering::Relaxed)
+            if matches!(code, 3000 | 3003) || sess.ws_intentional_stop.load(Ordering::Relaxed)
             {
                 sess.voip.shutdown();
             }
@@ -22561,9 +22588,13 @@ async fn handle_ws_event(
                             tracing::debug!(action = %action_lower, ts = detail_ts_ms, "Discarding stale VoipCall frame");
                         } else if is_terminal {
                             audio_bg.stop_ringtone();
-                            let _ = ev_tx_bg.send(AppEvent::VoipCallEnded {
-                                call_id: detail.call_id.clone().unwrap_or_default(),
-                            });
+                            if !(voip_bg.is_in_active_group_call()
+                                && is_voip_single_member_group_terminal(&action_lower))
+                            {
+                                let _ = ev_tx_bg.send(AppEvent::VoipCallEnded {
+                                    call_id: detail.call_id.clone().unwrap_or_default(),
+                                });
+                            }
                         } else {
                             let my_uid = client_bg.uid();
                             let is_ringback = is_voip_ringback_action(&action_lower);
@@ -22666,8 +22697,12 @@ async fn handle_ws_event(
                             voip_bg.handle_ws_voip_raw(&raw);
                             if is_terminal {
                                 audio_bg.stop_ringtone();
-                                let ended_cid = meta.call_id.unwrap_or_default();
-                                let _ = ev_tx_bg.send(AppEvent::VoipCallEnded { call_id: ended_cid });
+                                if !(voip_bg.is_in_active_group_call()
+                                    && is_voip_single_member_group_terminal(&act_lower))
+                                {
+                                    let ended_cid = meta.call_id.unwrap_or_default();
+                                    let _ = ev_tx_bg.send(AppEvent::VoipCallEnded { call_id: ended_cid });
+                                }
                             } else if is_answered {
                                 audio_bg.stop_ringtone();
                                 let answered_cid = meta.call_id.unwrap_or_default();
@@ -35819,7 +35854,18 @@ async fn handle_authenticated_cmd(
                         "callId": cid,
                     });
                     match action {
-                        CallSignalingAction::Ring => client.send_call_ring(gid, &cid).await.map(|_| ()),
+                        CallSignalingAction::Ring => client
+                            .send_voip_ipc_signal(
+                                12439,
+                                &serde_json::json!({
+                                    "groupId": gid,
+                                    "callId": cid,
+                                    "hostCall": uid,
+                                    "status": 0,
+                                }),
+                            )
+                            .await
+                            .map(|_| ()),
                         CallSignalingAction::End => client.end_group_call(&payload).await.map(|_| ()),
                         CallSignalingAction::Cancel => Ok(()),
                     }

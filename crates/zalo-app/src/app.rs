@@ -4364,11 +4364,16 @@ impl ZaloApp {
                     if in_call {
                         if !camera_enabled {
                             self.state.voip.local_video_frame = None;
+                            self.state.voip.local_video_rev =
+                                self.state.voip.local_video_rev.wrapping_add(1);
                             self.state.voip.video_frame_rev =
                                 self.state.voip.video_frame_rev.wrapping_add(1);
                         }
                         if !remote_camera_enabled {
                             self.state.voip.remote_video_frame = None;
+                            self.state.voip.remote_group_frames.clear();
+                            self.state.voip.remote_video_rev =
+                                self.state.voip.remote_video_rev.wrapping_add(1);
                             self.state.voip.video_frame_rev =
                                 self.state.voip.video_frame_rev.wrapping_add(1);
                         }
@@ -4384,6 +4389,11 @@ impl ZaloApp {
                         self.state.voip.remote_audio_level = 0.0;
                         self.state.voip.local_video_frame = None;
                         self.state.voip.remote_video_frame = None;
+                        self.state.voip.remote_group_frames.clear();
+                        self.state.voip.local_video_rev =
+                            self.state.voip.local_video_rev.wrapping_add(1);
+                        self.state.voip.remote_video_rev =
+                            self.state.voip.remote_video_rev.wrapping_add(1);
                         self.state.voip.video_frame_rev =
                             self.state.voip.video_frame_rev.wrapping_add(1);
                         ui::call_view::clear_call_textures(ctx);
@@ -4392,20 +4402,49 @@ impl ZaloApp {
                 }
                 AppEvent::VoipVideoFrame {
                     is_local,
+                    ssrc,
                     width,
                     height,
                     rgba,
                 } => {
                     if self.state.voip.in_call {
                         if is_local {
-                            self.state.voip.local_video_frame = Some((width, height, rgba));
-                        } else {
+                            if self.state.voip.camera_enabled {
+                                self.state.voip.local_video_frame = Some((width, height, rgba));
+                                self.state.voip.local_video_rev =
+                                    self.state.voip.local_video_rev.wrapping_add(1);
+                                self.state.voip.video_frame_rev =
+                                    self.state.voip.video_frame_rev.wrapping_add(1);
+                                ctx.request_repaint();
+                            }
+                        } else if self.state.voip.remote_camera_enabled {
+                            if self.state.voip.is_group && ssrc != 0 {
+                                self.state
+                                    .voip
+                                    .remote_group_frames
+                                    .insert(ssrc, (width, height, rgba.clone()));
+                            }
                             self.state.voip.remote_video_frame = Some((width, height, rgba));
+                            self.state.voip.remote_video_rev =
+                                self.state.voip.remote_video_rev.wrapping_add(1);
+                            self.state.voip.video_frame_rev =
+                                self.state.voip.video_frame_rev.wrapping_add(1);
+                            ctx.request_repaint();
                         }
-                        self.state.voip.video_frame_rev =
-                            self.state.voip.video_frame_rev.wrapping_add(1);
-                        ctx.request_repaint();
                     }
+                }
+                AppEvent::VoipRemoteVideoRemoved { ssrc } => {
+                    self.state.voip.remote_group_frames.remove(&ssrc);
+                    if self.state.voip.remote_group_frames.is_empty()
+                        && !self.state.voip.remote_camera_enabled
+                    {
+                        self.state.voip.remote_video_frame = None;
+                    }
+                    self.state.voip.remote_video_rev =
+                        self.state.voip.remote_video_rev.wrapping_add(1);
+                    self.state.voip.video_frame_rev =
+                        self.state.voip.video_frame_rev.wrapping_add(1);
+                    ctx.request_repaint();
                 }
                 AppEvent::VoipAudioLevels {
                     local_level,

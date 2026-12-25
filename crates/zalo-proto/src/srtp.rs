@@ -256,6 +256,7 @@ struct SsrcRocState {
     initialized: bool,
     s_l: u16,
     roc: u32,
+    replay_mask: u64,
 }
 
 impl SsrcRocState {
@@ -276,21 +277,53 @@ impl SsrcRocState {
         }
     }
 
-    fn update(&mut self, seq: u16, v: u32) {
+    fn check_replay(&self, index_48: u64) -> Result<()> {
+        if !self.initialized {
+            return Ok(());
+        }
+        let max_idx = (u64::from(self.roc) << 16) | u64::from(self.s_l);
+        if index_48 > max_idx {
+            return Ok(());
+        }
+        let delta = max_idx - index_48;
+        if delta >= 64 {
+            return Err(ZaloError::Crypto("SRTP packet too old (replay window)".into()));
+        }
+        if (self.replay_mask & (1u64 << delta)) != 0 {
+            return Err(ZaloError::Crypto("SRTP duplicate packet (replay)".into()));
+        }
+        Ok(())
+    }
+
+    fn record_replay(&mut self, seq: u16, roc: u32, index_48: u64) {
         if !self.initialized {
             self.initialized = true;
             self.s_l = seq;
-            self.roc = v;
+            self.roc = roc;
+            self.replay_mask = 1;
             return;
         }
-        if v == self.roc {
-            if seq > self.s_l {
-                self.s_l = seq;
-            }
-        } else if v == self.roc.wrapping_add(1) {
-            self.roc = v;
+        let max_idx = (u64::from(self.roc) << 16) | u64::from(self.s_l);
+        if index_48 > max_idx {
+            let shift = index_48 - max_idx;
+            self.replay_mask = if shift >= 64 {
+                1
+            } else {
+                (self.replay_mask << shift) | 1
+            };
+            self.roc = roc;
             self.s_l = seq;
+        } else {
+            let delta = max_idx - index_48;
+            if delta < 64 {
+                self.replay_mask |= 1u64 << delta;
+            }
         }
+    }
+
+    fn update(&mut self, seq: u16, v: u32) {
+        let index_48 = (u64::from(v) << 16) | u64::from(seq);
+        self.record_replay(seq, v, index_48);
     }
 }
 
@@ -302,6 +335,9 @@ pub struct SrtpContext {
     tx_roc: HashMap<u32, SsrcRocState>,
     rx_roc: HashMap<u32, SsrcRocState>,
     tx_srtcp_index: u32,
+    rx_srtcp_init: bool,
+    rx_srtcp_max_idx: u32,
+    rx_srtcp_replay_mask: u64,
 }
 
 impl SrtpContext {
@@ -314,6 +350,9 @@ impl SrtpContext {
             tx_roc: HashMap::new(),
             rx_roc: HashMap::new(),
             tx_srtcp_index: 0,
+            rx_srtcp_init: false,
+            rx_srtcp_max_idx: 0,
+            rx_srtcp_replay_mask: 0,
         }
     }
 
@@ -427,6 +466,13 @@ impl SrtpContext {
         } else {
             self.rx_roc.get(&ssrc).copied().unwrap_or_default().estimate(seq)
         };
+        let index_48 = (u64::from(roc) << 16) | u64::from(seq);
+
+        if !self.config.no_seq
+            && let Some(state) = self.rx_roc.get(&ssrc)
+        {
+            state.check_replay(index_48)?;
+        }
 
         if tag_len > 0 {
             let mut mac = <HmacSha1 as Mac>::new_from_slice(&self.keys.rtp_auth_key)
@@ -438,10 +484,9 @@ impl SrtpContext {
         }
 
         if !self.config.no_seq {
-            self.rx_roc.entry(ssrc).or_default().update(seq, roc);
+            self.rx_roc.entry(ssrc).or_default().record_replay(seq, roc, index_48);
         }
 
-        let index_48 = (u64::from(roc) << 16) | u64::from(seq);
         apply_aes_cm(
             &self.keys.rtp_enc_key,
             &self.keys.rtp_salt_key,
@@ -472,13 +517,17 @@ impl SrtpContext {
             )));
         }
 
-        let ssrc = u32::from_be_bytes([rtcp[4], rtcp[5], rtcp[6], rtcp[7]]);
+        let saved_ssrc = [rtcp[4], rtcp[5], rtcp[6], rtcp[7]];
         let idx = self.tx_srtcp_index & 0x7fff_ffff;
         self.tx_srtcp_index = self.tx_srtcp_index.wrapping_add(1) & 0x7fff_ffff;
 
         let tag_len = self.config.mode.rtcp_tag_len();
         let mut buf = Vec::with_capacity(rtcp.len() + 4 + tag_len);
         buf.extend_from_slice(rtcp);
+        if self.config.no_ssrc {
+            buf[4..8].fill(0);
+        }
+        let ssrc = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
 
         apply_aes_cm(
             &self.keys.rtcp_enc_key,
@@ -495,6 +544,10 @@ impl SrtpContext {
             mac.update(&buf);
             let tag = mac.finalize().into_bytes();
             buf.extend_from_slice(&tag[..tag_len]);
+        }
+
+        if self.config.no_ssrc {
+            buf[4..8].copy_from_slice(&saved_ssrc);
         }
 
         Ok(buf)
@@ -516,28 +569,61 @@ impl SrtpContext {
         }
 
         let auth_end = srtcp.len() - tag_len;
-        let auth_portion = &srtcp[..auth_end];
+        let mut auth_buf = srtcp[..auth_end].to_vec();
+        let saved_ssrc = [auth_buf[4], auth_buf[5], auth_buf[6], auth_buf[7]];
+        if self.config.no_ssrc {
+            auth_buf[4..8].fill(0);
+        }
         let tag = &srtcp[auth_end..];
 
-        if tag_len > 0 {
-            let mut mac = <HmacSha1 as Mac>::new_from_slice(&self.keys.rtcp_auth_key)
-                .map_err(|e| ZaloError::Crypto(format!("SRTCP HMAC-SHA1 key error: {e}")))?;
-            mac.update(auth_portion);
-            mac.verify_truncated_left(tag)
-                .map_err(|_| ZaloError::Crypto("SRTCP authentication tag mismatch".into()))?;
-        }
-
-        let trailer_start = auth_portion.len() - 4;
+        let trailer_start = auth_buf.len() - 4;
         let trailer = u32::from_be_bytes([
-            auth_portion[trailer_start],
-            auth_portion[trailer_start + 1],
-            auth_portion[trailer_start + 2],
-            auth_portion[trailer_start + 3],
+            auth_buf[trailer_start],
+            auth_buf[trailer_start + 1],
+            auth_buf[trailer_start + 2],
+            auth_buf[trailer_start + 3],
         ]);
         let encrypted = (trailer & 0x8000_0000) != 0;
         let idx = trailer & 0x7fff_ffff;
 
-        let mut plain = auth_portion[..trailer_start].to_vec();
+        if self.rx_srtcp_init && idx <= self.rx_srtcp_max_idx {
+            let delta = self.rx_srtcp_max_idx - idx;
+            if delta >= 64 {
+                return Err(ZaloError::Crypto("SRTCP packet too old (replay window)".into()));
+            }
+            if (self.rx_srtcp_replay_mask & (1u64 << delta)) != 0 {
+                return Err(ZaloError::Crypto("SRTCP duplicate packet (replay)".into()));
+            }
+        }
+
+        if tag_len > 0 {
+            let mut mac = <HmacSha1 as Mac>::new_from_slice(&self.keys.rtcp_auth_key)
+                .map_err(|e| ZaloError::Crypto(format!("SRTCP HMAC-SHA1 key error: {e}")))?;
+            mac.update(&auth_buf);
+            mac.verify_truncated_left(tag)
+                .map_err(|_| ZaloError::Crypto("SRTCP authentication tag mismatch".into()))?;
+        }
+
+        if !self.rx_srtcp_init {
+            self.rx_srtcp_init = true;
+            self.rx_srtcp_max_idx = idx;
+            self.rx_srtcp_replay_mask = 1;
+        } else if idx > self.rx_srtcp_max_idx {
+            let shift = idx - self.rx_srtcp_max_idx;
+            self.rx_srtcp_replay_mask = if shift >= 64 {
+                1
+            } else {
+                (self.rx_srtcp_replay_mask << shift) | 1
+            };
+            self.rx_srtcp_max_idx = idx;
+        } else {
+            let delta = self.rx_srtcp_max_idx - idx;
+            if delta < 64 {
+                self.rx_srtcp_replay_mask |= 1u64 << delta;
+            }
+        }
+
+        let mut plain = auth_buf[..trailer_start].to_vec();
         if encrypted {
             let ssrc = u32::from_be_bytes([plain[4], plain[5], plain[6], plain[7]]);
             apply_aes_cm(
@@ -547,6 +633,10 @@ impl SrtpContext {
                 u64::from(idx),
                 &mut plain[8..],
             );
+        }
+
+        if self.config.no_ssrc {
+            plain[4..8].copy_from_slice(&saved_ssrc);
         }
 
         Ok(plain)
@@ -819,5 +909,57 @@ mod tests {
         assert_eq!(SrtpMode::from_i32(2), SrtpMode::AesCm128HmacSha1_32);
         assert_eq!(SrtpMode::from_i32(3), SrtpMode::AesCm128NullAuth);
         assert_eq!(SrtpMode::from_i32(99), SrtpMode::Disabled);
+    }
+
+    #[test]
+    fn srtp_and_srtcp_anti_replay_and_rtcp_no_ssrc() {
+        let cfg = test_config(SrtpMode::AesCm128HmacSha1_80, true, false, false);
+        let mut tx = SrtpContext::new(cfg.clone());
+        let mut rx = SrtpContext::new(cfg);
+        let ssrc = 0x2233_4455;
+
+        let mut pkts = Vec::new();
+        for seq in 10u16..80u16 {
+            pkts.push(tx.protect_rtp(&sample_rtp(seq, ssrc, &[seq as u8; 8])).unwrap());
+        }
+        // Tampered packet for seq=79 must fail auth without poisoning seq=79 in replay window.
+        let mut bad = pkts[69].clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 0xff;
+        assert!(rx.unprotect_rtp(&bad).is_err());
+
+        // Accept valid seq=79, then reject duplicate seq=79.
+        assert!(rx.unprotect_rtp(&pkts[69]).is_ok());
+        assert!(rx.unprotect_rtp(&pkts[69]).is_err());
+        // Out-of-order seq=60 is inside 64-packet window -> accepted once.
+        assert!(rx.unprotect_rtp(&pkts[50]).is_ok());
+        assert!(rx.unprotect_rtp(&pkts[50]).is_err());
+        // Too-old seq=10 (delta 69 >= 64) -> rejected.
+        assert!(rx.unprotect_rtp(&pkts[0]).is_err());
+
+        // SRTCP anti-replay window.
+        let mut rtcp_pkts = Vec::new();
+        for i in 0u8..70 {
+            rtcp_pkts.push(tx.protect_rtcp(&sample_rtcp(ssrc, &[i; 16])).unwrap());
+        }
+        let mut bad_rtcp = rtcp_pkts[69].clone();
+        let rlast = bad_rtcp.len() - 1;
+        bad_rtcp[rlast] ^= 0x0f;
+        assert!(rx.unprotect_rtcp(&bad_rtcp).is_err());
+        assert!(rx.unprotect_rtcp(&rtcp_pkts[69]).is_ok());
+        assert!(rx.unprotect_rtcp(&rtcp_pkts[69]).is_err());
+        assert!(rx.unprotect_rtcp(&rtcp_pkts[50]).is_ok());
+        assert!(rx.unprotect_rtcp(&rtcp_pkts[0]).is_err());
+
+        // RTCP with no_ssrc=true tolerates SFU rewriting bytes [4..8].
+        let ns_cfg = test_config(SrtpMode::AesCm128HmacSha1_80, true, false, true);
+        let mut ns_tx = SrtpContext::new(ns_cfg.clone());
+        let mut ns_rx = SrtpContext::new(ns_cfg);
+        let orig_rtcp = sample_rtcp(0x1122_3344, &[0x42; 20]);
+        let mut srtcp = ns_tx.protect_rtcp(&orig_rtcp).unwrap();
+        srtcp[4..8].copy_from_slice(&0xdead_beefu32.to_be_bytes());
+        let dec = ns_rx.unprotect_rtcp(&srtcp).unwrap();
+        assert_eq!(&dec[4..8], &0xdead_beefu32.to_be_bytes());
+        assert_eq!(&dec[8..], &orig_rtcp[8..]);
     }
 }

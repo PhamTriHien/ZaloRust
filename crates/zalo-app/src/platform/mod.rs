@@ -2613,6 +2613,53 @@ pub fn prepare_named_temp_file_for_shell(
     Ok(out_path)
 }
 
+/// Rotates a packed RGBA8 image clockwise by `0`, `90`, `180`, or `270` degrees.
+pub fn rotate_rgba(width: u32, height: u32, rgba: Vec<u8>, rotation_deg: u16) -> (u32, u32, Vec<u8>) {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || rgba.len() < w.saturating_mul(h).saturating_mul(4) {
+        return (width, height, rgba);
+    }
+    match rotation_deg {
+        90 => {
+            let mut out = vec![0u8; w * h * 4];
+            for y in 0..h {
+                let dx = h - 1 - y;
+                for x in 0..w {
+                    let src = (y * w + x) * 4;
+                    let dst = (x * h + dx) * 4;
+                    out[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+                }
+            }
+            (height, width, out)
+        }
+        180 => {
+            let mut out = vec![0u8; w * h * 4];
+            for y in 0..h {
+                let dy = h - 1 - y;
+                for x in 0..w {
+                    let src = (y * w + x) * 4;
+                    let dst = (dy * w + (w - 1 - x)) * 4;
+                    out[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+                }
+            }
+            (width, height, out)
+        }
+        270 => {
+            let mut out = vec![0u8; w * h * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let src = (y * w + x) * 4;
+                    let dst = ((w - 1 - x) * h + y) * 4;
+                    out[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+                }
+            }
+            (height, width, out)
+        }
+        _ => (width, height, rgba),
+    }
+}
+
 /// Computes aspect-preserving even dimensions that fit within `max_w x max_h`.
 pub fn fit_voip_encode_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     let limit_w = (max_w & !1).max(2);
@@ -3068,6 +3115,8 @@ pub mod media_win {
 
         pub fn set_bitrate(&mut self, _bitrate: u32) {}
 
+        pub fn flush(&mut self) {}
+
         pub fn encode_nv12(
             &mut self,
             _nv12: &[u8],
@@ -3097,11 +3146,20 @@ pub mod media_win {
             &mut self,
             _annex_b: &[u8],
         ) -> anyhow::Result<Option<(u32, u32, Vec<u8>)>> {
+            self.decode_annex_b_with_pts(_annex_b, None)
+        }
+
+        pub fn decode_annex_b_with_pts(
+            &mut self,
+            _annex_b: &[u8],
+            _pts_100ns: Option<i64>,
+        ) -> anyhow::Result<Option<(u32, u32, Vec<u8>)>> {
             Err(anyhow::anyhow!(
                 "Bộ giải mã H.264 Media Foundation hiện chỉ hỗ trợ trên Windows."
             ))
         }
     }
+    pub use super::rotate_rgba;
 }
 
 #[cfg(not(windows))]
@@ -4382,5 +4440,33 @@ mod tests {
         assert!(rtf.contains(r"\tab "));
         assert!(rtf.contains(r"\u224?"));
         assert_eq!(decode_rtf_plain_text(&rtf), input);
+    }
+
+    #[test]
+    fn rotate_rgba_handles_all_cardinal_angles() {
+        // 2x3 image: pixels labeled 0..6 in row-major order.
+        let src: Vec<u8> = (0u8..6).flat_map(|i| [i, 0, 0, 255]).collect();
+        let px = |buf: &[u8], w: u32, x: u32, y: u32| buf[((y * w + x) * 4) as usize];
+
+        let (w0, h0, r0) = rotate_rgba(2, 3, src.clone(), 0);
+        assert_eq!((w0, h0), (2, 3));
+        assert_eq!(r0, src);
+
+        let (w90, h90, r90) = rotate_rgba(2, 3, src.clone(), 90);
+        assert_eq!((w90, h90), (3, 2));
+        assert_eq!(px(&r90, w90, 0, 0), 4);
+        assert_eq!(px(&r90, w90, 2, 0), 0);
+        assert_eq!(px(&r90, w90, 2, 1), 1);
+
+        let (w180, h180, r180) = rotate_rgba(2, 3, src.clone(), 180);
+        assert_eq!((w180, h180), (2, 3));
+        assert_eq!(px(&r180, w180, 0, 0), 5);
+        assert_eq!(px(&r180, w180, 1, 2), 0);
+
+        let (w270, h270, r270) = rotate_rgba(2, 3, src, 270);
+        assert_eq!((w270, h270), (3, 2));
+        assert_eq!(px(&r270, w270, 0, 0), 1);
+        assert_eq!(px(&r270, w270, 0, 1), 0);
+        assert_eq!(px(&r270, w270, 2, 1), 4);
     }
 }

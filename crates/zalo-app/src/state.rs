@@ -1251,6 +1251,7 @@ pub enum VoipCallPhase {
     OutgoingDialing,
     OutgoingRinging,
     Connecting,
+    Reconnecting,
     Active,
 }
 
@@ -1276,6 +1277,9 @@ pub struct VoipUiState {
     pub remote_audio_level: f32,
     pub local_video_frame: Option<(u32, u32, Vec<u8>)>,
     pub remote_video_frame: Option<(u32, u32, Vec<u8>)>,
+    pub remote_group_frames: HashMap<u32, (u32, u32, Vec<u8>)>,
+    pub local_video_rev: u64,
+    pub remote_video_rev: u64,
     pub video_frame_rev: u64,
 }
 
@@ -5809,9 +5813,13 @@ pub enum AppEvent {
     },
     VoipVideoFrame {
         is_local: bool,
+        ssrc: u32,
         width: u32,
         height: u32,
         rgba: Vec<u8>,
+    },
+    VoipRemoteVideoRemoved {
+        ssrc: u32,
     },
     VoipAudioLevels {
         local_level: f32,
@@ -10927,6 +10935,9 @@ mod tests {
             remote_audio_level: 0.6,
             local_video_frame: Some((2, 2, vec![1; 16])),
             remote_video_frame: Some((2, 2, vec![2; 16])),
+            remote_group_frames: HashMap::new(),
+            local_video_rev: 0,
+            remote_video_rev: 0,
             video_frame_rev: 9,
         };
         st.e2ee = E2eeUiState {

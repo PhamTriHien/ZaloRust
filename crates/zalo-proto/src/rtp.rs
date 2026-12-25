@@ -363,11 +363,103 @@ pub fn build_compound_rtcp(packets: &[&[u8]]) -> Vec<u8> {
     out
 }
 
+pub const RTP_EXT_ONE_BYTE_PROFILE: u16 = 0xbede;
+pub const RTP_EXT_TWO_BYTE_PROFILE: u16 = 0x1000;
+pub const RTP_EXT_ABS_SEND_TIME_ID: u8 = 3;
+pub const RTP_EXT_VIDEO_ORIENTATION_ID: u8 = 5;
+
+/// Computes the 24-bit `6.18` fixed-point absolute send time extension value (`ID = 3`).
+pub fn compute_abs_send_time_24(elapsed_nanos: u128) -> u32 {
+    (((elapsed_nanos << 18) / 1_000_000_000u128) as u32) & 0x00ff_ffff
+}
+
+/// Encodes RFC 5285 one-byte RTP header extensions for `abs-send-time` (`ID = 3`)
+/// and optional CVO rotation (`ID = 5`), zero-padded to a 4-byte boundary.
+pub fn encode_one_byte_video_extensions(abs_send_time_24: u32, cvo_byte: Option<u8>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8);
+    let ast = abs_send_time_24 & 0x00ff_ffff;
+    out.push((RTP_EXT_ABS_SEND_TIME_ID << 4) | 2);
+    out.push(((ast >> 16) & 0xff) as u8);
+    out.push(((ast >> 8) & 0xff) as u8);
+    out.push((ast & 0xff) as u8);
+    if let Some(cvo) = cvo_byte {
+        out.push(RTP_EXT_VIDEO_ORIENTATION_ID << 4);
+        out.push(cvo);
+    }
+    while !out.len().is_multiple_of(4) {
+        out.push(0);
+    }
+    out
+}
+
+/// Parses CVO rotation (`urn:3gpp:video-orientation`, `ID = 5`) from RFC 5285 one-byte or two-byte RTP extensions.
+pub fn parse_rtp_video_rotation_deg(extension_profile: u16, extension_data: &[u8]) -> Option<u16> {
+    let mut pos = 0usize;
+    match extension_profile {
+        RTP_EXT_ONE_BYTE_PROFILE => {
+            while pos < extension_data.len() {
+                let hdr = extension_data[pos];
+                if hdr == 0 {
+                    pos += 1;
+                    continue;
+                }
+                let id = hdr >> 4;
+                if id == 15 {
+                    break;
+                }
+                let len = usize::from(hdr & 0x0f) + 1;
+                pos += 1;
+                if pos + len > extension_data.len() {
+                    break;
+                }
+                if id == RTP_EXT_VIDEO_ORIENTATION_ID && len >= 1 {
+                    return Some(match extension_data[pos] & 0x03 {
+                        1 => 90,
+                        2 => 180,
+                        3 => 270,
+                        _ => 0,
+                    });
+                }
+                pos += len;
+            }
+        }
+        RTP_EXT_TWO_BYTE_PROFILE => {
+            while pos < extension_data.len() {
+                let id = extension_data[pos];
+                if id == 0 {
+                    pos += 1;
+                    continue;
+                }
+                if pos + 2 > extension_data.len() {
+                    break;
+                }
+                let len = usize::from(extension_data[pos + 1]);
+                pos += 2;
+                if pos + len > extension_data.len() {
+                    break;
+                }
+                if id == RTP_EXT_VIDEO_ORIENTATION_ID && len >= 1 {
+                    return Some(match extension_data[pos] & 0x03 {
+                        1 => 90,
+                        2 => 180,
+                        3 => 270,
+                        _ => 0,
+                    });
+                }
+                pos += len;
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
 /// Decoded feedback fields extracted from an incoming (possibly compound) RTCP packet.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParsedRtcpFeedback {
     pub sr_sender_ssrc: Option<u32>,
     pub sr_ntp_mid32: Option<u32>,
+    pub sr_rtp_ts: Option<u32>,
     pub rr_fraction_lost: Option<u8>,
     pub nack_seqs: Vec<u16>,
     pub keyframe_requested: bool,
@@ -376,6 +468,11 @@ pub struct ParsedRtcpFeedback {
 
 /// Parses feedback metrics and control signals from an incoming (possibly compound) RTCP packet.
 pub fn parse_rtcp_feedback(rtcp: &[u8]) -> ParsedRtcpFeedback {
+    parse_rtcp_feedback_for_ssrc(rtcp, None)
+}
+
+/// Parses feedback metrics and control signals, filtering RR/NACK/PLI/FIR/REMB to `target_ssrc` when provided.
+pub fn parse_rtcp_feedback_for_ssrc(rtcp: &[u8], target_ssrc: Option<u32>) -> ParsedRtcpFeedback {
     let mut feedback = ParsedRtcpFeedback::default();
     let mut seen_nacks = HashSet::new();
     let mut offset = 0usize;
@@ -386,6 +483,7 @@ pub fn parse_rtcp_feedback(rtcp: &[u8]) -> ParsedRtcpFeedback {
         if version != 2 {
             break;
         }
+        let has_padding = (first & 0x20) != 0;
         let rc_or_fmt = first & 0x1f;
         let pt = rtcp[offset + 1];
         let words = u16::from_be_bytes([rtcp[offset + 2], rtcp[offset + 3]]) as usize;
@@ -401,20 +499,48 @@ pub fn parse_rtcp_feedback(rtcp: &[u8]) -> ParsedRtcpFeedback {
         let pkt = &rtcp[offset..end];
         offset = end;
 
+        let content_end = if has_padding && pkt_len > 4 {
+            let pad = usize::from(pkt[pkt_len - 1]);
+            if pad > 0 && pad <= pkt_len - 4 {
+                pkt_len - pad
+            } else {
+                pkt_len
+            }
+        } else {
+            pkt_len
+        };
+
         match pt {
-            200 if pkt_len >= 28 => {
+            200 if content_end >= 28 => {
                 feedback.sr_sender_ssrc =
                     Some(u32::from_be_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]));
                 let ntp_sec = u32::from_be_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
                 let ntp_frac = u32::from_be_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
                 feedback.sr_ntp_mid32 = Some(((ntp_sec & 0xffff) << 16) | (ntp_frac >> 16));
+                feedback.sr_rtp_ts =
+                    Some(u32::from_be_bytes([pkt[16], pkt[17], pkt[18], pkt[19]]));
             }
-            201 if rc_or_fmt >= 1 && pkt_len >= 32 => {
-                feedback.rr_fraction_lost = Some(pkt[12]);
+            201 if rc_or_fmt >= 1 && content_end >= 32 => {
+                for blk in 0..usize::from(rc_or_fmt) {
+                    let base = 8 + blk * 24;
+                    if base + 24 > content_end {
+                        break;
+                    }
+                    let source_ssrc =
+                        u32::from_be_bytes([pkt[base], pkt[base + 1], pkt[base + 2], pkt[base + 3]]);
+                    if target_ssrc.is_none_or(|s| source_ssrc == s) {
+                        feedback.rr_fraction_lost = Some(pkt[base + 4]);
+                        break;
+                    }
+                }
             }
-            205 if rc_or_fmt == 1 && pkt_len >= 16 => {
+            205 if rc_or_fmt == 1 && content_end >= 16 => {
+                let media_ssrc = u32::from_be_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+                if target_ssrc.is_some_and(|s| media_ssrc != s) {
+                    continue;
+                }
                 let mut pos = 12usize;
-                while pos + 4 <= pkt_len && feedback.nack_seqs.len() < 256 {
+                while pos + 4 <= content_end && feedback.nack_seqs.len() < 256 {
                     let pid = u16::from_be_bytes([pkt[pos], pkt[pos + 1]]);
                     let blp = u16::from_be_bytes([pkt[pos + 2], pkt[pos + 3]]);
                     pos += 4;
@@ -434,20 +560,57 @@ pub fn parse_rtcp_feedback(rtcp: &[u8]) -> ParsedRtcpFeedback {
                     }
                 }
             }
-            206 if rc_or_fmt == 1 || rc_or_fmt == 4 => {
-                feedback.keyframe_requested = true;
-            }
-            206 if rc_or_fmt == 15 && pkt_len >= 20 && &pkt[12..16] == b"REMB" => {
-                let b17 = pkt[17];
-                let b18 = pkt[18];
-                let b19 = pkt[19];
-                let exp = (b17 >> 2) & 0x3f;
-                let mant = (u64::from(b17 & 0x03) << 16) | (u64::from(b18) << 8) | u64::from(b19);
-                let mut bitrate = mant;
-                for _ in 0..exp {
-                    bitrate = bitrate.saturating_mul(2);
+            206 if rc_or_fmt == 1 && content_end >= 12 => {
+                let media_ssrc = u32::from_be_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+                if target_ssrc.is_none_or(|s| media_ssrc == s || media_ssrc == 0) {
+                    feedback.keyframe_requested = true;
                 }
-                feedback.remb_bitrate_bps = Some(bitrate);
+            }
+            206 if rc_or_fmt == 4 && content_end >= 12 => {
+                if content_end >= 20 {
+                    let mut pos = 12usize;
+                    while pos + 8 <= content_end {
+                        let fci_ssrc =
+                            u32::from_be_bytes([pkt[pos], pkt[pos + 1], pkt[pos + 2], pkt[pos + 3]]);
+                        if target_ssrc.is_none_or(|s| fci_ssrc == s || fci_ssrc == 0) {
+                            feedback.keyframe_requested = true;
+                            break;
+                        }
+                        pos += 8;
+                    }
+                } else {
+                    let media_ssrc = u32::from_be_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+                    if target_ssrc.is_none_or(|s| media_ssrc == s || media_ssrc == 0) {
+                        feedback.keyframe_requested = true;
+                    }
+                }
+            }
+            206 if rc_or_fmt == 15 && content_end >= 20 && &pkt[12..16] == b"REMB" => {
+                let num_ssrcs = usize::from(pkt[16]);
+                let accept = if let Some(s) = target_ssrc
+                    && num_ssrcs > 0
+                    && 20 + num_ssrcs * 4 <= content_end
+                {
+                    (0..num_ssrcs).any(|idx| {
+                        let b = 20 + idx * 4;
+                        u32::from_be_bytes([pkt[b], pkt[b + 1], pkt[b + 2], pkt[b + 3]]) == s
+                    })
+                } else {
+                    true
+                };
+                if accept {
+                    let b17 = pkt[17];
+                    let b18 = pkt[18];
+                    let b19 = pkt[19];
+                    let exp = (b17 >> 2) & 0x3f;
+                    let mant =
+                        (u64::from(b17 & 0x03) << 16) | (u64::from(b18) << 8) | u64::from(b19);
+                    let mut bitrate = mant;
+                    for _ in 0..exp {
+                        bitrate = bitrate.saturating_mul(2);
+                    }
+                    feedback.remb_bitrate_bps = Some(bitrate);
+                }
             }
             _ => {}
         }
@@ -623,6 +786,7 @@ pub fn packetize_h264_annex_b(annex_b: &[u8], max_rtp_payload: usize) -> Vec<(bo
         .into_iter()
         .filter(|nalu| !matches!(nalu[0] & 0x1f, 9 | 12))
         .collect();
+    let has_vcl = nalus.iter().any(|nalu| matches!(nalu[0] & 0x1f, 1..=5));
 
     let mut out = Vec::new();
     let total_nalus = nalus.len();
@@ -659,7 +823,7 @@ pub fn packetize_h264_annex_b(annex_b: &[u8], max_rtp_payload: usize) -> Vec<(bo
                     pkt.extend_from_slice(&(item.len() as u16).to_be_bytes());
                     pkt.extend_from_slice(item);
                 }
-                out.push((end == total_nalus, pkt));
+                out.push((has_vcl && end == total_nalus, pkt));
                 idx = end;
                 continue;
             }
@@ -667,7 +831,7 @@ pub fn packetize_h264_annex_b(annex_b: &[u8], max_rtp_payload: usize) -> Vec<(bo
 
         let is_last_nalu = idx + 1 == total_nalus;
         if nalu.len() <= mtu {
-            out.push((is_last_nalu, nalu.to_vec()));
+            out.push((has_vcl && is_last_nalu, nalu.to_vec()));
             idx += 1;
             continue;
         }
@@ -686,7 +850,7 @@ pub fn packetize_h264_annex_b(annex_b: &[u8], max_rtp_payload: usize) -> Vec<(bo
             pkt.push(fu_indicator);
             pkt.push(fu_header);
             pkt.extend_from_slice(chunk);
-            out.push((is_last_nalu && is_end, pkt));
+            out.push((has_vcl && is_last_nalu && is_end, pkt));
         }
 
         idx += 1;
@@ -813,7 +977,11 @@ impl H264Depacketizer {
             28 => {
                 self.decode_fu_a(payload);
             }
-            _ => {}
+            _ => {
+                if self.require_keyframe {
+                    self.mark_corrupted();
+                }
+            }
         }
 
         if !marker {
@@ -840,6 +1008,7 @@ impl H264Depacketizer {
         let corrupted = self.au_corrupted || self.in_fu;
         let has_idr = self.au_has_idr;
         let has_vcl = self.au_has_vcl;
+        let has_sps_pps = self.au_has_sps && self.au_has_pps;
         self.drop_fu();
         self.au_has_sps = false;
         self.au_has_pps = false;
@@ -865,7 +1034,7 @@ impl H264Depacketizer {
                 return None;
             }
             if self.awaiting_keyframe {
-                if !has_idr {
+                if !has_idr || !has_sps_pps {
                     self.au_buf.clear();
                     return None;
                 }
@@ -1070,6 +1239,7 @@ pub struct VideoReorderBuffer {
     rx_bytes_window: VecDeque<(Instant, usize)>,
     rx_window_bytes: u64,
     remb_bps: u64,
+    skip_timeout: Duration,
 }
 
 impl Default for VideoReorderBuffer {
@@ -1092,6 +1262,11 @@ impl VideoReorderBuffer {
 
     /// Creates an empty [`VideoReorderBuffer`] initialized with default REMB target bandwidth.
     pub fn new() -> Self {
+        Self::with_skip_timeout(Self::SKIP_TIMEOUT)
+    }
+
+    /// Creates a [`VideoReorderBuffer`] with a custom missing-packet skip timeout.
+    pub fn with_skip_timeout(skip_timeout: Duration) -> Self {
         Self {
             initialized: false,
             base_seq_ext: 0,
@@ -1107,6 +1282,7 @@ impl VideoReorderBuffer {
             rx_bytes_window: VecDeque::new(),
             rx_window_bytes: 0,
             remb_bps: Self::REMB_INIT_BPS,
+            skip_timeout,
         }
     }
 
@@ -1181,7 +1357,7 @@ impl VideoReorderBuffer {
             if self.buf.is_empty() {
                 break;
             }
-            let timed_out = now.duration_since(entry.first_missing_at) >= Self::SKIP_TIMEOUT;
+            let timed_out = now.duration_since(entry.first_missing_at) >= self.skip_timeout;
             let overflowed = self.buf.len() > Self::MAX_BUFFERED_PACKETS;
             if timed_out || overflowed {
                 self.skip_to_next_buffered(&mut out.ready_packets);
@@ -1255,7 +1431,13 @@ impl VideoReorderBuffer {
                     ((self.remb_bps * 112) / 100).min(self.remb_bps.saturating_add(100_000));
                 let ramped = ((self.remb_bps * 108) / 100).max(rx_bps.saturating_mul(115) / 100);
                 self.remb_bps = ramped.min(max_step).clamp(Self::REMB_MIN_BPS, Self::REMB_MAX_BPS);
-            } else if fraction_lost > 25 {
+            } else if fraction_lost <= 15 {
+                if fraction_lost >= 12 {
+                    self.remb_bps = (self.remb_bps * 96 / 100).max(Self::REMB_MIN_BPS);
+                }
+            } else if fraction_lost <= 25 {
+                self.remb_bps = (self.remb_bps * 92 / 100).max(Self::REMB_MIN_BPS);
+            } else {
                 self.remb_bps = (self.remb_bps * 85 / 100).max(Self::REMB_MIN_BPS);
             }
         }
@@ -1890,5 +2072,130 @@ mod tests {
         let wrap_seqs: Vec<u16> = drained.ready_packets.iter().map(|p| p.sequence_number).collect();
         assert_eq!(wrap_seqs, vec![65535, 0, 1]);
         assert_eq!(wrap_rb.take_rr_stats(tw + Duration::from_millis(10)).highest_seq_ext, 65537);
+    }
+
+    #[test]
+    fn rfc5285_video_extensions_and_cvo_rotation_roundtrip() {
+        let ast = compute_abs_send_time_24(1_500_000_000);
+        assert_eq!(ast, 393_216);
+
+        for (cvo_byte, expected_deg) in [(0u8, 0u16), (1, 90), (2, 180), (3, 270)] {
+            let ext_bytes = encode_one_byte_video_extensions(ast, Some(cvo_byte));
+            assert_eq!(ext_bytes.len() % 4, 0);
+            let pkt = RtpPacket {
+                version: 2,
+                padding: false,
+                extension: true,
+                marker: true,
+                payload_type: 97,
+                sequence_number: 10,
+                timestamp: 90_000,
+                ssrc: 0x1122_3344,
+                csrc: Vec::new(),
+                extension_profile: RTP_EXT_ONE_BYTE_PROFILE,
+                extension_data: ext_bytes,
+                payload: vec![0x65, 0xaa, 0xbb],
+            };
+            let parsed = RtpPacket::parse(&pkt.encode()).expect("parse rtp");
+            assert_eq!(
+                parse_rtp_video_rotation_deg(parsed.extension_profile, &parsed.extension_data),
+                Some(expected_deg)
+            );
+        }
+
+        // Two-byte RFC 5285 header extension (profile 0x1000) carrying CVO = 90 deg (ID=5, len=1, val=1).
+        let two_byte_ext = [RTP_EXT_VIDEO_ORIENTATION_ID, 1, 1, 0];
+        assert_eq!(parse_rtp_video_rotation_deg(RTP_EXT_TWO_BYTE_PROFILE, &two_byte_ext), Some(90));
+        assert_eq!(parse_rtp_video_rotation_deg(RTP_EXT_ONE_BYTE_PROFILE, &[0x32, 1, 2, 3]), None);
+    }
+
+    #[test]
+    fn rtcp_feedback_filters_ssrc_reads_sr_ts_and_strips_padding() {
+        let mut compound = Vec::new();
+        // SR (PT=200) from sender 0xaaaa_bbbb with ntp_sec=0x1234, ntp_frac=0x5678_0000, rtp_ts=90000.
+        let mut sr = vec![0x80, 200, 0x00, 0x06];
+        sr.extend_from_slice(&0xaaaa_bbbbu32.to_be_bytes());
+        sr.extend_from_slice(&0x0000_1234u32.to_be_bytes());
+        sr.extend_from_slice(&0x5678_0000u32.to_be_bytes());
+        sr.extend_from_slice(&90_000u32.to_be_bytes());
+        sr.extend_from_slice(&10u32.to_be_bytes());
+        sr.extend_from_slice(&1000u32.to_be_bytes());
+        compound.extend_from_slice(&sr);
+
+        // Multi-block RR (PT=201, RC=2): first block for 0x1111 (loss 50), second for 0x2222 (loss 7).
+        let mut rr = vec![0x82, 201, 0x00, 0x0d];
+        rr.extend_from_slice(&0x9999_8888u32.to_be_bytes());
+        rr.extend_from_slice(&0x1111_1111u32.to_be_bytes());
+        rr.push(50);
+        rr.extend_from_slice(&[0; 19]);
+        rr.extend_from_slice(&0x2222_2222u32.to_be_bytes());
+        rr.push(7);
+        rr.extend_from_slice(&[0; 19]);
+        compound.extend_from_slice(&rr);
+
+        // NACK targeting 0x1111_1111 (should be ignored when filtering for 0x2222_2222).
+        compound.extend_from_slice(&build_rtcp_nack(0x9999_8888, 0x1111_1111, &[42]));
+        // Padded PLI targeting 0x2222_2222 with 4 bytes padding.
+        let mut pli = build_rtcp_pli(0x9999_8888, 0x2222_2222);
+        pli[0] |= 0x20;
+        pli[3] = (u16::from(pli[3]) + 1) as u8;
+        pli.extend_from_slice(&[0, 0, 0, 4]);
+        compound.extend_from_slice(&pli);
+
+        let fb_2222 = parse_rtcp_feedback_for_ssrc(&compound, Some(0x2222_2222));
+        assert_eq!(fb_2222.sr_sender_ssrc, Some(0xaaaa_bbbb));
+        assert_eq!(fb_2222.sr_ntp_mid32, Some(0x1234_5678));
+        assert_eq!(fb_2222.sr_rtp_ts, Some(90_000));
+        assert_eq!(fb_2222.rr_fraction_lost, Some(7));
+        assert!(fb_2222.nack_seqs.is_empty());
+        assert!(fb_2222.keyframe_requested);
+
+        let fb_1111 = parse_rtcp_feedback_for_ssrc(&compound, Some(0x1111_1111));
+        assert_eq!(fb_1111.rr_fraction_lost, Some(50));
+        assert_eq!(fb_1111.nack_seqs, vec![42]);
+        assert!(!fb_1111.keyframe_requested);
+    }
+
+    #[test]
+    fn h264_packetize_marker_depacketizer_gate_and_skip_timeout_260ms() {
+        let param_only = [0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f, 0, 0, 0, 1, 0x68, 0xce, 0x38, 0x80];
+        let param_frags = packetize_h264_annex_b(&param_only, 1168);
+        assert!(!param_frags.is_empty());
+        assert!(param_frags.iter().all(|(marker, _)| !marker));
+
+        let mut depkt = H264Depacketizer::new_strict();
+        // IDR without SPS/PPS must remain gated.
+        assert!(depkt.push_rtp(&make_rtp(1, 9000, true, vec![0x65, 0x88, 0x84])).is_none());
+        // Unknown RFC 6184 NAL type (30) triggers corruption gate when strict.
+        depkt.push_rtp(&make_rtp(2, 12000, true, vec![30, 0x01, 0x02]));
+        // SPS + PPS + IDR clears gate and emits complete AU.
+        assert!(depkt.push_rtp(&make_rtp(3, 15000, false, vec![0x67, 0x42, 0xe0, 0x1f])).is_none());
+        assert!(depkt.push_rtp(&make_rtp(4, 15000, false, vec![0x68, 0xce, 0x38, 0x80])).is_none());
+        let idr = depkt.push_rtp(&make_rtp(5, 15000, true, vec![0x65, 0x88, 0x84]));
+        assert!(idr.is_some());
+
+        // Custom 260ms skip timeout does not skip at 200ms, skips at 260ms.
+        let t0 = Instant::now();
+        let mut rb = VideoReorderBuffer::with_skip_timeout(Duration::from_millis(260));
+        assert_eq!(rb.push(make_rtp(10, 9000, false, vec![1; 50]), t0).ready_packets.len(), 1);
+        assert!(rb.push(make_rtp(12, 9000, true, vec![3; 50]), t0).ready_packets.is_empty());
+        assert!(!rb.poll(t0 + Duration::from_millis(200)).unrecoverable_gap);
+        assert!(rb.poll(t0 + Duration::from_millis(260)).unrecoverable_gap);
+
+        // Mid-loss (12..=15 out of 255 ≈ 5%) gently damps instead of leaving dead zone.
+        let t_remb = t0 + Duration::from_millis(400);
+        let mut rb_loss = VideoReorderBuffer::with_skip_timeout(Duration::from_millis(260));
+        let mut seq = 1u16;
+        for _ in 0..88 {
+            let _ = rb_loss.push(make_rtp(seq, 9000, true, vec![1; 100]), t_remb);
+            seq = seq.wrapping_add(1);
+        }
+        // Drop 5 packets out of 93 (~14/255 fraction_lost).
+        seq = seq.wrapping_add(5);
+        let _ = rb_loss.push(make_rtp(seq, 12000, true, vec![1; 100]), t_remb);
+        let _ = rb_loss.poll(t_remb + Duration::from_millis(260));
+        let stats = rb_loss.take_rr_stats(t_remb + Duration::from_millis(300));
+        assert!(stats.fraction_lost >= 12 && stats.fraction_lost <= 15);
+        assert!(stats.remb_bps < 900_000);
     }
 }

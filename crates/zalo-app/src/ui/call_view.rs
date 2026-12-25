@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -15,9 +16,11 @@ use crate::ui::{avatar, icons::{self, IconKind}, motion};
 
 #[derive(Clone, Default)]
 struct CallVideoTextures {
-    last_rev: u64,
+    last_local_rev: u64,
+    last_remote_rev: u64,
     remote_tex: Option<TextureHandle>,
     local_tex: Option<TextureHandle>,
+    group_remote_tex: BTreeMap<u32, TextureHandle>,
 }
 
 fn textures_slot_id() -> Id {
@@ -53,32 +56,83 @@ fn sync_video_texture(
     }
 }
 
-fn ensure_call_textures(ctx: &egui::Context, state: &AppState) -> (Option<TextureHandle>, Option<TextureHandle>) {
+fn ensure_call_textures(
+    ctx: &egui::Context,
+    state: &AppState,
+) -> (Option<TextureHandle>, Option<TextureHandle>, Vec<(u32, TextureHandle)>) {
     let id = textures_slot_id();
     let mut cached = ctx
         .data(|d| d.get_temp::<CallVideoTextures>(id))
         .unwrap_or_default();
-    if cached.last_rev != state.voip.video_frame_rev {
-        let remote_frame = if state.voip.remote_camera_enabled || state.voip.remote_video_frame.is_some() {
-            state.voip.remote_video_frame.as_ref()
-        } else {
-            None
-        };
+    let mut dirty = false;
+    if cached.last_local_rev != state.voip.local_video_rev {
         let local_frame = if state.voip.camera_enabled {
             state.voip.local_video_frame.as_ref()
         } else {
             None
         };
-        sync_video_texture(ctx, "voip_remote_video", remote_frame, &mut cached.remote_tex);
         sync_video_texture(ctx, "voip_local_video", local_frame, &mut cached.local_tex);
-        cached.last_rev = state.voip.video_frame_rev;
+        cached.last_local_rev = state.voip.local_video_rev;
+        dirty = true;
+    }
+    if cached.last_remote_rev != state.voip.remote_video_rev {
+        let remote_frame = if state.voip.remote_camera_enabled {
+            state.voip.remote_video_frame.as_ref()
+        } else {
+            None
+        };
+        sync_video_texture(ctx, "voip_remote_video", remote_frame, &mut cached.remote_tex);
+        if state.voip.is_group && state.voip.remote_camera_enabled {
+            cached
+                .group_remote_tex
+                .retain(|ssrc, _| state.voip.remote_group_frames.contains_key(ssrc));
+            for (&ssrc, (w, h, rgba)) in &state.voip.remote_group_frames {
+                let expected = (*w as usize).saturating_mul(*h as usize).saturating_mul(4);
+                if *w == 0 || *h == 0 || rgba.len() != expected {
+                    continue;
+                }
+                let img = ColorImage::from_rgba_unmultiplied([*w as usize, *h as usize], rgba);
+                if let Some(tex) = cached.group_remote_tex.get_mut(&ssrc) {
+                    tex.set(img, TextureOptions::LINEAR);
+                } else {
+                    let tex = ctx.load_texture(
+                        format!("voip_remote_video_{ssrc}"),
+                        img,
+                        TextureOptions::LINEAR,
+                    );
+                    cached.group_remote_tex.insert(ssrc, tex);
+                }
+            }
+        } else {
+            cached.group_remote_tex.clear();
+        }
+        cached.last_remote_rev = state.voip.remote_video_rev;
+        dirty = true;
+    }
+    if dirty {
         ctx.data_mut(|d| d.insert_temp(id, cached.clone()));
     }
-    (cached.remote_tex, cached.local_tex)
+    let group_list: Vec<(u32, TextureHandle)> = cached
+        .group_remote_tex
+        .iter()
+        .take(4)
+        .map(|(&s, t)| (s, t.clone()))
+        .collect();
+    (cached.remote_tex, cached.local_tex, group_list)
+}
+
+fn is_call_unstable(state: &AppState) -> bool {
+    state.voip.status_text.trim() == "Kết nối không ổn định..."
 }
 
 fn format_call_status_or_timer(ctx: &egui::Context, state: &AppState, lang: &str) -> String {
+    if state.voip.phase == VoipCallPhase::Reconnecting {
+        return i18n::tr(lang, "Đang kết nối lại...").to_string();
+    }
     if state.voip.phase == VoipCallPhase::Active {
+        if is_call_unstable(state) {
+            return i18n::tr(lang, "Kết nối không ổn định...").to_string();
+        }
         ctx.request_repaint_after(Duration::from_secs(1));
         let secs = state
             .voip
@@ -94,6 +148,8 @@ fn format_call_status_or_timer(ctx: &egui::Context, state: &AppState, lang: &str
         "Đang đổ chuông..." => i18n::tr(lang, "Đang đổ chuông...").to_string(),
         "Đang kết nối..." => i18n::tr(lang, "Đang kết nối...").to_string(),
         "Đang kết nối cuộc gọi..." => i18n::tr(lang, "Đang kết nối cuộc gọi...").to_string(),
+        "Đang kết nối lại..." => i18n::tr(lang, "Đang kết nối lại...").to_string(),
+        "Kết nối không ổn định..." => i18n::tr(lang, "Kết nối không ổn định...").to_string(),
         "Đang trong cuộc gọi" => i18n::tr(lang, "Đang trong cuộc gọi").to_string(),
         _ => match state.voip.phase {
             VoipCallPhase::OutgoingDialing => {
@@ -105,6 +161,7 @@ fn format_call_status_or_timer(ctx: &egui::Context, state: &AppState, lang: &str
             }
             VoipCallPhase::OutgoingRinging => i18n::tr(lang, "Đang đổ chuông...").to_string(),
             VoipCallPhase::Connecting => i18n::tr(lang, "Đang kết nối...").to_string(),
+            VoipCallPhase::Reconnecting => i18n::tr(lang, "Đang kết nối lại...").to_string(),
             VoipCallPhase::Active | VoipCallPhase::Idle => {
                 i18n::tr(lang, "Đang trong cuộc gọi").to_string()
             }
@@ -226,7 +283,6 @@ pub fn draw_active_call_overlay(
         return;
     }
 
-    let (remote_tex, local_tex) = ensure_call_textures(ctx, state);
     let lang = state.settings.ui_language.clone();
     let status_or_timer = format_call_status_or_timer(ctx, state, &lang);
     let display_name = {
@@ -253,6 +309,7 @@ pub fn draw_active_call_overlay(
             &status_or_timer,
         );
     } else {
+        let (remote_tex, local_tex, group_remote_tex) = ensure_call_textures(ctx, state);
         draw_expanded_window(
             ctx,
             state,
@@ -263,6 +320,7 @@ pub fn draw_active_call_overlay(
             &status_or_timer,
             remote_tex.as_ref(),
             local_tex.as_ref(),
+            &group_remote_tex,
         );
     }
 }
@@ -300,7 +358,14 @@ fn draw_minimized_pill(
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                        ui.painter().circle_filled(dot_rect.center(), 4.5, pal.online_green);
+                        let dot_color = if state.voip.phase == VoipCallPhase::Active
+                            && !is_call_unstable(state)
+                        {
+                            pal.online_green
+                        } else {
+                            pal.pin_amber
+                        };
+                        ui.painter().circle_filled(dot_rect.center(), 4.5, dot_color);
 
                         ui.scope(|ui| {
                             ui.set_max_width(180.0);
@@ -389,6 +454,7 @@ fn draw_expanded_window(
     status_or_timer: &str,
     remote_tex: Option<&TextureHandle>,
     local_tex: Option<&TextureHandle>,
+    group_remote_tex: &[(u32, TextureHandle)],
 ) {
     let vp = ctx.content_rect();
     let is_video_layout =
@@ -416,8 +482,10 @@ fn draw_expanded_window(
     let camera_enabled = state.voip.camera_enabled;
     let local_mic_level = state.voip.local_mic_level.clamp(0.0, 1.0);
     let remote_audio_level = state.voip.remote_audio_level.clamp(0.0, 1.0);
-    let show_remote_video =
-        remote_tex.is_some() && (state.voip.remote_camera_enabled || state.voip.remote_video_frame.is_some());
+    let single_remote_tex = remote_tex.or_else(|| group_remote_tex.first().map(|(_, t)| t));
+    let show_group_grid =
+        state.voip.is_group && state.voip.remote_camera_enabled && group_remote_tex.len() > 1;
+    let show_remote_video = single_remote_tex.is_some() && state.voip.remote_camera_enabled;
 
     if remote_audio_level > 0.02 || local_mic_level > 0.02 {
         ctx.request_repaint_after(Duration::from_millis(80));
@@ -482,7 +550,9 @@ fn draw_expanded_window(
                                         ui.painter().circle_filled(
                                             dot_rect.center(),
                                             4.5,
-                                            if state.voip.phase == VoipCallPhase::Active {
+                                            if state.voip.phase == VoipCallPhase::Active
+                                                && !is_call_unstable(state)
+                                            {
                                                 pal.online_green
                                             } else {
                                                 pal.pin_amber
@@ -520,7 +590,36 @@ fn draw_expanded_window(
                         .rect_filled(stage_rect, CornerRadius::same(14), stage_bg);
 
                     ui.scope_builder(egui::UiBuilder::new().max_rect(stage_rect), |ui| {
-                        if show_remote_video && let Some(tex) = remote_tex {
+                        if show_group_grid {
+                            let gap = 6.0;
+                            let inner = stage_rect.shrink(6.0);
+                            let count = group_remote_tex.len().min(4);
+                            let (cols, rows) = if count <= 2 { (2, 1) } else { (2, 2) };
+                            let tile_w = ((inner.width() - gap * (cols - 1) as f32) / cols as f32)
+                                .max(1.0);
+                            let tile_h = ((inner.height() - gap * (rows - 1) as f32) / rows as f32)
+                                .max(1.0);
+                            for (idx, (_, tex)) in group_remote_tex.iter().take(4).enumerate() {
+                                let col = (idx % cols) as f32;
+                                let row = (idx / cols) as f32;
+                                let tile_rect = Rect::from_min_size(
+                                    pos2(
+                                        inner.left() + col * (tile_w + gap),
+                                        inner.top() + row * (tile_h + gap),
+                                    ),
+                                    Vec2::new(tile_w, tile_h),
+                                );
+                                ui.painter().rect_filled(
+                                    tile_rect,
+                                    CornerRadius::same(10),
+                                    Color32::from_rgb(0x16, 0x1A, 0x22),
+                                );
+                                let fit = aspect_fit_rect(tile_rect.shrink(2.0), tex.size_vec2());
+                                egui::Image::new(tex)
+                                    .corner_radius(CornerRadius::same(10))
+                                    .paint_at(ui, fit);
+                            }
+                        } else if show_remote_video && let Some(tex) = single_remote_tex {
                             let fit = aspect_fit_rect(stage_rect.shrink(4.0), tex.size_vec2());
                             egui::Image::new(tex)
                                 .corner_radius(CornerRadius::same(12))

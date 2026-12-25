@@ -70,7 +70,8 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE,
     MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_GEOMETRIC_APERTURE,
     MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MPEG2_PROFILE,
-    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_VIDEO_ROTATION, MF_PD_DURATION,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_ROTATION,
+    MF_MT_YUV_MATRIX, MF_PD_DURATION,
     MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_DISABLE_THROTTLING,
     MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
     MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
@@ -80,16 +81,17 @@ use windows::Win32::Media::MediaFoundation::{
     MFAudioFormat_AAC, MFAudioFormat_Float, MFAudioFormat_PCM, MFCreateAttributes,
     MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
     MFCreateSourceReaderFromMediaSource, MFCreateSourceReaderFromURL, MFEnumDeviceSources,
-    MFMediaType_Audio, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup,
-    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
-    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+    MFMediaType_Audio, MFMediaType_Video, MFNominalRange_0_255, MFSTARTUP_NOSOCKET, MFShutdown,
+    MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN,
+    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
     MFT_OUTPUT_STREAM_INFO, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO,
     MFTEnumEx, MFTranscodeContainerType_MPEG4, MFVideoArea, MFVideoFormat_ARGB32,
     MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoFormat_RGB32, MFVideoFormat_YUY2,
-    MFVideoInterlace_Progressive, eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Base,
-    eAVEncH264VProfile_Main,
+    MFVideoInterlace_Progressive, MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
+    eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Base, eAVEncH264VProfile_Main,
 };
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
 use windows::Win32::System::Com::{
@@ -4197,6 +4199,31 @@ enum WebcamPixelFormat {
     Yuy2,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum YuvColorSpace {
+    #[default]
+    Bt601Limited,
+    Bt601Full,
+    Bt709Limited,
+    Bt709Full,
+}
+
+fn read_mf_yuv_color_space(attrs: &IMFAttributes, height: u32) -> YuvColorSpace {
+    let is_bt709 = match unsafe { attrs.GetUINT32(&MF_MT_YUV_MATRIX) } {
+        Ok(m) if m == MFVideoTransferMatrix_BT709.0 as u32 => true,
+        Ok(m) if m == MFVideoTransferMatrix_BT601.0 as u32 => false,
+        _ => height >= 720,
+    };
+    let is_full = unsafe { attrs.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) }
+        .is_ok_and(|r| r == MFNominalRange_0_255.0 as u32);
+    match (is_bt709, is_full) {
+        (false, false) => YuvColorSpace::Bt601Limited,
+        (false, true) => YuvColorSpace::Bt601Full,
+        (true, false) => YuvColorSpace::Bt709Limited,
+        (true, true) => YuvColorSpace::Bt709Full,
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct WebcamStreamFormat {
     pixel_format: WebcamPixelFormat,
@@ -4204,17 +4231,59 @@ struct WebcamStreamFormat {
     height: u32,
     abs_stride: usize,
     is_bottom_up: bool,
+    color_space: YuvColorSpace,
 }
 
 #[inline]
-fn yuv_bt601_to_rgba(y: u8, u: u8, v: u8) -> [u8; 4] {
-    let c = i32::from(y) - 16;
+fn yuv_to_rgba(y: u8, u: u8, v: u8, cs: YuvColorSpace) -> [u8; 4] {
     let d = i32::from(u) - 128;
     let e = i32::from(v) - 128;
-    let r = ((298 * c + 409 * e + 128) >> 8).clamp(0, 255) as u8;
-    let g = ((298 * c - 100 * d - 208 * e + 128) >> 8).clamp(0, 255) as u8;
-    let b = ((298 * c + 516 * d + 128) >> 8).clamp(0, 255) as u8;
-    [r, g, b, 255]
+    let (r, g, b) = match cs {
+        YuvColorSpace::Bt601Limited => {
+            let c = i32::from(y) - 16;
+            (
+                (298 * c + 409 * e + 128) >> 8,
+                (298 * c - 100 * d - 208 * e + 128) >> 8,
+                (298 * c + 516 * d + 128) >> 8,
+            )
+        }
+        YuvColorSpace::Bt601Full => {
+            let c = i32::from(y);
+            (
+                c + ((359 * e + 128) >> 8),
+                c - ((88 * d + 183 * e + 128) >> 8),
+                c + ((454 * d + 128) >> 8),
+            )
+        }
+        YuvColorSpace::Bt709Limited => {
+            let c = i32::from(y) - 16;
+            (
+                (298 * c + 459 * e + 128) >> 8,
+                (298 * c - 55 * d - 136 * e + 128) >> 8,
+                (298 * c + 541 * d + 128) >> 8,
+            )
+        }
+        YuvColorSpace::Bt709Full => {
+            let c = i32::from(y);
+            (
+                c + ((403 * e + 128) >> 8),
+                c - ((48 * d + 120 * e + 128) >> 8),
+                c + ((475 * d + 128) >> 8),
+            )
+        }
+    };
+    [
+        r.clamp(0, 255) as u8,
+        g.clamp(0, 255) as u8,
+        b.clamp(0, 255) as u8,
+        255,
+    ]
+}
+
+#[cfg(test)]
+#[inline]
+fn yuv_bt601_to_rgba(y: u8, u: u8, v: u8) -> [u8; 4] {
+    yuv_to_rgba(y, u, v, YuvColorSpace::Bt601Limited)
 }
 
 fn bgra_stride_to_rgba(
@@ -4272,7 +4341,6 @@ pub(crate) fn infer_nv12_layout(
 ) -> (usize, usize) {
     let w = coded_w as usize;
     let h = coded_h as usize;
-    let aligned_h = (h + 15) & !15;
     let stride = if default_abs_stride >= w
         && buf_len >= default_abs_stride.saturating_mul(h).saturating_mul(3) / 2
     {
@@ -4280,15 +4348,25 @@ pub(crate) fn infer_nv12_layout(
     } else {
         w
     };
-    let aligned_bytes = stride.saturating_mul(aligned_h).saturating_mul(3) / 2;
-    let y_plane_height = if aligned_h > h
-        && (aligned_bytes..=aligned_bytes.saturating_add(4096)).contains(&buf_len)
-    {
-        aligned_h
-    } else {
-        h
-    };
-    (stride, y_plane_height)
+    for align in [16usize, 32, 64] {
+        let aligned_h = (h + align - 1) & !(align - 1);
+        if aligned_h > h {
+            let aligned_bytes = stride.saturating_mul(aligned_h).saturating_mul(3) / 2;
+            if buf_len == aligned_bytes {
+                return (stride, aligned_h);
+            }
+        }
+    }
+    for align in [16usize, 32, 64] {
+        let aligned_h = (h + align - 1) & !(align - 1);
+        if aligned_h > h {
+            let aligned_bytes = stride.saturating_mul(aligned_h).saturating_mul(3) / 2;
+            if (aligned_bytes..=aligned_bytes.saturating_add(4096)).contains(&buf_len) {
+                return (stride, aligned_h);
+            }
+        }
+    }
+    (stride, h)
 }
 
 fn read_mf_nv12_sample(
@@ -4342,28 +4420,18 @@ fn read_mf_nv12_sample(
         }
 
         if let Ok(buf2d) = buf.cast::<IMF2DBuffer>() {
-            let mut scanline0: *mut u8 = std::ptr::null_mut();
-            let mut pitch: i32 = 0;
-            if unsafe { buf2d.Lock2D(&mut scanline0, &mut pitch) }.is_ok() {
-                let _guard = MediaBuffer2DLockGuard { buf: &buf2d };
-                if pitch > 0 && !scanline0.is_null() {
-                    let abs_pitch = pitch.unsigned_abs() as usize;
-                    let min_needed = abs_pitch
-                        .saturating_mul(coded_h as usize)
-                        .saturating_mul(3)
-                        / 2;
-                    if abs_pitch >= coded_w as usize
-                        && let Ok(contig_len) = unsafe { buf2d.GetContiguousLength() }
-                        && (contig_len as usize) >= min_needed
-                    {
-                        let copied = unsafe {
-                            std::slice::from_raw_parts(scanline0, contig_len as usize)
-                        }
-                        .to_vec();
-                        let (stride, y_plane_height) =
-                            infer_nv12_layout(copied.len(), coded_w, coded_h, abs_pitch);
-                        return Ok((copied, stride, y_plane_height));
-                    }
+            let min_needed = (coded_w as usize)
+                .saturating_mul(coded_h as usize)
+                .saturating_mul(3)
+                / 2;
+            if let Ok(contig_len) = unsafe { buf2d.GetContiguousLength() }
+                && (contig_len as usize) >= min_needed
+            {
+                let mut copied = vec![0u8; contig_len as usize];
+                if unsafe { buf2d.ContiguousCopyTo(&mut copied) }.is_ok() {
+                    let (stride, y_plane_height) =
+                        infer_nv12_layout(copied.len(), coded_w, coded_h, coded_w as usize);
+                    return Ok((copied, stride, y_plane_height));
                 }
             }
         }
@@ -4385,18 +4453,43 @@ fn read_mf_nv12_sample(
     Ok((copied, stride, y_plane_height))
 }
 
-pub use super::{fit_voip_encode_dimensions, scale_nv12_bilinear};
+pub use super::{fit_voip_encode_dimensions, rotate_rgba, scale_nv12_bilinear};
 
-fn nv12_to_rgba(raw: &[u8], width: u32, height: u32, stride: usize) -> Result<Vec<u8>, String> {
-    nv12_to_rgba_with_plane_height(raw, width, height, stride, height as usize)
+fn nv12_to_rgba(
+    raw: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    color_space: YuvColorSpace,
+) -> Result<Vec<u8>, String> {
+    nv12_to_rgba_with_layout(raw, width, height, stride, height as usize, color_space)
 }
 
+#[cfg(test)]
 pub(crate) fn nv12_to_rgba_with_plane_height(
     raw: &[u8],
     width: u32,
     height: u32,
     stride: usize,
     y_plane_height: usize,
+) -> Result<Vec<u8>, String> {
+    nv12_to_rgba_with_layout(
+        raw,
+        width,
+        height,
+        stride,
+        y_plane_height,
+        YuvColorSpace::Bt601Limited,
+    )
+}
+
+pub(crate) fn nv12_to_rgba_with_layout(
+    raw: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    y_plane_height: usize,
+    color_space: YuvColorSpace,
 ) -> Result<Vec<u8>, String> {
     if width == 0 || height == 0 {
         return Err("Kích thước khung hình NV12 không hợp lệ".to_string());
@@ -4439,13 +4532,19 @@ pub(crate) fn nv12_to_rgba_with_plane_height(
             let uv_idx = uv_row_start + (x & !1);
             let u_val = raw[uv_idx];
             let v_val = raw[uv_idx + 1];
-            dst_row[x * 4..x * 4 + 4].copy_from_slice(&yuv_bt601_to_rgba(y_val, u_val, v_val));
+            dst_row[x * 4..x * 4 + 4].copy_from_slice(&yuv_to_rgba(y_val, u_val, v_val, color_space));
         }
     }
     Ok(rgba)
 }
 
-fn yuy2_to_rgba(raw: &[u8], width: u32, height: u32, stride: usize) -> Result<Vec<u8>, String> {
+fn yuy2_to_rgba(
+    raw: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    color_space: YuvColorSpace,
+) -> Result<Vec<u8>, String> {
     if width == 0 || height == 0 {
         return Err("Kích thước khung hình YUY2 không hợp lệ".to_string());
     }
@@ -4481,9 +4580,10 @@ fn yuy2_to_rgba(raw: &[u8], width: u32, height: u32, stride: usize) -> Result<Ve
             let u = raw[pair + 1];
             let y1 = raw[pair + 2];
             let v = raw[pair + 3];
-            dst_row[x * 4..x * 4 + 4].copy_from_slice(&yuv_bt601_to_rgba(y0, u, v));
+            dst_row[x * 4..x * 4 + 4].copy_from_slice(&yuv_to_rgba(y0, u, v, color_space));
             if x + 1 < w {
-                dst_row[(x + 1) * 4..(x + 1) * 4 + 4].copy_from_slice(&yuv_bt601_to_rgba(y1, u, v));
+                dst_row[(x + 1) * 4..(x + 1) * 4 + 4]
+                    .copy_from_slice(&yuv_to_rgba(y1, u, v, color_space));
             }
             x += 2;
         }
@@ -4622,6 +4722,7 @@ fn read_webcam_stream_format(reader: &IMFSourceReader) -> Result<WebcamStreamFor
         pixel_format,
         WebcamPixelFormat::Rgb32 | WebcamPixelFormat::Argb32
     ) && default_stride < 0;
+    let color_space = read_mf_yuv_color_space(attrs, height);
 
     Ok(WebcamStreamFormat {
         pixel_format,
@@ -4629,6 +4730,7 @@ fn read_webcam_stream_format(reader: &IMFSourceReader) -> Result<WebcamStreamFor
         height,
         abs_stride,
         is_bottom_up,
+        color_space,
     })
 }
 
@@ -4911,8 +5013,12 @@ fn decode_webcam_buffer_to_rgba(raw: &[u8], fmt: WebcamStreamFormat) -> Result<V
         WebcamPixelFormat::Rgb32 | WebcamPixelFormat::Argb32 => {
             bgra_stride_to_rgba(raw, fmt.width, fmt.height, fmt.abs_stride, fmt.is_bottom_up)
         }
-        WebcamPixelFormat::Nv12 => nv12_to_rgba(raw, fmt.width, fmt.height, fmt.abs_stride),
-        WebcamPixelFormat::Yuy2 => yuy2_to_rgba(raw, fmt.width, fmt.height, fmt.abs_stride),
+        WebcamPixelFormat::Nv12 => {
+            nv12_to_rgba(raw, fmt.width, fmt.height, fmt.abs_stride, fmt.color_space)
+        }
+        WebcamPixelFormat::Yuy2 => {
+            yuy2_to_rgba(raw, fmt.width, fmt.height, fmt.abs_stride, fmt.color_space)
+        }
     }
 }
 
@@ -5462,12 +5568,13 @@ fn run_webcam_capture_loop(
                 } else {
                     None
                 };
-                let decoded = nv12_to_rgba_with_plane_height(
+                let decoded = nv12_to_rgba_with_layout(
                     &raw,
                     fmt.width,
                     fmt.height,
                     stride,
                     y_plane_height,
+                    fmt.color_space,
                 );
                 (voip_nv12, decoded)
             } else {
@@ -5799,7 +5906,13 @@ fn encode_nv12_frames_to_h264_mp4(
                     std::borrow::Cow::Borrowed(frame.nv12.as_slice())
                 } else {
                     let rgba =
-                        nv12_to_rgba(&frame.nv12, frame.width, frame.height, frame.width as usize)
+                        nv12_to_rgba(
+                            &frame.nv12,
+                            frame.width,
+                            frame.height,
+                            frame.width as usize,
+                            YuvColorSpace::Bt601Limited,
+                        )
                             .map_err(|e| anyhow::anyhow!(e))?;
                     let img = RgbaImage::from_raw(frame.width, frame.height, rgba)
                         .ok_or_else(|| anyhow::anyhow!("Không dựng được ảnh khung hình để co giãn"))?;
@@ -5812,7 +5925,13 @@ fn encode_nv12_frames_to_h264_mp4(
             let payload_bytes: std::borrow::Cow<'_, [u8]> = if input_is_nv12 {
                 normalized_nv12
             } else {
-                let mut rgba = nv12_to_rgba(&normalized_nv12, enc_w, enc_h, enc_w as usize)
+                let mut rgba = nv12_to_rgba(
+                    &normalized_nv12,
+                    enc_w,
+                    enc_h,
+                    enc_w as usize,
+                    YuvColorSpace::Bt601Limited,
+                )
                     .map_err(|e| anyhow::anyhow!(e))?;
                 for px in rgba.as_chunks_mut::<4>().0 {
                     px.swap(0, 2);
@@ -6350,6 +6469,34 @@ pub struct VoipH264Encoder {
 
 unsafe impl Send for VoipH264Encoder {}
 
+fn apply_encoder_codec_api(mft: &IMFTransform, fps: u32, bitrate: u32) {
+    if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
+        let low_lat_u32 = make_variant_u32(1);
+        if unsafe { codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &low_lat_u32.0) }.is_err() {
+            let low_lat_bool = make_variant_bool(true);
+            let _ = unsafe { codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &low_lat_bool.0) };
+        }
+        let real_time = make_variant_bool(true);
+        let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonRealTime, &real_time.0) };
+        let cbr = make_variant_u32(eAVEncCommonRateControlMode_CBR.0 as u32);
+        let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &cbr.0) };
+        let mean_br = make_variant_u32(bitrate);
+        let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &mean_br.0) };
+        let max_br = make_variant_u32((bitrate.saturating_mul(3) / 2).min(12_000_000));
+        let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &max_br.0) };
+        let buf_size = make_variant_u32((bitrate / 32).clamp(16_384, 131_072));
+        let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonBufferSize, &buf_size.0) };
+        let qvs = make_variant_u32(35);
+        let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &qvs.0) };
+        let max_qp = make_variant_u32(40);
+        let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncVideoMaxQP, &max_qp.0) };
+        let gop = make_variant_u32((fps * 3).clamp(45, 90));
+        let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &gop.0) };
+        let b_frames = make_variant_u32(0);
+        let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &b_frames.0) };
+    }
+}
+
 impl VoipH264Encoder {
     /// Creates and starts a low-latency H.264 Baseline MFT encoder expecting NV12 frames.
     pub fn new(width: u32, height: u32, fps: u32, bitrate: u32) -> anyhow::Result<Self> {
@@ -6367,33 +6514,7 @@ impl VoipH264Encoder {
         if let Ok(attrs) = unsafe { mft.GetAttributes() } {
             let _ = unsafe { attrs.SetUINT32(&MF_LOW_LATENCY, 1) };
         }
-        if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
-            let low_lat_u32 = make_variant_u32(1);
-            if unsafe { codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &low_lat_u32.0) }.is_err() {
-                let low_lat_bool = make_variant_bool(true);
-                let _ = unsafe { codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &low_lat_bool.0) };
-            }
-            let real_time = make_variant_bool(true);
-            let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonRealTime, &real_time.0) };
-            let cbr = make_variant_u32(eAVEncCommonRateControlMode_CBR.0 as u32);
-            let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &cbr.0) };
-            let mean_br = make_variant_u32(safe_bitrate);
-            let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &mean_br.0) };
-            let max_br = make_variant_u32((safe_bitrate.saturating_mul(3) / 2).min(12_000_000));
-            let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &max_br.0) };
-            let buf_size = make_variant_u32((safe_bitrate / 8).clamp(32_768, 524_288));
-            let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonBufferSize, &buf_size.0) };
-            let qvs = make_variant_u32(35);
-            let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &qvs.0) };
-            let max_qp = make_variant_u32(40);
-            let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncVideoMaxQP, &max_qp.0) };
-            let gop = make_variant_u32((safe_fps * 3).clamp(45, 90));
-            let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &gop.0) };
-            let b_frames = make_variant_u32(0);
-            let _ = unsafe {
-                codec_api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &b_frames.0)
-            };
-        }
+        apply_encoder_codec_api(&mft, safe_fps, safe_bitrate);
 
         let (in_stream_id, out_stream_id) = resolve_mft_stream_ids(&mft);
 
@@ -6428,6 +6549,8 @@ impl VoipH264Encoder {
         )?;
         unsafe { mft.SetInputType(in_stream_id, &in_type, 0) }
             .map_err(|e| anyhow::anyhow!("Bộ mã hóa H.264 không chấp nhận đầu vào NV12: {e}"))?;
+
+        apply_encoder_codec_api(&mft, safe_fps, safe_bitrate);
 
         unsafe { mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0) }
             .map_err(|e| anyhow::anyhow!("Không khởi động luồng mã hóa H.264: {e}"))?;
@@ -6466,9 +6589,17 @@ impl VoipH264Encoder {
             let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &mean_br.0) };
             let max_br = make_variant_u32((clamped.saturating_mul(3) / 2).min(12_000_000));
             let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &max_br.0) };
-            let buf_size = make_variant_u32((clamped / 8).clamp(32_768, 524_288));
+            let buf_size = make_variant_u32((clamped / 32).clamp(16_384, 131_072));
             let _ = unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonBufferSize, &buf_size.0) };
         }
+    }
+
+    /// Flushes buffered frames from the encoder MFT and resets cached parameter sets.
+    pub fn flush(&mut self) {
+        let _ = unsafe { self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) };
+        let _ = unsafe { self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0) };
+        self.cached_sps = None;
+        self.cached_pps = None;
     }
 
     /// Encodes a tightly packed NV12 frame into one or more Annex-B H.264 byte packets.
@@ -6498,6 +6629,7 @@ impl VoipH264Encoder {
         }
 
         if width != self.width || height != self.height {
+            let _ = unsafe { self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) };
             *self = Self::new(width, height, self.fps, self.bitrate)?;
         }
 
@@ -6716,6 +6848,7 @@ struct DecoderOutputFormat {
     coded_h: u32,
     abs_stride: usize,
     crop: Option<(u32, u32, u32, u32)>,
+    color_space: YuvColorSpace,
 }
 
 fn select_decoder_nv12_output_type(
@@ -6766,11 +6899,14 @@ fn select_decoder_nv12_output_type(
             .then_some((cx, cy, cw, ch))
     });
 
+    let color_space = read_mf_yuv_color_space(cur_attrs, coded_h);
+
     Ok(DecoderOutputFormat {
         coded_w,
         coded_h,
         abs_stride,
         crop,
+        color_space,
     })
 }
 
@@ -6881,12 +7017,24 @@ impl VoipH264Decoder {
         &mut self,
         annex_b: &[u8],
     ) -> anyhow::Result<Option<(u32, u32, Vec<u8>)>> {
+        self.decode_annex_b_with_pts(annex_b, None)
+    }
+
+    /// Feeds one Annex-B H.264 access unit with optional explicit 100ns presentation timestamp.
+    pub fn decode_annex_b_with_pts(
+        &mut self,
+        annex_b: &[u8],
+        pts_100ns: Option<i64>,
+    ) -> anyhow::Result<Option<(u32, u32, Vec<u8>)>> {
         if annex_b.is_empty() {
             return Ok(None);
         }
 
-        let pts = self.next_pts_100ns;
-        self.next_pts_100ns = self.next_pts_100ns.saturating_add(333_333);
+        let pts = pts_100ns.unwrap_or_else(|| {
+            let p = self.next_pts_100ns;
+            self.next_pts_100ns = self.next_pts_100ns.saturating_add(333_333);
+            p
+        });
         let in_sample = create_mf_sample_from_bytes(annex_b, Some(pts), Some(333_333))?;
 
         let mut latest_rgba = None;
@@ -6953,6 +7101,9 @@ impl VoipH264Decoder {
                 Ok(()) => {
                     let format_changed =
                         (out_buf.0.dwStatus & MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE.0 as u32) != 0;
+                    if format_changed {
+                        self.refresh_output_format()?;
+                    }
                     let sample_opt = out_buf.0.pSample.take();
                     if let Some(sample) = sample_opt {
                         let coded_w = self.out_fmt.coded_w;
@@ -6964,12 +7115,13 @@ impl VoipH264Decoder {
                             self.out_fmt.abs_stride,
                         ) {
                             Ok((raw, stride, y_plane_height)) if !raw.is_empty() => {
-                                match nv12_to_rgba_with_plane_height(
+                                match nv12_to_rgba_with_layout(
                                     &raw,
                                     coded_w,
                                     coded_h,
                                     stride,
                                     y_plane_height,
+                                    self.out_fmt.color_space,
                                 ) {
                                     Ok(rgba) => {
                                         let (out_w, out_h, out_rgba) = crop_decoded_rgba(
@@ -6990,6 +7142,9 @@ impl VoipH264Decoder {
                                             raw_len = raw.len(),
                                             "VoipH264Decoder NV12-to-RGBA conversion failed"
                                         );
+                                        return Err(anyhow::anyhow!(
+                                            "Lỗi chuyển đổi khung hình giải mã H.264: {err}"
+                                        ));
                                     }
                                 }
                             }
@@ -7001,11 +7156,11 @@ impl VoipH264Decoder {
                                     coded_h,
                                     "VoipH264Decoder failed to read NV12 output sample"
                                 );
+                                return Err(anyhow::anyhow!(
+                                    "Lỗi đọc khung hình giải mã H.264: {err}"
+                                ));
                             }
                         }
-                    }
-                    if format_changed {
-                        self.refresh_output_format()?;
                     }
                 }
                 Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
@@ -7416,7 +7571,7 @@ mod tests {
     fn nv12_and_yuy2_color_conversions_match_bt601() {
         // 2x2 black in NV12: Y=16, U=128, V=128
         let nv12_black = [16u8, 16, 16, 16, 128, 128];
-        let rgba_black = nv12_to_rgba(&nv12_black, 2, 2, 2).expect("valid 2x2 nv12 black");
+        let rgba_black = nv12_to_rgba(&nv12_black, 2, 2, 2, YuvColorSpace::Bt601Limited).expect("valid 2x2 nv12 black");
         assert_eq!(rgba_black, [0, 0, 0, 255].repeat(4));
 
         // 2x2 white with padded stride=4: Y=235, U=128, V=128
@@ -7426,12 +7581,12 @@ mod tests {
             128, 128, 0, 0, // UV row 0
         ];
         let rgba_white =
-            nv12_to_rgba(&nv12_white_padded, 2, 2, 4).expect("valid padded nv12 white");
+            nv12_to_rgba(&nv12_white_padded, 2, 2, 4, YuvColorSpace::Bt601Limited).expect("valid padded nv12 white");
         assert_eq!(rgba_white, [255, 255, 255, 255].repeat(4));
 
         // 2x2 pure red in NV12: Y=81, U=90, V=240
         let nv12_red = [81u8, 81, 81, 81, 90, 240];
-        let rgba_red = nv12_to_rgba(&nv12_red, 2, 2, 2).expect("valid 2x2 nv12 red");
+        let rgba_red = nv12_to_rgba(&nv12_red, 2, 2, 2, YuvColorSpace::Bt601Limited).expect("valid 2x2 nv12 red");
         for px in rgba_red.as_chunks::<4>().0 {
             assert!(px[0] >= 250 && px[1] <= 5 && px[2] <= 5 && px[3] == 255);
         }
@@ -7441,7 +7596,7 @@ mod tests {
             16u8, 128, 16, 128, 0, 0, 0, 0, // row 0
             41, 240, 41, 110, 0, 0, 0, 0, // row 1
         ];
-        let rgba_yuy2 = yuy2_to_rgba(&yuy2_padded, 2, 2, 8).expect("valid padded yuy2");
+        let rgba_yuy2 = yuy2_to_rgba(&yuy2_padded, 2, 2, 8, YuvColorSpace::Bt601Limited).expect("valid padded yuy2");
         assert_eq!(&rgba_yuy2[0..8], &[0, 0, 0, 255, 0, 0, 0, 255]);
         for px in rgba_yuy2[8..16].as_chunks::<4>().0 {
             assert!(px[0] <= 5 && px[1] <= 5 && px[2] >= 250 && px[3] == 255);
@@ -7451,15 +7606,15 @@ mod tests {
         let src_green = [0u8, 255, 0, 255].repeat(16);
         let nv12_green = rgba_to_nv12(&src_green, 4, 4).expect("4x4 rgba->nv12");
         assert_eq!(nv12_green.len(), 24);
-        let rt_green = nv12_to_rgba(&nv12_green, 4, 4, 4).expect("4x4 nv12->rgba");
+        let rt_green = nv12_to_rgba(&nv12_green, 4, 4, 4, YuvColorSpace::Bt601Limited).expect("4x4 nv12->rgba");
         for px in rt_green.as_chunks::<4>().0 {
             assert!(px[0] <= 5 && px[1] >= 250 && px[2] <= 5 && px[3] == 255);
         }
 
         // Invalid / short buffer checks
-        assert!(nv12_to_rgba(&[], 2, 2, 2).is_err());
-        assert!(nv12_to_rgba(&nv12_black[..4], 2, 2, 2).is_err());
-        assert!(yuy2_to_rgba(&[0u8; 4], 2, 2, 4).is_err());
+        assert!(nv12_to_rgba(&[], 2, 2, 2, YuvColorSpace::Bt601Limited).is_err());
+        assert!(nv12_to_rgba(&nv12_black[..4], 2, 2, 2, YuvColorSpace::Bt601Limited).is_err());
+        assert!(yuy2_to_rgba(&[0u8; 4], 2, 2, 4, YuvColorSpace::Bt601Limited).is_err());
         assert!(rgba_to_nv12(&[0u8; 16], 3, 2).is_err());
     }
 
@@ -8192,5 +8347,21 @@ mod tests {
         assert_eq!(&rgba[..4], &expected);
         assert_eq!(&rgba[rgba.len() - 4..], &expected);
         assert!(nv12_to_rgba_with_plane_height(&raw, w, h, w as usize, 359).is_err());
+    }
+
+    #[test]
+    fn infer_nv12_layout_handles_32_and_64_row_alignment_and_yuv_matrices() {
+        let len_736 = 1280 * 736 * 3 / 2;
+        let len_768 = 1280 * 768 * 3 / 2;
+        assert_eq!(infer_nv12_layout(len_736, 1280, 720, 1280), (1280, 736));
+        assert_eq!(infer_nv12_layout(len_768, 1280, 720, 1280), (1280, 768));
+
+        let lim_601 = yuv_to_rgba(128, 90, 210, YuvColorSpace::Bt601Limited);
+        let full_601 = yuv_to_rgba(128, 90, 210, YuvColorSpace::Bt601Full);
+        let lim_709 = yuv_to_rgba(128, 90, 210, YuvColorSpace::Bt709Limited);
+        let full_709 = yuv_to_rgba(128, 90, 210, YuvColorSpace::Bt709Full);
+        assert_ne!(lim_601, full_601);
+        assert_ne!(lim_601, lim_709);
+        assert_ne!(lim_709, full_709);
     }
 }

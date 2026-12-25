@@ -13,10 +13,13 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{Notify, mpsc};
 use zalo_proto::ZaloClient;
 use zalo_proto::rtp::{
-    H264Depacketizer, RtpPacket, VideoReorderBuffer, VideoReorderPoll, VideoReorderStats,
-    alaw_decode, alaw_encode, build_compound_rtcp, build_rtcp_nack, build_rtcp_pli,
-    build_rtcp_remb, build_rtcp_rr, build_rtcp_rr_full, build_rtcp_sdes_cname, build_rtcp_sr,
-    packetize_h264_annex_b, parse_rtcp_feedback, ulaw_decode, ulaw_encode, unwrap_rtp_red,
+    H264Depacketizer, RTP_EXT_ONE_BYTE_PROFILE, RtpPacket, VideoReorderBuffer, VideoReorderPoll,
+    VideoReorderStats, alaw_decode, alaw_encode, build_compound_rtcp, build_rtcp_nack,
+    build_rtcp_pli, build_rtcp_remb, build_rtcp_rr, build_rtcp_rr_full, build_rtcp_sdes_cname,
+    build_rtcp_sr, compute_abs_send_time_24, encode_one_byte_video_extensions,
+    h264_annex_b_has_idr, packetize_h264_annex_b, parse_rtcp_feedback,
+    parse_rtcp_feedback_for_ssrc, parse_rtp_video_rotation_deg, ulaw_decode, ulaw_encode,
+    unwrap_rtp_red,
 };
 use zalo_proto::srtp::{SrtpConfig, SrtpContext, SrtpMode};
 use zalo_proto::zrtc::{
@@ -27,7 +30,7 @@ use zalo_store::ZaloDb;
 use crate::audio::AudioEngine;
 use crate::platform::media_win::{
     VoipH264Decoder, VoipH264Encoder, VoipPcmCapture, WebcamCaptureSession,
-    fit_voip_encode_dimensions, scale_nv12_bilinear,
+    fit_voip_encode_dimensions, rotate_rgba, scale_nv12_bilinear,
 };
 use crate::state::{AppEvent, VoipCallPhase};
 
@@ -40,8 +43,10 @@ const DUMMY_AUDIO_PAYLOAD_TYPE: u8 = 101;
 const H264_PAYLOAD_TYPE: u8 = 97;
 const RED_VIDEO_PAYLOAD_TYPE: u8 = 118;
 const ULPFEC_VIDEO_PAYLOAD_TYPE: u8 = 119;
+const RTX_VIDEO_PT_A: u8 = 121;
+const RTX_VIDEO_PT_B: u8 = 122;
 const HEVC_VIDEO_PAYLOAD_TYPE: u8 = 123;
-const MAX_H264_RTP_PAYLOAD: usize = 1180;
+const MAX_H264_RTP_PAYLOAD: usize = 1168;
 const ECHO_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 const INIT_ZRTP_RETRY_DELAY: Duration = Duration::from_millis(450);
 const INIT_ZRTP_ATTEMPTS: usize = 3;
@@ -61,7 +66,12 @@ const VIDEO_MAX_BITRATE: u32 = 1_500_000;
 const VIDEO_SENT_CACHE_CAPACITY: usize = 600;
 const PLI_THROTTLE_INTERVAL: Duration = Duration::from_millis(750);
 const INCOMING_PLI_COOLDOWN: Duration = Duration::from_millis(500);
+#[cfg(windows)]
 const UDP_SOCKET_BUFFER_BYTES: i32 = 512 * 1024;
+const RELAY_UNSTABLE_TIMEOUT: Duration = Duration::from_secs(6);
+const RELAY_RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_RELAY_RECONNECT_ATTEMPTS: u32 = 3;
+const VIDEO_REORDER_SKIP_TIMEOUT: Duration = Duration::from_millis(260);
 
 const CALLER_CODEC_OFFER_JSON: &str = r#"[{"name":"opus/16000/1","payload":112,"frmPtime":20,"dynamicFptime":0},{"name":"opus/48000/2","payload":113,"frmPtime":20,"dynamicFptime":0}]"#;
 
@@ -648,6 +658,7 @@ impl Default for ZrtpRelayServerInfo {
 struct ZrtpSignalingConfig {
     srtp_mode: i32,
     srtcp: i32,
+    has_explicit_srtp: bool,
     srtp_key: String,
     srtp_no_seq: bool,
     aud_srtp_no_seq: bool,
@@ -668,6 +679,7 @@ impl Default for ZrtpSignalingConfig {
         Self {
             srtp_mode: 1,
             srtcp: 0,
+            has_explicit_srtp: false,
             srtp_key: String::new(),
             srtp_no_seq: false,
             aud_srtp_no_seq: false,
@@ -685,18 +697,23 @@ impl Default for ZrtpSignalingConfig {
     }
 }
 
-/// Thread-safe handle to an active ZRTC relay connection (UDP or TCP fallback).
-pub struct ZrtpRelayHandle {
-    user_id: u32,
+struct RelayHandleInner {
     token: u32,
-    call_id: u32,
-    session_id: String,
     server_info: ZrtpRelayServerInfo,
     server_addr: SocketAddr,
     is_tcp: bool,
     transport: RelaySendTransport,
 }
 
+/// Thread-safe swappable handle to an active ZRTC relay connection (UDP or TCP fallback).
+pub struct ZrtpRelayHandle {
+    user_id: u32,
+    call_id: u32,
+    session_id: String,
+    inner: std::sync::RwLock<RelayHandleInner>,
+}
+
+#[derive(Clone)]
 enum RelaySendTransport {
     Udp(Arc<UdpSocket>),
     Tcp(mpsc::Sender<Vec<u8>>),
@@ -714,30 +731,84 @@ enum RelayRecvTransport {
 }
 
 impl ZrtpRelayHandle {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        user_id: u32,
+        token: u32,
+        call_id: u32,
+        session_id: String,
+        server_info: ZrtpRelayServerInfo,
+        server_addr: SocketAddr,
+        is_tcp: bool,
+        transport: RelaySendTransport,
+    ) -> Self {
+        Self {
+            user_id,
+            call_id,
+            session_id,
+            inner: std::sync::RwLock::new(RelayHandleInner {
+                token,
+                server_info,
+                server_addr,
+                is_tcp,
+                transport,
+            }),
+        }
+    }
+
     /// Returns the relay-assigned 32-bit session token.
     pub fn token(&self) -> u32 {
-        self.token
+        self.inner.read().map(|g| g.token).unwrap_or(0)
     }
 
     /// Returns the selected relay server metadata.
-    pub fn server_info(&self) -> &ZrtpRelayServerInfo {
-        &self.server_info
+    pub fn server_info(&self) -> ZrtpRelayServerInfo {
+        self.inner
+            .read()
+            .map(|g| g.server_info.clone())
+            .unwrap_or_default()
     }
 
     /// Returns the resolved relay socket address.
     pub fn server_addr(&self) -> SocketAddr {
-        self.server_addr
+        self.inner
+            .read()
+            .map(|g| g.server_addr)
+            .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 0)))
     }
 
     /// Returns `true` if connected via TCP framing fallback.
     pub fn is_tcp(&self) -> bool {
-        self.is_tcp
+        self.inner.read().map(|g| g.is_tcp).unwrap_or(false)
+    }
+
+    fn swap_from(&self, other: &Self) {
+        let Ok(src) = other.inner.read() else {
+            return;
+        };
+        let replacement = RelayHandleInner {
+            token: src.token,
+            server_info: src.server_info.clone(),
+            server_addr: src.server_addr,
+            is_tcp: src.is_tcp,
+            transport: src.transport.clone(),
+        };
+        drop(src);
+        if let Ok(mut dst) = self.inner.write() {
+            *dst = replacement;
+        }
     }
 
     /// Non-blocking best-effort packet send suitable for real-time audio/video threads.
     pub fn try_send_packet(&self, pkt: &ZrtpPacket) -> anyhow::Result<()> {
         let raw = pkt.encode()?;
-        match &self.transport {
+        let transport = self
+            .inner
+            .read()
+            .map_err(|_| anyhow::anyhow!("ZRTC relay handle lock poisoned"))?
+            .transport
+            .clone();
+        match transport {
             RelaySendTransport::Udp(sock) => {
                 sock.try_send(&raw)?;
                 Ok(())
@@ -754,7 +825,13 @@ impl ZrtpRelayHandle {
     /// Sends a ZRTC control or media packet asynchronously.
     pub async fn send_packet(&self, pkt: &ZrtpPacket) -> anyhow::Result<()> {
         let raw = pkt.encode()?;
-        match &self.transport {
+        let transport = self
+            .inner
+            .read()
+            .map_err(|_| anyhow::anyhow!("ZRTC relay handle lock poisoned"))?
+            .transport
+            .clone();
+        match transport {
             RelaySendTransport::Udp(sock) => {
                 sock.send(&raw).await?;
                 Ok(())
@@ -774,7 +851,7 @@ impl ZrtpRelayHandle {
         let pkt = ZrtpPacket::EndCallReq {
             version: 0x7e,
             user_id: self.user_id,
-            token: self.token,
+            token: self.token(),
             sub_cmd: 2,
             call_id: self.call_id,
         };
@@ -785,7 +862,17 @@ impl ZrtpRelayHandle {
     pub async fn send_relay_ping(&self) -> anyhow::Result<()> {
         let pkt = ZrtpPacket::RelayPing {
             user_id: self.user_id,
-            token: self.token,
+            token: self.token(),
+            session_id: self.session_id.clone(),
+        };
+        self.send_packet(&pkt).await
+    }
+
+    /// Sends a ZRTC `ChangeAddressReq` (`cmd = 14`) relay migration request.
+    pub async fn send_change_address(&self) -> anyhow::Result<()> {
+        let pkt = ZrtpPacket::ChangeAddressReq {
+            user_id: self.user_id,
+            token: self.token(),
             session_id: self.session_id.clone(),
         };
         self.send_packet(&pkt).await
@@ -800,22 +887,28 @@ impl ZrtpRelaySession {
 
     /// Returns the relay-assigned 32-bit session token.
     pub fn token(&self) -> u32 {
-        self.handle.token
+        self.handle.token()
     }
 
     /// Returns the selected relay server metadata.
-    pub fn server_info(&self) -> &ZrtpRelayServerInfo {
-        &self.handle.server_info
+    pub fn server_info(&self) -> ZrtpRelayServerInfo {
+        self.handle.server_info()
     }
 
     /// Returns the resolved relay socket address.
     pub fn server_addr(&self) -> SocketAddr {
-        self.handle.server_addr
+        self.handle.server_addr()
     }
 
     /// Returns `true` if using TCP framing fallback.
     pub fn is_tcp(&self) -> bool {
-        self.handle.is_tcp
+        self.handle.is_tcp()
+    }
+
+    /// Atomically swaps transport and token in-place so existing TX threads keep running seamlessly.
+    pub fn swap_from(&mut self, new_session: Self) {
+        self.handle.swap_from(&new_session.handle);
+        self.recv_transport = new_session.recv_transport;
     }
 
     /// Connects to the best candidate ZRTC relay via parallel Echo RTT probing and `InitZRTP`
@@ -900,16 +993,16 @@ impl ZrtpRelaySession {
                 match try_udp_init_zrtp(*addr, &req_bytes).await {
                     Ok((sock, token)) => {
                         let sock = Arc::new(sock);
-                        let handle = Arc::new(ZrtpRelayHandle {
+                        let handle = Arc::new(ZrtpRelayHandle::new(
                             user_id,
                             token,
                             call_id,
                             session_id,
-                            server_info: info.clone(),
-                            server_addr: *addr,
-                            is_tcp: false,
-                            transport: RelaySendTransport::Udp(Arc::clone(&sock)),
-                        });
+                            info.clone(),
+                            *addr,
+                            false,
+                            RelaySendTransport::Udp(Arc::clone(&sock)),
+                        ));
                         tracing::info!(
                             addr = %addr,
                             rtp_addr = %info.rtp_addr,
@@ -972,16 +1065,16 @@ impl ZrtpRelaySession {
         for (info, addr) in &tcp_candidates {
             match try_tcp_init_zrtp(*addr, &req_bytes).await {
                 Ok((tx, rx, token)) => {
-                    let handle = Arc::new(ZrtpRelayHandle {
+                    let handle = Arc::new(ZrtpRelayHandle::new(
                         user_id,
                         token,
                         call_id,
                         session_id,
-                        server_info: info.clone(),
-                        server_addr: *addr,
-                        is_tcp: true,
-                        transport: RelaySendTransport::Tcp(tx),
-                    });
+                        info.clone(),
+                        *addr,
+                        true,
+                        RelaySendTransport::Tcp(tx),
+                    ));
                     tracing::info!(
                         addr = %addr,
                         rtp_addr = %info.rtp_addr,
@@ -1314,6 +1407,7 @@ struct AudioInputSettings {
     noise_gate: Arc<AtomicBool>,
     auto_gain: Arc<AtomicBool>,
     mic_rev: Arc<AtomicU64>,
+    video_rev: Arc<AtomicU64>,
 }
 
 struct SentVideoPacketCache {
@@ -1374,8 +1468,20 @@ struct VideoTxSessionState {
 }
 
 enum VideoDecMsg {
-    Frame { ssrc: u32, annex_b: Vec<u8> },
-    Flush { ssrc: u32 },
+    Frame {
+        ssrc: u32,
+        annex_b: Vec<u8>,
+        rtp_ts: u32,
+        rotation_deg: u16,
+        epoch: u64,
+        playout_delay_ms: u32,
+    },
+    Flush {
+        ssrc: u32,
+    },
+    Remove {
+        ssrc: u32,
+    },
 }
 
 struct VideoTxControl {
@@ -1389,6 +1495,15 @@ impl VideoTxControl {
         self.stop_flag.store(true, Ordering::Release);
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
+        }
+    }
+
+    fn stop_async(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        if let Some(handle) = self.worker.take() {
+            std::thread::spawn(move || {
+                let _ = handle.join();
+            });
         }
     }
 }
@@ -1408,7 +1523,7 @@ struct ActiveCallContext {
     host_uid: String,
     peer_name: String,
     peer_avatar: String,
-    is_video: bool,
+    is_video: AtomicBool,
     is_group: bool,
     is_caller: bool,
     phase: Mutex<VoipCallPhase>,
@@ -1418,6 +1533,7 @@ struct ActiveCallContext {
     speaker_muted: Arc<AtomicBool>,
     camera_enabled: Arc<AtomicBool>,
     remote_camera_enabled: Arc<AtomicBool>,
+    remote_camera_epoch: Arc<AtomicU64>,
     cancelled: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
     signal_tx: mpsc::UnboundedSender<WsVoipSignal>,
@@ -1449,7 +1565,7 @@ impl ActiveCallContext {
         self.cancel_notify.notify_waiters();
         let ctrl_opt = self.video_tx.lock().ok().and_then(|mut g| g.take());
         if let Some(mut ctrl) = ctrl_opt {
-            ctrl.stop();
+            ctrl.stop_async();
         }
     }
 
@@ -1524,7 +1640,7 @@ impl RuntimeExecutor {
 }
 
 struct NativeVoipInner {
-    client: ZaloClient,
+    client: std::sync::RwLock<ZaloClient>,
     db: ZaloDb,
     audio: Arc<AudioEngine>,
     event_tx: mpsc::UnboundedSender<AppEvent>,
@@ -1534,6 +1650,15 @@ struct NativeVoipInner {
     active_call: Mutex<Option<Arc<ActiveCallContext>>>,
     pending_incoming: Mutex<Option<Arc<PendingIncomingOffer>>>,
     shutting_down: AtomicBool,
+}
+
+impl NativeVoipInner {
+    fn client(&self) -> ZaloClient {
+        self.client
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
 }
 
 /// Pure-Rust VoIP engine implementing Zalo signaling, ZRTC UDP/TCP relay,
@@ -1559,7 +1684,7 @@ impl NativeVoipController {
     ) -> Self {
         let executor = RuntimeExecutor::current_or_new();
         let inner = Arc::new(NativeVoipInner {
-            client,
+            client: std::sync::RwLock::new(client),
             db,
             audio,
             event_tx,
@@ -1571,12 +1696,39 @@ impl NativeVoipController {
                 noise_gate: Arc::new(AtomicBool::new(noise_gate)),
                 auto_gain: Arc::new(AtomicBool::new(auto_gain)),
                 mic_rev: Arc::new(AtomicU64::new(1)),
+                video_rev: Arc::new(AtomicU64::new(1)),
             }),
             active_call: Mutex::new(None),
             pending_incoming: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
         });
         Self { inner }
+    }
+
+    /// Rebinds the authenticated [`ZaloClient`] after reconnect/refresh and clears transient shutdown locks.
+    pub fn rebind_client(&self, client: ZaloClient) {
+        if let Ok(mut g) = self.inner.client.write() {
+            *g = client;
+        }
+        self.inner.shutting_down.store(false, Ordering::Release);
+    }
+
+    /// Returns `true` when an active or connecting call is a group call.
+    pub fn is_in_active_group_call(&self) -> bool {
+        self.inner
+            .active_call
+            .lock()
+            .ok()
+            .is_some_and(|g| g.as_ref().is_some_and(|c| c.is_group))
+    }
+
+    /// Cancels and clears any pending incoming call offer without sending signaling.
+    pub fn clear_pending_incoming(&self) {
+        if let Ok(mut guard) = self.inner.pending_incoming.lock()
+            && let Some(pending) = guard.take()
+        {
+            pending.cancelled.store(true, Ordering::Release);
+        }
     }
 
     /// Updates microphone, camera, and DSP flags, taking effect immediately on any active call.
@@ -1587,14 +1739,19 @@ impl NativeVoipController {
         noise_gate: bool,
         auto_gain: bool,
     ) {
+        let normalized_video = video_device_name.filter(|s| !s.trim().is_empty());
         if let Ok(mut cfg) = self.inner.audio_settings.lock() {
             let mic_changed = cfg.mic_device_id != mic_device_id;
+            let video_changed = cfg.video_device_name != normalized_video;
             cfg.mic_device_id = mic_device_id;
-            cfg.video_device_name = video_device_name.filter(|s| !s.trim().is_empty());
+            cfg.video_device_name = normalized_video;
             cfg.noise_gate.store(noise_gate, Ordering::Release);
             cfg.auto_gain.store(auto_gain, Ordering::Release);
             if mic_changed {
                 cfg.mic_rev.fetch_add(1, Ordering::AcqRel);
+            }
+            if video_changed {
+                cfg.video_rev.fetch_add(1, Ordering::AcqRel);
             }
         }
     }
@@ -1650,10 +1807,10 @@ impl NativeVoipController {
             call_id_u32: AtomicU32::new(call_id_u32),
             peer_uid: Some(clean_uid.clone()),
             group_id: None,
-            host_uid: self.inner.client.uid().to_string(),
+            host_uid: self.inner.client().uid().to_string(),
             peer_name: resolved_name,
             peer_avatar: resolved_avatar,
-            is_video,
+            is_video: AtomicBool::new(is_video),
             is_group: false,
             is_caller: true,
             phase: Mutex::new(VoipCallPhase::OutgoingDialing),
@@ -1663,6 +1820,7 @@ impl NativeVoipController {
             speaker_muted: Arc::new(AtomicBool::new(false)),
             camera_enabled: Arc::new(AtomicBool::new(is_video)),
             remote_camera_enabled: Arc::new(AtomicBool::new(false)),
+            remote_camera_epoch: Arc::new(AtomicU64::new(0)),
             cancelled: Arc::new(AtomicBool::new(false)),
             cancel_notify: Arc::new(Notify::new()),
             signal_tx,
@@ -1717,7 +1875,8 @@ impl NativeVoipController {
             return;
         }
 
-        let my_uid = self.inner.client.uid();
+        let my_uid_owned = self.inner.client().uid().to_string();
+        let my_uid = my_uid_owned.as_str();
         let mut seen = HashSet::new();
         let mut callees: Vec<String> = member_uids
             .into_iter()
@@ -1775,7 +1934,7 @@ impl NativeVoipController {
             host_uid: my_uid.to_string(),
             peer_name: resolved_name,
             peer_avatar: resolved_avatar,
-            is_video,
+            is_video: AtomicBool::new(is_video),
             is_group: true,
             is_caller: true,
             phase: Mutex::new(VoipCallPhase::OutgoingDialing),
@@ -1785,6 +1944,7 @@ impl NativeVoipController {
             speaker_muted: Arc::new(AtomicBool::new(false)),
             camera_enabled: Arc::new(AtomicBool::new(is_video)),
             remote_camera_enabled: Arc::new(AtomicBool::new(false)),
+            remote_camera_epoch: Arc::new(AtomicU64::new(0)),
             cancelled: Arc::new(AtomicBool::new(false)),
             cancel_notify: Arc::new(Notify::new()),
             signal_tx,
@@ -1849,7 +2009,8 @@ impl NativeVoipController {
             &["id", "callId", "call_id"],
         ))
         .unwrap_or_else(|| pick_str(&[Some(data), Some(raw)], &["callId", "call_id"]));
-        let my_uid = self.inner.client.uid();
+        let my_uid_owned = self.inner.client().uid().to_string();
+        let my_uid = my_uid_owned.as_str();
 
         if is_voip_incoming_offer_act(&act) {
             let caller_uid = pick_str(
@@ -1879,7 +2040,7 @@ impl NativeVoipController {
                 && let Some(active) = active_guard.as_ref()
             {
                 if active.current_call_id() != call_id && !call_id.is_empty() {
-                    let client = self.inner.client.clone();
+                    let client = self.inner.client();
                     let cid = call_id;
                     let uid = caller_uid;
                     let gid = group_id;
@@ -2016,7 +2177,7 @@ impl NativeVoipController {
                 *pending_guard = Some(Arc::clone(&offer));
             }
 
-            let client = self.inner.client.clone();
+            let client = self.inner.client();
             let offer_bg = Arc::clone(&offer);
             self.inner.executor.spawn(async move {
                 if offer_bg.cancelled.load(Ordering::Acquire) {
@@ -2107,6 +2268,9 @@ impl NativeVoipController {
                 && let Some(vid_on) =
                     parse_remote_video_state(&act, &[params.as_ref(), Some(data), Some(raw)])
             {
+                if !vid_on {
+                    active.remote_camera_epoch.fetch_add(1, Ordering::AcqRel);
+                }
                 let prev = active
                     .remote_camera_enabled
                     .swap(vid_on, Ordering::AcqRel);
@@ -2161,7 +2325,9 @@ impl NativeVoipController {
                         .send(WsVoipSignal::Terminate(reason.to_string()));
                     if matches!(
                         active.current_phase(),
-                        VoipCallPhase::Active | VoipCallPhase::Connecting
+                        VoipCallPhase::Active
+                            | VoipCallPhase::Connecting
+                            | VoipCallPhase::Reconnecting
                     ) {
                         let inner = Arc::clone(&self.inner);
                         let seq = active.call_seq;
@@ -2280,7 +2446,7 @@ impl NativeVoipController {
             host_uid,
             peer_name: resolved_name,
             peer_avatar: resolved_avatar,
-            is_video: effective_is_video,
+            is_video: AtomicBool::new(effective_is_video),
             is_group: effective_is_group,
             is_caller: false,
             phase: Mutex::new(VoipCallPhase::Connecting),
@@ -2290,6 +2456,7 @@ impl NativeVoipController {
             speaker_muted: Arc::new(AtomicBool::new(false)),
             camera_enabled: Arc::new(AtomicBool::new(effective_is_video)),
             remote_camera_enabled: Arc::new(AtomicBool::new(effective_is_video)),
+            remote_camera_epoch: Arc::new(AtomicU64::new(0)),
             cancelled: Arc::new(AtomicBool::new(false)),
             cancel_notify: Arc::new(Notify::new()),
             signal_tx,
@@ -2376,7 +2543,7 @@ impl NativeVoipController {
             };
             if let Some(gid) = effective_gid {
                 if let Err(err) = inner
-                    .client
+                    .client()
                     .send_voip_ipc_signal(
                         12436,
                         &serde_json::json!({
@@ -2392,7 +2559,7 @@ impl NativeVoipController {
                 }
             } else if !effective_uid.is_empty() && !effective_cid.is_empty()
                 && let Err(err) = inner
-                    .client
+                    .client()
                     .send_voip_ipc_signal(
                         402,
                         &serde_json::json!({
@@ -2448,7 +2615,8 @@ impl NativeVoipController {
         let inner = Arc::clone(&self.inner);
         self.inner.executor.spawn(async move {
             ctx.join_media_threads();
-            send_hangup_signals(&inner.client, &ctx, phase_before, &call_id, connected_at_ms).await;
+            let client = inner.client();
+            send_hangup_signals(&client, &ctx, phase_before, &call_id, connected_at_ms).await;
         });
     }
 
@@ -2503,6 +2671,7 @@ impl NativeVoipController {
         ctx.camera_enabled.store(target_enabled, Ordering::Release);
 
         if target_enabled {
+            ctx.is_video.store(true, Ordering::Release);
             let relay_opt = ctx.relay_handle.lock().ok().and_then(|g| g.clone());
             let tx_state_opt = ctx.video_tx_state.lock().ok().and_then(|g| g.clone());
             if let (Some(relay), Some(tx_shared)) = (relay_opt, tx_state_opt) {
@@ -2513,17 +2682,16 @@ impl NativeVoipController {
                     .ok()
                     .and_then(|s| s.video_device_name.clone());
                 match start_video_tx_worker(
+                    Arc::clone(&self.inner),
                     Arc::clone(&ctx),
                     relay,
                     tx_shared,
                     video_dev,
-                    self.inner.event_tx.clone(),
-                    self.inner.egui_ctx.clone(),
                 ) {
                     Ok(ctrl) => {
                         let prev = ctx.video_tx.lock().ok().and_then(|mut g| g.replace(ctrl));
                         if let Some(mut old) = prev {
-                            old.stop();
+                            old.stop_async();
                         }
                     }
                     Err(err) => {
@@ -2536,7 +2704,7 @@ impl NativeVoipController {
         } else {
             let prev = ctx.video_tx.lock().ok().and_then(|mut g| g.take());
             if let Some(mut ctrl) = prev {
-                ctrl.stop();
+                ctrl.stop_async();
             }
         }
 
@@ -2591,7 +2759,7 @@ fn emit_call_state_inner(inner: &NativeVoipInner, ctx: &ActiveCallContext) {
         group_id: ctx.group_id.clone(),
         peer_name: ctx.peer_name.clone(),
         peer_avatar: ctx.peer_avatar.clone(),
-        is_video: ctx.is_video,
+        is_video: ctx.is_video.load(Ordering::Acquire),
         is_group: ctx.is_group,
         status_text,
         connected_at_ms,
@@ -2624,8 +2792,10 @@ fn emit_idle_state_inner(inner: &NativeVoipInner) {
 }
 
 fn spawn_conf_update(inner: &Arc<NativeVoipInner>, ctx: &Arc<ActiveCallContext>) {
-    let client = inner.client.clone();
+    let client = inner.client();
     let call_id = ctx.current_call_id();
+    let is_group = ctx.is_group;
+    let host_uid = ctx.host_uid.clone();
     let target_id = ctx
         .peer_uid
         .clone()
@@ -2637,23 +2807,36 @@ fn spawn_conf_update(inner: &Arc<NativeVoipInner>, ctx: &Arc<ActiveCallContext>)
         return;
     }
     inner.executor.spawn(async move {
-        let _ = client
-            .send_voip_ipc_signal(
-                12006,
-                &serde_json::json!({
-                    "callId": call_id,
-                    "calleeId": target_id,
-                    "toId": target_id,
-                    "audioState": if mic_muted { 0 } else { 1 },
-                    "videoState": if camera_enabled { 1 } else { 0 },
-                    "isOnCam": if camera_enabled { 1 } else { 0 },
-                    "isOnMic": if mic_muted { 0 } else { 1 },
-                    "mute": mic_muted,
-                    "camera": camera_enabled,
-                    "data": "",
-                }),
-            )
-            .await;
+        if is_group {
+            let uid = client.uid().to_string();
+            let _ = client
+                .send_voip_ipc_signal(
+                    12098,
+                    &serde_json::json!({
+                        "callId": call_id,
+                        "hostCall": host_uid,
+                        "userId": uid,
+                        "callState": 2,
+                        "audioState": if mic_muted { 0 } else { 1 },
+                        "videoState": if camera_enabled { 1 } else { 0 },
+                        "params": "",
+                    }),
+                )
+                .await;
+        } else {
+            let _ = client
+                .send_voip_ipc_signal(
+                    12006,
+                    &serde_json::json!({
+                        "calleeId": target_id,
+                        "callId": call_id,
+                        "isOnCam": if camera_enabled { 1 } else { 0 },
+                        "isOnMic": if mic_muted { 0 } else { 1 },
+                        "data": "",
+                    }),
+                )
+                .await;
+        }
     });
 }
 
@@ -2663,11 +2846,11 @@ async fn run_outgoing_1v1_call(
     peer_uid: String,
     mut signal_rx: mpsc::UnboundedReceiver<WsVoipSignal>,
 ) {
-    let call_type = VoipCallType::from_flags(false, ctx.is_video) as i32;
+    let call_type = VoipCallType::from_flags(false, ctx.is_video.load(Ordering::Acquire)) as i32;
     let init_cid = ctx.current_call_id();
 
     let resp_401 = match inner
-        .client
+        .client()
         .send_voip_ipc_signal(
             401,
             &serde_json::json!({
@@ -2708,7 +2891,14 @@ async fn run_outgoing_1v1_call(
         &[Some(d401), Some(&resp_401)],
         &["sessId", "session", "session_id", "sessionId"],
     ))
-    .unwrap_or_else(|| format!("zrtc_{}_{}", ctx.call_id_u32.load(Ordering::Acquire), Utc::now().timestamp_millis()));
+    .unwrap_or_else(|| {
+        format!(
+            "zrtc_{:010}_{:013}_{:08x}",
+            ctx.call_id_u32.load(Ordering::Acquire),
+            Utc::now().timestamp_millis(),
+            generate_random_u32()
+        )
+    });
 
     let (mut servers, sig_cfg) = parse_servers_and_config(&[Some(d401), Some(&resp_401)]);
     if servers.is_empty() && sig_cfg.tcp_servers.is_empty() {
@@ -2720,7 +2910,7 @@ async fn run_outgoing_1v1_call(
         &[Some(d401), Some(&resp_401)],
         &["fromId", "uidFrom", "userId"],
     )
-    .unwrap_or_else(|| inner.client.uid().trim().parse::<u32>().unwrap_or(0));
+    .unwrap_or_else(|| inner.client().uid().trim().parse::<u32>().unwrap_or(0));
     let partner_i32 = pick_u32(&[Some(d401), Some(&resp_401)], &["toId", "uidTo"])
         .map(|v| v as i32)
         .or_else(|| pick_i32(&[Some(d401), Some(&resp_401)], &["toId", "uidTo"]))
@@ -2756,7 +2946,7 @@ async fn run_outgoing_1v1_call(
         Err(err) => {
             tracing::warn!(error = %err, "Outgoing 1:1 InitZRTP failed");
             let _ = inner
-                .client
+                .client()
                 .send_voip_ipc_signal(
                     405,
                     &serde_json::json!({
@@ -2783,13 +2973,13 @@ async fn run_outgoing_1v1_call(
 
     let extend_str = build_extend_data_json(
         &sig_cfg,
-        relay.server_info(),
+        &relay.server_info(),
         relay.is_tcp(),
-        ctx.is_video,
+        ctx.is_video.load(Ordering::Acquire),
     );
 
     if let Err(err) = inner
-        .client
+        .client()
         .send_voip_ipc_signal(
             416,
             &serde_json::json!({
@@ -2816,7 +3006,7 @@ async fn run_outgoing_1v1_call(
         srtp_mode = sig_cfg.srtp_mode,
         srtcp = sig_cfg.srtcp,
         video_h264_pt = sig_cfg.video_h264_pt,
-        is_video = ctx.is_video,
+        is_video = ctx.is_video.load(Ordering::Acquire),
         "Sent outgoing VoIP 416 invite"
     );
 
@@ -2838,7 +3028,7 @@ async fn run_outgoing_1v1_call(
                 let _ = relay.send_end_call().await;
             }
             let _ = inner
-                .client
+                .client()
                 .send_voip_ipc_signal(
                     405,
                     &serde_json::json!({
@@ -2918,7 +3108,7 @@ async fn run_outgoing_1v1_call(
                             let _ = relay.send_end_call().await;
                         }
                         let _ = inner
-                            .client
+                            .client()
                             .send_voip_ipc_signal(
                                 405,
                                 &serde_json::json!({
@@ -2969,7 +3159,7 @@ async fn run_outgoing_1v1_call(
     if let Some(first_peer_srv) = peer_servers.first()
         && (!relay_alive
             || !relay_matches_peer_server(
-                relay.server_info(),
+                &relay.server_info(),
                 relay.server_addr(),
                 relay.is_tcp(),
                 first_peer_srv,
@@ -2991,10 +3181,7 @@ async fn run_outgoing_1v1_call(
         .await
         {
             Ok(new_relay) => {
-                if let Ok(mut rh) = ctx.relay_handle.lock() {
-                    *rh = Some(new_relay.handle());
-                }
-                relay = new_relay;
+                relay.swap_from(new_relay);
                 switched_relay = true;
             }
             Err(err) => {
@@ -3021,7 +3208,7 @@ async fn run_outgoing_1v1_call(
     );
 
     if let Err(err) = inner
-        .client
+        .client()
         .send_voip_ipc_signal(
             408,
             &serde_json::json!({
@@ -3035,8 +3222,25 @@ async fn run_outgoing_1v1_call(
         tracing::warn!(error = %err, "VoIP 408 answerack failed");
     }
 
+    let mut reconnect_servers = peer_servers;
+    for srv in servers {
+        if !reconnect_servers.iter().any(|s| s.rtp_addr == srv.rtp_addr && s.tp_type == srv.tp_type) {
+            reconnect_servers.push(srv);
+        }
+    }
+    let reconnect = RelayReconnectParams {
+        servers: reconnect_servers,
+        tcp_servers: final_cfg.tcp_servers.clone(),
+        force_tcp: final_cfg.force_tcp,
+        is_caller: true,
+        is_group: false,
+        user_id: my_uid_u32,
+        call_id_u32,
+        partner_id: partner_i32,
+        sess_id: sess_id.clone(),
+    };
     inner.audio.stop_ringback();
-    activate_and_run_media(inner, ctx, relay, codec, final_cfg, sess_id, false).await;
+    activate_and_run_media(inner, ctx, relay, codec, final_cfg, sess_id, false, reconnect).await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3061,7 +3265,7 @@ async fn run_accept_incoming_call(
         let uid_u32 = if p.zrtc_user_id != 0 {
             p.zrtc_user_id
         } else {
-            inner.client.uid().trim().parse::<u32>().unwrap_or(0)
+            inner.client().uid().trim().parse::<u32>().unwrap_or(0)
         };
         (
             uid_u32,
@@ -3078,7 +3282,7 @@ async fn run_accept_incoming_call(
             cfg.aud_srtp_no_seq = true;
         }
         (
-            inner.client.uid().trim().parse::<u32>().unwrap_or(0),
+            inner.client().uid().trim().parse::<u32>().unwrap_or(0),
             parse_zrtc_i32_str(&caller_uid).unwrap_or(-1),
             String::new(),
             Vec::new(),
@@ -3087,9 +3291,11 @@ async fn run_accept_incoming_call(
         )
     };
 
-    if is_group {
+    if is_group && !sig_cfg.has_explicit_srtp {
         sig_cfg.srtp_mode = 1;
         sig_cfg.srtcp = 0;
+        sig_cfg.srtp_no_seq = true;
+        sig_cfg.aud_srtp_no_seq = true;
     }
 
     if sess_id.trim().is_empty() {
@@ -3177,7 +3383,7 @@ async fn run_accept_incoming_call(
 
     let extend_str = build_extend_data_json(
         &sig_cfg,
-        relay.server_info(),
+        &relay.server_info(),
         relay.is_tcp(),
         is_video,
     );
@@ -3185,7 +3391,7 @@ async fn run_accept_incoming_call(
     if is_group {
         let gid = group_id.clone().unwrap_or_default();
         if let Err(err) = inner
-            .client
+            .client()
             .send_voip_ipc_signal(
                 12436,
                 &serde_json::json!({
@@ -3208,11 +3414,11 @@ async fn run_accept_incoming_call(
             return;
         }
         if let Err(err) = inner
-            .client
+            .client()
             .send_voip_ipc_signal(
                 12043,
                 &serde_json::json!({
-                    "userId": inner.client.uid(),
+                    "userId": inner.client().uid(),
                     "groupId": gid,
                     "callId": call_id,
                     "hostCall": ctx.host_uid,
@@ -3226,9 +3432,8 @@ async fn run_accept_incoming_call(
         {
             tracing::warn!(call_id = %call_id, error = %err, "VoIP 12043 group/join failed");
         }
-        sig_cfg.srtcp = 0;
     } else if let Err(err) = inner
-        .client
+        .client()
         .send_voip_ipc_signal(
             402,
             &serde_json::json!({
@@ -3255,7 +3460,18 @@ async fn run_accept_incoming_call(
         return;
     }
 
-    activate_and_run_media(inner, ctx, relay, codec, sig_cfg, sess_id, is_group).await;
+    let reconnect = RelayReconnectParams {
+        servers,
+        tcp_servers: sig_cfg.tcp_servers.clone(),
+        force_tcp: sig_cfg.force_tcp,
+        is_caller: false,
+        is_group,
+        user_id: my_uid_u32,
+        call_id_u32,
+        partner_id: if is_group { 0 } else { partner_i32 },
+        sess_id: sess_id.clone(),
+    };
+    activate_and_run_media(inner, ctx, relay, codec, sig_cfg, sess_id, is_group, reconnect).await;
 }
 
 async fn run_outgoing_group_call(
@@ -3265,12 +3481,13 @@ async fn run_outgoing_group_call(
     callees: Vec<String>,
     mut signal_rx: mpsc::UnboundedReceiver<WsVoipSignal>,
 ) {
-    let call_type = VoipCallType::from_flags(true, ctx.is_video) as i32;
+    let is_video = ctx.is_video.load(Ordering::Acquire);
+    let call_type = VoipCallType::from_flags(true, is_video) as i32;
     let init_cid = ctx.current_call_id();
-    let my_uid = inner.client.uid().to_string();
+    let my_uid = inner.client().uid().to_string();
 
     let resp_12433 = match inner
-        .client
+        .client()
         .send_voip_ipc_signal(
             12433,
             &serde_json::json!({
@@ -3312,15 +3529,26 @@ async fn run_outgoing_group_call(
         &[Some(d_req), Some(&resp_12433)],
         &["sessId", "session", "session_id", "sessionId"],
     ))
-    .unwrap_or_else(|| format!("zrtc_{}_{}", ctx.call_id_u32.load(Ordering::Acquire), Utc::now().timestamp_millis()));
+    .unwrap_or_else(|| {
+        format!(
+            "zrtc_{:010}_{:013}_{:08x}",
+            ctx.call_id_u32.load(Ordering::Acquire),
+            Utc::now().timestamp_millis(),
+            generate_random_u32()
+        )
+    });
 
     let (mut servers, mut sig_cfg) = parse_servers_and_config(&[Some(d_req), Some(&resp_12433)]);
     if servers.is_empty() && sig_cfg.tcp_servers.is_empty() {
         tracing::warn!(call_id = %ctx.current_call_id(), "12433 response missing relay servers; using fallback");
         servers.push(ZrtpRelayServerInfo::default());
     }
-    sig_cfg.srtp_mode = 1;
-    sig_cfg.srtcp = 0;
+    if !sig_cfg.has_explicit_srtp {
+        sig_cfg.srtp_mode = 1;
+        sig_cfg.srtcp = 0;
+        sig_cfg.srtp_no_seq = true;
+        sig_cfg.aud_srtp_no_seq = true;
+    }
 
     let my_uid_u32 = pick_u32(
         &[Some(d_req), Some(&resp_12433)],
@@ -3357,7 +3585,7 @@ async fn run_outgoing_group_call(
         Err(err) => {
             tracing::warn!(call_id = %call_id_str, error = %err, "Outgoing group InitZRTP failed");
             let _ = inner
-                .client
+                .client()
                 .send_voip_ipc_signal(
                     12437,
                     &serde_json::json!({
@@ -3382,13 +3610,13 @@ async fn run_outgoing_group_call(
 
     let extend_str = build_extend_data_json(
         &sig_cfg,
-        relay.server_info(),
+        &relay.server_info(),
         relay.is_tcp(),
-        ctx.is_video,
+        is_video,
     );
 
     if let Err(err) = inner
-        .client
+        .client()
         .send_voip_ipc_signal(
             12434,
             &serde_json::json!({
@@ -3414,7 +3642,7 @@ async fn run_outgoing_group_call(
     }
 
     let _ = inner
-        .client
+        .client()
         .send_voip_ipc_signal(
             12043,
             &serde_json::json!({
@@ -3425,7 +3653,7 @@ async fn run_outgoing_group_call(
                 "status": 1,
                 "srcJoinCall": 1,
                 "audioState": 1,
-                "videoState": if ctx.is_video { 1 } else { 0 },
+                "videoState": if is_video { 1 } else { 0 },
             }),
         )
         .await;
@@ -3438,11 +3666,164 @@ async fn run_outgoing_group_call(
         }
     }
 
+    let reconnect = RelayReconnectParams {
+        servers,
+        tcp_servers: sig_cfg.tcp_servers.clone(),
+        force_tcp: sig_cfg.force_tcp,
+        is_caller: true,
+        is_group: true,
+        user_id: my_uid_u32,
+        call_id_u32,
+        partner_id: 0,
+        sess_id: sess_id.clone(),
+    };
     inner.audio.stop_ringback();
     let codec = NegotiatedAudioCodec::opus_16k(OPUS_16K_PAYLOAD_TYPE);
-    activate_and_run_media(inner, ctx, relay, codec, sig_cfg, sess_id, true).await;
+    activate_and_run_media(inner, ctx, relay, codec, sig_cfg, sess_id, true, reconnect).await;
 }
 
+struct RelayReconnectParams {
+    servers: Vec<ZrtpRelayServerInfo>,
+    tcp_servers: Vec<ZrtpRelayServerInfo>,
+    force_tcp: bool,
+    is_caller: bool,
+    is_group: bool,
+    user_id: u32,
+    call_id_u32: u32,
+    partner_id: i32,
+    sess_id: String,
+}
+
+#[derive(Default)]
+struct AvSyncClock {
+    audio_sr: Option<(u32, u32, u32)>,
+    audio_latest_rtp_ts: Option<u32>,
+}
+
+impl AvSyncClock {
+    fn on_audio_sr(&mut self, ntp_mid32: u32, sr_rtp_ts: u32, sample_rate: u32) {
+        self.audio_sr = Some((ntp_mid32, sr_rtp_ts, sample_rate.max(8_000)));
+    }
+
+    fn on_audio_rtp(&mut self, rtp_ts: u32) {
+        self.audio_latest_rtp_ts = Some(rtp_ts);
+    }
+
+    fn compute_video_playout_delay_ms(
+        &self,
+        video_sr_ntp_mid32: Option<u32>,
+        video_sr_rtp_ts: Option<u32>,
+        video_rtp_ts: u32,
+    ) -> u32 {
+        let (Some((aud_ntp, aud_sr_ts, aud_rate)), Some(aud_latest_ts), Some(vid_ntp), Some(vid_sr_ts)) =
+            (self.audio_sr, self.audio_latest_rtp_ts, video_sr_ntp_mid32, video_sr_rtp_ts)
+        else {
+            return 0;
+        };
+        let ntp_diff = f64::from(vid_ntp.wrapping_sub(aud_ntp) as i32) / 65_536.0;
+        let vid_delta = f64::from(video_rtp_ts.wrapping_sub(vid_sr_ts) as i32) / 90_000.0;
+        let aud_delta = f64::from(aud_latest_ts.wrapping_sub(aud_sr_ts) as i32)
+            / f64::from(aud_rate)
+            - 0.040;
+        let ahead_secs = ntp_diff + vid_delta - aud_delta;
+        if ahead_secs > 0.015 && ahead_secs <= 0.35 {
+            (ahead_secs * 1000.0).round().clamp(0.0, 120.0) as u32
+        } else {
+            0
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_reconnect_relay(
+    inner: &Arc<NativeVoipInner>,
+    ctx: &Arc<ActiveCallContext>,
+    relay: &mut ZrtpRelaySession,
+    reconnect: &RelayReconnectParams,
+    video_tx_shared: &VideoTxSessionState,
+    video_streams: &mut HashMap<u32, VideoRxStream>,
+    reconnect_attempts: &mut u32,
+) -> bool {
+    while *reconnect_attempts < MAX_RELAY_RECONNECT_ATTEMPTS
+        && !ctx.cancelled.load(Ordering::Acquire)
+    {
+        *reconnect_attempts += 1;
+        let attempt = *reconnect_attempts;
+        if let Ok(mut p) = ctx.phase.lock() {
+            *p = VoipCallPhase::Reconnecting;
+        }
+        if let Ok(mut s) = ctx.status_text.lock() {
+            *s = "Đang kết nối lại...".to_string();
+        }
+        emit_call_state_inner(inner, ctx);
+
+        let use_tcp = reconnect.force_tcp || attempt >= 2;
+        tracing::info!(
+            attempt,
+            use_tcp,
+            call_id_u32 = reconnect.call_id_u32,
+            "Attempting ZRTC relay reconnect"
+        );
+        let connect_fut = ZrtpRelaySession::connect(
+            &reconnect.servers,
+            &reconnect.tcp_servers,
+            use_tcp,
+            reconnect.is_caller,
+            reconnect.is_group,
+            reconnect.user_id,
+            reconnect.call_id_u32,
+            reconnect.partner_id,
+            reconnect.sess_id.clone(),
+        );
+        let res = tokio::select! {
+            _ = ctx.cancel_notify.notified() => return false,
+            r = connect_fut => r,
+        };
+        match res {
+            Ok(new_relay) => {
+                relay.swap_from(new_relay);
+                if let Ok(mut guard) = ctx.video_tx.lock()
+                    && let Some(ctrl) = guard.as_mut()
+                {
+                    ctrl.force_keyframe.store(true, Ordering::Release);
+                }
+                let now = Instant::now();
+                for (&ssrc, stream) in video_streams.iter_mut() {
+                    maybe_send_video_pli(
+                        relay,
+                        &video_tx_shared.rtcp_srtp,
+                        ctx.local_video_ssrc,
+                        ssrc,
+                        &video_tx_shared.cname,
+                        stream,
+                        now,
+                        true,
+                    );
+                }
+                if let Ok(mut p) = ctx.phase.lock() {
+                    *p = VoipCallPhase::Active;
+                }
+                if let Ok(mut s) = ctx.status_text.lock() {
+                    *s = "Đang trong cuộc gọi".to_string();
+                }
+                emit_call_state_inner(inner, ctx);
+                return true;
+            }
+            Err(err) => {
+                tracing::warn!(attempt, use_tcp, error = %err, "ZRTC relay reconnect failed");
+                if attempt < MAX_RELAY_RECONNECT_ATTEMPTS {
+                    tokio::select! {
+                        _ = ctx.cancel_notify.notified() => return false,
+                        _ = tokio::time::sleep(Duration::from_millis(800)) => {}
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn activate_and_run_media(
     inner: Arc<NativeVoipInner>,
     ctx: Arc<ActiveCallContext>,
@@ -3451,6 +3832,7 @@ async fn activate_and_run_media(
     sig_cfg: ZrtpSignalingConfig,
     sess_id: String,
     is_group: bool,
+    reconnect: RelayReconnectParams,
 ) {
     if ctx.cancelled.load(Ordering::Acquire) {
         let _ = relay.send_end_call().await;
@@ -3482,6 +3864,23 @@ async fn activate_and_run_media(
     ) {
         Ok(cfg) => cfg,
         Err(err) => {
+            if srtp_mode.is_enabled() {
+                tracing::error!(
+                    error = %err,
+                    srtp_mode = sig_cfg.srtp_mode,
+                    sess_id_len = sess_id.len(),
+                    "Audio SRTP derivation failed for encrypted call; aborting"
+                );
+                let _ = relay.send_end_call().await;
+                teardown_active_call(
+                    &inner,
+                    ctx.call_seq,
+                    "Lỗi khởi tạo mã hóa cuộc gọi.".into(),
+                    true,
+                )
+                .await;
+                return;
+            }
             tracing::warn!(
                 error = %err,
                 sess_id_len = sess_id.len(),
@@ -3508,6 +3907,23 @@ async fn activate_and_run_media(
     ) {
         Ok(cfg) => cfg,
         Err(err) => {
+            if srtp_mode.is_enabled() {
+                tracing::error!(
+                    error = %err,
+                    srtp_mode = sig_cfg.srtp_mode,
+                    sess_id_len = sess_id.len(),
+                    "Video SRTP derivation failed for encrypted call; aborting"
+                );
+                let _ = relay.send_end_call().await;
+                teardown_active_call(
+                    &inner,
+                    ctx.call_seq,
+                    "Lỗi khởi tạo mã hóa cuộc gọi.".into(),
+                    true,
+                )
+                .await;
+                return;
+            }
             tracing::warn!(
                 error = %err,
                 sess_id_len = sess_id.len(),
@@ -3572,19 +3988,18 @@ async fn activate_and_run_media(
         Arc::clone(&audio_tx_packets),
     );
 
-    if ctx.is_video && ctx.camera_enabled.load(Ordering::Acquire) {
+    if ctx.camera_enabled.load(Ordering::Acquire) {
         let video_dev = inner
             .audio_settings
             .lock()
             .ok()
             .and_then(|s| s.video_device_name.clone());
         match start_video_tx_worker(
+            Arc::clone(&inner),
             Arc::clone(&ctx),
             relay.handle(),
             video_tx_shared.clone(),
             video_dev,
-            inner.event_tx.clone(),
-            inner.egui_ctx.clone(),
         ) {
             Ok(ctrl) => {
                 if let Ok(mut guard) = ctx.video_tx.lock() {
@@ -3595,6 +4010,11 @@ async fn activate_and_run_media(
                 tracing::warn!(error = %err, "VoIP webcam unavailable; continuing audio-only");
                 ctx.camera_enabled.store(false, Ordering::Release);
                 emit_call_state_inner(&inner, &ctx);
+                let _ = inner.event_tx.send(AppEvent::Toast {
+                    text: "Không thể bật camera trên thiết bị này.".into(),
+                    is_error: true,
+                });
+                inner.egui_ctx.request_repaint();
             }
         }
     }
@@ -3603,7 +4023,7 @@ async fn activate_and_run_media(
         server_addr = %relay.server_addr(),
         rtp_addr = %relay.server_info().rtp_addr,
         is_tcp = relay.is_tcp(),
-        is_video = ctx.is_video,
+        is_video = ctx.is_video.load(Ordering::Acquire),
         is_group,
         srtp_mode = sig_cfg.srtp_mode,
         protect_rtcp,
@@ -3627,6 +4047,7 @@ async fn activate_and_run_media(
     let mut video_rx_srtp = SrtpContext::new(video_srtp_cfg);
     let mut audio_streams: HashMap<u32, AudioRxStream> = HashMap::new();
     let mut video_streams: HashMap<u32, VideoRxStream> = HashMap::new();
+    let mut av_sync = AvSyncClock::default();
     let mut logged_video_pts: HashSet<u8> = HashSet::new();
     let mut audio_rx_packets: u64 = 0;
     let mut video_rx_packets: u64 = 0;
@@ -3636,6 +4057,10 @@ async fn activate_and_run_media(
     let mut audio_srtcp_err_count: u64 = 0;
     let mut video_srtp_err_count: u64 = 0;
     let mut video_srtcp_err_count: u64 = 0;
+    let mut last_any_rx_at = Instant::now();
+    let mut unstable_reported = false;
+    let mut change_addr_sent = false;
+    let mut reconnect_attempts: u32 = 0;
 
     let mut keepalive_tick = tokio::time::interval(RELAY_KEEPALIVE_INTERVAL);
     keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -3695,9 +4120,40 @@ async fn activate_and_run_media(
                         });
                     }
                 }
+                let silence = last_any_rx_at.elapsed();
+                if silence >= RELAY_RECONNECT_TIMEOUT {
+                    if try_reconnect_relay(
+                        &inner,
+                        &ctx,
+                        &mut relay,
+                        &reconnect,
+                        &video_tx_shared,
+                        &mut video_streams,
+                        &mut reconnect_attempts,
+                    )
+                    .await
+                    {
+                        last_any_rx_at = Instant::now();
+                        unstable_reported = false;
+                        change_addr_sent = false;
+                    } else if !ctx.cancelled.load(Ordering::Acquire) {
+                        termination_reason = "Mất kết nối máy chủ cuộc gọi.".to_string();
+                        break;
+                    }
+                } else if silence >= RELAY_UNSTABLE_TIMEOUT && !unstable_reported {
+                    unstable_reported = true;
+                    if !change_addr_sent {
+                        change_addr_sent = true;
+                        let _ = relay.handle().send_change_address().await;
+                    }
+                    if let Ok(mut s) = ctx.status_text.lock() {
+                        *s = "Kết nối không ổn định...".to_string();
+                    }
+                    emit_call_state_inner(&inner, &ctx);
+                }
             }
             _ = group_ping_tick.tick(), if is_group => {
-                let client = inner.client.clone();
+                let client = inner.client();
                 let gid = ctx.group_id.clone().unwrap_or_default();
                 let cid = ctx.current_call_id();
                 let host = ctx.host_uid.clone();
@@ -3805,9 +4261,14 @@ async fn activate_and_run_media(
                     .filter(|(_, s)| now.saturating_duration_since(s.last_pkt_at) > Duration::from_secs(10))
                     .map(|(&ssrc, _)| ssrc)
                     .collect();
-                for ssrc in stale_video_ssrcs {
-                    if video_streams.len() > 1 {
-                        video_streams.remove(&ssrc);
+                for ssrc in &stale_video_ssrcs {
+                    video_streams.remove(ssrc);
+                    let _ = video_dec_tx.try_send(VideoDecMsg::Remove { ssrc: *ssrc });
+                }
+                if !stale_video_ssrcs.is_empty() && video_streams.is_empty() {
+                    ctx.remote_camera_epoch.fetch_add(1, Ordering::AcqRel);
+                    if ctx.remote_camera_enabled.swap(false, Ordering::AcqRel) {
+                        emit_call_state_inner(&inner, &ctx);
                     }
                 }
                 for (&media_ssrc, stream) in &mut video_streams {
@@ -3821,6 +4282,8 @@ async fn activate_and_run_media(
                         stream,
                         polled,
                         &video_dec_tx,
+                        &av_sync,
+                        &ctx.remote_camera_epoch,
                         now,
                     );
                     let rr_interval =
@@ -3862,6 +4325,24 @@ async fn activate_and_run_media(
                 }
             }
             pkt_res = relay.recv_packet() => {
+                if pkt_res.is_ok() {
+                    last_any_rx_at = Instant::now();
+                    if unstable_reported
+                        || reconnect_attempts > 0
+                        || ctx.current_phase() == VoipCallPhase::Reconnecting
+                    {
+                        unstable_reported = false;
+                        change_addr_sent = false;
+                        reconnect_attempts = 0;
+                        if let Ok(mut p) = ctx.phase.lock() {
+                            *p = VoipCallPhase::Active;
+                        }
+                        if let Ok(mut s) = ctx.status_text.lock() {
+                            *s = "Đang trong cuộc gọi".to_string();
+                        }
+                        emit_call_state_inner(&inner, &ctx);
+                    }
+                }
                 match pkt_res {
                     Ok(ZrtpPacket::RelayRtpIn { is_video: false, is_aux: false, payload }) => {
                         match audio_rx_srtp.unprotect_rtp(&payload) {
@@ -3877,6 +4358,7 @@ async fn activate_and_run_media(
                                             "Received first audio RTP packet"
                                         );
                                     }
+                                    av_sync.on_audio_rtp(rtp.timestamp);
                                     let stream = audio_streams
                                         .entry(rtp.ssrc)
                                         .or_insert_with(|| AudioRxStream::new(&codec));
@@ -3920,6 +4402,11 @@ async fn activate_and_run_media(
                                             "Received first video RTP packet"
                                         );
                                     }
+                                    if rtp.payload_type == RTX_VIDEO_PT_A
+                                        || rtp.payload_type == RTX_VIDEO_PT_B
+                                    {
+                                        continue;
+                                    }
                                     if rtp.payload_type == RED_VIDEO_PAYLOAD_TYPE {
                                         let unwrapped = unwrap_rtp_red(&rtp.payload)
                                             .map(|(inner_pt, inner)| (inner_pt, inner.to_vec()));
@@ -3932,6 +4419,8 @@ async fn activate_and_run_media(
                                     }
                                     let negotiated_pt = video_tx_shared.h264_pt;
                                     if rtp.payload.is_empty()
+                                        || rtp.payload_type == RTX_VIDEO_PT_A
+                                        || rtp.payload_type == RTX_VIDEO_PT_B
                                         || rtp.payload_type == ULPFEC_VIDEO_PAYLOAD_TYPE
                                         || rtp.payload_type == DUMMY_AUDIO_PAYLOAD_TYPE
                                     {
@@ -3970,14 +4459,24 @@ async fn activate_and_run_media(
                                             rtp.payload.clear();
                                         }
                                     }
+                                    if rtp.payload.is_empty() && !video_streams.contains_key(&rtp.ssrc) {
+                                        continue;
+                                    }
                                     let now = Instant::now();
                                     let first_seq = rtp.sequence_number;
                                     let ssrc = rtp.ssrc;
+                                    let pkt_rot = parse_rtp_video_rotation_deg(
+                                        rtp.extension_profile,
+                                        &rtp.extension_data,
+                                    );
                                     let is_new = !video_streams.contains_key(&ssrc);
                                     let stream = video_streams
                                         .entry(ssrc)
                                         .or_insert_with(|| VideoRxStream::new(now));
                                     stream.last_pkt_at = now;
+                                    if let Some(deg) = pkt_rot {
+                                        stream.rotation_deg = deg;
+                                    }
                                     let polled = stream.reorder.push(rtp, now);
                                     if is_new {
                                         stream.last_rr_stats.highest_seq_ext = u32::from(first_seq);
@@ -4001,6 +4500,8 @@ async fn activate_and_run_media(
                                         stream,
                                         polled,
                                         &video_dec_tx,
+                                        &av_sync,
+                                        &ctx.remote_camera_epoch,
                                         now,
                                     );
                                 }
@@ -4020,8 +4521,13 @@ async fn activate_and_run_media(
                     }
                     Ok(ZrtpPacket::RelayRtcpIn { is_video: false, payload, .. }) => {
                         match audio_rx_srtp.unprotect_rtcp(&payload) {
-                            Ok(_) => {
+                            Ok(plain) => {
                                 audio_rtcp_rx_packets = audio_rtcp_rx_packets.wrapping_add(1);
+                                let afb = parse_rtcp_feedback(&plain);
+                                if let (Some(mid32), Some(sr_ts)) = (afb.sr_ntp_mid32, afb.sr_rtp_ts)
+                                {
+                                    av_sync.on_audio_sr(mid32, sr_ts, codec.sample_rate);
+                                }
                             }
                             Err(err) => {
                                 audio_srtcp_err_count = audio_srtcp_err_count.wrapping_add(1);
@@ -4046,18 +4552,23 @@ async fn activate_and_run_media(
                                         "Received first video RTCP packet"
                                     );
                                 }
-                                let fb = parse_rtcp_feedback(&plain);
+                                let fb = parse_rtcp_feedback_for_ssrc(
+                                    &plain,
+                                    Some(ctx.local_video_ssrc),
+                                );
                                 let now = Instant::now();
                                 if let Some(mid32) = fb.sr_ntp_mid32 {
                                     if let Some(sr_ssrc) = fb.sr_sender_ssrc
                                         && let Some(stream) = video_streams.get_mut(&sr_ssrc)
                                     {
                                         stream.last_sr_ntp_mid32 = Some(mid32);
+                                        stream.last_sr_rtp_ts = fb.sr_rtp_ts;
                                         stream.last_sr_received_at = Some(now);
                                     } else if video_streams.len() == 1
                                         && let Some(stream) = video_streams.values_mut().next()
                                     {
                                         stream.last_sr_ntp_mid32 = Some(mid32);
+                                        stream.last_sr_rtp_ts = fb.sr_rtp_ts;
                                         stream.last_sr_received_at = Some(now);
                                     }
                                 }
@@ -4098,7 +4609,7 @@ async fn activate_and_run_media(
                                     let next = if loss >= 25 {
                                         (cur.saturating_mul(85) / 100).max(VIDEO_MIN_BITRATE)
                                     } else if loss <= 5 {
-                                        let cap = max_bps.min(1_200_000);
+                                        let cap = max_bps;
                                         if cur < cap {
                                             (cur.saturating_mul(110) / 100).min(cap)
                                         } else {
@@ -4166,9 +4677,27 @@ async fn activate_and_run_media(
                     }
                     Ok(_) => {}
                     Err(err) => {
-                        tracing::warn!(error = %err, "ZRTC relay receive loop ended");
-                        termination_reason = "Mất kết nối máy chủ cuộc gọi.".to_string();
-                        break;
+                        tracing::warn!(error = %err, "ZRTC relay receive error; attempting reconnect");
+                        if try_reconnect_relay(
+                            &inner,
+                            &ctx,
+                            &mut relay,
+                            &reconnect,
+                            &video_tx_shared,
+                            &mut video_streams,
+                            &mut reconnect_attempts,
+                        )
+                        .await
+                        {
+                            last_any_rx_at = Instant::now();
+                            unstable_reported = false;
+                            change_addr_sent = false;
+                        } else if !ctx.cancelled.load(Ordering::Acquire) {
+                            termination_reason = "Mất kết nối máy chủ cuộc gọi.".to_string();
+                            break;
+                        } else {
+                            break;
+                        }
                     }
                 }
             }
@@ -4218,25 +4747,29 @@ struct VideoRxStream {
     depacketizer: H264Depacketizer,
     last_pli_sent: Option<Instant>,
     last_sr_ntp_mid32: Option<u32>,
+    last_sr_rtp_ts: Option<u32>,
     last_sr_received_at: Option<Instant>,
     last_pkt_at: Instant,
     last_rr_sent_at: Option<Instant>,
     created_at: Instant,
     last_rr_stats: VideoReorderStats,
+    rotation_deg: u16,
 }
 
 impl VideoRxStream {
     fn new(now: Instant) -> Self {
         Self {
-            reorder: VideoReorderBuffer::new(),
+            reorder: VideoReorderBuffer::with_skip_timeout(VIDEO_REORDER_SKIP_TIMEOUT),
             depacketizer: H264Depacketizer::new_strict(),
             last_pli_sent: None,
             last_sr_ntp_mid32: None,
+            last_sr_rtp_ts: None,
             last_sr_received_at: None,
             last_pkt_at: now,
             last_rr_sent_at: None,
             created_at: now,
             last_rr_stats: VideoReorderStats::default(),
+            rotation_deg: 0,
         }
     }
 }
@@ -4265,6 +4798,39 @@ fn select_video_encode_tier(bitrate_bps: u32) -> (u32, u32) {
         (848, 480)
     } else {
         (640, 368)
+    }
+}
+
+fn select_video_encode_tier_hysteresis(current: (u32, u32), bitrate_bps: u32) -> (u32, u32) {
+    match current {
+        (640, 368) => {
+            if bitrate_bps >= 980_000 {
+                (1280, 720)
+            } else if bitrate_bps >= 560_000 {
+                (848, 480)
+            } else {
+                (640, 368)
+            }
+        }
+        (848, 480) => {
+            if bitrate_bps >= 980_000 {
+                (1280, 720)
+            } else if bitrate_bps < 440_000 {
+                (640, 368)
+            } else {
+                (848, 480)
+            }
+        }
+        (1280, 720) => {
+            if bitrate_bps < 440_000 {
+                (640, 368)
+            } else if bitrate_bps < 820_000 {
+                (848, 480)
+            } else {
+                (1280, 720)
+            }
+        }
+        _ => select_video_encode_tier(bitrate_bps),
     }
 }
 
@@ -4336,6 +4902,8 @@ fn process_video_reorder_poll(
     stream: &mut VideoRxStream,
     polled: VideoReorderPoll,
     video_dec_tx: &std::sync::mpsc::SyncSender<VideoDecMsg>,
+    av_sync: &AvSyncClock,
+    remote_camera_epoch: &AtomicU64,
     now: Instant,
 ) {
     let mut need_flush_pli = polled.unrecoverable_gap;
@@ -4345,10 +4913,21 @@ fn process_video_reorder_poll(
     }
     let mut overflowed = false;
     'packets: for pkt in polled.ready_packets {
+        let pkt_ts = pkt.timestamp;
         for annex_b in stream.depacketizer.push_rtp_all(&pkt) {
+            let playout_delay_ms = av_sync.compute_video_playout_delay_ms(
+                stream.last_sr_ntp_mid32,
+                stream.last_sr_rtp_ts,
+                pkt_ts,
+            );
+            let epoch = remote_camera_epoch.load(Ordering::Acquire);
             match video_dec_tx.try_send(VideoDecMsg::Frame {
                 ssrc: media_ssrc,
                 annex_b,
+                rtp_ts: pkt_ts,
+                rotation_deg: stream.rotation_deg,
+                epoch,
+                playout_delay_ms,
             }) {
                 Ok(()) => {}
                 Err(std::sync::mpsc::TrySendError::Full(_)) => {
@@ -4684,7 +5263,9 @@ fn start_audio_tx_worker(
                         .lock()
                         .ok()
                         .and_then(|s| s.mic_device_id);
-                    drop(capture.take());
+                    if let Some(cap) = capture.take() {
+                        cap.stop();
+                    }
                     let (new_tx, new_rx) = std::sync::mpsc::sync_channel::<Vec<i16>>(16);
                     pcm_tx = new_tx;
                     pcm_rx = new_rx;
@@ -4831,7 +5412,9 @@ fn start_audio_tx_worker(
                     );
                 }
             }
-            drop(capture);
+            if let Some(cap) = capture {
+                cap.stop();
+            }
         })
     else {
         return;
@@ -4843,20 +5426,26 @@ fn start_audio_tx_worker(
 }
 
 fn start_video_tx_worker(
+    inner: Arc<NativeVoipInner>,
     ctx: Arc<ActiveCallContext>,
     relay: Arc<ZrtpRelayHandle>,
     tx_shared: VideoTxSessionState,
     video_device_name: Option<String>,
-    event_tx: mpsc::UnboundedSender<AppEvent>,
-    egui_ctx: egui::Context,
 ) -> anyhow::Result<VideoTxControl> {
-    let (nv12_tx, nv12_rx) = std::sync::mpsc::sync_channel::<(u32, u32, Vec<u8>)>(2);
-    let webcam = WebcamCaptureSession::start_for_voip(
+    let (mut nv12_tx, mut nv12_rx) = std::sync::mpsc::sync_channel::<(u32, u32, Vec<u8>)>(2);
+    let mut webcam = Some(WebcamCaptureSession::start_for_voip(
         video_device_name.as_deref(),
         VIDEO_CAPTURE_WIDTH,
         VIDEO_CAPTURE_HEIGHT,
-        nv12_tx,
-    )?;
+        nv12_tx.clone(),
+    )?);
+
+    let video_rev_atomic = inner
+        .audio_settings
+        .lock()
+        .map(|s| Arc::clone(&s.video_rev))
+        .unwrap_or_else(|_| Arc::new(AtomicU64::new(1)));
+    let mut last_video_rev = video_rev_atomic.load(Ordering::Acquire);
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let force_keyframe = Arc::new(AtomicBool::new(true));
@@ -4880,27 +5469,69 @@ fn start_video_tx_worker(
             let mut next_encode_at = Instant::now();
             let mut last_preview: Option<Instant> = None;
             let mut last_sr_sent = Instant::now();
-            let mut last_rtp_ts = tx_shared.rtp_ts_offset;
             let init_bitrate = tx_shared.target_bitrate_bps.load(Ordering::Acquire);
             let (mut active_tier_w, mut active_tier_h) = select_video_encode_tier(init_bitrate);
             let mut last_tier_change = Instant::now();
             let mut encode_err_count: u64 = 0;
+            let mut consecutive_encode_errs: u32 = 0;
             let mut first_encoded_at: Option<Instant> = None;
             let mut sent_backup_kf = false;
             let mut logged_first_tx_frame = false;
+            let mut failure_toast: Option<&'static str> = None;
 
             while !stop_w.load(Ordering::Acquire) && !ctx.cancelled.load(Ordering::Acquire) {
-                if webcam.is_disconnected() {
+                let cur_video_rev = video_rev_atomic.load(Ordering::Acquire);
+                if cur_video_rev != last_video_rev {
+                    last_video_rev = cur_video_rev;
+                    let new_dev = inner
+                        .audio_settings
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.video_device_name.clone());
+                    if let Some(old_cam) = webcam.take() {
+                        old_cam.stop();
+                    }
+                    let (new_tx, new_rx) =
+                        std::sync::mpsc::sync_channel::<(u32, u32, Vec<u8>)>(2);
+                    match WebcamCaptureSession::start_for_voip(
+                        new_dev.as_deref(),
+                        VIDEO_CAPTURE_WIDTH,
+                        VIDEO_CAPTURE_HEIGHT,
+                        new_tx.clone(),
+                    ) {
+                        Ok(new_cam) => {
+                            nv12_tx = new_tx;
+                            nv12_rx = new_rx;
+                            webcam = Some(new_cam);
+                            kf_w.store(true, Ordering::Release);
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "Failed to hot-swap VoIP camera");
+                            failure_toast = Some("Không thể chuyển sang camera đã chọn.");
+                            break;
+                        }
+                    }
+                }
+                let _ = &nv12_tx;
+                let Some(cam_ref) = webcam.as_ref() else {
+                    failure_toast = Some("Camera đã ngắt kết nối.");
+                    break;
+                };
+                if cam_ref.is_disconnected() {
+                    failure_toast = Some("Camera đã ngắt kết nối.");
                     break;
                 }
                 if last_sr_sent.elapsed() >= RELAY_KEEPALIVE_INTERVAL {
                     last_sr_sent = Instant::now();
+                    let sr_rtp_ts = tx_shared.rtp_ts_offset.wrapping_add(
+                        (tx_shared.base_instant.elapsed().as_secs_f64() * 90_000.0) as u32,
+                    );
                     let (ntp_sec, ntp_frac) = current_ntp_timestamp();
                     let sr = build_rtcp_sr(
                         local_ssrc,
                         ntp_sec,
                         ntp_frac,
-                        last_rtp_ts,
+                        sr_rtp_ts,
                         tx_shared.tx_packets.load(Ordering::Relaxed),
                         tx_shared.tx_octets.load(Ordering::Relaxed),
                     );
@@ -4922,16 +5553,18 @@ fn start_video_tx_worker(
                 match nv12_rx.recv_timeout(Duration::from_millis(25)) {
                     Ok((w, h, nv12)) => {
                         if last_preview.is_none_or(|t| t.elapsed() >= VIDEO_PREVIEW_INTERVAL)
-                            && let Some((pw, ph, rgba)) = webcam.latest_frame()
+                            && let Some((pw, ph, rgba)) =
+                                webcam.as_ref().and_then(|cam| cam.latest_frame())
                         {
                             last_preview = Some(Instant::now());
-                            let _ = event_tx.send(AppEvent::VoipVideoFrame {
+                            let _ = inner.event_tx.send(AppEvent::VoipVideoFrame {
                                 is_local: true,
+                                ssrc: local_ssrc,
                                 width: pw,
                                 height: ph,
                                 rgba,
                             });
-                            egui_ctx.request_repaint();
+                            inner.egui_ctx.request_repaint();
                         }
 
                         let now = Instant::now();
@@ -4944,7 +5577,10 @@ fn start_video_tx_worker(
                         }
 
                         let cur_bitrate = tx_shared.target_bitrate_bps.load(Ordering::Acquire);
-                        let desired_tier = select_video_encode_tier(cur_bitrate);
+                        let desired_tier = select_video_encode_tier_hysteresis(
+                            (active_tier_w, active_tier_h),
+                            cur_bitrate,
+                        );
                         if desired_tier != (active_tier_w, active_tier_h)
                             && last_tier_change.elapsed() >= Duration::from_secs(4)
                         {
@@ -4978,6 +5614,9 @@ fn start_video_tx_worker(
                         let need_recreate =
                             !matches!(encoder, Some((ew, eh, _)) if ew == src_w && eh == src_h);
                         if need_recreate {
+                            if let Some((_, _, mut old_enc)) = encoder.take() {
+                                old_enc.flush();
+                            }
                             match VoipH264Encoder::new(src_w, src_h, target_fps, cur_bitrate) {
                                 Ok(created) => {
                                     encoder = Some((src_w, src_h, created));
@@ -4985,11 +5624,13 @@ fn start_video_tx_worker(
                                 }
                                 Err(err) => {
                                     tracing::warn!(error = %err, "Failed to init VoIP H.264 encoder");
+                                    failure_toast = Some("Không thể tiếp tục phát video từ camera.");
                                     break;
                                 }
                             }
                         }
                         let Some((_, _, enc)) = encoder.as_mut() else {
+                            failure_toast = Some("Không thể tiếp tục phát video từ camera.");
                             break;
                         };
                         enc.set_bitrate(cur_bitrate);
@@ -5018,8 +5659,14 @@ fn start_video_tx_worker(
 
                         match enc.encode_nv12(src_nv12, src_w, src_h, pts_100ns, force_kf) {
                             Ok(annex_b_pkts) => {
+                                consecutive_encode_errs = 0;
                                 if !annex_b_pkts.is_empty() && first_encoded_at.is_none() {
                                     first_encoded_at = Some(Instant::now());
+                                }
+                                if force_kf
+                                    && !annex_b_pkts.iter().any(|au| h264_annex_b_has_idr(au))
+                                {
+                                    kf_w.store(true, Ordering::Release);
                                 }
                                 let frame_annex_b_bytes: usize =
                                     annex_b_pkts.iter().map(Vec::len).sum();
@@ -5027,7 +5674,7 @@ fn start_video_tx_worker(
                                 for (au_idx, au) in annex_b_pkts.into_iter().enumerate() {
                                     let au_rtp_ts = base_rtp_ts
                                         .wrapping_add((au_idx as u32).saturating_mul(au_ts_step));
-                                    last_rtp_ts = au_rtp_ts;
+                                    let au_is_idr = h264_annex_b_has_idr(&au);
                                     let rtp_fragments =
                                         packetize_h264_annex_b(&au, MAX_H264_RTP_PAYLOAD);
                                     let frag_len = rtp_fragments.len();
@@ -5041,18 +5688,30 @@ fn start_video_tx_worker(
                                             & 0xffff)
                                             as u16;
                                         let payload_len = payload.len() as u32;
+                                        let abs_send_time = compute_abs_send_time_24(
+                                            tx_shared.base_instant.elapsed().as_nanos(),
+                                        );
+                                        let cvo = (marker || (frag_idx == 0 && au_is_idr))
+                                            .then_some(0u8);
+                                        let ext_data =
+                                            encode_one_byte_video_extensions(abs_send_time, cvo);
+                                        let has_ext = !ext_data.is_empty();
                                         let rtp = RtpPacket {
                                             version: 2,
                                             padding: false,
-                                            extension: false,
+                                            extension: has_ext,
                                             marker,
                                             payload_type: tx_shared.h264_pt,
                                             sequence_number: pkt_seq,
                                             timestamp: au_rtp_ts,
                                             ssrc: local_ssrc,
                                             csrc: Vec::new(),
-                                            extension_profile: 0,
-                                            extension_data: Vec::new(),
+                                            extension_profile: if has_ext {
+                                                RTP_EXT_ONE_BYTE_PROFILE
+                                            } else {
+                                                0
+                                            },
+                                            extension_data: ext_data,
                                             payload,
                                         };
                                         let protected_opt = tx_shared
@@ -5100,6 +5759,10 @@ fn start_video_tx_worker(
                                 }
                             }
                             Err(err) => {
+                                if force_kf {
+                                    kf_w.store(true, Ordering::Release);
+                                }
+                                consecutive_encode_errs = consecutive_encode_errs.saturating_add(1);
                                 encode_err_count = encode_err_count.wrapping_add(1);
                                 if encode_err_count == 1 || encode_err_count.is_multiple_of(100) {
                                     tracing::warn!(
@@ -5110,14 +5773,42 @@ fn start_video_tx_worker(
                                         "VoIP H.264 encode_nv12 failed"
                                     );
                                 }
+                                if consecutive_encode_errs >= 3 {
+                                    if let Some((_, _, mut old_enc)) = encoder.take() {
+                                        old_enc.flush();
+                                    }
+                                    consecutive_encode_errs = 0;
+                                    kf_w.store(true, Ordering::Release);
+                                }
                             }
                         }
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        failure_toast = Some("Camera đã ngắt kết nối.");
+                        break;
+                    }
                 }
             }
-            webcam.stop();
+            let cam_err = webcam.as_ref().and_then(|w| w.take_stream_error());
+            if let Some(cam) = webcam.take() {
+                cam.stop();
+            }
+            if !stop_w.load(Ordering::Acquire) && !ctx.cancelled.load(Ordering::Acquire) {
+                tracing::warn!(
+                    cam_error = ?cam_err,
+                    reason = ?failure_toast,
+                    "VoIP video TX worker stopped unexpectedly"
+                );
+                ctx.camera_enabled.store(false, Ordering::Release);
+                emit_call_state_inner(&inner, &ctx);
+                let _ = inner.event_tx.send(AppEvent::Toast {
+                    text: failure_toast.unwrap_or("Camera đã ngắt kết nối.").to_string(),
+                    is_error: true,
+                });
+                inner.egui_ctx.request_repaint();
+                spawn_conf_update(&inner, &ctx);
+            }
         })?;
 
     Ok(VideoTxControl {
@@ -5139,6 +5830,8 @@ fn start_video_rx_decoder_worker(
         .name("zalo-voip-vid-rx".to_string())
         .spawn(move || {
             let mut decoders: HashMap<u32, VoipH264Decoder> = HashMap::new();
+            let mut consecutive_errs: HashMap<u32, u32> = HashMap::new();
+            let mut unwrapped_ts: HashMap<u32, (u32, i64)> = HashMap::new();
             let mut decode_err_count: u64 = 0;
             while !ctx.cancelled.load(Ordering::Acquire) {
                 let Ok(msg) = rx.recv() else {
@@ -5147,15 +5840,48 @@ fn start_video_rx_decoder_worker(
                 if ctx.cancelled.load(Ordering::Acquire) {
                     break;
                 }
-                let (ssrc, annex_b) = match msg {
+                let (ssrc, annex_b, rtp_ts, rotation_deg, epoch, playout_delay_ms) = match msg {
+                    VideoDecMsg::Remove { ssrc } => {
+                        decoders.remove(&ssrc);
+                        consecutive_errs.remove(&ssrc);
+                        unwrapped_ts.remove(&ssrc);
+                        let _ = inner.event_tx.send(AppEvent::VoipRemoteVideoRemoved { ssrc });
+                        inner.egui_ctx.request_repaint();
+                        continue;
+                    }
                     VideoDecMsg::Flush { ssrc } => {
                         if let Some(dec) = decoders.get_mut(&ssrc) {
                             dec.flush();
                         }
+                        consecutive_errs.remove(&ssrc);
                         continue;
                     }
-                    VideoDecMsg::Frame { ssrc, annex_b } => (ssrc, annex_b),
+                    VideoDecMsg::Frame {
+                        ssrc,
+                        annex_b,
+                        rtp_ts,
+                        rotation_deg,
+                        epoch,
+                        playout_delay_ms,
+                    } => (ssrc, annex_b, rtp_ts, rotation_deg, epoch, playout_delay_ms),
                 };
+                if epoch != ctx.remote_camera_epoch.load(Ordering::Acquire) {
+                    continue;
+                }
+                let acc_ts = match unwrapped_ts.entry(ssrc) {
+                    std::collections::hash_map::Entry::Occupied(mut e) => {
+                        let (prev, acc) = e.get_mut();
+                        let delta = rtp_ts.wrapping_sub(*prev) as i32;
+                        *prev = rtp_ts;
+                        *acc = acc.wrapping_add(i64::from(delta));
+                        *acc
+                    }
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert((rtp_ts, 0));
+                        0
+                    }
+                };
+                let pts_100ns = acc_ts.saturating_mul(1000) / 9;
                 let dec = match decoders.entry(ssrc) {
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::hash_map::Entry::Vacant(e) => {
@@ -5176,8 +5902,20 @@ fn start_video_rx_decoder_worker(
                         }
                     }
                 };
-                match dec.decode_annex_b(&annex_b) {
+                match dec.decode_annex_b_with_pts(&annex_b, Some(pts_100ns)) {
                     Ok(Some((width, height, rgba))) => {
+                        consecutive_errs.remove(&ssrc);
+                        let (width, height, rgba) = rotate_rgba(width, height, rgba, rotation_deg);
+                        if playout_delay_ms > 0 {
+                            std::thread::sleep(Duration::from_millis(u64::from(
+                                playout_delay_ms.min(120),
+                            )));
+                        }
+                        if ctx.cancelled.load(Ordering::Acquire)
+                            || epoch != ctx.remote_camera_epoch.load(Ordering::Acquire)
+                        {
+                            continue;
+                        }
                         let count = decoded_frames.fetch_add(1, Ordering::Relaxed) + 1;
                         if count == 1 {
                             tracing::info!(
@@ -5192,6 +5930,7 @@ fn start_video_rx_decoder_worker(
                         }
                         let _ = inner.event_tx.send(AppEvent::VoipVideoFrame {
                             is_local: false,
+                            ssrc,
                             width,
                             height,
                             rgba,
@@ -5200,7 +5939,14 @@ fn start_video_rx_decoder_worker(
                     }
                     Ok(None) => {}
                     Err(err) => {
-                        dec.flush();
+                        let errs = consecutive_errs.entry(ssrc).or_insert(0);
+                        *errs = errs.saturating_add(1);
+                        if *errs >= 3 {
+                            decoders.remove(&ssrc);
+                            consecutive_errs.remove(&ssrc);
+                        } else {
+                            dec.flush();
+                        }
                         let _ = pli_tx.send(ssrc);
                         decode_err_count = decode_err_count.wrapping_add(1);
                         if decode_err_count == 1 || decode_err_count.is_multiple_of(100) {
@@ -5311,7 +6057,7 @@ async fn send_hangup_signals(
     let Some(ref peer_uid) = ctx.peer_uid else {
         return;
     };
-    let call_type = VoipCallType::from_flags(false, ctx.is_video) as i32;
+    let call_type = VoipCallType::from_flags(false, ctx.is_video.load(Ordering::Acquire)) as i32;
     if ctx.is_caller && matches!(phase_before, VoipCallPhase::OutgoingDialing | VoipCallPhase::OutgoingRinging) {
         let _ = client
             .send_voip_ipc_signal(
@@ -5550,6 +6296,7 @@ fn parse_zrtc_and_extend_only(
     if let Some(ref z) = zrtc_obj {
         if let Some(m) = pick_i32(&[Some(z)], &["srtpMode", "srtp_mode"]) {
             cfg.srtp_mode = m;
+            cfg.has_explicit_srtp = true;
         }
         if let Some(s) = pick_bool_or_int(&[Some(z)], &["srtcp", "srtpRTCP", "srtp_rtcp"]) {
             cfg.srtcp = i32::from(s);
@@ -5786,16 +6533,36 @@ fn apply_peer_extend_data(extend_raw: Option<&serde_json::Value>, cfg: &mut Zrtp
     let Some(ref ext) = ext_obj else {
         return;
     };
-    let peer_srtp = pick_i32(&[Some(ext)], &["srtpMode", "srtp_mode"]).unwrap_or(0);
-    cfg.srtp_mode = if cfg.srtp_mode == peer_srtp { cfg.srtp_mode } else { 0 };
-    let peer_srtcp = i32::from(
-        pick_bool_or_int(&[Some(ext)], &["srtcp", "srtpRTCP", "srtp_rtcp"]).unwrap_or(false),
-    );
-    cfg.srtcp = if cfg.srtp_mode > 0 && cfg.srtcp == peer_srtcp {
-        cfg.srtcp
-    } else {
-        0
-    };
+    if let Some(peer_srtp) = pick_i32(&[Some(ext)], &["srtpMode", "srtp_mode"]) {
+        if !cfg.has_explicit_srtp {
+            cfg.srtp_mode = if (0..=3).contains(&peer_srtp) {
+                peer_srtp
+            } else {
+                0
+            };
+            cfg.has_explicit_srtp = true;
+            if let Some(p) = pick_bool_or_int(&[Some(ext)], &["srtcp", "srtpRTCP", "srtp_rtcp"]) {
+                cfg.srtcp = if cfg.srtp_mode > 0 { i32::from(p) } else { 0 };
+            }
+        } else {
+            cfg.srtp_mode = if cfg.srtp_mode == peer_srtp {
+                cfg.srtp_mode
+            } else {
+                0
+            };
+            let peer_srtcp = i32::from(
+                pick_bool_or_int(&[Some(ext)], &["srtcp", "srtpRTCP", "srtp_rtcp"]).unwrap_or(false),
+            );
+            cfg.srtcp = if cfg.srtp_mode > 0 && cfg.srtcp == peer_srtcp {
+                cfg.srtcp
+            } else {
+                0
+            };
+        }
+    } else if cfg.has_explicit_srtp {
+        cfg.srtp_mode = 0;
+        cfg.srtcp = 0;
+    }
     let k = pick_str(&[Some(ext)], &["srtpKey", "srtp_key"]);
     if !k.is_empty() {
         cfg.srtp_key = k;
@@ -7059,16 +7826,16 @@ mod tests {
         let cli_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         cli_sock.connect(srv_addr).await.unwrap();
 
-        let handle = ZrtpRelayHandle {
-            user_id: 10001,
-            token: 0x1122_3344,
-            call_id: 556677,
-            session_id: "sess_end_call_test".to_string(),
-            server_info: ZrtpRelayServerInfo::default(),
-            server_addr: srv_addr,
-            is_tcp: false,
-            transport: RelaySendTransport::Udp(cli_sock),
-        };
+        let handle = ZrtpRelayHandle::new(
+            10001,
+            0x1122_3344,
+            556677,
+            "sess_end_call_test".to_string(),
+            ZrtpRelayServerInfo::default(),
+            srv_addr,
+            false,
+            RelaySendTransport::Udp(cli_sock),
+        );
         handle.send_end_call().await.unwrap();
 
         let mut buf = [0u8; 128];
@@ -7670,5 +8437,79 @@ mod tests {
         tcp_only_task.await.unwrap();
         udp_task.await.unwrap();
         tcp_same_task.abort();
+    }
+
+    #[test]
+    fn video_tier_hysteresis_avsync_explicit_srtp_and_relay_swap() {
+        assert_eq!(select_video_encode_tier_hysteresis((640, 368), 520_000), (640, 368));
+        assert_eq!(select_video_encode_tier_hysteresis((640, 368), 560_000), (848, 480));
+        assert_eq!(select_video_encode_tier_hysteresis((848, 480), 460_000), (848, 480));
+        assert_eq!(select_video_encode_tier_hysteresis((848, 480), 439_999), (640, 368));
+        assert_eq!(select_video_encode_tier_hysteresis((848, 480), 950_000), (848, 480));
+        assert_eq!(select_video_encode_tier_hysteresis((848, 480), 980_000), (1280, 720));
+        assert_eq!(select_video_encode_tier_hysteresis((1280, 720), 850_000), (1280, 720));
+        assert_eq!(select_video_encode_tier_hysteresis((1280, 720), 819_999), (848, 480));
+
+        let mut clock = AvSyncClock::default();
+        assert_eq!(clock.compute_video_playout_delay_ms(Some(1000), Some(90_000), 90_000), 0);
+        clock.on_audio_sr(65_536, 16_000, 16_000);
+        clock.on_audio_rtp(16_000);
+        // Video 100ms ahead -> bounded positive delay.
+        assert!(clock.compute_video_playout_delay_ms(Some(65_536), Some(90_000), 99_000) <= 120);
+        assert!(clock.compute_video_playout_delay_ms(Some(65_536), Some(90_000), 99_000) > 0);
+        // Video far ahead (> 350ms) -> ignored (returns 0).
+        assert_eq!(clock.compute_video_playout_delay_ms(Some(65_536), Some(90_000), 140_000), 0);
+
+        let mut implicit_cfg = ZrtpSignalingConfig {
+            srtp_mode: 0,
+            has_explicit_srtp: false,
+            ..ZrtpSignalingConfig::default()
+        };
+        apply_peer_extend_data(
+            Some(&serde_json::json!({ "srtpMode": 1, "srtcp": 1 })),
+            &mut implicit_cfg,
+        );
+        assert_eq!(implicit_cfg.srtp_mode, 1);
+        assert_eq!(implicit_cfg.srtcp, 1);
+
+        let mut explicit_cfg = ZrtpSignalingConfig {
+            srtp_mode: 1,
+            srtcp: 1,
+            has_explicit_srtp: true,
+            ..ZrtpSignalingConfig::default()
+        };
+        apply_peer_extend_data(
+            Some(&serde_json::json!({ "srtpMode": 2, "srtcp": 1 })),
+            &mut explicit_cfg,
+        );
+        assert_eq!(explicit_cfg.srtp_mode, 0);
+        assert_eq!(explicit_cfg.srtcp, 0);
+
+        let (tx_a, _rx_a) = mpsc::channel(1);
+        let (tx_b, _rx_b) = mpsc::channel(1);
+        let h_a = ZrtpRelayHandle::new(
+            1,
+            0xaa,
+            9,
+            "s".into(),
+            ZrtpRelayServerInfo::default(),
+            "127.0.0.1:1000".parse().unwrap(),
+            false,
+            RelaySendTransport::Tcp(tx_a),
+        );
+        let h_b = ZrtpRelayHandle::new(
+            1,
+            0xbb,
+            9,
+            "s".into(),
+            ZrtpRelayServerInfo::default(),
+            "127.0.0.1:2000".parse().unwrap(),
+            true,
+            RelaySendTransport::Tcp(tx_b),
+        );
+        h_a.swap_from(&h_b);
+        assert_eq!(h_a.token(), 0xbb);
+        assert!(h_a.is_tcp());
+        assert_eq!(h_a.server_addr(), "127.0.0.1:2000".parse::<SocketAddr>().unwrap());
     }
 }
