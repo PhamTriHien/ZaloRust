@@ -10067,7 +10067,9 @@ fn merge_extra_json_formatting(existing_extra: &str, incoming_extra: &str) -> St
     let has_preserved = existing_extra.contains("seenUids")
         || existing_extra.contains("deliverUids")
         || existing_extra.contains("styles")
-        || existing_extra.contains("textProperties");
+        || existing_extra.contains("textProperties")
+        || existing_extra.contains("propertyExt")
+        || existing_extra.contains("\"e2ee\"");
     if !has_preserved {
         return incoming_extra.to_string();
     }
@@ -10125,6 +10127,44 @@ fn merge_extra_json_formatting(existing_extra: &str, incoming_extra: &str) -> St
             && let Some(tp) = existing_map.get("textProperties").filter(|v| !v.is_null())
         {
             incoming_map.insert("textProperties".to_string(), tp.clone());
+        }
+    }
+
+    if !incoming_map.contains_key("e2ee")
+        && existing_map
+            .get("e2ee")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    {
+        incoming_map.insert("e2ee".to_string(), serde_json::Value::Bool(true));
+    }
+
+    let existing_prop_obj = existing_map.get("propertyExt").and_then(|v| match v {
+        serde_json::Value::Object(m) => Some(m.clone()),
+        serde_json::Value::String(s) => serde_json::from_str::<serde_json::Value>(s)
+            .ok()
+            .and_then(|parsed| parsed.as_object().cloned()),
+        _ => None,
+    });
+    if let Some(ex_prop) = existing_prop_obj
+        && let Some(ex_group_media) = ex_prop.get("groupMediaMsg").filter(|v| !v.is_null())
+    {
+        let mut inc_prop = incoming_map
+            .get("propertyExt")
+            .and_then(|v| match v {
+                serde_json::Value::Object(m) => Some(m.clone()),
+                serde_json::Value::String(s) => serde_json::from_str::<serde_json::Value>(s)
+                    .ok()
+                    .and_then(|parsed| parsed.as_object().cloned()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        if !inc_prop.contains_key("groupMediaMsg") {
+            inc_prop.insert("groupMediaMsg".to_string(), ex_group_media.clone());
+            incoming_map.insert(
+                "propertyExt".to_string(),
+                serde_json::Value::Object(inc_prop),
+            );
         }
     }
 
@@ -21733,5 +21773,32 @@ mod tests {
         assert_eq!(restored.load_recent_sticker_timestamps().unwrap(), ts_map);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_extra_json_preserves_group_media_property_ext_and_e2ee_on_ws_echo() {
+        let existing = serde_json::json!({
+            "e2ee": true,
+            "propertyExt": {
+                "groupMediaMsg": {
+                    "groupLayoutId": "1735141877123",
+                    "totalItemInGroup": 2
+                }
+            }
+        })
+        .to_string();
+        let ws_echo = serde_json::json!({
+            "paramsExt": { "countUnread": 1 }
+        })
+        .to_string();
+
+        let merged_str = merge_extra_json_formatting(&existing, &ws_echo);
+        let merged: serde_json::Value = serde_json::from_str(&merged_str).unwrap();
+        assert_eq!(merged["e2ee"], serde_json::json!(true));
+        assert_eq!(
+            merged["propertyExt"]["groupMediaMsg"]["groupLayoutId"],
+            serde_json::json!("1735141877123")
+        );
+        assert_eq!(merged["paramsExt"]["countUnread"], serde_json::json!(1));
     }
 }

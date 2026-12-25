@@ -1752,6 +1752,7 @@ fn draw_thread_surface(
             draw_header(ui, state, runtime, pal, thread, thread_map_key, is_popout);
             draw_active_call_strip(ui, state, runtime, pal);
             draw_e2ee_banner(ui, state, pal, thread);
+            draw_stranger_or_blocked_banner(ui, state, runtime, pal, thread);
             if is_popout {
                 draw_ws_banner(ui, state, runtime, pal);
             }
@@ -1809,8 +1810,13 @@ fn draw_thread_surface(
         .as_ref()
         .is_some_and(|r| &r.thread != thread);
     let perms = resolve_group_permissions(state, thread);
-    let multi_select_or_locked =
-        (!is_popout && state.multi_select_mode) || !perms.can_send_msg || recording_here;
+    let is_blocked_direct = thread.thread_type == ThreadType::User
+        && !is_thread_cloud(state, thread)
+        && state.user_is_blocked(&thread.thread_id);
+    let multi_select_or_locked = (!is_popout && state.multi_select_mode)
+        || !perms.can_send_msg
+        || is_blocked_direct
+        || recording_here;
     let draft = state.draft_for(thread);
     let has_attachments = draft.is_some_and(|d| !d.attachments.is_empty());
     let has_reply = draft.is_some_and(|d| d.reply_to.is_some());
@@ -3667,6 +3673,423 @@ fn draw_e2ee_banner(
     let r = ui.available_rect_before_wrap();
     ui.painter()
         .hline(r.x_range(), r.top(), Stroke::new(1.0, pal.divider));
+}
+
+fn is_thread_cloud(state: &AppState, thread: &ThreadKey) -> bool {
+    thread.thread_type == ThreadType::User
+        && ((!state.send2me_id.is_empty() && thread.thread_id == state.send2me_id)
+            || (!state.self_uid.is_empty() && thread.thread_id == state.self_uid)
+            || state.conversations.iter().any(|c| {
+                c.thread_type == zalo_store::thread_type::USER
+                    && c.thread_id == thread.thread_id
+                    && c.is_cloud
+            }))
+}
+
+fn draw_stranger_or_blocked_banner(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    runtime: &RuntimeHandle,
+    pal: &ZaloPalette,
+    thread: &ThreadKey,
+) {
+    if thread.thread_type != ThreadType::User || is_thread_cloud(state, thread) {
+        return;
+    }
+    let uid = thread.thread_id.clone();
+    if uid.is_empty() || uid == state.self_uid || uid == state.send2me_id {
+        return;
+    }
+    if state.user_is_oa(&uid).0 {
+        return;
+    }
+    let (hdr_oa_verified, hdr_zalo_bot) = detect_uid_account_badges(state, &uid);
+    if hdr_oa_verified || hdr_zalo_bot {
+        return;
+    }
+
+    let is_blocked = state.user_is_blocked(&uid);
+    let is_stranger = !is_blocked && state.user_is_stranger(&uid, false);
+    if !is_blocked && !is_stranger {
+        return;
+    }
+
+    let lang = state.settings.ui_language.clone();
+    let display_name = state
+        .users
+        .get(&uid)
+        .map(|u| {
+            if !u.alias.trim().is_empty() {
+                u.alias.clone()
+            } else if !u.display_name.trim().is_empty() {
+                u.display_name.clone()
+            } else {
+                uid.clone()
+            }
+        })
+        .unwrap_or_else(|| uid.clone());
+    let action_busy = state.profile_action_busy_uids.contains(&uid);
+
+    if is_blocked {
+        let mut click_unblock = false;
+        let mut click_report = false;
+        Frame::new()
+            .fill(pal.danger_banner_bg)
+            .inner_margin(Margin::symmetric(16, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let (ic_rect, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+                    icons::paint_icon(
+                        ui.painter(),
+                        ic_rect.center(),
+                        13.0,
+                        IconKind::Lock,
+                        pal.danger_red,
+                    );
+                    ui.add(
+                        Label::new(theme::semibold(
+                            crate::i18n::tr(&lang, "Bạn đã chặn người này"),
+                            12.5,
+                            pal.danger_red,
+                        ))
+                        .selectable(false)
+                        .truncate(),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if ui
+                            .add(
+                                Button::new(theme::regular(
+                                    crate::i18n::tr(&lang, "Báo xấu"),
+                                    12.0,
+                                    pal.danger_red,
+                                ))
+                                .small()
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::new(1.0, pal.danger_red.gamma_multiply(0.4)))
+                                .corner_radius(CornerRadius::same(6)),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            click_report = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                !action_busy,
+                                Button::new(theme::semibold(
+                                    crate::i18n::tr(&lang, "Bỏ chặn"),
+                                    12.0,
+                                    Color32::WHITE,
+                                ))
+                                .small()
+                                .fill(pal.primary_btn_bg)
+                                .corner_radius(CornerRadius::same(6)),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            click_unblock = true;
+                        }
+                    });
+                });
+            });
+        let r = ui.available_rect_before_wrap();
+        ui.painter()
+            .hline(r.x_range(), r.top(), Stroke::new(1.0, pal.divider));
+        if click_unblock {
+            state.profile_action_busy_uids.insert(uid.clone());
+            runtime.send(UiCommand::UnblockUser(uid));
+        } else if click_report {
+            state.modal = ModalKind::ReportAbuse {
+                target_uid: uid,
+                display_name,
+            };
+        }
+        return;
+    }
+
+    let req_status = state.friend_req_status_by_uid.get(&uid).cloned();
+    let has_incoming_req = state.incoming_requests.iter().any(|r| r.uid == uid)
+        || state
+            .incoming_friend_requests
+            .iter()
+            .any(|r| r.recomm_type == 2 && r.user_id == uid)
+        || req_status.as_ref().is_some_and(|s| s.is_requesting);
+    let has_outgoing_req = state.sent_requests.iter().any(|r| r.user_id == uid)
+        || req_status.as_ref().is_some_and(|s| s.is_requested);
+    let rank_upper = state
+        .profile_rank_by_uid
+        .get(&uid)
+        .map(|s| s.trim().to_ascii_uppercase());
+    let is_black = rank_upper.as_deref() == Some("BLACK");
+    let is_gray = rank_upper.as_deref() == Some("GRAY");
+    let is_risk = is_black || is_gray;
+
+    let (bg, accent, icon_kind, banner_text) = if is_black {
+        (
+            pal.danger_banner_bg,
+            pal.danger_red,
+            IconKind::Urgency,
+            crate::i18n::tr(
+                &lang,
+                "Cẩn trọng khi kết bạn và chia sẻ thông tin với người này",
+            ),
+        )
+    } else if is_gray {
+        let txt = if has_incoming_req {
+            crate::i18n::tr(
+                &lang,
+                "Lời mời kết bạn từ người lạ — Cẩn thận khi chia sẻ thông tin",
+            )
+        } else {
+            crate::i18n::tr(&lang, "Cẩn thận khi chia sẻ thông tin với người lạ")
+        };
+        (pal.pin_banner_bg, pal.pin_amber, IconKind::Urgency, txt)
+    } else {
+        let txt = if has_incoming_req {
+            crate::i18n::tr(&lang, "Đang chờ được đồng ý kết bạn")
+        } else if has_outgoing_req {
+            crate::i18n::tr(
+                &lang,
+                "Bạn đã gửi yêu cầu kết bạn và đang chờ người này đồng ý",
+            )
+        } else {
+            crate::i18n::tr(&lang, "Gửi yêu cầu kết bạn tới người này")
+        };
+        (pal.pinned_bg, pal.accent_blue, IconKind::UserPlus, txt)
+    };
+
+    let mut do_add = false;
+    let mut do_accept = false;
+    let mut do_reject = false;
+    let mut do_undo = false;
+    let mut do_block = false;
+    let mut do_report = false;
+
+    Frame::new()
+        .fill(bg)
+        .inner_margin(Margin::symmetric(16, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (ic_rect, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+                icons::paint_icon(ui.painter(), ic_rect.center(), 13.5, icon_kind, accent);
+                ui.add(
+                    Label::new(theme::regular(
+                        banner_text,
+                        12.5,
+                        if is_risk { accent } else { pal.text_primary },
+                    ))
+                    .selectable(false)
+                    .truncate(),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if is_risk {
+                        if ui
+                            .add(
+                                Button::new(theme::semibold(
+                                    crate::i18n::tr(&lang, "Báo xấu"),
+                                    12.0,
+                                    if is_black {
+                                        Color32::WHITE
+                                    } else {
+                                        pal.danger_red
+                                    },
+                                ))
+                                .small()
+                                .fill(if is_black {
+                                    pal.danger_red
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .stroke(if is_black {
+                                    Stroke::NONE
+                                } else {
+                                    Stroke::new(1.0, pal.danger_red.gamma_multiply(0.5))
+                                })
+                                .corner_radius(CornerRadius::same(6)),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            do_report = true;
+                        }
+                        if ui
+                            .add(
+                                Button::new(theme::regular(
+                                    crate::i18n::tr(&lang, "Chặn"),
+                                    12.0,
+                                    pal.text_primary,
+                                ))
+                                .small()
+                                .fill(pal.input_bg)
+                                .stroke(Stroke::new(1.0, pal.border))
+                                .corner_radius(CornerRadius::same(6)),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            do_block = true;
+                        }
+                    } else {
+                        let more_resp = icons::icon_button(
+                            ui,
+                            Vec2::splat(26.0),
+                            14.0,
+                            IconKind::MoreHorizontal,
+                            pal.text_secondary,
+                            Color32::TRANSPARENT,
+                            pal.hover_bg,
+                            pal.selected_bg,
+                            false,
+                            6.0,
+                            crate::i18n::tr(&lang, "Thêm"),
+                        );
+                        let popup_id = Id::unique(("stranger_banner_more", uid.as_str()));
+                        if more_resp.clicked() {
+                            egui::Popup::toggle_id(ui.ctx(), popup_id);
+                        }
+                        egui::Popup::from_response(&more_resp)
+                            .id(popup_id)
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                            .show(|ui| {
+                                ui.set_min_width(140.0);
+                                if ui
+                                    .button(crate::i18n::tr(&lang, "Chặn người này"))
+                                    .clicked()
+                                {
+                                    do_block = true;
+                                    ui.close();
+                                }
+                                if ui
+                                    .button(theme::regular(
+                                        crate::i18n::tr(&lang, "Báo xấu"),
+                                        12.5,
+                                        pal.danger_red,
+                                    ))
+                                    .clicked()
+                                {
+                                    do_report = true;
+                                    ui.close();
+                                }
+                            });
+                    }
+
+                    if has_incoming_req {
+                        if ui
+                            .add_enabled(
+                                !action_busy,
+                                Button::new(theme::regular(
+                                    crate::i18n::tr(&lang, "Từ chối"),
+                                    12.0,
+                                    pal.text_primary,
+                                ))
+                                .small()
+                                .fill(pal.input_bg)
+                                .stroke(Stroke::new(1.0, pal.border))
+                                .corner_radius(CornerRadius::same(6)),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            do_reject = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                !action_busy,
+                                Button::new(theme::semibold(
+                                    crate::i18n::tr(&lang, "Đồng ý"),
+                                    12.0,
+                                    Color32::WHITE,
+                                ))
+                                .small()
+                                .fill(pal.primary_btn_bg)
+                                .corner_radius(CornerRadius::same(6)),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            do_accept = true;
+                        }
+                    } else if has_outgoing_req {
+                        if ui
+                            .add_enabled(
+                                !action_busy,
+                                Button::new(theme::regular(
+                                    crate::i18n::tr(&lang, "Thu hồi lời mời"),
+                                    12.0,
+                                    pal.text_primary,
+                                ))
+                                .small()
+                                .fill(pal.input_bg)
+                                .stroke(Stroke::new(1.0, pal.border))
+                                .corner_radius(CornerRadius::same(6)),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            do_undo = true;
+                        }
+                    } else if ui
+                        .add_enabled(
+                            !action_busy,
+                            Button::new(theme::semibold(
+                                crate::i18n::tr(&lang, "Kết bạn"),
+                                12.0,
+                                Color32::WHITE,
+                            ))
+                            .small()
+                            .fill(pal.primary_btn_bg)
+                            .corner_radius(CornerRadius::same(6)),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        do_add = true;
+                    }
+                });
+            });
+        });
+    let r = ui.available_rect_before_wrap();
+    ui.painter()
+        .hline(r.x_range(), r.top(), Stroke::new(1.0, pal.divider));
+
+    if do_add {
+        state.profile_action_busy_uids.insert(uid.clone());
+        state
+            .friend_req_status_by_uid
+            .entry(uid.clone())
+            .or_default()
+            .is_requested = true;
+        runtime.send(UiCommand::SendFriendRequest {
+            user_id: uid,
+            message: crate::i18n::tr(&lang, "Xin chào, kết bạn với mình nhé!").to_string(),
+        });
+    } else if do_accept {
+        state.profile_action_busy_uids.insert(uid.clone());
+        runtime.send(UiCommand::AcceptFriendRequest(uid));
+    } else if do_reject {
+        state.profile_action_busy_uids.insert(uid.clone());
+        runtime.send(UiCommand::RejectFriendRequest(uid));
+    } else if do_undo {
+        state.profile_action_busy_uids.insert(uid.clone());
+        runtime.send(UiCommand::UndoFriendRequest(uid));
+    } else if do_block {
+        state.modal = ModalKind::Confirm(ConfirmAction::BlockUser {
+            uid,
+            name: display_name,
+        });
+    } else if do_report {
+        state.modal = ModalKind::ReportAbuse {
+            target_uid: uid,
+            display_name,
+        };
+    }
 }
 
 fn draw_ws_banner(ui: &mut egui::Ui, state: &AppState, runtime: &RuntimeHandle, pal: &ZaloPalette) {
@@ -20189,6 +20612,64 @@ fn draw_composer(
         ui.add_space(4.0);
     }
 
+    if thread.thread_type == ThreadType::User
+        && !is_thread_cloud(state, thread)
+        && state.user_is_blocked(&thread.thread_id)
+    {
+        let lang = state.settings.ui_language.clone();
+        let uid = thread.thread_id.clone();
+        let action_busy = state.profile_action_busy_uids.contains(&uid);
+        let mut click_unblock = false;
+        Frame::new()
+            .fill(pal.input_bg)
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(12, 10))
+            .stroke(Stroke::new(1.0, pal.border))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let (ic_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                    icons::paint_icon(
+                        ui.painter(),
+                        ic_rect.center(),
+                        14.0,
+                        IconKind::Lock,
+                        pal.danger_red,
+                    );
+                    ui.label(theme::regular(
+                        crate::i18n::tr(&lang, "Bỏ chặn để gửi tin nhắn tới người này."),
+                        13.0,
+                        pal.text_secondary,
+                    ));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                !action_busy,
+                                Button::new(theme::semibold(
+                                    crate::i18n::tr(&lang, "Bỏ chặn"),
+                                    12.5,
+                                    Color32::WHITE,
+                                ))
+                                .small()
+                                .fill(pal.primary_btn_bg)
+                                .corner_radius(CornerRadius::same(6)),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            click_unblock = true;
+                        }
+                    });
+                });
+            });
+        if click_unblock {
+            state.profile_action_busy_uids.insert(uid.clone());
+            runtime.send(UiCommand::UnblockUser(uid));
+        }
+        return (Id::NULL, None);
+    }
+
     let perms = resolve_group_permissions(state, thread);
     if !perms.can_send_msg {
         Frame::new()
@@ -22547,7 +23028,7 @@ fn draw_composer_attachments_strip(
         .id_salt("composer_attachments_strip")
         .auto_shrink([false, true])
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 for att in &attachments {
                     let is_video = !att.is_image && has_video_extension(&att.filename);
@@ -30124,6 +30605,55 @@ mod tests {
         assert_eq!(find_album_end(&msgs, 0, &first_att), 2);
         let zero_att = parse_message_attachment(&msgs[3]);
         assert_eq!(find_album_end(&msgs, 3, &zero_att), 4);
+
+        let snake_msgs = vec![
+            DbMessage {
+                msg_id: "10".into(),
+                cli_msg_id: "10".into(),
+                is_self: true,
+                uid_from: "self".into(),
+                ts: 1_700_000_010_000,
+                msg_type: "chat.photo".into(),
+                content_json: serde_json::json!({
+                    "href": "https://example.com/s1.jpg",
+                    "thumb": "https://example.com/s1_t.jpg",
+                    "params": serde_json::json!({
+                        "is_group_layout": 1,
+                        "group_layout_id": "1735141877999",
+                        "id_in_group": 0,
+                        "total_item_in_group": 2
+                    })
+                    .to_string()
+                })
+                .to_string(),
+                ..Default::default()
+            },
+            DbMessage {
+                msg_id: "11".into(),
+                cli_msg_id: "11".into(),
+                is_self: true,
+                uid_from: "self".into(),
+                ts: 1_700_000_011_000,
+                msg_type: "chat.photo".into(),
+                content_json: serde_json::json!({
+                    "href": "https://example.com/s2.jpg",
+                    "thumb": "https://example.com/s2_t.jpg",
+                    "params": serde_json::json!({
+                        "is_group_layout": 1,
+                        "group_layout_id": "1735141877999",
+                        "id_in_group": 1,
+                        "total_item_in_group": 2
+                    })
+                    .to_string()
+                })
+                .to_string(),
+                ..Default::default()
+            },
+        ];
+        let snake_first = parse_message_attachment(&snake_msgs[0]);
+        assert_eq!(snake_first.group_layout_id, 1_735_141_877_999);
+        assert_eq!(snake_first.total_in_group, 2);
+        assert_eq!(find_album_end(&snake_msgs, 0, &snake_first), 2);
     }
 
     #[test]

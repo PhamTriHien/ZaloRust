@@ -97,6 +97,27 @@ impl ZaloClient {
         progress: Option<SendProgressCallback>,
         cancel: Option<UploadCancelFlag>,
     ) -> SendMessagePartialOutcome {
+        self.send_message_with_partial_progress_and_layout(
+            message,
+            thread_id,
+            thread_type,
+            None,
+            progress,
+            cancel,
+        )
+        .await
+    }
+
+    /// Sends a message with an optional pre-allocated positive `group_layout_id` shared across multi-photo albums.
+    pub async fn send_message_with_partial_progress_and_layout(
+        &self,
+        message: &OutgoingMessage,
+        thread_id: &str,
+        thread_type: ThreadType,
+        group_layout_id: Option<i64>,
+        progress: Option<SendProgressCallback>,
+        cancel: Option<UploadCancelFlag>,
+    ) -> SendMessagePartialOutcome {
         let slot_count = message.attachments.len();
         let fail_early = |err: ZaloError| SendMessagePartialOutcome {
             response: SendMessageResponse::default(),
@@ -177,6 +198,7 @@ impl ZaloClient {
                     message.ttl.unwrap_or(0),
                     message.urgency,
                     att_client_id,
+                    group_layout_id,
                     thread_id,
                     thread_type,
                     progress,
@@ -261,6 +283,7 @@ impl ZaloClient {
         ttl: u64,
         urgency: Option<Urgency>,
         client_id: Option<i64>,
+        explicit_group_layout_id: Option<i64>,
         thread_id: &str,
         thread_type: ThreadType,
         progress: Option<SendProgressCallback>,
@@ -341,7 +364,9 @@ impl ZaloClient {
         let is_multi_image = image_count > 1;
         let is_multi_file = non_gif_files.len() > 1;
         let base_client_id = client_id.unwrap_or_else(|| Utc::now().timestamp_millis());
-        let group_layout_id = Utc::now().timestamp_millis();
+        let group_layout_id = explicit_group_layout_id
+            .filter(|&id| id > 0)
+            .unwrap_or_else(|| Utc::now().timestamp_millis());
         let group_layout_id_str = group_layout_id.to_string();
         let mut index_in_group = 0usize;
         let mut item_offset = 0i64;
@@ -972,6 +997,7 @@ impl ZaloClient {
         );
         params.insert("zsource".into(), serde_json::json!(-1));
         params.insert("ttl".into(), serde_json::json!(ttl));
+        params.insert("imei".into(), serde_json::json!(self.imei()));
         params.insert("jcp".into(), serde_json::json!("{\"convertible\":\"jxl\"}"));
 
         let mut layout_id_num = None;

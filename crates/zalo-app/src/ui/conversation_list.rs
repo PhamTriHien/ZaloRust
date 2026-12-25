@@ -412,10 +412,12 @@ pub(crate) fn conv_matches_filter(
                 && conv.thread_id != state.send2me_id
                 && conv.thread_id != state.self_uid
                 && !conv.is_hidden
+                && !state.user_is_oa(&conv.thread_id).0
+                && !state.user_is_blocked(&conv.thread_id)
                 && state
                     .users
                     .get(&conv.thread_id)
-                    .is_none_or(|u| !u.is_friend)
+                    .is_none_or(|u| !u.is_friend && u.account_type < 8)
         }
         ConvFilter::Hidden => conv.is_hidden && hidden_unlocked,
     }
@@ -5488,7 +5490,10 @@ fn draw_conversation_row_inner(
         );
 
         let now_ms = Utc::now().timestamp_millis();
-        let is_direct_user = conv.thread_type == thread_type::USER && !conv.is_cloud;
+        let is_direct_user = conv.thread_type == thread_type::USER
+            && !conv.is_cloud
+            && conv.thread_id != state.self_uid
+            && conv.thread_id != state.send2me_id;
         let presence = if is_direct_user {
             state.resolve_user_presence(&conv.thread_id, now_ms)
         } else {
@@ -5555,12 +5560,25 @@ fn draw_conversation_row_inner(
                 &title,
             )
         } else {
+            let fallback_avatar = (conv.avatar.trim().is_empty() && is_direct_user)
+                .then(|| {
+                    state
+                        .users
+                        .get(&conv.thread_id)
+                        .map(|u| u.avatar.trim())
+                        .filter(|a| !a.is_empty())
+                        .map(str::to_string)
+                })
+                .flatten();
+            let effective_avatar = fallback_avatar
+                .as_deref()
+                .unwrap_or(conv.avatar.as_str());
             avatar::draw_avatar_on(
                 &mut row_ui,
                 state,
                 runtime,
                 pal,
-                &conv.avatar,
+                effective_avatar,
                 &title,
                 48.0,
                 is_online,

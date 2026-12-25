@@ -120,6 +120,13 @@ pub struct E2eeSyncState {
     pub enabled_thread_count: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct E2eePhotoGroupLayout {
+    pub group_layout_id: String,
+    pub id_in_group: usize,
+    pub total_item_in_group: usize,
+}
+
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 enum CachedSendKind {
@@ -142,6 +149,7 @@ enum CachedSendKind {
         e2esession_b64: Option<String>,
         ttl: u64,
         properties: Option<serde_json::Value>,
+        group_layout: Option<E2eePhotoGroupLayout>,
     },
     File {
         uploaded: UploadedFile,
@@ -236,6 +244,7 @@ enum CachedGroupSendKind {
         e2esession_b64: Option<String>,
         ttl: u64,
         properties: Option<serde_json::Value>,
+        group_layout: Option<E2eePhotoGroupLayout>,
     },
     File {
         uploaded: UploadedFile,
@@ -3876,6 +3885,7 @@ impl E2eeService {
             ttl,
             client_id,
             None,
+            None,
         )
         .await
     }
@@ -3900,6 +3910,33 @@ impl E2eeService {
             ttl,
             client_id,
             properties,
+            None,
+        )
+        .await
+    }
+
+    /// Sends an E2EE 1-1 uploaded photo with optional `properties` and multi-photo album layout (`/api/e2ee/pc/message/photo`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_uploaded_photo_with_options(
+        &self,
+        peer_uid: &str,
+        uploaded: &UploadedImage,
+        desc: &str,
+        e2esession_b64: Option<&str>,
+        ttl: u64,
+        client_id: Option<i64>,
+        properties: Option<serde_json::Value>,
+        group_layout: Option<E2eePhotoGroupLayout>,
+    ) -> Result<E2eeSendOutcome> {
+        self.send_uploaded_photo_inner(
+            peer_uid,
+            uploaded,
+            desc,
+            e2esession_b64,
+            ttl,
+            client_id,
+            properties,
+            group_layout,
         )
         .await
     }
@@ -3914,6 +3951,7 @@ impl E2eeService {
         ttl: u64,
         client_id: Option<i64>,
         properties: Option<serde_json::Value>,
+        group_layout: Option<E2eePhotoGroupLayout>,
     ) -> Result<E2eeSendOutcome> {
         let peer = peer_uid.trim();
         if peer.is_empty() {
@@ -3927,6 +3965,7 @@ impl E2eeService {
             e2esession_b64: e2esession_b64.map(str::to_string),
             ttl,
             properties,
+            group_layout,
         };
         self.dispatch_send_with_retry(peer, client_id, kind).await
     }
@@ -4222,13 +4261,15 @@ impl E2eeService {
                 e2esession_b64,
                 ttl,
                 properties,
-            } => self.build_photo_list_params(
+                group_layout,
+            } => self.build_photo_list_params_with_layout(
                 targets,
                 uploaded,
                 desc,
                 e2esession_b64.as_deref(),
                 *ttl,
                 properties.as_ref(),
+                group_layout.as_ref(),
             ),
             CachedSendKind::File {
                 uploaded,
@@ -4553,6 +4594,7 @@ impl E2eeService {
             ttl,
             client_id,
             None,
+            None,
         )
         .await
     }
@@ -4577,6 +4619,33 @@ impl E2eeService {
             ttl,
             client_id,
             properties,
+            None,
+        )
+        .await
+    }
+
+    /// Sends an E2EE group uploaded photo with optional `properties` and multi-photo album layout (`/api/e2ee/pc/group/photo`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_group_photo_with_options(
+        &self,
+        group_id: &str,
+        uploaded: &UploadedImage,
+        desc: &str,
+        e2esession_b64: Option<&str>,
+        ttl: u64,
+        client_id: Option<i64>,
+        properties: Option<serde_json::Value>,
+        group_layout: Option<E2eePhotoGroupLayout>,
+    ) -> Result<E2eeSendOutcome> {
+        self.send_group_photo_inner(
+            group_id,
+            uploaded,
+            desc,
+            e2esession_b64,
+            ttl,
+            client_id,
+            properties,
+            group_layout,
         )
         .await
     }
@@ -4591,6 +4660,7 @@ impl E2eeService {
         ttl: u64,
         client_id: Option<i64>,
         properties: Option<serde_json::Value>,
+        group_layout: Option<E2eePhotoGroupLayout>,
     ) -> Result<E2eeSendOutcome> {
         let clean_gid = clean_group_id_str(group_id);
         if clean_gid.is_empty() {
@@ -4602,6 +4672,7 @@ impl E2eeService {
             e2esession_b64: e2esession_b64.map(str::to_string),
             ttl,
             properties,
+            group_layout,
         };
         self.dispatch_group_send(&clean_gid, client_id, kind, "photo")
             .await
@@ -4874,6 +4945,7 @@ impl E2eeService {
                 e2esession_b64,
                 ttl,
                 properties,
+                group_layout,
             } => {
                 let normal_url = self.encrypt_url_session_for_group(
                     clean_gid,
@@ -4895,6 +4967,15 @@ impl E2eeService {
                 } else {
                     self.encrypt_for_group(clean_gid, desc.as_bytes())?
                 };
+                let enc_prm = if let Some(gl) = group_layout
+                    .as_ref()
+                    .filter(|g| g.total_item_in_group > 1 && !g.group_layout_id.is_empty())
+                {
+                    let prm_json = build_e2ee_photo_prm_json(uploaded, gl);
+                    Some(self.encrypt_for_group(clean_gid, prm_json.as_bytes())?)
+                } else {
+                    None
+                };
                 let payload = build_photo_payload_object(
                     uploaded,
                     normal_url,
@@ -4903,6 +4984,8 @@ impl E2eeService {
                     enc_desc,
                     *ttl,
                     properties.as_ref(),
+                    group_layout.as_ref(),
+                    enc_prm,
                 )?;
                 Ok(serde_json::Value::Object(payload))
             }
@@ -5822,6 +5905,7 @@ impl E2eeService {
         Ok(list_params)
     }
 
+    #[cfg(test)]
     fn build_photo_list_params(
         &self,
         targets: &[(String, i32)],
@@ -5831,9 +5915,34 @@ impl E2eeService {
         ttl: u64,
         properties: Option<&serde_json::Value>,
     ) -> Result<Vec<serde_json::Value>> {
+        self.build_photo_list_params_with_layout(
+            targets,
+            uploaded,
+            desc,
+            e2esession_b64,
+            ttl,
+            properties,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_photo_list_params_with_layout(
+        &self,
+        targets: &[(String, i32)],
+        uploaded: &UploadedImage,
+        desc: &str,
+        e2esession_b64: Option<&str>,
+        ttl: u64,
+        properties: Option<&serde_json::Value>,
+        group_layout: Option<&E2eePhotoGroupLayout>,
+    ) -> Result<Vec<serde_json::Value>> {
         let (our_ik, our_reg_id) = self.load_our_identity();
         let now_ms = Utc::now().timestamp_millis();
         let mut list_params = Vec::with_capacity(targets.len());
+        let active_gl = group_layout
+            .filter(|g| g.total_item_in_group > 1 && !g.group_layout_id.is_empty());
+        let prm_plain = active_gl.map(|gl| build_e2ee_photo_prm_json(uploaded, gl));
 
         for (uid, dev) in targets {
             let (normal_url, wt, remote_reg) = self.encrypt_url_session_for_target(
@@ -5883,6 +5992,24 @@ impl E2eeService {
                 String::new()
             };
 
+            let enc_prm = if let Some(ref plain) = prm_plain {
+                let (p_wt, p_b64, p_reg) = self.encrypt_for_target(
+                    uid,
+                    *dev,
+                    plain.as_bytes(),
+                    &our_ik,
+                    our_reg_id,
+                    now_ms,
+                )?;
+                final_wt = final_wt.max(p_wt);
+                if p_reg > 0 {
+                    final_reg = p_reg;
+                }
+                Some(p_b64)
+            } else {
+                None
+            };
+
             let mut item = build_photo_payload_object(
                 uploaded,
                 normal_url,
@@ -5891,6 +6018,8 @@ impl E2eeService {
                 enc_desc,
                 ttl,
                 properties,
+                active_gl,
+                enc_prm,
             )?;
             item.insert("uid".to_string(), serde_json::json!(uid));
             item.insert("deviceId".to_string(), serde_json::json!(dev));
@@ -7420,6 +7549,30 @@ fn decode_url_display_segments(url_str: &str) -> String {
     out
 }
 
+fn build_e2ee_photo_prm_json(
+    uploaded: &UploadedImage,
+    gl: &E2eePhotoGroupLayout,
+) -> String {
+    let best_hd = if !uploaded.hd_url.is_empty() {
+        uploaded.hd_url.as_str()
+    } else {
+        uploaded.normal_url.as_str()
+    };
+    serde_json::json!({
+        "width": uploaded.width,
+        "height": uploaded.height,
+        "hdUrl": uploaded.hd_url,
+        "rawUrl": uploaded.normal_url,
+        "hd": best_hd,
+        "is_group_layout": 1,
+        "group_layout_id": gl.group_layout_id,
+        "id_in_group": gl.id_in_group,
+        "total_item_in_group": gl.total_item_in_group,
+    })
+    .to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_photo_payload_object(
     uploaded: &UploadedImage,
     normal_url: String,
@@ -7428,6 +7581,8 @@ fn build_photo_payload_object(
     enc_desc: String,
     ttl: u64,
     properties: Option<&serde_json::Value>,
+    group_layout: Option<&E2eePhotoGroupLayout>,
+    enc_prm_e2ee: Option<String>,
 ) -> Result<serde_json::Map<String, serde_json::Value>> {
     let mut map = serde_json::Map::new();
     map.insert("photoId".to_string(), serde_json::json!(uploaded.photo_id));
@@ -7443,6 +7598,29 @@ fn build_photo_payload_object(
     map.insert("desc".to_string(), serde_json::Value::String(enc_desc));
     map.insert("zsource".to_string(), serde_json::json!(-1));
     map.insert("ttl".to_string(), serde_json::json!(ttl));
+    if let Some(gl) = group_layout.filter(|g| g.total_item_in_group > 1 && !g.group_layout_id.is_empty())
+    {
+        map.insert(
+            "groupLayoutId".to_string(),
+            serde_json::Value::String(gl.group_layout_id.clone()),
+        );
+        map.insert("isGroupLayout".to_string(), serde_json::json!(1));
+        map.insert("idInGroup".to_string(), serde_json::json!(gl.id_in_group));
+        map.insert(
+            "totalItemInGroup".to_string(),
+            serde_json::json!(gl.total_item_in_group),
+        );
+        map.insert(
+            "extMsgProp".to_string(),
+            serde_json::Value::String(format!(
+                "{{\"groupMediaMsg\":{{\"groupLayoutId\":\"{}\"}}}}",
+                gl.group_layout_id
+            )),
+        );
+    }
+    if let Some(prm) = enc_prm_e2ee {
+        map.insert("prmE2EE".to_string(), serde_json::Value::String(prm));
+    }
     if let Some(props) = properties.filter(|v| !v.is_null()) {
         let props_str = serde_json::to_string(props)?;
         map.insert("properties".to_string(), serde_json::Value::String(props_str));
@@ -12590,6 +12768,7 @@ mod tests {
             e2esession_b64: Some(media_sess_b64.clone()),
             ttl: 0,
             properties: Some(props.clone()),
+            group_layout: None,
         };
         let lp_kind_props = alice_svc
             .build_list_params_for_kind(&targets, &kind_pw_props)
@@ -12608,6 +12787,7 @@ mod tests {
                     e2esession_b64: Some(media_sess_b64.clone()),
                     ttl: 0,
                     properties: None,
+                    group_layout: None,
                 },
             )
             .unwrap();
@@ -12623,6 +12803,7 @@ mod tests {
                     e2esession_b64: Some(media_sess_b64.clone()),
                     ttl: 0,
                     properties: Some(serde_json::Value::Null),
+                    group_layout: None,
                 },
             )
             .unwrap();
@@ -12635,9 +12816,10 @@ mod tests {
                 &CachedGroupSendKind::Photo {
                     uploaded: uploaded.clone(),
                     desc: String::new(),
-                    e2esession_b64: Some(media_sess_b64),
+                    e2esession_b64: Some(media_sess_b64.clone()),
                     ttl: 0,
                     properties: Some(props.clone()),
+                    group_layout: None,
                 },
             )
             .unwrap();
@@ -12645,6 +12827,57 @@ mod tests {
         let parsed_grp_props: serde_json::Value =
             serde_json::from_str(grp_props["properties"].as_str().unwrap()).unwrap();
         assert_eq!(parsed_grp_props, props);
+
+        let gl = E2eePhotoGroupLayout {
+            group_layout_id: "1735141877555".to_string(),
+            id_in_group: 1,
+            total_item_in_group: 2,
+        };
+        let lp_album = alice_svc
+            .build_photo_list_params_with_layout(
+                &targets,
+                &uploaded,
+                "",
+                Some(&media_sess_b64),
+                0,
+                None,
+                Some(&gl),
+            )
+            .unwrap();
+        assert_eq!(lp_album[0]["groupLayoutId"], "1735141877555");
+        assert_eq!(lp_album[0]["isGroupLayout"], 1);
+        assert_eq!(lp_album[0]["idInGroup"], 1);
+        assert_eq!(lp_album[0]["totalItemInGroup"], 2);
+        assert_eq!(
+            lp_album[0]["extMsgProp"],
+            r#"{"groupMediaMsg":{"groupLayoutId":"1735141877555"}}"#
+        );
+        let enc_prm = lp_album[0]["prmE2EE"].as_str().expect("1-1 prmE2EE");
+        assert!(!enc_prm.is_empty());
+
+        let grp_album = alice_svc
+            .build_group_payload_for_kind(
+                "9001",
+                &CachedGroupSendKind::Photo {
+                    uploaded: uploaded.clone(),
+                    desc: String::new(),
+                    e2esession_b64: Some(media_sess_b64),
+                    ttl: 0,
+                    properties: None,
+                    group_layout: Some(gl),
+                },
+            )
+            .unwrap();
+        assert_eq!(grp_album["groupLayoutId"], "1735141877555");
+        assert_eq!(grp_album["isGroupLayout"], 1);
+        assert_eq!(grp_album["idInGroup"], 1);
+        assert_eq!(grp_album["totalItemInGroup"], 2);
+        assert_eq!(
+            grp_album["extMsgProp"],
+            r#"{"groupMediaMsg":{"groupLayoutId":"1735141877555"}}"#
+        );
+        let grp_enc_prm = grp_album["prmE2EE"].as_str().expect("group prmE2EE");
+        assert!(!grp_enc_prm.is_empty());
 
         assert!(
             alice_svc

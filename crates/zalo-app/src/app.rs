@@ -373,6 +373,9 @@ fn apply_users_updated(state: &mut AppState, users: Vec<DbUser>) {
         } else if let Some(biz) = zalo_proto::extract_biz_profile_from_pkg_json(&u.biz_pkg_json) {
             state.biz_profile_by_uid.insert(u.uid.clone(), biz);
         }
+        if u.is_friend || u.is_blocked {
+            state.friend_req_status_by_uid.remove(&u.uid);
+        }
         state.users.insert(u.uid.clone(), u);
     }
 }
@@ -2101,6 +2104,9 @@ impl ZaloApp {
                     self.state.common_groups_by_uid.insert(uid, group_ids);
                 }
                 AppEvent::BlockedUsersLoaded(list) => {
+                    for b in &list {
+                        self.state.friend_req_status_by_uid.remove(&b.uid);
+                    }
                     self.state.blocked_users = list;
                 }
                 AppEvent::GroupInvitationsLoaded(list) => {
@@ -6618,26 +6624,31 @@ fn conv_matches_filter(
     filter: ConvFilter,
     hidden_unlocked: bool,
 ) -> bool {
+    let archived_ok = !state.settings.archived_chat_status || !conv.is_archived;
     match filter {
-        ConvFilter::Priority => !conv.is_archived && !conv.is_hidden,
+        ConvFilter::Priority => archived_ok && !conv.is_hidden,
         ConvFilter::Other => {
             state.settings.archived_chat_status && conv.is_archived && !conv.is_hidden
         }
-        ConvFilter::Unread => conv.unread_count > 0 && !(conv.is_hidden && !hidden_unlocked),
+        ConvFilter::Unread => {
+            conv.unread_count > 0 && archived_ok && !(conv.is_hidden && !hidden_unlocked)
+        }
         ConvFilter::Groups => {
-            !conv.is_archived && conv.thread_type == thread_type::GROUP && !conv.is_hidden
+            archived_ok && conv.thread_type == thread_type::GROUP && !conv.is_hidden
         }
         ConvFilter::Strangers => {
-            !conv.is_archived
+            archived_ok
                 && conv.thread_type == thread_type::USER
                 && !conv.is_cloud
                 && conv.thread_id != state.send2me_id
                 && conv.thread_id != state.self_uid
                 && !conv.is_hidden
+                && !state.user_is_oa(&conv.thread_id).0
+                && !state.user_is_blocked(&conv.thread_id)
                 && state
                     .users
                     .get(&conv.thread_id)
-                    .is_none_or(|u| !u.is_friend)
+                    .is_none_or(|u| !u.is_friend && u.account_type < 8)
         }
         ConvFilter::Hidden => conv.is_hidden && hidden_unlocked,
     }

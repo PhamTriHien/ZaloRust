@@ -3148,18 +3148,31 @@ impl AppState {
         pkg_id_positive || has_label || has_truthy("isBiz") || has_truthy("active")
     }
 
-    /// Returns `true` when `uid` represents a non-friend, non-OA external user.
+    /// Returns `true` when `uid` is currently blocked locally.
+    pub fn user_is_blocked(&self, uid: &str) -> bool {
+        if uid.is_empty() {
+            return false;
+        }
+        self.users.get(uid).is_some_and(|u| u.is_blocked)
+            || self.blocked_users.iter().any(|b| b.uid == uid)
+    }
+
+    /// Returns `true` when `uid` represents a non-friend, non-OA, non-bot, non-blocked external user.
     pub fn user_is_stranger(&self, uid: &str, is_cloud: bool) -> bool {
         if is_cloud || uid.is_empty() || uid == self.self_uid || uid == self.send2me_id {
             return false;
         }
-        if self.user_is_oa(uid).0 {
+        if self.user_is_oa(uid).0 || self.user_is_blocked(uid) {
             return false;
         }
-        self.users
-            .get(uid)
-            .map(|u| !u.is_friend)
-            .unwrap_or_else(|| self.users.values().any(|u| u.is_friend))
+        if let Some(u) = self.users.get(uid) {
+            if u.account_type >= 8 {
+                return false;
+            }
+            !u.is_friend
+        } else {
+            self.users.values().any(|u| u.is_friend)
+        }
     }
 
     /// Collects localized account and relationship status badges for `uid`.
@@ -3176,7 +3189,7 @@ impl AppState {
         let mut badges = Vec::new();
         let user = self.users.get(uid);
 
-        if user.is_some_and(|u| u.is_blocked) || self.blocked_users.iter().any(|b| b.uid == uid) {
+        if self.user_is_blocked(uid) {
             badges.push(UserStatusBadge {
                 label: crate::i18n::tr(lang, "Đã chặn").to_string(),
                 tone: StatusBadgeTone::Danger,
@@ -8291,22 +8304,44 @@ pub fn parse_message_attachment(msg: &DbMessage) -> ParsedMessageAttachment {
         .or_else(|| json_val_u64(obj.and_then(|m| m.get("duration"))))
         .unwrap_or(0);
 
-    let prop_ext = extra_val.get("propertyExt").unwrap_or(&extra_val);
+    let parsed_prop_ext = extra_val.get("propertyExt").and_then(|v| match v {
+        serde_json::Value::String(raw) => serde_json::from_str::<serde_json::Value>(raw).ok(),
+        _ => None,
+    });
+    let prop_ext = parsed_prop_ext
+        .as_ref()
+        .or_else(|| extra_val.get("propertyExt"))
+        .unwrap_or(&extra_val);
     let group_media_ext = prop_ext
         .get("groupMediaMsg")
         .or_else(|| extra_val.get("groupMediaMsg"));
 
-    let group_layout_id = json_val_i64(params_val.get("groupLayoutId"))
+    let raw_group_layout_id = json_val_i64(params_val.get("group_layout_id"))
+        .or_else(|| json_val_i64(params_val.get("groupLayoutId")))
+        .or_else(|| json_val_i64(obj.and_then(|m| m.get("group_layout_id"))))
         .or_else(|| json_val_i64(obj.and_then(|m| m.get("groupLayoutId"))))
+        .or_else(|| json_val_i64(group_media_ext.and_then(|g| g.get("group_layout_id"))))
         .or_else(|| json_val_i64(group_media_ext.and_then(|g| g.get("groupLayoutId"))))
+        .or_else(|| json_val_i64(prop_ext.get("group_layout_id")))
         .or_else(|| json_val_i64(prop_ext.get("groupLayoutId")))
         .unwrap_or(0);
 
-    let total_in_group = json_val_u64(params_val.get("totalItemInGroup"))
+    let total_in_group = json_val_u64(params_val.get("total_item_in_group"))
+        .or_else(|| json_val_u64(params_val.get("totalItemInGroup")))
+        .or_else(|| json_val_u64(params_val.get("totalImageInGroup")))
+        .or_else(|| json_val_u64(obj.and_then(|m| m.get("total_item_in_group"))))
         .or_else(|| json_val_u64(obj.and_then(|m| m.get("totalItemInGroup"))))
+        .or_else(|| json_val_u64(group_media_ext.and_then(|g| g.get("total_item_in_group"))))
         .or_else(|| json_val_u64(group_media_ext.and_then(|g| g.get("totalItemInGroup"))))
+        .or_else(|| json_val_u64(prop_ext.get("total_item_in_group")))
         .or_else(|| json_val_u64(prop_ext.get("totalItemInGroup")))
         .unwrap_or(0) as usize;
+
+    let group_layout_id = if total_in_group == 1 {
+        0
+    } else {
+        raw_group_layout_id
+    };
 
     let contact_uid = json_val_id_string(params_val.get("uid"))
         .or_else(|| json_val_id_string(params_val.get("contactId")))
@@ -13368,5 +13403,129 @@ mod tests {
         assert!(!st.is_image_failed(key, 1_000));
         assert!(st.zalo_emoji_atlas.is_none());
         assert!(!st.zalo_emoji_atlas_requested);
+    }
+
+    #[test]
+    fn parse_message_attachment_reads_snake_case_album_and_stringified_property_ext() {
+        let server_photo = DbMessage {
+            msg_id: "1".into(),
+            cli_msg_id: "1".into(),
+            msg_type: "chat.photo".into(),
+            content_json: serde_json::json!({
+                "href": "https://example.com/1.jpg",
+                "thumb": "https://example.com/1_t.jpg",
+                "params": serde_json::json!({
+                    "is_group_layout": 1,
+                    "group_layout_id": "1735141877123",
+                    "id_in_group": 0,
+                    "total_item_in_group": 2
+                })
+                .to_string()
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let parsed = parse_message_attachment(&server_photo);
+        assert_eq!(parsed.group_layout_id, 1_735_141_877_123);
+        assert_eq!(parsed.total_in_group, 2);
+
+        let string_ext_photo = DbMessage {
+            msg_id: "2".into(),
+            cli_msg_id: "2".into(),
+            msg_type: "chat.photo".into(),
+            content_json: serde_json::json!({
+                "href": "https://example.com/2.jpg",
+                "params": "{}"
+            })
+            .to_string(),
+            extra_json: serde_json::json!({
+                "propertyExt": r#"{"groupMediaMsg":{"groupLayoutId":"1735141877123","totalItemInGroup":2}}"#
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let parsed_ext = parse_message_attachment(&string_ext_photo);
+        assert_eq!(parsed_ext.group_layout_id, 1_735_141_877_123);
+        assert_eq!(parsed_ext.total_in_group, 2);
+
+        let singleton = DbMessage {
+            msg_id: "3".into(),
+            cli_msg_id: "3".into(),
+            msg_type: "chat.photo".into(),
+            content_json: serde_json::json!({
+                "href": "https://example.com/3.jpg",
+                "params": serde_json::json!({
+                    "group_layout_id": "1735141877123",
+                    "total_item_in_group": 1
+                })
+                .to_string()
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        assert_eq!(parse_message_attachment(&singleton).group_layout_id, 0);
+    }
+
+    #[test]
+    fn stranger_classification_excludes_self_cloud_oa_bot_and_blocked() {
+        let mut st = AppState::new(ThemeMode::Light);
+        st.self_uid = "self_1".into();
+        st.send2me_id = "cloud_1".into();
+        st.users.insert(
+            "friend_1".into(),
+            DbUser {
+                uid: "friend_1".into(),
+                is_friend: true,
+                ..Default::default()
+            },
+        );
+        st.users.insert(
+            "stranger_1".into(),
+            DbUser {
+                uid: "stranger_1".into(),
+                is_friend: false,
+                ..Default::default()
+            },
+        );
+        st.users.insert(
+            "blocked_1".into(),
+            DbUser {
+                uid: "blocked_1".into(),
+                is_friend: false,
+                is_blocked: true,
+                ..Default::default()
+            },
+        );
+        st.users.insert(
+            "bot_1".into(),
+            DbUser {
+                uid: "bot_1".into(),
+                is_friend: false,
+                account_type: 8,
+                ..Default::default()
+            },
+        );
+        st.users.insert(
+            "oa_1".into(),
+            DbUser {
+                uid: "oa_1".into(),
+                is_friend: false,
+                account_type: 5,
+                ..Default::default()
+            },
+        );
+
+        assert!(st.user_is_stranger("stranger_1", false));
+        assert!(!st.user_is_stranger("friend_1", false));
+        assert!(!st.user_is_stranger("self_1", false));
+        assert!(!st.user_is_stranger("cloud_1", false));
+        assert!(!st.user_is_stranger("stranger_1", true));
+        assert!(!st.user_is_stranger("blocked_1", false));
+        assert!(!st.user_is_stranger("bot_1", false));
+        assert!(!st.user_is_stranger("oa_1", false));
+
+        let blocked_badges = st.collect_user_status_badges("blocked_1", false, false, "vi");
+        assert_eq!(blocked_badges.len(), 1);
+        assert_eq!(blocked_badges[0].label, "Đã chặn");
     }
 }

@@ -2098,7 +2098,7 @@ async fn upload_and_send_e2ee_media_item(
     event_tx: &mpsc::UnboundedSender<AppEvent>,
     egui_ctx: &egui::Context,
 ) -> zalo_proto::Result<(String, String, &'static str, String)> {
-    upload_and_send_e2ee_media_item_with_properties(
+    upload_and_send_e2ee_media_item_with_options(
         e2ee,
         client,
         thread,
@@ -2113,6 +2113,7 @@ async fn upload_and_send_e2ee_media_item(
         transfers,
         event_tx,
         egui_ctx,
+        None,
         None,
     )
     .await
@@ -2135,6 +2136,46 @@ async fn upload_and_send_e2ee_media_item_with_properties(
     event_tx: &mpsc::UnboundedSender<AppEvent>,
     egui_ctx: &egui::Context,
     properties: Option<&serde_json::Value>,
+) -> zalo_proto::Result<(String, String, &'static str, String)> {
+    upload_and_send_e2ee_media_item_with_options(
+        e2ee,
+        client,
+        thread,
+        raw_bytes,
+        upload_name,
+        width,
+        height,
+        is_gif,
+        desc,
+        ttl,
+        cid,
+        transfers,
+        event_tx,
+        egui_ctx,
+        properties,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_and_send_e2ee_media_item_with_options(
+    e2ee: &E2eeService,
+    client: &ZaloClient,
+    thread: &ThreadKey,
+    raw_bytes: &[u8],
+    upload_name: &str,
+    width: Option<u32>,
+    height: Option<u32>,
+    is_gif: bool,
+    desc: &str,
+    ttl: u64,
+    cid: i64,
+    transfers: &Arc<std::sync::Mutex<HashMap<String, UploadCancelFlag>>>,
+    event_tx: &mpsc::UnboundedSender<AppEvent>,
+    egui_ctx: &egui::Context,
+    properties: Option<&serde_json::Value>,
+    group_layout: Option<&crate::e2ee_service::E2eePhotoGroupLayout>,
 ) -> zalo_proto::Result<(String, String, &'static str, String)> {
     let raw_len = raw_bytes.len() as u64;
     let detected_dims = if (width.is_none() || height.is_none())
@@ -2176,7 +2217,7 @@ async fn upload_and_send_e2ee_media_item_with_properties(
     match uploaded {
         UploadAttachmentResult::Image(img) if !is_gif => {
             let outcome = if is_group {
-                e2ee.send_group_photo_with_properties(
+                e2ee.send_group_photo_with_options(
                     &thread.thread_id,
                     &img,
                     desc,
@@ -2184,10 +2225,11 @@ async fn upload_and_send_e2ee_media_item_with_properties(
                     ttl,
                     Some(cid),
                     properties.cloned(),
+                    group_layout.cloned(),
                 )
                 .await
             } else {
-                e2ee.send_uploaded_photo_with_properties(
+                e2ee.send_uploaded_photo_with_options(
                     &thread.thread_id,
                     &img,
                     desc,
@@ -2195,6 +2237,7 @@ async fn upload_and_send_e2ee_media_item_with_properties(
                     ttl,
                     Some(cid),
                     properties.cloned(),
+                    group_layout.cloned(),
                 )
                 .await
             }
@@ -2211,6 +2254,22 @@ async fn upload_and_send_e2ee_media_item_with_properties(
             params_map.insert("fileSize".into(), serde_json::json!(raw_bytes.len()));
             params_map.insert("width".into(), serde_json::json!(img.width));
             params_map.insert("height".into(), serde_json::json!(img.height));
+            if let Some(gl) = group_layout
+                .filter(|g| g.total_item_in_group > 1 && !g.group_layout_id.is_empty())
+            {
+                params_map.insert("is_group_layout".into(), serde_json::json!(1));
+                params_map.insert("group_layout_id".into(), serde_json::json!(gl.group_layout_id));
+                params_map.insert("id_in_group".into(), serde_json::json!(gl.id_in_group));
+                params_map.insert(
+                    "total_item_in_group".into(),
+                    serde_json::json!(gl.total_item_in_group),
+                );
+                params_map.insert("groupLayoutId".into(), serde_json::json!(gl.group_layout_id));
+                params_map.insert(
+                    "totalItemInGroup".into(),
+                    serde_json::json!(gl.total_item_in_group),
+                );
+            }
             if is_borderless_sticker && is_webp {
                 params_map.insert(
                     "webp".into(),
@@ -3224,10 +3283,25 @@ fn maybe_notify_incoming_message(
                     && let Some(u) = info.find_profile(&lookup_uid)
                 {
                     let du = proto_user_to_db(u, false, Utc::now().timestamp_millis());
-                    if is_usable_avatar_url(&du.avatar) {
-                        target_url = Some(du.avatar.trim().to_string());
+                    let display_name = du.display_name.clone();
+                    let avt = du.avatar.clone();
+                    if is_usable_avatar_url(&avt) {
+                        target_url = Some(avt.trim().to_string());
                     }
-                    log_db_err(db_bg.upsert_users(&[du]), "notify_incoming upsert user");
+                    log_db_err(
+                        db_bg.upsert_users_preserve_friendship(&[du]),
+                        "notify_incoming upsert user",
+                    );
+                    log_db_err(
+                        db_bg.update_conversation_metadata_if_exists(
+                            &lookup_uid,
+                            thread_type::USER,
+                            &display_name,
+                            &avt,
+                            Utc::now().timestamp_millis(),
+                        ),
+                        "notify_incoming update conv metadata",
+                    );
                 }
                 if let Some(url) = target_url {
                     cache_bg
@@ -3844,15 +3918,23 @@ fn confirm_uploaded_att_msg_with_styles(
     } else {
         att_res.href.clone()
     };
-    let params_json = serde_json::json!({
-        "hd": hd_url,
-        "fileSize": att_res.file_size,
-        "width": att_res.width.unwrap_or(0),
-        "height": att_res.height.unwrap_or(0),
-        "groupLayoutId": att_res.group_layout_id,
-        "totalItemInGroup": att_res.total_item_in_group,
-    })
-    .to_string();
+    let mut params_map = serde_json::Map::new();
+    params_map.insert("hd".into(), serde_json::json!(hd_url));
+    params_map.insert("fileSize".into(), serde_json::json!(att_res.file_size));
+    params_map.insert("width".into(), serde_json::json!(att_res.width.unwrap_or(0)));
+    params_map.insert("height".into(), serde_json::json!(att_res.height.unwrap_or(0)));
+    if let Some(lid) = att_res.group_layout_id.filter(|&id| id != 0)
+        && att_res.total_item_in_group.unwrap_or(0) > 1
+    {
+        let total = att_res.total_item_in_group.unwrap_or(0);
+        let lid_str = lid.to_string();
+        params_map.insert("is_group_layout".into(), serde_json::json!(1));
+        params_map.insert("group_layout_id".into(), serde_json::json!(lid_str));
+        params_map.insert("total_item_in_group".into(), serde_json::json!(total));
+        params_map.insert("groupLayoutId".into(), serde_json::json!(lid));
+        params_map.insert("totalItemInGroup".into(), serde_json::json!(total));
+    }
+    let params_json = serde_json::Value::Object(params_map).to_string();
     let (json_title, json_desc) = if is_photo_or_gif {
         (desc, "")
     } else {
@@ -3866,14 +3948,20 @@ fn confirm_uploaded_att_msg_with_styles(
         "params": params_json,
     })
     .to_string();
-    let prop_ext = att_res.group_layout_id.map(|lid| {
-        serde_json::json!({
-            "groupMediaMsg": {
-                "groupLayoutId": lid,
-                "totalItemInGroup": att_res.total_item_in_group,
-            }
-        })
-    });
+    let prop_ext = att_res
+        .group_layout_id
+        .filter(|&id| id != 0 && att_res.total_item_in_group.unwrap_or(0) > 1)
+        .map(|lid| {
+            let lid_str = lid.to_string();
+            serde_json::json!({
+                "groupMediaMsg": {
+                    "groupLayoutId": lid_str,
+                    "group_layout_id": lid_str,
+                    "totalItemInGroup": att_res.total_item_in_group,
+                    "total_item_in_group": att_res.total_item_in_group,
+                }
+            })
+        });
     let extra_json = build_outgoing_extra_json(mentions, prop_ext.as_ref(), urgency, styles);
     if att_res.client_id > 0 {
         dbm.cli_msg_id = att_res.client_id.to_string();
@@ -4373,27 +4461,76 @@ async fn download_to_path_with_progress(
     }
 }
 
+fn extract_zalo_api_code(raw: &str) -> Option<i64> {
+    if let Some(pos) = raw.find("Some(") {
+        let rest = &raw[pos + 5..];
+        let digits: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '-')
+            .collect();
+        if let Ok(code) = digits.parse::<i64>() {
+            return Some(code);
+        }
+    }
+    for marker in ["error_code=", "code=", "code: ", "code ", "("] {
+        if let Some(pos) = raw.find(marker) {
+            let rest = &raw[pos + marker.len()..];
+            let digits: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '-')
+                .collect();
+            if !digits.is_empty()
+                && let Ok(code) = digits.parse::<i64>()
+            {
+                return Some(code);
+            }
+        }
+    }
+    None
+}
+
+fn strip_zalo_api_error_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("Zalo API error")
+        && let Some(colon) = rest.find(':')
+    {
+        return rest[colon + 1..].trim();
+    }
+    trimmed
+}
+
 fn friendly_error_text(prefix: &str, err: &dyn std::fmt::Display) -> String {
     let raw = err.to_string();
     let lower = raw.to_ascii_lowercase();
 
-    for (code, msg) in [
-        (" 114", "Phiên làm việc hoặc tham số chưa hợp lệ."),
-        ("(114)", "Phiên làm việc hoặc tham số chưa hợp lệ."),
-        ("=114", "Phiên làm việc hoặc tham số chưa hợp lệ."),
-        (" 200", "Yêu cầu chưa hợp lệ, vui lòng thử lại."),
-        ("(200)", "Yêu cầu chưa hợp lệ, vui lòng thử lại."),
-        ("=200", "Yêu cầu chưa hợp lệ, vui lòng thử lại."),
-        (" 166", "Bạn không có quyền thực hiện thao tác này."),
-        ("(166)", "Bạn không có quyền thực hiện thao tác này."),
-        ("=166", "Bạn không có quyền thực hiện thao tác này."),
-        (" 120", "Không thể thực hiện thao tác với nhóm này."),
-        (" 121", "Không thể thực hiện thao tác với nhóm này."),
-        (" 122", "Không thể thực hiện thao tác với nhóm này."),
-        (" 227", "Tính năng hiện chưa khả dụng cho cuộc trò chuyện này."),
-        (" 228", "Tính năng hiện chưa khả dụng cho cuộc trò chuyện này."),
-    ] {
-        if lower.contains(code) {
+    if let Some(code) = extract_zalo_api_code(&raw) {
+        let mapped = match code {
+            114 => Some("Phiên làm việc hoặc tham số chưa hợp lệ."),
+            119 | 125 => Some("Người này hiện không muốn nhận tin nhắn."),
+            120 => Some("Hiện tại bạn không thể nhắn tin cho người lạ."),
+            121 | 123 | 128 | 129 | 130 => {
+                Some("Tin nhắn có nội dung không phù hợp. Vui lòng kiểm tra lại.")
+            }
+            122 => Some(
+                "Bạn chưa thể gửi tin nhắn vì người này chặn không nhận tin nhắn từ người lạ.",
+            ),
+            124 => Some("Bạn chưa thể gửi tin nhắn vì người này chưa đồng ý yêu cầu kết bạn."),
+            126 => Some("Tài khoản này đã ngừng hoạt động."),
+            127 => Some("Không thể nhận tin nhắn từ bạn."),
+            166 => Some("Bạn không có quyền thực hiện thao tác này."),
+            200 => Some("Yêu cầu chưa hợp lệ, vui lòng thử lại."),
+            206 => Some("Bạn không thể gửi tệp cho người lạ."),
+            215 => Some("Bạn không thể gửi lời mời kết bạn do đã bị chặn."),
+            221 => Some("Bạn đã vượt quá giới hạn gửi lời mời kết bạn."),
+            222 => Some("Người này đã gửi lời mời kết bạn cho bạn."),
+            225 => Some("Hai bạn đã là bạn bè."),
+            227 | 228 => Some("Tính năng hiện chưa khả dụng cho cuộc trò chuyện này."),
+            239 => Some("Không hỗ trợ đặt tên gợi nhớ cho người lạ."),
+            243 => Some("Bạn không thể gửi liên kết cho người lạ."),
+            804 => Some("Bạn đã đạt giới hạn nhắn tin cho người lạ."),
+            _ => None,
+        };
+        if let Some(msg) = mapped {
             return format!("{prefix}: {msg}");
         }
     }
@@ -4421,18 +4558,21 @@ fn friendly_error_text(prefix: &str, err: &dyn std::fmt::Display) -> String {
         return format!("{prefix}: Kết nối mạng tạm gián đoạn.");
     }
 
-    let has_internal_jargon = has_internal_error_jargon(&lower);
+    let cleaned = strip_zalo_api_error_prefix(&raw);
+    let cleaned_lower = cleaned.to_ascii_lowercase();
+    let has_internal_jargon = has_internal_error_jargon(&cleaned_lower);
 
-    if has_internal_jargon || raw.trim().is_empty() || raw.len() > 140 || raw.is_ascii() {
+    if has_internal_jargon || cleaned.is_empty() || cleaned.len() > 140 || cleaned.is_ascii() {
         format!("{prefix}: Thao tác chưa hoàn tất, vui lòng thử lại.")
     } else {
-        format!("{prefix}: {raw}")
+        format!("{prefix}: {cleaned}")
     }
 }
 
 fn has_internal_error_jargon(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     [
+        "zalo api error",
         "sqlite",
         "rusqlite",
         "dpapi",
@@ -11413,10 +11553,13 @@ async fn run_coordinator(
                         }
                     }
                     InternalEvent::WsRefreshUsers(acct_gen) => {
-                        if active.as_ref().is_some_and(|s| s.account_gen == acct_gen)
-                            && let Ok(users) = db.list_all_users()
-                        {
-                            emit(AppEvent::UsersUpdated(users));
+                        if active.as_ref().is_some_and(|s| s.account_gen == acct_gen) {
+                            if let Ok(users) = db.list_all_users() {
+                                emit(AppEvent::UsersUpdated(users));
+                            }
+                            if let Ok(convs) = db.list_conversations() {
+                                emit(AppEvent::ConversationsUpdated(convs));
+                            }
                         }
                     }
                     InternalEvent::WsRefreshGroupsAndConvs(acct_gen) => {
@@ -16588,6 +16731,77 @@ async fn sync_account_and_bootstrap(
         }
     }
 
+    {
+        let self_uid = client.uid().to_string();
+        let send2me = effective_send2me_id(client, db);
+        let self_name = db
+            .get_user(&self_uid)
+            .ok()
+            .flatten()
+            .map(|u| u.display_name.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Ok(convs) = db.list_conversations() {
+            let mut missing_direct_uids: Vec<String> = Vec::new();
+            let mut seen_uids: HashSet<String> = HashSet::new();
+            for c in &convs {
+                if c.thread_type != thread_type::USER
+                    || c.is_cloud
+                    || c.thread_id.is_empty()
+                    || c.thread_id == self_uid
+                    || (!send2me.is_empty() && c.thread_id == send2me)
+                {
+                    continue;
+                }
+                let cached_user = db.get_user(&c.thread_id).ok().flatten();
+                let title_looks_wrong = c.title.trim().is_empty()
+                    || c.title.trim() == c.thread_id
+                    || self_name
+                        .as_deref()
+                        .is_some_and(|sn| c.title.trim() == sn && cached_user.is_none());
+                let avatar_missing = !is_usable_avatar_url(&c.avatar);
+                let user_missing_or_empty = cached_user
+                    .as_ref()
+                    .is_none_or(|u| u.display_name.trim().is_empty() || !is_usable_avatar_url(&u.avatar));
+                if let Some(ref u) = cached_user
+                    && (avatar_missing || title_looks_wrong)
+                    && !u.display_name.trim().is_empty()
+                    && is_usable_avatar_url(&u.avatar)
+                {
+                    log_db_err(
+                        db.update_conversation_metadata_if_exists(
+                            &c.thread_id,
+                            thread_type::USER,
+                            &u.display_name,
+                            &u.avatar,
+                            now,
+                        ),
+                        "bootstrap backfill direct conv from db user",
+                    );
+                } else if (user_missing_or_empty || title_looks_wrong || avatar_missing)
+                    && seen_uids.insert(c.thread_id.clone())
+                {
+                    missing_direct_uids.push(c.thread_id.clone());
+                }
+            }
+            if !missing_direct_uids.is_empty() {
+                let bg_client = client.clone();
+                let bg_db = db.clone();
+                let bg_tx = event_tx.clone();
+                let bg_ctx = egui_ctx.clone();
+                tokio::spawn(async move {
+                    hydrate_missing_direct_users_bg(
+                        bg_client,
+                        bg_db,
+                        bg_tx,
+                        bg_ctx,
+                        missing_direct_uids,
+                    )
+                    .await;
+                });
+            }
+        }
+    }
+
     let mut group_ids_for_cloud = Vec::new();
     match client.get_all_groups().await {
         Ok(all_groups) => {
@@ -17059,6 +17273,75 @@ async fn sync_account_and_bootstrap(
         drafts_rich,
         account_settings,
     })
+}
+
+async fn hydrate_missing_direct_users_bg(
+    client: ZaloClient,
+    db: ZaloDb,
+    event_tx: mpsc::UnboundedSender<AppEvent>,
+    egui_ctx: egui::Context,
+    missing_uids: Vec<String>,
+) {
+    let mut fetched_any = false;
+    for (batch_idx, chunk) in missing_uids.chunks(50).enumerate() {
+        let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
+        match client.get_user_info(&refs, AvatarSize::Small).await {
+            Ok(info) => {
+                let now = Utc::now().timestamp_millis();
+                let mut profiles: Vec<DbUser> = Vec::with_capacity(refs.len());
+                for uid in refs {
+                    if let Some(u) = info.find_profile(uid) {
+                        let mut du = proto_user_to_db(u, false, now);
+                        if du.uid.trim().is_empty() {
+                            du.uid = uid.to_string();
+                        }
+                        profiles.push(du);
+                    }
+                }
+                if !profiles.is_empty() {
+                    fetched_any = true;
+                    preserve_higher_res_avatars(&db, &mut profiles);
+                    log_db_err(
+                        db.upsert_users_preserve_friendship(&profiles),
+                        "upsert bg direct stranger users",
+                    );
+                    for u in &profiles {
+                        log_db_err(
+                            db.update_conversation_metadata_if_exists(
+                                &u.uid,
+                                thread_type::USER,
+                                &u.display_name,
+                                &u.avatar,
+                                now,
+                            ),
+                            "update bg direct stranger conv metadata",
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, count = refs.len(), "background get_user_info for direct peers failed");
+            }
+        }
+        if fetched_any && batch_idx % 4 == 3 {
+            if let Ok(users) = db.list_all_users() {
+                let _ = event_tx.send(AppEvent::UsersUpdated(users));
+            }
+            if let Ok(convs) = db.list_conversations() {
+                let _ = event_tx.send(AppEvent::ConversationsUpdated(convs));
+            }
+            egui_ctx.request_repaint();
+        }
+    }
+    if fetched_any {
+        if let Ok(users) = db.list_all_users() {
+            let _ = event_tx.send(AppEvent::UsersUpdated(users));
+        }
+        if let Ok(convs) = db.list_conversations() {
+            let _ = event_tx.send(AppEvent::ConversationsUpdated(convs));
+        }
+        egui_ctx.request_repaint();
+    }
 }
 
 async fn hydrate_missing_group_members_bg(
@@ -20062,9 +20345,13 @@ async fn handle_ws_event(
                 let client_bg = sess.client.clone();
                 let receipt = ReceiptMessageParam::from(&msg);
                 let receipt_ttype = msg.thread_type;
-                let missing_sender_uid = if msg.d_name.is_empty()
-                    && db.get_user(&msg.uid_from).ok().flatten().is_none()
-                    && !msg.uid_from.is_empty()
+                let missing_sender_uid = if !msg.uid_from.is_empty()
+                    && msg.uid_from != sess.client.uid()
+                    && db
+                        .get_user(&msg.uid_from)
+                        .ok()
+                        .flatten()
+                        .is_none_or(|u| !is_usable_avatar_url(&u.avatar))
                 {
                     Some(msg.uid_from.clone())
                 } else {
@@ -20095,8 +20382,24 @@ async fn handle_ws_event(
                         && let Ok(info) = client_bg.get_user_info(&[uid.as_str()], AvatarSize::Small).await
                         && let Some(u) = info.find_profile(&uid)
                     {
-                        let du = proto_user_to_db(u, false, Utc::now().timestamp_millis());
-                        log_db_err(db_bg.upsert_users(&[du]), "upsert missing ws sender");
+                        let now_ms = Utc::now().timestamp_millis();
+                        let du = proto_user_to_db(u, false, now_ms);
+                        let dname = du.display_name.clone();
+                        let avt = du.avatar.clone();
+                        log_db_err(
+                            db_bg.upsert_users_preserve_friendship(&[du]),
+                            "upsert missing ws sender",
+                        );
+                        log_db_err(
+                            db_bg.update_conversation_metadata_if_exists(
+                                &uid,
+                                thread_type::USER,
+                                &dname,
+                                &avt,
+                                now_ms,
+                            ),
+                            "update missing ws sender conv metadata",
+                        );
                         let _ = int_tx_bg.send(InternalEvent::WsRefreshUsers(acct_gen_bg));
                     }
                 });
@@ -21923,12 +22226,23 @@ async fn handle_ws_event(
                             .await
                         && let Some(u) = info.find_profile(&from_uid)
                     {
-                        let du = proto_user_to_db(u, false, Utc::now().timestamp_millis());
+                        let now_ms = Utc::now().timestamp_millis();
+                        let du = proto_user_to_db(u, false, now_ms);
                         let dname = du.display_name.clone();
                         let avt = du.avatar.clone();
                         log_db_err(
-                            db_bg.upsert_users(&[du]),
+                            db_bg.upsert_users_preserve_friendship(&[du]),
                             "ws friend request upsert user",
+                        );
+                        log_db_err(
+                            db_bg.update_conversation_metadata_if_exists(
+                                &from_uid,
+                                thread_type::USER,
+                                &dname,
+                                &avt,
+                                now_ms,
+                            ),
+                            "ws friend request update conv metadata",
                         );
                         resolved_sender =
                             resolve_label_from_db(&db_bg, client_bg.uid(), &from_uid, &dname);
@@ -21998,6 +22312,19 @@ async fn handle_ws_event(
                         preserve_higher_res_avatars(&db_bg, &mut db_users);
                         log_db_err(db_bg.upsert_users(&db_users), "ws friend list upsert");
                         log_db_err(db_bg.sync_friend_flags(&friend_ids), "ws sync_friend_flags");
+                        for f in &friends {
+                            let title = best_user_name(f);
+                            log_db_err(
+                                db_bg.update_conversation_metadata_if_exists(
+                                    &f.user_id,
+                                    thread_type::USER,
+                                    &title,
+                                    &f.avatar,
+                                    now,
+                                ),
+                                "ws friend list update conv metadata",
+                            );
+                        }
                         let _ = int_tx_bg.send(InternalEvent::WsRefreshUsers(acct_gen_bg));
                     }
                     refresh_friend_requests_and_suggestions(&client_bg, &caches_bg, &ev_tx_bg).await;
@@ -22034,9 +22361,17 @@ async fn handle_ws_event(
                         }
                         {
                             let mut sent = sess.sent_requests_cache.lock().await;
+                            let before = sent.len();
                             sent.retain(|r| r.user_id != fev.thread_id);
+                            if sent.len() != before {
+                                emit(AppEvent::SentRequestsUpdated(sent.clone()));
+                            }
                         }
                     }
+                    emit(AppEvent::FriendRequestStatusLoaded {
+                        uid: fev.thread_id.clone(),
+                        status: zalo_proto::models::FriendRequestStatus::default(),
+                    });
                     if let Ok(users) = db.list_all_users() {
                         emit(AppEvent::UsersUpdated(users));
                     }
@@ -25194,6 +25529,95 @@ async fn handle_authenticated_cmd(
                     }
                 }
                 if !is_cloud && key_clone.thread_type == ThreadType::User {
+                    let uid = key_clone.thread_id.clone();
+                    let self_uid = client.uid().to_string();
+                    let send2me = effective_send2me_id(&client, &db_clone);
+                    if !uid.is_empty() && uid != self_uid && uid != send2me {
+                        let cached_user = db_clone.get_user(&uid).ok().flatten();
+                        let self_name = db_clone
+                            .get_user(&self_uid)
+                            .ok()
+                            .flatten()
+                            .map(|u| u.display_name.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        let conv_needs_repair = db_clone
+                            .get_conversation(&uid, thread_type::USER)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|c| {
+                                !is_usable_avatar_url(&c.avatar)
+                                    || c.title.trim().is_empty()
+                                    || c.title.trim() == uid
+                                    || self_name
+                                        .as_deref()
+                                        .is_some_and(|sn| c.title.trim() == sn && cached_user.is_none())
+                            });
+                        let needs_profile = cached_user
+                            .as_ref()
+                            .is_none_or(|u| u.display_name.trim().is_empty() || !is_usable_avatar_url(&u.avatar));
+                        if (needs_profile || conv_needs_repair)
+                            && let Ok(info) = client
+                                .get_user_info(&[uid.as_str()], AvatarSize::Small)
+                                .await
+                            && let Some(u) = info.find_profile(&uid)
+                        {
+                            let now_ms = Utc::now().timestamp_millis();
+                            let mut du = proto_user_to_db(u, false, now_ms);
+                            if du.uid.trim().is_empty() {
+                                du.uid = uid.clone();
+                            }
+                            let dname = du.display_name.clone();
+                            let avt = du.avatar.clone();
+                            let mut batch = vec![du];
+                            preserve_higher_res_avatars(&db_clone, &mut batch);
+                            log_db_err(
+                                db_clone.upsert_users_preserve_friendship(&batch),
+                                "select conv hydrate direct user",
+                            );
+                            log_db_err(
+                                db_clone.update_conversation_metadata_if_exists(
+                                    &uid,
+                                    thread_type::USER,
+                                    &dname,
+                                    &avt,
+                                    now_ms,
+                                ),
+                                "select conv update direct conv metadata",
+                            );
+                            if let Ok(users) = db_clone.list_all_users() {
+                                let _ = tx_clone.send(AppEvent::UsersUpdated(users));
+                            }
+                            if let Ok(convs) = db_clone.list_conversations() {
+                                let _ = tx_clone.send(AppEvent::ConversationsUpdated(convs));
+                            }
+                            ctx_clone.request_repaint();
+                        }
+
+                        let peer_user = db_clone.get_user(&uid).ok().flatten();
+                        let peer_is_oa = peer_user.as_ref().is_some_and(|u| {
+                            is_oa_account_type(u.account_type) || !u.oa_info_json.trim().is_empty()
+                        });
+                        let peer_is_bot = peer_user.as_ref().is_some_and(|u| u.account_type >= 8);
+                        let peer_is_friend = peer_user.as_ref().is_some_and(|u| u.is_friend);
+                        let peer_is_blocked = peer_user.as_ref().is_some_and(|u| u.is_blocked);
+                        if !peer_is_friend && !peer_is_oa && !peer_is_bot && !peer_is_blocked {
+                            if let Ok(status) = client.get_friend_request_status(&uid).await {
+                                let _ = tx_clone.send(AppEvent::FriendRequestStatusLoaded {
+                                    uid: uid.clone(),
+                                    status,
+                                });
+                                ctx_clone.request_repaint();
+                            }
+                            if let Ok(rank) = client.get_profile_rank(&uid).await {
+                                let _ = tx_clone.send(AppEvent::ProfileRankLoaded {
+                                    uid: uid.clone(),
+                                    rank_type: rank.rank_type,
+                                });
+                                ctx_clone.request_repaint();
+                            }
+                        }
+                    }
+
                     if let Ok(reminders) = client
                         .list_reminders(&key_clone.thread_id, ThreadType::User, 1, 50)
                         .await
@@ -26342,8 +26766,9 @@ async fn handle_authenticated_cmd(
                     .iter()
                     .filter(|att| attachment_msg_type(&att.filename, att.is_image) == "chat.photo")
                     .count();
-                let temp_group_layout_id =
-                    (photo_count > 1).then(|| -(att_base_cid.abs().max(1)));
+                let shared_group_layout_id =
+                    (photo_count > 1).then(|| alloc_monotonic_client_id(&next_cid_arc));
+                let mut photo_group_idx = 0usize;
 
                 let mut optimistic_atts: Vec<(DbMessage, crate::state::PendingAttachment)> =
                     Vec::with_capacity(ordered_atts.len());
@@ -26368,16 +26793,27 @@ async fn handle_authenticated_cmd(
                     params_map.insert("fileSize".into(), serde_json::json!(att.size_bytes));
                     let mut album_prop_ext: Option<serde_json::Value> = None;
                     if mtype == "chat.photo"
-                        && let Some(temp_lid) = temp_group_layout_id
+                        && let Some(shared_lid) = shared_group_layout_id
                     {
-                        params_map.insert("groupLayoutId".into(), serde_json::json!(temp_lid));
+                        let lid_str = shared_lid.to_string();
+                        params_map.insert("is_group_layout".into(), serde_json::json!(1));
+                        params_map.insert("group_layout_id".into(), serde_json::json!(lid_str));
+                        params_map.insert("id_in_group".into(), serde_json::json!(photo_group_idx));
+                        params_map.insert(
+                            "total_item_in_group".into(),
+                            serde_json::json!(photo_count),
+                        );
+                        params_map.insert("groupLayoutId".into(), serde_json::json!(shared_lid));
                         params_map.insert("totalItemInGroup".into(), serde_json::json!(photo_count));
                         album_prop_ext = Some(serde_json::json!({
                             "groupMediaMsg": {
-                                "groupLayoutId": temp_lid,
+                                "groupLayoutId": lid_str,
+                                "group_layout_id": lid_str,
                                 "totalItemInGroup": photo_count,
+                                "total_item_in_group": photo_count,
                             }
                         }));
+                        photo_group_idx += 1;
                     }
                     let item_styles: &[OutgoingStyle] = if !item_desc.is_empty() {
                         &styles
@@ -26956,10 +27392,11 @@ async fn handle_authenticated_cmd(
                     };
 
                     let outcome = client
-                        .send_message_with_partial_progress(
+                        .send_message_with_partial_progress_and_layout(
                             &outgoing,
                             &thread.thread_id,
                             thread.thread_type,
+                            shared_group_layout_id,
                             progress_cb,
                             cancel_flag,
                         )
@@ -29124,6 +29561,13 @@ async fn handle_authenticated_cmd(
             tokio::spawn(async move {
                 match client.send_friend_request(&message, &user_id).await {
                     Ok(()) => {
+                        let _ = tx_clone.send(AppEvent::FriendRequestStatusLoaded {
+                            uid: user_id.clone(),
+                            status: zalo_proto::models::FriendRequestStatus {
+                                is_requested: true,
+                                is_requesting: false,
+                            },
+                        });
                         refresh_friend_requests_and_suggestions(&client, &caches, &tx_clone).await;
                         let _ = tx_clone.send(AppEvent::Toast {
                             text: "Đã gửi lời mời kết bạn.".into(),
@@ -29131,6 +29575,14 @@ async fn handle_authenticated_cmd(
                         });
                     }
                     Err(err) => {
+                        let status = client
+                            .get_friend_request_status(&user_id)
+                            .await
+                            .unwrap_or_default();
+                        let _ = tx_clone.send(AppEvent::FriendRequestStatusLoaded {
+                            uid: user_id.clone(),
+                            status,
+                        });
                         let cached_sent = caches.sent.lock().await.clone();
                         let _ = tx_clone.send(AppEvent::SentRequestsUpdated(cached_sent));
                         refresh_friend_requests_and_suggestions(&client, &caches, &tx_clone).await;
@@ -29173,6 +29625,7 @@ async fn handle_authenticated_cmd(
             tokio::spawn(async move {
                 match client.accept_friend_request(&uid).await {
                     Ok(()) => {
+                        log_db_err(db_clone.set_user_friend(&uid, true), "accept friend local flag");
                         if let Ok(friends) = client.get_all_friends(20_000, 1, AvatarSize::Small).await {
                             let now = Utc::now().timestamp_millis();
                             let mut db_users: Vec<DbUser> = friends
@@ -29184,9 +29637,29 @@ async fn handle_authenticated_cmd(
                             preserve_higher_res_avatars(&db_clone, &mut db_users);
                             log_db_err(db_clone.upsert_users(&db_users), "accept friend upsert");
                             log_db_err(db_clone.sync_friend_flags(&friend_ids), "accept sync_friend_flags");
-                            if let Ok(list) = db_clone.list_all_users() {
-                                let _ = tx_clone.send(AppEvent::UsersUpdated(list));
+                            for f in &friends {
+                                let title = best_user_name(f);
+                                log_db_err(
+                                    db_clone.update_conversation_metadata_if_exists(
+                                        &f.user_id,
+                                        thread_type::USER,
+                                        &title,
+                                        &f.avatar,
+                                        now,
+                                    ),
+                                    "accept friend update conv metadata",
+                                );
                             }
+                        }
+                        let _ = tx_clone.send(AppEvent::FriendRequestStatusLoaded {
+                            uid: uid.clone(),
+                            status: zalo_proto::models::FriendRequestStatus::default(),
+                        });
+                        if let Ok(list) = db_clone.list_all_users() {
+                            let _ = tx_clone.send(AppEvent::UsersUpdated(list));
+                        }
+                        if let Ok(convs) = db_clone.list_conversations() {
+                            let _ = tx_clone.send(AppEvent::ConversationsUpdated(convs));
                         }
                         refresh_friend_requests_and_suggestions(&client, &caches, &tx_clone).await;
                         let _ = tx_clone.send(AppEvent::Toast {
@@ -29241,6 +29714,10 @@ async fn handle_authenticated_cmd(
             tokio::spawn(async move {
                 match client.reject_friend_request(&uid).await {
                     Ok(()) => {
+                        let _ = tx_clone.send(AppEvent::FriendRequestStatusLoaded {
+                            uid: uid.clone(),
+                            status: zalo_proto::models::FriendRequestStatus::default(),
+                        });
                         refresh_friend_requests_and_suggestions(&client, &caches, &tx_clone).await;
                         let _ = tx_clone.send(AppEvent::Toast {
                             text: "Đã từ chối lời mời kết bạn.".into(),
@@ -29271,6 +29748,10 @@ async fn handle_authenticated_cmd(
             tokio::spawn(async move {
                 match client.undo_friend_request(&uid).await {
                     Ok(()) => {
+                        let _ = tx_clone.send(AppEvent::FriendRequestStatusLoaded {
+                            uid: uid.clone(),
+                            status: zalo_proto::models::FriendRequestStatus::default(),
+                        });
                         refresh_friend_requests_and_suggestions(&client, &caches, &tx_clone).await;
                         let _ = tx_clone.send(AppEvent::Toast {
                             text: "Đã thu hồi lời mời kết bạn.".into(),
@@ -29335,6 +29816,7 @@ async fn handle_authenticated_cmd(
         UiCommand::BlockUser(uid) => {
             let client = sess.client.clone();
             let db_clone = db.clone();
+            let caches = sess.friend_request_caches();
             let tx_clone = event_tx.clone();
             let ctx_clone = egui_ctx.clone();
             tokio::spawn(async move {
@@ -29346,6 +29828,36 @@ async fn handle_authenticated_cmd(
                             "block_user clear close friend",
                         );
                         log_db_err(db_clone.set_user_blocked(&uid, true), "block_user local flag");
+                        {
+                            let mut reqs = caches.incoming.lock().await;
+                            let before = reqs.len();
+                            reqs.retain(|r| r.uid != uid);
+                            if reqs.len() != before {
+                                let _ = tx_clone.send(AppEvent::IncomingRequestsLoaded(reqs.clone()));
+                            }
+                        }
+                        {
+                            let mut recs = caches.incoming_raw.lock().await;
+                            let before = recs.len();
+                            recs.retain(|r| r.user_id != uid);
+                            if recs.len() != before {
+                                let _ = tx_clone.send(AppEvent::IncomingFriendRequestsLoaded(
+                                    recs.clone(),
+                                ));
+                            }
+                        }
+                        {
+                            let mut sent = caches.sent.lock().await;
+                            let before = sent.len();
+                            sent.retain(|r| r.user_id != uid);
+                            if sent.len() != before {
+                                let _ = tx_clone.send(AppEvent::SentRequestsUpdated(sent.clone()));
+                            }
+                        }
+                        let _ = tx_clone.send(AppEvent::FriendRequestStatusLoaded {
+                            uid: uid.clone(),
+                            status: zalo_proto::models::FriendRequestStatus::default(),
+                        });
                         let _ = tx_clone.send(AppEvent::CloseFriendUpdated {
                             uid: uid.clone(),
                             is_close: false,
@@ -31859,6 +32371,10 @@ async fn handle_authenticated_cmd(
                 match client.unblock_user(&uid).await {
                     Ok(()) => {
                         log_db_err(db_clone.set_user_blocked(&uid, false), "unblock set_user_blocked");
+                        let _ = tx_clone.send(AppEvent::FriendRequestStatusLoaded {
+                            uid: uid.clone(),
+                            status: zalo_proto::models::FriendRequestStatus::default(),
+                        });
                         if let Ok(list) = db_clone.list_blocked_users() {
                             let _ = tx_clone.send(AppEvent::BlockedUsersLoaded(list));
                         }
@@ -33651,6 +34167,23 @@ async fn handle_authenticated_cmd(
                                 });
                             }
                             if let Some(profile_user) = db_clone.get_user(&clean_uid).ok().flatten() {
+                                if updated_user {
+                                    let conv_title = if !profile_user.alias.trim().is_empty() {
+                                        profile_user.alias.as_str()
+                                    } else {
+                                        profile_user.display_name.as_str()
+                                    };
+                                    log_db_err(
+                                        db_clone.update_conversation_metadata_if_exists(
+                                            &clean_uid,
+                                            thread_type::USER,
+                                            conv_title,
+                                            &profile_user.avatar,
+                                            Utc::now().timestamp_millis(),
+                                        ),
+                                        "fetch user profile update conv metadata",
+                                    );
+                                }
                                 emit_or_fetch_biz_profile(
                                     &profile_user,
                                     &client,
@@ -33660,8 +34193,13 @@ async fn handle_authenticated_cmd(
                                     true,
                                 );
                             }
-                            if updated_user && let Ok(users) = db_clone.list_all_users() {
-                                let _ = tx_clone.send(AppEvent::UsersUpdated(users));
+                            if updated_user {
+                                if let Ok(users) = db_clone.list_all_users() {
+                                    let _ = tx_clone.send(AppEvent::UsersUpdated(users));
+                                }
+                                if let Ok(convs) = db_clone.list_conversations() {
+                                    let _ = tx_clone.send(AppEvent::ConversationsUpdated(convs));
+                                }
                             }
                         }
                         Err(err) => {
@@ -41755,6 +42293,16 @@ async fn send_e2ee_message_flow(
         }
     }
 
+    let e2ee_photo_count = attachments
+        .iter()
+        .filter(|att| {
+            !att.is_folder && attachment_msg_type(&att.filename, att.is_image) == "chat.photo"
+        })
+        .count();
+    let e2ee_group_layout_id =
+        (e2ee_photo_count > 1).then(|| alloc_monotonic_client_id(next_cid_arc).to_string());
+    let mut e2ee_photo_idx = 0usize;
+
     for (idx, att) in attachments.iter().enumerate() {
         let cid = alloc_monotonic_client_id(next_cid_arc);
         let now = Utc::now().timestamp_millis() + idx as i64 + 1;
@@ -41985,6 +42533,19 @@ async fn send_e2ee_message_flow(
         } else {
             "share.file"
         };
+        let photo_group_layout = if mtype == "chat.photo" {
+            e2ee_group_layout_id.as_ref().map(|lid| {
+                let gl = crate::e2ee_service::E2eePhotoGroupLayout {
+                    group_layout_id: lid.clone(),
+                    id_in_group: e2ee_photo_idx,
+                    total_item_in_group: e2ee_photo_count,
+                };
+                e2ee_photo_idx += 1;
+                gl
+            })
+        } else {
+            None
+        };
         let preview = if is_gif {
             "[GIF]".to_string()
         } else if att.is_image {
@@ -41992,19 +42553,52 @@ async fn send_e2ee_message_flow(
         } else {
             format!("[Tệp] {upload_name}")
         };
+        let mut opt_params_map = serde_json::Map::new();
+        opt_params_map.insert("fileSize".into(), serde_json::json!(raw_bytes.len()));
+        if let Some(ref gl) = photo_group_layout {
+            opt_params_map.insert("is_group_layout".into(), serde_json::json!(1));
+            opt_params_map.insert("group_layout_id".into(), serde_json::json!(gl.group_layout_id));
+            opt_params_map.insert("id_in_group".into(), serde_json::json!(gl.id_in_group));
+            opt_params_map.insert(
+                "total_item_in_group".into(),
+                serde_json::json!(gl.total_item_in_group),
+            );
+            opt_params_map.insert("groupLayoutId".into(), serde_json::json!(gl.group_layout_id));
+            opt_params_map.insert(
+                "totalItemInGroup".into(),
+                serde_json::json!(gl.total_item_in_group),
+            );
+        }
         let content_json = if matches!(mtype, "chat.photo" | "chat.gif") {
             serde_json::json!({
                 "title": "",
                 "description": "",
-                "params": serde_json::json!({ "fileSize": raw_bytes.len() }).to_string(),
+                "params": serde_json::Value::Object(opt_params_map).to_string(),
             })
         } else {
             serde_json::json!({
                 "title": upload_name,
-                "params": serde_json::json!({ "fileSize": raw_bytes.len() }).to_string(),
+                "params": serde_json::Value::Object(opt_params_map).to_string(),
             })
         }
         .to_string();
+        let e2ee_extra_json = if let Some(ref gl) = photo_group_layout {
+            tag_e2ee_extra_json(
+                &serde_json::json!({
+                    "propertyExt": {
+                        "groupMediaMsg": {
+                            "groupLayoutId": gl.group_layout_id,
+                            "group_layout_id": gl.group_layout_id,
+                            "totalItemInGroup": gl.total_item_in_group,
+                            "total_item_in_group": gl.total_item_in_group,
+                        }
+                    }
+                })
+                .to_string(),
+            )
+        } else {
+            tag_e2ee_extra_json("")
+        };
         let mut dbm = DbMessage {
             id: 0,
             msg_id: String::new(),
@@ -42026,7 +42620,7 @@ async fn send_e2ee_message_flow(
             raw_cmd: 0,
             raw_st: 0,
             raw_at: 0,
-            extra_json: tag_e2ee_extra_json(""),
+            extra_json: e2ee_extra_json,
             ttl: thread_ttl_i64,
             is_starred: false,
         };
@@ -42035,7 +42629,7 @@ async fn send_e2ee_message_flow(
         }
         log_db_err(db.upsert_message(&dbm), "optimistic e2ee att upsert");
 
-        match upload_and_send_e2ee_media_item(
+        match upload_and_send_e2ee_media_item_with_options(
             e2ee_svc,
             client,
             thread,
@@ -42050,6 +42644,8 @@ async fn send_e2ee_message_flow(
             transfers,
             tx_clone,
             ctx_clone,
+            None,
+            photo_group_layout.as_ref(),
         )
         .await
         {
@@ -44967,6 +45563,11 @@ async fn update_conv_from_msg(
         sender_name
     };
 
+    let send2me = effective_send2me_id(client, db);
+    let is_cloud = !send2me.is_empty()
+        && msg.thread_type == ThreadType::User
+        && msg.thread_id == send2me;
+
     if let Ok(Some(mut existing)) = db.get_conversation(&msg.thread_id, ttype) {
         if existing.last_msg_id.is_empty() || msg.ts >= existing.last_msg_ts {
             existing.last_msg_id = msg.msg_id.clone();
@@ -44975,20 +45576,59 @@ async fn update_conv_from_msg(
             existing.last_msg_sender_uid = msg.uid_from.clone();
             existing.last_msg_ts = msg.ts;
         }
-        if existing.avatar.is_empty() {
-            let backfilled = if msg.thread_type == ThreadType::Group {
-                db.get_group(&msg.thread_id)
+        if msg.thread_type == ThreadType::Group {
+            if existing.avatar.is_empty()
+                && let Some(avt) = db
+                    .get_group(&msg.thread_id)
                     .ok()
                     .flatten()
                     .map(|g| g.avatar)
-            } else {
-                db.get_user(&msg.thread_id)
-                    .ok()
-                    .flatten()
-                    .map(|u| u.avatar)
-            };
-            if let Some(avt) = backfilled.filter(|u| is_usable_avatar_url(u)) {
+                    .filter(|u| is_usable_avatar_url(u))
+            {
                 existing.avatar = avt;
+            }
+        } else if !is_cloud && msg.thread_id != client.uid() {
+            let db_user = db.get_user(&msg.thread_id).ok().flatten();
+            let title_looks_wrong = existing.title.trim().is_empty()
+                || existing.title.trim() == msg.thread_id
+                || (msg.is_self
+                    && !msg.d_name.trim().is_empty()
+                    && existing.title.trim() == msg.d_name.trim()
+                    && db_user.is_none());
+            if let Some(ref u) = db_user {
+                if !is_usable_avatar_url(&existing.avatar) && is_usable_avatar_url(&u.avatar) {
+                    existing.avatar = u.avatar.clone();
+                }
+                if title_looks_wrong && !u.display_name.trim().is_empty() {
+                    existing.title = if !u.alias.trim().is_empty() {
+                        u.alias.clone()
+                    } else {
+                        u.display_name.clone()
+                    };
+                }
+            }
+            if (db_user.is_none() || !is_usable_avatar_url(&existing.avatar) || title_looks_wrong)
+                && let Ok(info) = client
+                    .get_user_info(&[msg.thread_id.as_str()], AvatarSize::Small)
+                    .await
+                && let Some(u) = info.find_profile(&msg.thread_id)
+            {
+                let mut du = proto_user_to_db(u, false, now);
+                if du.uid.trim().is_empty() {
+                    du.uid = msg.thread_id.clone();
+                }
+                if !du.display_name.trim().is_empty() {
+                    existing.title = du.display_name.clone();
+                }
+                if is_usable_avatar_url(&du.avatar) {
+                    existing.avatar = du.avatar.clone();
+                }
+                let mut batch = vec![du];
+                preserve_higher_res_avatars(db, &mut batch);
+                log_db_err(
+                    db.upsert_users_preserve_friendship(&batch),
+                    "update_conv_from_msg existing upsert user",
+                );
             }
         }
         if increment_unread {
@@ -44999,37 +45639,57 @@ async fn update_conv_from_msg(
         return;
     }
 
+    let db_user_for_new = if msg.thread_type == ThreadType::User && !is_cloud {
+        db.get_user(&msg.thread_id).ok().flatten()
+    } else {
+        None
+    };
     let (mut title, mut avatar) = if msg.thread_type == ThreadType::Group {
         db.get_group(&msg.thread_id)
             .ok()
             .flatten()
             .map(|g| (g.name, g.avatar))
             .unwrap_or_else(|| (format!("Nhóm {}", msg.thread_id), String::new()))
+    } else if let Some(ref u) = db_user_for_new {
+        let name = if !u.alias.trim().is_empty() {
+            u.alias.clone()
+        } else {
+            u.display_name.clone()
+        };
+        (name, u.avatar.clone())
+    } else if !msg.is_self && !msg.d_name.trim().is_empty() {
+        (msg.d_name.clone(), String::new())
     } else {
-        db.get_user(&msg.thread_id)
-            .ok()
-            .flatten()
-            .map(|u| (u.display_name, u.avatar))
-            .unwrap_or_else(|| (msg.d_name.clone(), String::new()))
+        (String::new(), String::new())
     };
 
-    if title.is_empty()
+    if !is_cloud
         && msg.thread_type == ThreadType::User
+        && msg.thread_id != client.uid()
+        && (db_user_for_new.is_none() || title.trim().is_empty() || !is_usable_avatar_url(&avatar))
         && let Ok(info) = client
             .get_user_info(&[msg.thread_id.as_str()], AvatarSize::Small)
             .await
         && let Some(u) = info.find_profile(&msg.thread_id)
     {
-        let du = proto_user_to_db(u, false, now);
-        title = du.display_name.clone();
-        avatar = du.avatar.clone();
-        log_db_err(db.upsert_users(&[du]), "update_conv_from_msg upsert user");
+        let mut du = proto_user_to_db(u, false, now);
+        if du.uid.trim().is_empty() {
+            du.uid = msg.thread_id.clone();
+        }
+        if !du.display_name.trim().is_empty() {
+            title = du.display_name.clone();
+        }
+        if is_usable_avatar_url(&du.avatar) {
+            avatar = du.avatar.clone();
+        }
+        let mut batch = vec![du];
+        preserve_higher_res_avatars(db, &mut batch);
+        log_db_err(
+            db.upsert_users_preserve_friendship(&batch),
+            "update_conv_from_msg upsert user",
+        );
     }
 
-    let send2me = effective_send2me_id(client, db);
-    let is_cloud = !send2me.is_empty()
-        && msg.thread_type == ThreadType::User
-        && msg.thread_id == send2me;
     if is_cloud {
         title = "Cloud của tôi".to_string();
     } else if title.is_empty() {
@@ -46474,13 +47134,19 @@ fn build_msg_extra_json(msg: &zalo_proto::models::ZaloMessage) -> String {
         map.insert("mentions".into(), val);
     }
     if let Some(ref ext) = msg.property_ext {
-        if let Some(u) = ext
+        let parsed_ext = match ext {
+            serde_json::Value::String(raw) => {
+                serde_json::from_str::<serde_json::Value>(raw).unwrap_or_else(|_| ext.clone())
+            }
+            other => other.clone(),
+        };
+        if let Some(u) = parsed_ext
             .get("urgency")
-            .or_else(|| ext.get("metaData").and_then(|m| m.get("urgency")))
+            .or_else(|| parsed_ext.get("metaData").and_then(|m| m.get("urgency")))
         {
             map.insert("urgency".into(), u.clone());
         }
-        map.insert("propertyExt".into(), ext.clone());
+        map.insert("propertyExt".into(), parsed_ext);
     }
     if let Some(ref tp) = msg.text_properties {
         let parsed_tp = match tp {
@@ -52080,5 +52746,51 @@ mod tests {
             resolve_queue_with_backup(&db, 710, 0, &bk_cmds),
             (710, 0, None)
         );
+    }
+
+    #[test]
+    fn friendly_error_text_maps_official_stranger_and_api_codes_without_raw_jargon() {
+        let err_122 = ZaloError::Api {
+            code: Some(122),
+            message: "User blocks stranger messages".into(),
+        };
+        let msg_122 = friendly_error_text("Gửi tin nhắn thất bại", &err_122);
+        assert!(msg_122.contains("chặn không nhận tin nhắn từ người lạ"));
+        assert!(!msg_122.contains("Some(122)"));
+
+        let err_124 = ZaloError::Api {
+            code: Some(124),
+            message: "Not accepted yet".into(),
+        };
+        assert!(
+            friendly_error_text("Gửi tin nhắn thất bại", &err_124)
+                .contains("chưa đồng ý yêu cầu kết bạn")
+        );
+
+        let err_206 = ZaloError::Api {
+            code: Some(206),
+            message: "Cannot send file".into(),
+        };
+        assert!(
+            friendly_error_text("Gửi tệp thất bại", &err_206)
+                .contains("không thể gửi tệp cho người lạ")
+        );
+
+        let err_804 = ZaloError::Api {
+            code: Some(804),
+            message: "Quota reached".into(),
+        };
+        assert!(
+            friendly_error_text("Gửi tin nhắn thất bại", &err_804)
+                .contains("giới hạn nhắn tin cho người lạ")
+        );
+
+        let err_vn = ZaloError::Api {
+            code: Some(9999),
+            message: "Tài khoản tạm thời bị giới hạn".into(),
+        };
+        let msg_vn = friendly_error_text("Thao tác thất bại", &err_vn);
+        assert_eq!(msg_vn, "Thao tác thất bại: Tài khoản tạm thời bị giới hạn");
+        assert!(!msg_vn.contains("Zalo API error"));
     }
 }

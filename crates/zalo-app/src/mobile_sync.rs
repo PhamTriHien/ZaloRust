@@ -3543,6 +3543,15 @@ async fn hydrate_missing_users(client: &ZaloClient, db: &ZaloDb, uids: &[String]
         }
         if !users_to_upsert.is_empty() {
             let _ = db.upsert_users_preserve_friendship(&users_to_upsert);
+            for u in &users_to_upsert {
+                let _ = db.update_conversation_metadata_if_exists(
+                    &u.uid,
+                    thread_type::USER,
+                    &u.display_name,
+                    &u.avatar,
+                    now,
+                );
+            }
         }
     }
 }
