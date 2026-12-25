@@ -5259,6 +5259,47 @@ fn draw_image_lightbox_modal(
             let (view_rect, view_resp) =
                 ui.allocate_exact_size(Vec2::new(view_w, view_h), Sense::click_and_drag());
 
+            if !url.is_empty() && !is_share_blocked {
+                let mut ctx_copy_clicked = false;
+                let mut ctx_save_clicked = false;
+                view_resp.context_menu(|ui| {
+                    if ui.button(tr(&lang, "Sao chép hình ảnh")).clicked() {
+                        ctx_copy_clicked = true;
+                        ui.close();
+                    }
+                    if ui.button(tr(&lang, "Lưu về máy...")).clicked() {
+                        ctx_save_clicked = true;
+                        ui.close();
+                    }
+                });
+                if ctx_copy_clicked {
+                    let mut fallback_urls = Vec::new();
+                    if let Some((_, ref m)) = matched_msg {
+                        let att = parse_message_attachment(m);
+                        for candidate in [&att.hd_url, &att.url, &att.thumb_url] {
+                            let trimmed = candidate.trim();
+                            if !trimmed.is_empty()
+                                && trimmed != url.trim()
+                                && !fallback_urls.iter().any(|u: &String| u == trimmed)
+                            {
+                                fallback_urls.push(trimmed.to_string());
+                            }
+                        }
+                    }
+                    runtime.send(UiCommand::CopyImageToClipboard {
+                        url: url.clone(),
+                        fallback_urls,
+                        msg_id: msg_id.clone(),
+                        rotation_quarter_turns: *rotation_quarter_turns,
+                    });
+                } else if ctx_save_clicked {
+                    runtime.send(UiCommand::PickAndSaveMedia {
+                        url: url.clone(),
+                        default_filename: infer_image_filename(title, url),
+                    });
+                }
+            }
+
             if ui.is_rect_visible(view_rect) {
                 ui.painter().rect_filled(
                     view_rect,

@@ -9420,7 +9420,6 @@ fn draw_album_row(
                                         &bubble_item,
                                         size,
                                         overflow_count,
-                                        items,
                                     );
                                     if clicked_multi {
                                         clicked_tile_key = Some(db_msg_key(item));
@@ -9614,11 +9613,22 @@ fn draw_album_row(
         user_scrolling,
     );
 
+    let pop_id = msg_popover_key(first);
     if !multi_select {
+        let ctx_tile_id = Id::unique(("album_ctx_tile", first.id, pop_id));
+        if ui.input(|i| i.pointer.secondary_clicked()) && ui.rect_contains_pointer(album_resp.rect)
+        {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(ctx_tile_id, live_hovered_tile_key.clone()));
+        }
+        let saved_ctx_key = ui
+            .ctx()
+            .data(|d| d.get_temp::<Option<String>>(ctx_tile_id).flatten());
+        let ctx_idx = resolve_album_context_tile_index(items, saved_ctx_key.as_deref());
         let menu_item = BubbleItemContext {
             thread,
-            msg: first,
-            att: first_att,
+            msg: &items[ctx_idx],
+            att: &item_atts[ctx_idx],
             now_ms,
             is_popout: input.is_popout,
         };
@@ -9665,7 +9675,6 @@ fn draw_album_row(
         return None;
     }
 
-    let pop_id = msg_popover_key(first);
     let popover_open =
         !pop_id.is_empty() && state.reaction_popover_msg_id.as_deref() == Some(pop_id);
     let hover_state_id = Id::unique(("album_hovered", first.id, pop_id));
@@ -9737,6 +9746,12 @@ fn draw_album_row(
     }
 }
 
+fn resolve_album_context_tile_index(items: &[DbMessage], saved_key: Option<&str>) -> usize {
+    saved_key
+        .and_then(|k| items.iter().position(|m| db_msg_key(m) == k))
+        .unwrap_or(0)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_album_tile(
     ui: &mut egui::Ui,
@@ -9746,7 +9761,6 @@ fn draw_album_tile(
     item: &BubbleItemContext<'_>,
     size: Vec2,
     overflow_count: usize,
-    batch_msgs: &[DbMessage],
 ) -> (bool, bool) {
     let att = item.att;
     let now_ms = item.now_ms;
@@ -10012,24 +10026,18 @@ fn draw_album_tile(
         );
     }
 
-    if state.multi_select_mode {
-        if on_screen {
-            let tile_selected = state.selected_msg_ids.contains(&db_msg_key(item.msg));
-            let badge_c = pos2(rect.right() - 13.0, rect.top() + 13.0);
-            if tile_selected {
-                ui.painter().circle_filled(badge_c, 8.5, pal.primary_btn_bg);
-                icons::paint_icon(ui.painter(), badge_c, 10.0, IconKind::Check, Color32::WHITE);
-            } else {
-                ui.painter()
-                    .circle_filled(badge_c, 8.5, Color32::from_black_alpha(110));
-                ui.painter()
-                    .circle_stroke(badge_c, 8.5, Stroke::new(1.5, Color32::WHITE));
-            }
+    if state.multi_select_mode && on_screen {
+        let tile_selected = state.selected_msg_ids.contains(&db_msg_key(item.msg));
+        let badge_c = pos2(rect.right() - 13.0, rect.top() + 13.0);
+        if tile_selected {
+            ui.painter().circle_filled(badge_c, 8.5, pal.primary_btn_bg);
+            icons::paint_icon(ui.painter(), badge_c, 10.0, IconKind::Check, Color32::WHITE);
+        } else {
+            ui.painter()
+                .circle_filled(badge_c, 8.5, Color32::from_black_alpha(110));
+            ui.painter()
+                .circle_stroke(badge_c, 8.5, Stroke::new(1.5, Color32::WHITE));
         }
-    } else {
-        resp.context_menu(|ui| {
-            draw_message_context_menu(ui, state, runtime, item, batch_msgs);
-        });
     }
     (clicked_multi, tile_hovered)
 }
@@ -30654,6 +30662,11 @@ mod tests {
         assert_eq!(snake_first.group_layout_id, 1_735_141_877_999);
         assert_eq!(snake_first.total_in_group, 2);
         assert_eq!(find_album_end(&snake_msgs, 0, &snake_first), 2);
+        assert_eq!(
+            resolve_album_context_tile_index(&snake_msgs, Some(&db_msg_key(&snake_msgs[1]))),
+            1
+        );
+        assert_eq!(resolve_album_context_tile_index(&snake_msgs, None), 0);
     }
 
     #[test]
