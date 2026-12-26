@@ -6121,6 +6121,12 @@ async fn run_coordinator(
         &auth_deps,
         &emit,
     );
+    spawn_app_update_check(
+        non_empty_proxy(&auth_state.current_proxy),
+        false,
+        event_tx.clone(),
+        egui_ctx.clone(),
+    );
 
     loop {
         tokio::select! {
@@ -9303,38 +9309,13 @@ async fn run_coordinator(
                         });
                     }
                     UiCommand::CheckClientUpdate => {
-                        let client_opt = active.as_ref().map(|s| s.client.clone());
-                        let imei = load_or_create_desktop_imei(&db);
                         let proxy_opt = non_empty_proxy(&auth_state.current_proxy);
-                        let tx_clone = event_tx.clone();
-                        let ctx_clone = egui_ctx.clone();
-                        tokio::spawn(async move {
-                            let res = if let Some(client) = client_opt {
-                                client.check_client_update().await
-                            } else {
-                                zalo_proto::auth::check_client_update(
-                                    &imei,
-                                    None,
-                                    proxy_opt.as_deref(),
-                                )
-                                .await
-                            };
-                            match res {
-                                Ok(info) => {
-                                    let _ = tx_clone.send(AppEvent::ClientUpdateChecked(info));
-                                }
-                                Err(err) => {
-                                    let _ = tx_clone.send(AppEvent::Toast {
-                                        text: friendly_error_text(
-                                            "Không kiểm tra được phiên bản mới",
-                                            &err,
-                                        ),
-                                        is_error: true,
-                                    });
-                                }
-                            }
-                            ctx_clone.request_repaint();
-                        });
+                        spawn_app_update_check(
+                            proxy_opt,
+                            true,
+                            event_tx.clone(),
+                            egui_ctx.clone(),
+                        );
                     }
                     UiCommand::ListWebcamDevices => {
                         let tx_clone = event_tx.clone();
@@ -13007,6 +12988,38 @@ fn start_qr_login(
         }
     });
     auth_state.qr_session = Some(handle);
+}
+
+fn spawn_app_update_check(
+    proxy_url: Option<String>,
+    manual: bool,
+    tx: mpsc::UnboundedSender<AppEvent>,
+    ctx: egui::Context,
+) {
+    tokio::spawn(async move {
+        let res = zalo_proto::check_github_release_update(
+            env!("CARGO_PKG_VERSION"),
+            proxy_url.as_deref(),
+        )
+        .await;
+        match res {
+            Ok(info) => {
+                let _ = tx.send(AppEvent::ClientUpdateChecked { info, manual });
+                ctx.request_repaint();
+            }
+            Err(err) => {
+                if manual {
+                    let _ = tx.send(AppEvent::Toast {
+                        text: friendly_error_text("Không kiểm tra được phiên bản mới", &err),
+                        is_error: true,
+                    });
+                    ctx.request_repaint();
+                } else {
+                    tracing::debug!(error = %err, "Startup app update check failed");
+                }
+            }
+        }
+    });
 }
 
 fn start_ws_bridge(

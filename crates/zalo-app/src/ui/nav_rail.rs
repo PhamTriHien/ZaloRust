@@ -486,7 +486,31 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, runtime: &RuntimeHandle) {
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
                     let lang_owned = state.settings.ui_language.clone();
-                let lang = lang_owned.as_str();
+                    let lang = lang_owned.as_str();
+                    let update_ver_badge = state
+                        .client_update_info
+                        .as_ref()
+                        .filter(|u| u.has_update)
+                        .map(|u| {
+                            if !u.update_version_text.trim().is_empty() {
+                                u.update_version_text.trim().to_string()
+                            } else {
+                                u.update_version.trim().to_string()
+                            }
+                        });
+                    let settings_tip = match update_ver_badge.as_deref() {
+                        Some(v) if !v.is_empty() => format!(
+                            "{} · {} ({v})",
+                            tr(lang, "Cài đặt"),
+                            tr(lang, "Có phiên bản mới")
+                        ),
+                        Some(_) => format!(
+                            "{} · {}",
+                            tr(lang, "Cài đặt"),
+                            tr(lang, "Có phiên bản mới")
+                        ),
+                        None => tr(lang, "Cài đặt").to_string(),
+                    };
                     let settings_btn = icons::icon_button(
                         ui,
                         Vec2::splat(44.0),
@@ -498,15 +522,32 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, runtime: &RuntimeHandle) {
                         pal.nav_rail_active,
                         matches!(state.modal, ModalKind::Settings { .. }),
                         10.0,
-                        tr(lang, "Cài đặt"),
+                        &settings_tip,
                     );
+                    if update_ver_badge.is_some() && ui.is_rect_visible(settings_btn.rect) {
+                        let dot_c = egui::pos2(
+                            settings_btn.rect.right() - 8.5,
+                            settings_btn.rect.top() + 8.5,
+                        );
+                        ui.painter().circle(
+                            dot_c,
+                            4.5,
+                            Color32::from_rgb(245, 158, 11),
+                            Stroke::new(1.5, pal.nav_rail_bg),
+                        );
+                    }
                     settings_btn.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::Role::Button, true, tr(lang, "Cài đặt"))
+                        egui::WidgetInfo::labeled(egui::Role::Button, true, settings_tip.clone())
                     });
                     if settings_btn.clicked() {
-                        state.modal = ModalKind::Settings {
-                            tab: SettingsTab::General,
+                        let target_tab = if update_ver_badge.is_some()
+                            && state.update_banner_dismissed
+                        {
+                            SettingsTab::Account
+                        } else {
+                            SettingsTab::General
                         };
+                        state.modal = ModalKind::Settings { tab: target_tab };
                     }
                     settings_btn.context_menu(|ui| {
                         if ui

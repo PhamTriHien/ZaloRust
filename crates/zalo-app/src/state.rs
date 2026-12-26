@@ -2166,6 +2166,7 @@ pub struct AppState {
     pub account_switch: AccountSwitchState,
     pub custom_stickers: Vec<CustomStickerItem>,
     pub client_update_info: Option<ClientUpdateInfo>,
+    pub update_banner_dismissed: bool,
     pub pdf_preview_texture: Option<TextureHandle>,
     pub webcam_preview_texture: Option<TextureHandle>,
     pub doc_preview_meta: DocumentPreviewMeta,
@@ -2463,6 +2464,7 @@ impl AppState {
             account_switch: AccountSwitchState::default(),
             custom_stickers: Vec::new(),
             client_update_info: None,
+            update_banner_dismissed: false,
             pdf_preview_texture: None,
             webcam_preview_texture: None,
             doc_preview_meta: DocumentPreviewMeta::default(),
@@ -5712,7 +5714,10 @@ pub enum AppEvent {
         ok: bool,
         message: String,
     },
-    ClientUpdateChecked(ClientUpdateInfo),
+    ClientUpdateChecked {
+        info: ClientUpdateInfo,
+        manual: bool,
+    },
     WebcamDevicesLoaded(Vec<(usize, String)>),
     WebcamFrameReady {
         width: u32,

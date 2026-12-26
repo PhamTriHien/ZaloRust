@@ -1,4 +1,5 @@
 pub mod api;
+pub mod app_update;
 pub mod auth;
 pub mod client;
 pub mod cookies;
@@ -17,6 +18,10 @@ pub mod zrtc;
 pub use api::e2ee::*;
 pub use api::voip::*;
 pub use api::zcloud::*;
+pub use app_update::{
+    GITHUB_RELEASES_FALLBACK_URL, GITHUB_RELEASES_LATEST_API, check_github_release_update,
+    is_newer_version, parse_github_release_update, parse_semver, select_platform_download_url,
+};
 pub use auth::{
     DesktopLoginOutcome, DesktopPasswordLoginRequest, DesktopQrLoginConfig, LoginCaptchaData,
     OtpValidationResult, PasswordLoginOutcome, QrLoginEvent, QrLoginSession, SavedCredentials,

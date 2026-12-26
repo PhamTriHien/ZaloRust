@@ -8154,6 +8154,15 @@ fn draw_settings_modal(
                                     {
                                         runtime.send(UiCommand::CheckClientUpdate);
                                     }
+                                    ui.label(theme::regular(
+                                        format!(
+                                            "{}: v{}",
+                                            tr(&lang, "Phiên bản hiện tại"),
+                                            env!("CARGO_PKG_VERSION")
+                                        ),
+                                        12.0,
+                                        pal.text_muted,
+                                    ));
                                     if ui
                                         .add(
                                             Button::new(theme::semibold(
@@ -8207,17 +8216,46 @@ fn draw_settings_modal(
                                                         .wrap(),
                                                     );
                                                 }
-                                                if !upd.update_url.trim().is_empty() {
+                                                let release_url = upd
+                                                    .extra
+                                                    .get("release_url")
+                                                    .and_then(|v| v.as_str())
+                                                    .map(str::trim)
+                                                    .unwrap_or("");
+                                                if !upd.update_url.trim().is_empty()
+                                                    || !release_url.is_empty()
+                                                {
                                                     ui.add_space(6.0);
-                                                    if ui
-                                                        .button(tr(&lang, "Tải phiên bản mới"))
-                                                        .on_hover_cursor(CursorIcon::PointingHand)
-                                                        .clicked()
-                                                    {
-                                                        ui.ctx().open_url(OpenUrl::new_tab(
-                                                            upd.update_url.trim(),
-                                                        ));
-                                                    }
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        if !upd.update_url.trim().is_empty()
+                                                            && ui
+                                                                .button(tr(
+                                                                    &lang,
+                                                                    "Tải phiên bản mới",
+                                                                ))
+                                                                .on_hover_cursor(
+                                                                    CursorIcon::PointingHand,
+                                                                )
+                                                                .clicked()
+                                                        {
+                                                            ui.ctx().open_url(OpenUrl::new_tab(
+                                                                upd.update_url.trim(),
+                                                            ));
+                                                        }
+                                                        if !release_url.is_empty()
+                                                            && release_url != upd.update_url.trim()
+                                                            && ui
+                                                                .button(tr(&lang, "Xem chi tiết"))
+                                                                .on_hover_cursor(
+                                                                    CursorIcon::PointingHand,
+                                                                )
+                                                                .clicked()
+                                                        {
+                                                            ui.ctx().open_url(OpenUrl::new_tab(
+                                                                release_url,
+                                                            ));
+                                                        }
+                                                    });
                                                 }
                                             } else {
                                                 ui.label(

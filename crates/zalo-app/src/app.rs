@@ -3730,27 +3730,36 @@ impl ZaloApp {
                         self.state.show_toast(message, true);
                     }
                 }
-                AppEvent::ClientUpdateChecked(info) => {
+                AppEvent::ClientUpdateChecked { info, manual } => {
                     let lang = self.state.settings.ui_language.clone();
-                    let msg = if info.has_update {
-                        let ver = if !info.update_version_text.trim().is_empty() {
-                            info.update_version_text.trim()
-                        } else {
-                            info.update_version.trim()
-                        };
-                        if ver.is_empty() {
-                            crate::i18n::tr(&lang, "Đã có phiên bản Zalo mới.").to_string()
+                    if info.has_update {
+                        self.state.update_banner_dismissed = false;
+                    }
+                    if manual {
+                        let msg = if info.has_update {
+                            let ver = if !info.update_version_text.trim().is_empty() {
+                                info.update_version_text.trim()
+                            } else {
+                                info.update_version.trim()
+                            };
+                            if ver.is_empty() {
+                                crate::i18n::tr(&lang, "Đã có phiên bản mới.").to_string()
+                            } else {
+                                format!(
+                                    "{} ({ver}).",
+                                    crate::i18n::tr(&lang, "Đã có phiên bản mới")
+                                )
+                            }
                         } else {
                             format!(
-                                "{} ({ver}).",
-                                crate::i18n::tr(&lang, "Đã có phiên bản Zalo mới")
+                                "{} (v{}).",
+                                crate::i18n::tr(&lang, "Bạn đang sử dụng phiên bản mới nhất"),
+                                env!("CARGO_PKG_VERSION")
                             )
-                        }
-                    } else {
-                        crate::i18n::tr(&lang, "Bạn đang sử dụng phiên bản mới nhất.").to_string()
-                    };
+                        };
+                        self.state.show_toast(msg, false);
+                    }
                     self.state.client_update_info = Some(info);
-                    self.state.show_toast(msg, false);
                 }
                 AppEvent::WebcamDevicesLoaded(devices) => {
                     let prev_idx = self.state.webcam_state.selected_device_idx;
@@ -6544,6 +6553,148 @@ impl ZaloApp {
             });
     }
 
+    fn draw_app_update_banner(&mut self, ui: &mut egui::Ui) {
+        if self.state.update_banner_dismissed {
+            return;
+        }
+        let Some(upd) = self
+            .state
+            .client_update_info
+            .as_ref()
+            .filter(|u| u.has_update)
+            .cloned()
+        else {
+            return;
+        };
+
+        let pal = theme::resolve_palette(
+            self.state.theme,
+            self.state.settings.accent_preset,
+            self.state.settings.high_contrast_override,
+        );
+        let lang = self.state.settings.ui_language.clone();
+        let ver = if !upd.update_version_text.trim().is_empty() {
+            upd.update_version_text.trim().to_string()
+        } else if !upd.update_version.trim().is_empty() {
+            format!("v{}", upd.update_version.trim())
+        } else {
+            String::new()
+        };
+        let release_url = upd
+            .extra
+            .get("release_url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let download_url = if !upd.update_url.trim().is_empty() {
+            upd.update_url.trim().to_string()
+        } else if !release_url.is_empty() {
+            release_url.clone()
+        } else {
+            zalo_proto::GITHUB_RELEASES_FALLBACK_URL.to_string()
+        };
+        let show_details_btn = !release_url.is_empty() && release_url != download_url;
+        let current_ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+
+        egui::Panel::top("app_update_banner")
+            .show_separator_line(false)
+            .frame(
+                Frame::new()
+                    .fill(pal.pin_banner_bg)
+                    .inner_margin(Margin::symmetric(12, 6))
+                    .stroke(Stroke::new(1.0, pal.border)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+
+                    Frame::new()
+                        .fill(pal.primary_btn_bg)
+                        .corner_radius(CornerRadius::same(99))
+                        .inner_margin(Margin::symmetric(8, 2))
+                        .show(ui, |ui| {
+                            ui.label(theme::semibold(
+                                crate::i18n::tr(&lang, "Mới"),
+                                11.0,
+                                Color32::WHITE,
+                            ));
+                        });
+
+                    let headline = if ver.is_empty() {
+                        crate::i18n::tr(&lang, "Có phiên bản mới").to_string()
+                    } else {
+                        format!(
+                            "{} {ver}",
+                            crate::i18n::tr(&lang, "Có phiên bản mới")
+                        )
+                    };
+                    ui.label(theme::semibold(&headline, 12.5, pal.text_primary));
+                    ui.label(theme::regular(
+                        format!("· {} {current_ver}", crate::i18n::tr(&lang, "Đang dùng")),
+                        11.5,
+                        pal.text_secondary,
+                    ));
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let close_resp = ui::icons::icon_button(
+                            ui,
+                            Vec2::splat(24.0),
+                            13.0,
+                            ui::icons::IconKind::Close,
+                            pal.text_secondary,
+                            Color32::TRANSPARENT,
+                            pal.hover_bg,
+                            pal.hover_bg,
+                            false,
+                            6.0,
+                            crate::i18n::tr(&lang, "Đóng thông báo cập nhật"),
+                        );
+                        if close_resp.clicked() {
+                            self.state.update_banner_dismissed = true;
+                        }
+
+                        if ui
+                            .add(
+                                egui::Button::new(theme::semibold(
+                                    crate::i18n::tr(&lang, "Cập nhật"),
+                                    12.0,
+                                    Color32::WHITE,
+                                ))
+                                .fill(pal.primary_btn_bg)
+                                .corner_radius(CornerRadius::same(6))
+                                .min_size(Vec2::new(78.0, 24.0)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(download_url));
+                        }
+
+                        if show_details_btn
+                            && ui
+                                .add(
+                                    egui::Button::new(theme::regular(
+                                        crate::i18n::tr(&lang, "Chi tiết"),
+                                        12.0,
+                                        pal.accent_blue,
+                                    ))
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::new(1.0, pal.border))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(Vec2::new(62.0, 24.0)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                        {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(release_url));
+                        }
+                    });
+                });
+            });
+    }
+
     fn process_pending_drag_out(&mut self) {
         static DRAG_OUT_ACTIVE: AtomicBool = AtomicBool::new(false);
         if DRAG_OUT_ACTIVE.load(Ordering::Acquire) {
@@ -7974,6 +8125,8 @@ impl eframe::App for ZaloApp {
             self.draw_app_lock_screen(ui, top_scene_alpha);
             return;
         }
+
+        self.draw_app_update_banner(ui);
 
         if self.state.auth_phase != AuthPhase::Authenticated {
             synthesize_standard_clipboard_events(ui.ctx(), true);
