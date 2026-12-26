@@ -2220,7 +2220,7 @@ impl NativeVoipController {
         if is_voip_ringback_act(&act) {
             if let Ok(guard) = self.inner.active_call.lock()
                 && let Some(active) = guard.as_ref()
-                && (call_id.is_empty() || active.current_call_id() == call_id)
+                && voip_active_call_matches(&active.current_call_id(), &call_id)
             {
                 let _ = active.signal_tx.send(WsVoipSignal::Ringback);
             }
@@ -2230,7 +2230,7 @@ impl NativeVoipController {
         if act == "answer_ack" || act == "answerack" {
             if let Ok(guard) = self.inner.active_call.lock()
                 && let Some(active) = guard.as_ref()
-                && (call_id.is_empty() || active.current_call_id() == call_id)
+                && voip_active_call_matches(&active.current_call_id(), &call_id)
             {
                 let _ = active.signal_tx.send(WsVoipSignal::AnswerAck);
             }
@@ -2240,12 +2240,13 @@ impl NativeVoipController {
         if is_voip_answered_act(&act) {
             if let Ok(guard) = self.inner.active_call.lock()
                 && let Some(active) = guard.as_ref()
-                && (call_id.is_empty() || active.current_call_id() == call_id)
+                && voip_active_call_matches(&active.current_call_id(), &call_id)
             {
                 let _ = active.signal_tx.send(WsVoipSignal::Answer(raw.clone()));
             } else if let Ok(mut pending_guard) = self.inner.pending_incoming.lock()
                 && let Some(pending) = pending_guard.as_ref()
-                && (call_id.is_empty() || pending.call_id == call_id)
+                && !call_id.is_empty()
+                && pending.call_id == call_id
             {
                 let p = pending_guard.take().expect("checked");
                 p.cancelled.store(true, Ordering::Release);
@@ -2264,7 +2265,7 @@ impl NativeVoipController {
         ) {
             if let Ok(guard) = self.inner.active_call.lock()
                 && let Some(active) = guard.as_ref()
-                && (call_id.is_empty() || active.current_call_id() == call_id)
+                && voip_active_call_matches(&active.current_call_id(), &call_id)
                 && let Some(vid_on) =
                     parse_remote_video_state(&act, &[params.as_ref(), Some(data), Some(raw)])
             {
@@ -2286,7 +2287,7 @@ impl NativeVoipController {
             if let Ok(mut pending_guard) = self.inner.pending_incoming.lock()
                 && pending_guard
                     .as_ref()
-                    .is_some_and(|p| call_id.is_empty() || p.call_id == call_id)
+                    .is_some_and(|p| !call_id.is_empty() && p.call_id == call_id)
                 && let Some(p) = pending_guard.take()
             {
                 p.cancelled.store(true, Ordering::Release);
@@ -2299,7 +2300,7 @@ impl NativeVoipController {
 
             if let Ok(guard) = self.inner.active_call.lock()
                 && let Some(active) = guard.as_ref()
-                && (call_id.is_empty() || active.current_call_id() == call_id)
+                && voip_active_call_matches(&active.current_call_id(), &call_id)
             {
                 let should_terminate_group = !active.is_group
                     || matches!(
@@ -2308,10 +2309,15 @@ impl NativeVoipController {
                             | "group_ended"
                             | "group_end_call"
                             | "group_finish"
+                            | "group_finished"
+                            | "group_hangup"
                             | "end"
                             | "ended"
                             | "end_call"
                             | "finish"
+                            | "finished"
+                            | "hangup"
+                            | "bye"
                     );
                 if should_terminate_group {
                     let reason = match act.as_str() {
@@ -6804,12 +6810,19 @@ fn is_voip_answered_act(act: &str) -> bool {
     )
 }
 
+fn voip_active_call_matches(active_call_id: &str, incoming_call_id: &str) -> bool {
+    active_call_id.is_empty()
+        || (!incoming_call_id.is_empty() && active_call_id == incoming_call_id)
+}
+
 fn is_voip_terminal_act(act: &str) -> bool {
     matches!(
         act,
         "end"
             | "ended"
             | "end_call"
+            | "hangup"
+            | "bye"
             | "cancel"
             | "cancelled"
             | "canceled"
@@ -6822,9 +6835,11 @@ fn is_voip_terminal_act(act: &str) -> bool {
             | "busy"
             | "timeout"
             | "finish"
+            | "finished"
             | "group_end"
             | "group_ended"
             | "group_end_call"
+            | "group_hangup"
             | "group_cancel"
             | "group_cancelled"
             | "group_canceled"
@@ -6832,6 +6847,7 @@ fn is_voip_terminal_act(act: &str) -> bool {
             | "group_rejected"
             | "group_timeout"
             | "group_finish"
+            | "group_finished"
     )
 }
 
@@ -8511,5 +8527,30 @@ mod tests {
         assert_eq!(h_a.token(), 0xbb);
         assert!(h_a.is_tcp());
         assert_eq!(h_a.server_addr(), "127.0.0.1:2000".parse::<SocketAddr>().unwrap());
+    }
+
+    #[test]
+    fn voip_terminal_actions_and_call_id_matching_handle_hangup_variants_and_empty_ids() {
+        for act in [
+            "end",
+            "end_call",
+            "hangup",
+            "finished",
+            "bye",
+            "group_end_call",
+            "group_hangup",
+            "group_finished",
+        ] {
+            assert!(is_voip_terminal_act(act), "expected terminal act: {act}");
+        }
+        for act in ["", "accept", "ringring", "onoff_camera", "group_accept"] {
+            assert!(!is_voip_terminal_act(act), "unexpected terminal act: {act}");
+        }
+
+        assert!(!voip_active_call_matches("call_123", ""));
+        assert!(!voip_active_call_matches("call_123", "call_999"));
+        assert!(voip_active_call_matches("call_123", "call_123"));
+        assert!(voip_active_call_matches("", "call_123"));
+        assert!(voip_active_call_matches("", ""));
     }
 }

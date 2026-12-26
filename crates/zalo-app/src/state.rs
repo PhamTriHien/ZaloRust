@@ -2123,7 +2123,7 @@ pub struct AppState {
     pub video_player: Option<VideoPlayerState>,
     pub popout_threads: Vec<ThreadKey>,
     pub board_versions: HashMap<String, i64>,
-    pub block_sharing_threads: HashSet<String>,
+    pub block_sharing_threads: HashSet<ThreadKey>,
     pub close_friend_uids: HashSet<String>,
     pub translated_messages: HashMap<String, (String, bool)>,
     pub voice_transcripts: HashMap<String, (String, bool)>,
@@ -3310,12 +3310,45 @@ impl AppState {
         tiles
     }
 
+    pub fn is_thread_share_blocked(&self, thread: &ThreadKey) -> bool {
+        self.block_sharing_threads.contains(thread)
+    }
+
+    pub fn is_thread_hidden_locked(&self, thread: &ThreadKey, now_ms: i64) -> bool {
+        !self.is_hidden_unlocked(now_ms)
+            && self.conversations.iter().any(|c| {
+                c.is_hidden
+                    && c.thread_id == thread.thread_id
+                    && c.thread_type == thread.db_type()
+            })
+    }
+
     pub fn resolve_sticker_detail(&self, sticker_id: i64) -> Option<&StickerDetail> {
         if sticker_id <= 0 {
             return None;
         }
+        let has_url = |s: &&StickerDetail| !best_sticker_detail_url(s).is_empty();
         self.sticker_details_cache
             .get(&sticker_id)
+            .filter(has_url)
+            .or_else(|| {
+                self.recent_stickers
+                    .iter()
+                    .find(|s| s.id == sticker_id && !best_sticker_detail_url(s).is_empty())
+            })
+            .or_else(|| {
+                self.sticker_picker
+                    .category_stickers
+                    .iter()
+                    .find(|s| s.id == sticker_id && !best_sticker_detail_url(s).is_empty())
+            })
+            .or_else(|| {
+                self.sticker_picker
+                    .search_results
+                    .iter()
+                    .find(|s| s.id == sticker_id && !best_sticker_detail_url(s).is_empty())
+            })
+            .or_else(|| self.sticker_details_cache.get(&sticker_id))
             .or_else(|| self.recent_stickers.iter().find(|s| s.id == sticker_id))
             .or_else(|| {
                 self.sticker_picker
@@ -5255,6 +5288,7 @@ pub enum AppEvent {
         thread: ThreadKey,
     },
     GroupDispersedOrLeft(String),
+    ConversationDeleted(ThreadKey),
     StickerDetailFailed(i64),
     RecentStickersLoaded(Vec<StickerDetail>),
     RecentEmojisLoaded(Vec<String>),
@@ -5473,9 +5507,9 @@ pub enum AppEvent {
         thread: ThreadKey,
         board_version: i64,
     },
-    BlockSharingThreadsLoaded(HashSet<String>),
+    BlockSharingThreadsLoaded(HashSet<ThreadKey>),
     BlockSharingUpdated {
-        thread_id: String,
+        thread: ThreadKey,
         blocked: bool,
     },
     CloseFriendsLoaded(HashSet<String>),

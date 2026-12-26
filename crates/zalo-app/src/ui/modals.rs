@@ -4519,12 +4519,9 @@ fn draw_image_lightbox_modal(
     };
 
     let lang = state.settings.ui_language.clone();
-    let is_share_blocked = thread.as_ref().is_some_and(|t| {
-        state.block_sharing_threads.contains(&t.thread_id)
-            || t.thread_id
-                .strip_prefix('g')
-                .is_some_and(|stripped| state.block_sharing_threads.contains(stripped))
-    });
+    let is_share_blocked = thread
+        .as_ref()
+        .is_some_and(|t| state.is_thread_share_blocked(t));
 
     let now_ms = Utc::now().timestamp_millis();
     let mut hd_key = avatar::image_key_for_url("msg_hd", url);
@@ -15880,11 +15877,7 @@ fn draw_media_gallery_modal(
         });
     let can_fetch_media_store = thread.thread_type == ThreadType::Group || is_cloud;
     let lang = state.settings.ui_language.clone();
-    let is_share_blocked = state.block_sharing_threads.contains(&thread.thread_id)
-        || thread
-            .thread_id
-            .strip_prefix('g')
-            .is_some_and(|stripped| state.block_sharing_threads.contains(stripped));
+    let is_share_blocked = state.is_thread_share_blocked(&thread);
 
     let shared_arc = right_drawer::collect_thread_shared_items_cached(ui.ctx(), state, &thread);
     let voice_arc = right_drawer::collect_thread_voice_items_cached(ui.ctx(), state, &thread);
@@ -19360,12 +19353,9 @@ fn draw_video_player_modal(
             }
         });
 
-        let is_share_blocked = matched_thread.as_ref().is_some_and(|t| {
-            state.block_sharing_threads.contains(&t.thread_id)
-                || t.thread_id
-                    .strip_prefix('g')
-                    .is_some_and(|stripped| state.block_sharing_threads.contains(stripped))
-        });
+        let is_share_blocked = matched_thread
+            .as_ref()
+            .is_some_and(|t| state.is_thread_share_blocked(t));
 
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
@@ -20231,12 +20221,7 @@ fn draw_document_preview_modal(
             .doc_preview_state
             .opened_from_thread
             .as_ref()
-            .is_some_and(|t| {
-                state.block_sharing_threads.contains(&t.thread_id)
-                    || t.thread_id
-                        .strip_prefix('g')
-                        .is_some_and(|stripped| state.block_sharing_threads.contains(stripped))
-            });
+            .is_some_and(|t| state.is_thread_share_blocked(t));
         allocate_right_row(ui, 34.0, |ui| {
             if ui.button(tr(&lang, "Đóng")).clicked() {
                 keep_open = false;
@@ -24677,13 +24662,26 @@ fn draw_incoming_call_modal(
     };
 
     let lang = state.settings.ui_language.clone();
+    let now_ms = Utc::now().timestamp_millis();
     let target_uid = detail
         .caller_id
         .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or(detail.uid.as_str())
         .to_string();
-    let display_name = if let Some(gid) = detail.group_id.as_deref().filter(|s| !s.is_empty()) {
+    let call_thread = if let Some(gid) = detail.group_id.as_deref().filter(|s| !s.is_empty()) {
+        Some(ThreadKey::group(gid.to_string()))
+    } else if !target_uid.is_empty() {
+        Some(ThreadKey::user(target_uid.clone()))
+    } else {
+        None
+    };
+    let is_hidden_locked = call_thread
+        .as_ref()
+        .is_some_and(|tk| state.is_thread_hidden_locked(tk, now_ms));
+    let display_name = if is_hidden_locked {
+        tr(&lang, "Cuộc gọi đến").to_string()
+    } else if let Some(gid) = detail.group_id.as_deref().filter(|s| !s.is_empty()) {
         state
             .groups
             .get(gid)
@@ -24693,10 +24691,14 @@ fn draw_incoming_call_modal(
     } else {
         state.user_display_label(&target_uid, &target_uid)
     };
-    let avatar_url = state
-        .resolve_avatar_url(&target_uid)
-        .unwrap_or("")
-        .to_string();
+    let avatar_url = if is_hidden_locked {
+        String::new()
+    } else {
+        state
+            .resolve_avatar_url(&target_uid)
+            .unwrap_or("")
+            .to_string()
+    };
     let heading = if detail.is_video {
         tr(&lang, "Cuộc gọi video đến")
     } else {

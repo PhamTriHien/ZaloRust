@@ -1549,72 +1549,6 @@ enum InlineSpanKind {
     Url(String),
 }
 
-#[derive(Clone, PartialEq, Eq, Default)]
-struct DraftPersistSnapshot {
-    text: String,
-    styles: Vec<OutgoingStyle>,
-    mentions: Vec<OutgoingMention>,
-    urgency: i32,
-}
-
-#[derive(Clone)]
-struct PendingDraftPersist {
-    thread: ThreadKey,
-    snapshot: DraftPersistSnapshot,
-    due_ms: i64,
-}
-
-fn flush_pending_draft_slot(
-    ctx: &egui::Context,
-    runtime: &RuntimeHandle,
-    thread: &ThreadKey,
-    now_ms: i64,
-    force_flush: bool,
-) {
-    let pending_id = Id::unique(("pending_persist_draft", thread));
-    let Some(pending) =
-        ctx.data(|d| d.get_temp::<Option<PendingDraftPersist>>(pending_id))
-            .flatten()
-    else {
-        return;
-    };
-
-    if force_flush || now_ms >= pending.due_ms {
-        ctx.data_mut(|d| d.remove_temp::<Option<PendingDraftPersist>>(pending_id));
-        runtime.send(UiCommand::PersistDraftRich {
-            thread: pending.thread,
-            text: pending.snapshot.text,
-            styles: pending.snapshot.styles,
-            mentions: pending.snapshot.mentions,
-            urgency: pending.snapshot.urgency,
-        });
-    } else {
-        let wait_ms = (pending.due_ms - now_ms).clamp(30, 420) as u64;
-        ctx.request_repaint_after(Duration::from_millis(wait_ms));
-    }
-}
-
-fn flush_pending_draft_persist(
-    ctx: &egui::Context,
-    runtime: &RuntimeHandle,
-    active_thread: Option<&ThreadKey>,
-    now_ms: i64,
-) {
-    let prev_id = Id::unique("pending_persist_draft_prev_main_thread");
-    let prev_thread = ctx
-        .data(|d| d.get_temp::<Option<ThreadKey>>(prev_id))
-        .flatten();
-    if prev_thread.as_ref() != active_thread {
-        if let Some(prev) = prev_thread {
-            flush_pending_draft_slot(ctx, runtime, &prev, now_ms, true);
-        }
-        ctx.data_mut(|d| d.insert_temp(prev_id, active_thread.cloned()));
-    }
-    if let Some(thread) = active_thread {
-        flush_pending_draft_slot(ctx, runtime, thread, now_ms, false);
-    }
-}
-
 pub fn draw(ui: &mut egui::Ui, state: &mut AppState, runtime: &RuntimeHandle) {
     let pal = theme::resolve_palette(
         state.theme,
@@ -1626,12 +1560,10 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, runtime: &RuntimeHandle) {
         if state.popout_threads.is_empty() {
             state.composer_autocomplete_open = false;
         }
-        flush_pending_draft_persist(ui.ctx(), runtime, None, now_ms);
         draw_empty_state(ui, &pal, &state.settings.ui_language);
         return;
     };
 
-    flush_pending_draft_persist(ui.ctx(), runtime, Some(&thread), now_ms);
     let thread_map_key = AppState::thread_map_key(&thread.thread_id, thread.thread_type);
     draw_thread_surface(ui, state, runtime, &pal, &thread, &thread_map_key, now_ms, false);
 }
@@ -1648,7 +1580,6 @@ pub fn draw_popout_thread(
         state.settings.high_contrast_override,
     );
     let now_ms = Utc::now().timestamp_millis();
-    flush_pending_draft_slot(ui.ctx(), runtime, thread, now_ms, false);
     let prev_selected = state.selected_thread.replace(thread.clone());
     let thread_map_key = AppState::thread_map_key(&thread.thread_id, thread.thread_type);
     draw_thread_surface(ui, state, runtime, &pal, thread, &thread_map_key, now_ms, true);
@@ -10043,11 +9974,7 @@ fn draw_album_tile(
 }
 
 fn is_thread_share_blocked(state: &AppState, thread: &ThreadKey) -> bool {
-    state.block_sharing_threads.contains(&thread.thread_id)
-        || thread
-            .thread_id
-            .strip_prefix('g')
-            .is_some_and(|stripped| state.block_sharing_threads.contains(stripped))
+    state.is_thread_share_blocked(thread)
 }
 
 fn collect_unique_urls(candidates: [&str; 3]) -> Option<(String, Vec<String>)> {
@@ -21366,40 +21293,6 @@ fn draw_composer(
         state.request_scroll_to_bottom(thread);
     }
 
-    let draft_now = state
-        .active_draft()
-        .map(|d| DraftPersistSnapshot {
-            text: d.text.clone(),
-            styles: d.text_styles.clone(),
-            mentions: d.mentions.clone(),
-            urgency: d.urgency,
-        })
-        .unwrap_or_default();
-    let seen_id = Id::unique(("draft_persist_last_seen", thread_map_key));
-    let last_seen = ui.ctx().data(|d| d.get_temp::<DraftPersistSnapshot>(seen_id));
-    match last_seen {
-        None => {
-            ui.ctx().data_mut(|d| d.insert_temp(seen_id, draft_now));
-        }
-        Some(prev) if prev != draft_now => {
-            ui.ctx()
-                .data_mut(|d| d.insert_temp(seen_id, draft_now.clone()));
-            let pending_id = Id::unique(("pending_persist_draft", thread));
-            ui.ctx().data_mut(|d| {
-                d.insert_temp(
-                    pending_id,
-                    Some(PendingDraftPersist {
-                        thread: thread.clone(),
-                        snapshot: draft_now,
-                        due_ms: now_ms + 380,
-                    }),
-                );
-            });
-            ui.ctx().request_repaint_after(Duration::from_millis(400));
-        }
-        _ => {}
-    }
-
     let post_mention_query = if thread.thread_type == ThreadType::Group {
         let cur_text = state
             .active_draft()
@@ -21953,14 +21846,6 @@ fn reset_composer_transient_after_send(
             "qm_zero_match_enter_armed",
             thread_map_key.as_str(),
         )));
-        d.remove_temp::<Option<PendingDraftPersist>>(Id::unique((
-            "pending_persist_draft",
-            thread,
-        )));
-        d.insert_temp(
-            Id::unique(("draft_persist_last_seen", thread_map_key.as_str())),
-            DraftPersistSnapshot::default(),
-        );
     });
     state.thread_unread_anchor.remove(thread);
     state.suggested_stickers.clear();
@@ -26213,6 +26098,15 @@ fn draw_picker_sticker_tab(
                             {
                                 state.requested_sticker_ids.insert(sticker.id);
                                 runtime.send(UiCommand::ResolveStickerDetail(sticker.id));
+                            }
+                            let tile_sz = Vec2::splat(60.0);
+                            let (rect, _) = ui.allocate_exact_size(tile_sz, Sense::hover());
+                            if !ui.is_sizing_pass() && ui.is_rect_visible(rect) {
+                                ui.painter().rect_filled(
+                                    rect.shrink(6.0),
+                                    CornerRadius::same(10),
+                                    pal.hover_bg,
+                                );
                             }
                             continue;
                         }

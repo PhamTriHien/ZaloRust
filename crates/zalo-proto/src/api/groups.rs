@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
 use reqwest::multipart::{Form, Part};
@@ -15,6 +15,8 @@ use crate::models::{
     StatusResponse, ThreadType, ZpwServiceMap, de_bool_from_any, split_raw_messages,
 };
 pub use crate::models::MultiGroupActionStatus;
+
+const MAX_GROUP_LINK_INFO_PAGES: u32 = 20;
 
 impl ZaloClient {
     /// Lists all joined group IDs and their version map (`/api/group/getlg/v4`).
@@ -582,14 +584,48 @@ impl ZaloClient {
         }
         let base = ZpwServiceMap::pick(&self.service_map().group, "group")?;
         let url_str = format!("{base}/api/group/link/ginfo");
-        let params = serde_json::json!({
-            "link": trimmed,
-            "avatar_size": 120,
-            "member_avatar_size": 120,
-            "mpage": 1,
-        });
-        let val = self.get_encrypted_value(&url_str, &params, &[]).await?;
-        parse_group_link_info(val)
+
+        let mut merged: Option<GroupLinkInfo> = None;
+        let mut seen_admins = HashSet::new();
+        let mut seen_mems = HashSet::new();
+
+        for mpage in 1..=MAX_GROUP_LINK_INFO_PAGES {
+            let params = serde_json::json!({
+                "link": trimmed,
+                "avatar_size": 160,
+                "member_avatar_size": 160,
+                "mpage": mpage,
+            });
+            let val = self.get_encrypted_value(&url_str, &params, &[]).await?;
+            let page = parse_group_link_info(val)?;
+            let has_more = page.has_more_member;
+            match merged.as_mut() {
+                None => {
+                    let mut first = page;
+                    let initial_admins = std::mem::take(&mut first.admins);
+                    let initial_mems = std::mem::take(&mut first.current_mems);
+                    append_unique_group_members(
+                        &mut first.admins,
+                        &mut seen_admins,
+                        initial_admins,
+                    );
+                    append_unique_group_members(
+                        &mut first.current_mems,
+                        &mut seen_mems,
+                        initial_mems,
+                    );
+                    merged = Some(first);
+                }
+                Some(acc) => {
+                    merge_group_link_info_page(acc, page, &mut seen_admins, &mut seen_mems);
+                }
+            }
+            if !has_more {
+                break;
+            }
+        }
+
+        merged.ok_or_else(|| ZaloError::api(None, "Group invite link returned empty data"))
     }
 
     /// Joins a group using its invite link (`/api/group/link/join`).
@@ -929,24 +965,55 @@ fn parse_value_if_json_str(mut val: serde_json::Value) -> Result<Option<serde_js
 }
 
 fn parse_status_response(val: serde_json::Value) -> Result<StatusResponse> {
-    let Some(parsed) = parse_value_if_json_str(val)? else {
-        return Ok(StatusResponse::default());
+    let parsed = match val {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+                return Ok(StatusResponse::default());
+            }
+            match serde_json::from_str::<serde_json::Value>(trimmed) {
+                Ok(v) => v,
+                Err(_) => return Ok(StatusResponse::default()),
+            }
+        }
+        other => other,
     };
+
     match parsed {
-        serde_json::Value::Object(_) => Ok(serde_json::from_value(parsed)?),
-        serde_json::Value::Bool(true)
-        | serde_json::Value::Array(_)
-        | serde_json::Value::Null => Ok(StatusResponse::default()),
+        serde_json::Value::Object(map) => {
+            if let Some(code) = map
+                .get("error_code")
+                .or_else(|| map.get("errorCode"))
+                .and_then(|v| match v {
+                    serde_json::Value::Number(n) => n.as_i64(),
+                    serde_json::Value::String(s) => s.trim().parse::<i64>().ok(),
+                    _ => None,
+                })
+                && code != 0
+            {
+                let message = map
+                    .get("error_message")
+                    .or_else(|| map.get("errorMessage"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                return Err(ZaloError::api(Some(code), message));
+            }
+            Ok(serde_json::from_value(serde_json::Value::Object(map)).unwrap_or_default())
+        }
         serde_json::Value::Number(n) => {
             if let Some(status) = n.as_i64() {
                 Ok(StatusResponse {
                     status: status as i32,
                 })
             } else {
-                Ok(serde_json::from_value(serde_json::Value::Number(n))?)
+                Ok(StatusResponse::default())
             }
         }
-        other => Ok(serde_json::from_value(other)?),
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Array(_)
+        | serde_json::Value::String(_) => Ok(StatusResponse::default()),
     }
 }
 
@@ -1156,6 +1223,42 @@ fn build_delete_group_invitations_params(
         "invitations": serde_json::to_string(&inv_objs)?,
         "block": i32::from(block),
     }))
+}
+
+fn append_unique_group_members(
+    dst: &mut Vec<GroupMember>,
+    seen_ids: &mut HashSet<String>,
+    incoming: Vec<GroupMember>,
+) {
+    for member in incoming {
+        let key = member.id.trim();
+        if key.is_empty() {
+            if !dst.contains(&member) {
+                dst.push(member);
+            }
+        } else if seen_ids.insert(key.to_string()) {
+            dst.push(member);
+        }
+    }
+}
+
+fn merge_group_link_info_page(
+    acc: &mut GroupLinkInfo,
+    page: GroupLinkInfo,
+    seen_admins: &mut HashSet<String>,
+    seen_mems: &mut HashSet<String>,
+) {
+    for admin_id in page.admin_ids {
+        let trimmed = admin_id.trim();
+        if !trimmed.is_empty()
+            && !acc.admin_ids.iter().any(|existing| existing.trim() == trimmed)
+        {
+            acc.admin_ids.push(admin_id);
+        }
+    }
+    append_unique_group_members(&mut acc.admins, seen_admins, page.admins);
+    append_unique_group_members(&mut acc.current_mems, seen_mems, page.current_mems);
+    acc.has_more_member = page.has_more_member;
 }
 
 fn parse_group_link_info(val: serde_json::Value) -> Result<GroupLinkInfo> {
@@ -1824,5 +1927,224 @@ mod tests {
         assert_eq!(params["imei"], "imei-1");
         assert_eq!(params["groupType"], 1);
         assert!(params.get("zsource").is_none());
+    }
+
+    #[test]
+    fn parse_status_response_accepts_false_and_plain_string_and_checks_inner_error_code() {
+        assert_eq!(
+            parse_status_response(serde_json::json!(false)).unwrap(),
+            StatusResponse { status: 0 }
+        );
+        assert_eq!(
+            parse_status_response(serde_json::json!("ok")).unwrap(),
+            StatusResponse { status: 0 }
+        );
+        assert_eq!(
+            parse_status_response(serde_json::json!("\"ok\"")).unwrap(),
+            StatusResponse { status: 0 }
+        );
+        assert_eq!(
+            parse_status_response(serde_json::json!({ "error_code": 0, "data": false })).unwrap(),
+            StatusResponse { status: 0 }
+        );
+        assert_eq!(
+            parse_status_response(serde_json::json!("{\"error_code\":0,\"data\":\"ok\"}"))
+                .unwrap(),
+            StatusResponse { status: 0 }
+        );
+
+        let err_obj = parse_status_response(serde_json::json!({
+            "error_code": 162,
+            "error_message": "Denied"
+        }))
+        .unwrap_err();
+        assert_eq!(err_obj.api_code(), Some(162));
+
+        let err_str = parse_status_response(serde_json::json!(
+            "{\"error_code\": 201, \"error_message\": \"Failed\"}"
+        ))
+        .unwrap_err();
+        assert_eq!(err_str.api_code(), Some(201));
+    }
+
+    #[tokio::test]
+    async fn get_group_info_by_link_paginates_merges_and_join_accepts_non_object_data() {
+        use crate::auth::ZaloSession;
+        use crate::models::{LoginInfo, ServerInfo};
+        use crate::version::ApiVersionInfo;
+        use base64::Engine as _;
+        use percent_encoding::percent_decode_str;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let key_b64 = base64::engine::general_purpose::STANDARD.encode(b"0123456789abcdef");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured: Arc<Mutex<Vec<(String, serde_json::Value)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let cap_srv = Arc::clone(&captured);
+        let key_srv = key_b64.clone();
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let pq = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_string();
+                let (path, query) = pq.split_once('?').unwrap_or((pq.as_str(), ""));
+                let enc_p = query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("params="))
+                    .unwrap_or("");
+                let dec_p = percent_decode_str(enc_p).decode_utf8().unwrap();
+                let dec_json: serde_json::Value =
+                    serde_json::from_str(&crypto::decode_aes(&key_srv, &dec_p).unwrap()).unwrap();
+                cap_srv.lock().unwrap().push((path.to_string(), dec_json.clone()));
+
+                let link = dec_json["link"].as_str().unwrap_or("");
+                let mpage = dec_json["mpage"].as_u64().unwrap_or(1);
+                let reply = match path {
+                    "/api/group/link/ginfo" => match (link, mpage) {
+                        ("https://zalo.me/g/two-pages", 1) => serde_json::json!({
+                            "groupId": "90001",
+                            "name": "Link Group",
+                            "totalMember": 3,
+                            "adminIds": ["1"],
+                            "admins": [{ "id": "1", "dName": "Admin1" }],
+                            "currentMems": [
+                                { "id": "1", "dName": "Admin1" },
+                                { "id": "2", "dName": "Bob" }
+                            ],
+                            "hasMoreMember": true
+                        }),
+                        ("https://zalo.me/g/two-pages", 2) => serde_json::json!({
+                            "groupId": "90001",
+                            "name": "Link Group",
+                            "totalMember": 3,
+                            "adminIds": ["1", "3"],
+                            "admins": [
+                                { "id": "1", "dName": "Admin1" },
+                                { "id": "3", "dName": "Admin2" }
+                            ],
+                            "currentMems": [
+                                { "id": "2", "dName": "Bob" },
+                                { "id": "4", "dName": "Cara" }
+                            ],
+                            "hasMoreMember": false
+                        }),
+                        ("https://zalo.me/g/capped", page) => serde_json::json!({
+                            "groupId": "90002",
+                            "name": "Capped Group",
+                            "totalMember": 500,
+                            "admins": [{ "id": "1", "dName": "Admin1" }],
+                            "currentMems": [{ "id": format!("m{page}"), "dName": format!("Member {page}") }],
+                            "hasMoreMember": true
+                        }),
+                        other => panic!("unexpected ginfo request: {other:?}"),
+                    },
+                    "/api/group/link/join" => {
+                        if link == "https://zalo.me/g/join-false" {
+                            serde_json::json!(false)
+                        } else {
+                            serde_json::json!("ok")
+                        }
+                    }
+                    other => panic!("unexpected path: {other}"),
+                };
+                let inner = serde_json::json!({
+                    "error_code": 0,
+                    "error_message": "Successful.",
+                    "data": reply,
+                });
+                let outer = serde_json::json!({
+                    "error_code": 0,
+                    "error_message": "Successful.",
+                    "data": crypto::encode_aes(&key_srv, &inner.to_string()).unwrap(),
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    outer.len(),
+                    outer
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                sock.flush().await.unwrap();
+            }
+        });
+
+        let mut session = ZaloSession {
+            uid: "10001".into(),
+            imei: "imei-ginfo".into(),
+            secret_key: key_b64,
+            language: "vi".into(),
+            user_agent: "ua".into(),
+            api_version: ApiVersionInfo::default(),
+            computer_name: String::new(),
+            cookies: Vec::new(),
+            login_info: LoginInfo::default(),
+            server_info: ServerInfo::default(),
+            zpw_chts_new: Vec::new(),
+            zpw_ctrs_new: Vec::new(),
+        };
+        session.login_info.zpw_service_map_v3.group = vec![format!("http://{addr}")];
+        let client = ZaloClient::from_session(session).unwrap();
+
+        let info = client
+            .get_group_info_by_link("https://zalo.me/g/two-pages")
+            .await
+            .unwrap();
+        assert_eq!(info.group_id, "90001");
+        assert!(!info.has_more_member);
+        assert_eq!(info.admin_ids, vec!["1", "3"]);
+        let admin_ids: Vec<&str> = info.admins.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(admin_ids, vec!["1", "3"]);
+        let mem_ids: Vec<&str> = info.current_mems.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(mem_ids, vec!["1", "2", "4"]);
+
+        let capped = client
+            .get_group_info_by_link("https://zalo.me/g/capped")
+            .await
+            .unwrap();
+        assert_eq!(capped.group_id, "90002");
+        assert!(capped.has_more_member);
+        assert_eq!(capped.admins.len(), 1);
+        assert_eq!(capped.current_mems.len(), 20);
+        assert_eq!(capped.current_mems[0].id, "m1");
+        assert_eq!(capped.current_mems[19].id, "m20");
+
+        assert_eq!(
+            client
+                .join_group_by_link("https://zalo.me/g/join-false")
+                .await
+                .unwrap(),
+            StatusResponse { status: 0 }
+        );
+        assert_eq!(
+            client
+                .join_group_by_link("https://zalo.me/g/join-ok")
+                .await
+                .unwrap(),
+            StatusResponse { status: 0 }
+        );
+
+        let log = captured.lock().unwrap();
+        assert_eq!(log.len(), 24);
+        assert_eq!(log[0].1["avatar_size"], 160);
+        assert_eq!(log[0].1["member_avatar_size"], 160);
+        assert_eq!(log[0].1["mpage"], 1);
+        assert_eq!(log[1].1["mpage"], 2);
+        assert_eq!(log[2].1["mpage"], 1);
+        assert_eq!(log[21].1["mpage"], 20);
+
+        srv.abort();
     }
 }

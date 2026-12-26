@@ -3692,7 +3692,21 @@ impl ControlSyncEvent {
                     })
                 }
             }
-            "transfer_sync2" | "syncmsgmb" | "transfer_msg" => Self::from_raw(act_type, action),
+            "transfer_sync2" | "syncmsgmb" | "transfer_msg" => {
+                Self::from_raw(act_type, action).map(|mut ev| {
+                    if let Self::MobileSyncStatus {
+                        act: inner_act, ..
+                    } = &mut ev
+                        && inner_act.is_empty()
+                    {
+                        let fallback = act.trim();
+                        if !fallback.is_empty() {
+                            *inner_act = fallback.to_string();
+                        }
+                    }
+                    ev
+                })
+            }
             "personal_cloud" => {
                 let resolved_act = if !act.trim().is_empty() {
                     act.trim().to_string()
@@ -8982,6 +8996,64 @@ mod tests {
             "extendData": { "video": { "codec": [] } }
         });
         assert!(!extract_voip_is_video(&[Some(&ext_video_codec_empty)], "request"));
+    }
+
+    #[test]
+    fn from_ctrl_action_preserves_outer_act_for_mobile_sync_types() {
+        let ev_missing_act = ControlSyncEvent::from_ctrl_action(
+            "transfer_sync2",
+            "status",
+            &serde_json::json!({ "data": "{\"syncId\":\"sync-404\",\"status\":4}" }),
+        )
+        .unwrap();
+        assert_eq!(
+            ev_missing_act,
+            ControlSyncEvent::MobileSyncStatus {
+                act_type: "transfer_sync2".into(),
+                act: "status".into(),
+                sync_id: "sync-404".into(),
+                status: 4,
+                payload: serde_json::json!({ "syncId": "sync-404", "status": 4 }),
+            }
+        );
+
+        let ev_empty_act = ControlSyncEvent::from_ctrl_action(
+            "syncmsgmb",
+            "  sync_done  ",
+            &serde_json::json!({ "act": "   ", "data": { "sync_id": "sync-405", "state": 1 } }),
+        )
+        .unwrap();
+        assert_eq!(
+            ev_empty_act,
+            ControlSyncEvent::MobileSyncStatus {
+                act_type: "syncmsgmb".into(),
+                act: "sync_done".into(),
+                sync_id: "sync-405".into(),
+                status: 1,
+                payload: serde_json::json!({ "sync_id": "sync-405", "state": 1 }),
+            }
+        );
+
+        let ev_inner_act = ControlSyncEvent::from_ctrl_action(
+            "transfer_msg",
+            "outer_act",
+            &serde_json::json!({ "act": "inner_act", "sessionId": "sess-406", "err": 0 }),
+        )
+        .unwrap();
+        assert_eq!(
+            ev_inner_act,
+            ControlSyncEvent::MobileSyncStatus {
+                act_type: "transfer_msg".into(),
+                act: "inner_act".into(),
+                sync_id: "sess-406".into(),
+                status: 0,
+                payload: serde_json::json!({
+                    "act": "inner_act",
+                    "sessionId": "sess-406",
+                    "err": 0
+                }),
+            }
+        );
     }
 
     #[test]

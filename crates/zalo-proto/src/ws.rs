@@ -2115,6 +2115,7 @@ fn handle_binary_frame_body(
         let last_action_id = pick_queue_cursor(
             &data,
             parse_queue_status_entry(&data, cmd, sub_cmd).and_then(|q| q.last_id),
+            more,
         );
         let mut items = Vec::new();
         for field in ["msgs", "pageMsgs", "groupMsgs"] {
@@ -2353,6 +2354,7 @@ fn handle_binary_frame_body(
             let last_action_id = pick_queue_cursor(
                 &data,
                 parse_queue_status_entry(&data, cmd, sub_cmd).and_then(|q| q.last_id),
+                has_more,
             );
             let _ = event_tx.send(WsEvent::ControlQueuePage {
                 sub_cmd,
@@ -2450,6 +2452,7 @@ fn handle_binary_frame_body(
         let last_action_id = pick_queue_cursor(
             &data,
             parse_queue_status_entry(&data, cmd, sub_cmd).and_then(|q| q.last_id),
+            more,
         );
         let _ = event_tx.send(WsEvent::OldReactions {
             sub_cmd,
@@ -2638,6 +2641,7 @@ fn handle_binary_frame_body(
         let last_action_id = pick_queue_cursor(
             &data,
             parse_queue_status_entry(&data, cmd, sub_cmd).and_then(|q| q.last_id),
+            more,
         );
         let items = data
             .get("delivereds")
@@ -2749,6 +2753,7 @@ fn handle_binary_frame_body(
             let last_action_id = pick_queue_cursor(
                 &data,
                 parse_queue_status_entry(&data, cmd, sub_cmd).and_then(|q| q.last_id),
+                more,
             );
             let items = data
                 .get("delivereds")
@@ -2775,6 +2780,7 @@ fn handle_binary_frame_body(
                 let last_action_id = pick_queue_cursor(
                     &data,
                     parse_queue_status_entry(&data, cmd, sub_cmd).and_then(|q| q.last_id),
+                    more,
                 );
                 let _ = event_tx.send(WsEvent::E2eeControlSessions {
                     cmd,
@@ -3450,14 +3456,24 @@ fn pick_newer_numeric_cursor(a: Option<String>, b: Option<String>) -> Option<Str
     }
 }
 
-fn pick_queue_cursor(data: &serde_json::Value, qs_last_id: Option<String>) -> Option<String> {
-    [
-        json_opt_str(data, "lastActionId"),
-        json_opt_str(data, "lastId"),
-        qs_last_id,
-    ]
-    .into_iter()
-    .fold(None, pick_newer_numeric_cursor)
+fn pick_queue_cursor(
+    data: &serde_json::Value,
+    qs_last_id: Option<String>,
+    more: bool,
+) -> Option<String> {
+    if more {
+        normalize_queue_cursor(json_opt_str(data, "lastActionId"))
+            .or_else(|| normalize_queue_cursor(json_opt_str(data, "lastId")))
+            .or_else(|| normalize_queue_cursor(qs_last_id))
+    } else {
+        [
+            json_opt_str(data, "lastActionId"),
+            json_opt_str(data, "lastId"),
+            qs_last_id,
+        ]
+        .into_iter()
+        .fold(None, pick_newer_numeric_cursor)
+    }
 }
 
 fn parse_offline_clear_unreads(data: &serde_json::Value, cmd: u16) -> Vec<(String, i32, String)> {
@@ -9962,5 +9978,38 @@ mod tests {
             WsEvent::E2eeControlSessions { cmd: 516, last_action_id: Some(ref id), .. } if id == "770"
         ));
         assert!(ev_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn pick_queue_cursor_prefers_page_cursor_when_more_is_true() {
+        let data = serde_json::json!({
+            "more": true,
+            "lastActionId": "100",
+            "queueStatus": { "515_1": { "lastId": "550" } }
+        });
+        assert_eq!(
+            pick_queue_cursor(&data, Some("550".into()), true),
+            Some("100".into())
+        );
+        assert_eq!(
+            pick_queue_cursor(&data, Some("550".into()), false),
+            Some("550".into())
+        );
+
+        let fallback_last_id = serde_json::json!({
+            "more": true,
+            "lastActionId": "0",
+            "lastId": "220"
+        });
+        assert_eq!(
+            pick_queue_cursor(&fallback_last_id, Some("550".into()), true),
+            Some("220".into())
+        );
+
+        let fallback_qs = serde_json::json!({ "more": true });
+        assert_eq!(
+            pick_queue_cursor(&fallback_qs, Some("550".into()), true),
+            Some("550".into())
+        );
     }
 }

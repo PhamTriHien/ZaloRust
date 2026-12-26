@@ -6417,11 +6417,7 @@ fn draw_conv_action_menu(
             }
         }
 
-        let is_share_blocked = state.block_sharing_threads.contains(&conv.thread_id)
-            || conv
-                .thread_id
-                .strip_prefix('g')
-                .is_some_and(|stripped| state.block_sharing_threads.contains(stripped));
+        let is_share_blocked = state.is_thread_share_blocked(key);
         let share_label = if is_share_blocked {
             tr(&lang, "Bỏ chặn chia sẻ")
         } else {

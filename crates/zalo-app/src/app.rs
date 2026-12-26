@@ -908,7 +908,21 @@ impl ZaloApp {
     }
 
     fn close_popout_thread_clean(&mut self, ctx: &egui::Context, thread: &ThreadKey) {
-        self.flush_popout_draft_now(thread);
+        self.close_popout_thread_clean_impl(ctx, thread, true);
+    }
+
+    fn close_popout_thread_clean_impl(
+        &mut self,
+        ctx: &egui::Context,
+        thread: &ThreadKey,
+        flush_draft: bool,
+    ) {
+        if flush_draft {
+            self.flush_popout_draft_now(thread);
+        } else {
+            self.popout_draft_seen.remove(thread);
+            self.popout_draft_pending.remove(thread);
+        }
         self.applied_popout_always_on_top.remove(thread);
         self.applied_popout_capture_protected.remove(thread);
         self.applied_popout_backdrop_threads.remove(thread);
@@ -933,6 +947,10 @@ impl ZaloApp {
     }
 
     fn close_all_popout_threads(&mut self, ctx: &egui::Context) {
+        self.close_all_popout_threads_impl(ctx, true);
+    }
+
+    fn close_all_popout_threads_impl(&mut self, ctx: &egui::Context, flush_drafts: bool) {
         let mut threads = self.state.popout_threads.clone();
         for t in &self.tracked_popout_threads {
             if !threads.contains(t) {
@@ -941,7 +959,7 @@ impl ZaloApp {
         }
         let had_threads = !threads.is_empty();
         for thread in &threads {
-            self.close_popout_thread_clean(ctx, thread);
+            self.close_popout_thread_clean_impl(ctx, thread, flush_drafts);
         }
         self.applied_popout_always_on_top.clear();
         self.applied_popout_capture_protected.clear();
@@ -1193,8 +1211,7 @@ impl ZaloApp {
 
     fn reset_session_for_relogin(&mut self, ctx: &egui::Context) {
         self.close_active_modal(ctx);
-        self.flush_main_draft_now();
-        self.close_all_popout_threads(ctx);
+        self.close_all_popout_threads_impl(ctx, false);
         self.main_draft_thread = None;
         self.main_draft_seen = None;
         self.main_draft_pending = None;
@@ -1926,10 +1943,12 @@ impl ZaloApp {
                 AppEvent::GroupDispersedOrLeft(group_id) => {
                     self.state.groups.remove(&group_id);
                     let pop_thread = ThreadKey::group(group_id.clone());
+                    let map_key =
+                        AppState::thread_map_key(&pop_thread.thread_id, pop_thread.thread_type);
                     if self.state.popout_threads.contains(&pop_thread)
                         || self.tracked_popout_threads.contains(&pop_thread)
                     {
-                        self.close_popout_thread_clean(ctx, &pop_thread);
+                        self.close_popout_thread_clean_impl(ctx, &pop_thread, false);
                         self.sync_popout_focus();
                     }
                     if self
@@ -1939,11 +1958,75 @@ impl ZaloApp {
                         .is_some_and(|t| t.thread_id == group_id && t.db_type() == 1)
                     {
                         self.state.selected_thread = None;
+                        self.state.clear_transient_chat_state();
                     }
+                    if self.state.previous_messages_thread.as_ref() == Some(&pop_thread) {
+                        self.state.previous_messages_thread = None;
+                    }
+                    self.state.messages_by_thread.remove(&map_key);
+                    self.state.thread_has_more.remove(&map_key);
+                    self.state.thread_msg_revs.remove(&map_key);
+                    self.state.thread_viewing_history.remove(&pop_thread);
+                    self.state.thread_has_newer_window.remove(&pop_thread);
+                    self.state.thread_pending_unreads.remove(&map_key);
+                    self.state.thread_unread_anchor.remove(&pop_thread);
+                    self.state.pinned_topics_by_thread.remove(&map_key);
+                    self.state.media_store_by_thread.remove(&map_key);
+                    self.state.drafts.remove(&pop_thread);
+                    self.last_persisted_drafts.remove(&pop_thread);
                     if let ModalKind::GroupManagement { group_id: mgid, .. } = &self.state.modal
                         && mgid == &group_id
                     {
-                        self.state.modal = ModalKind::None;
+                        self.close_active_modal(ctx);
+                    }
+                }
+                AppEvent::ConversationDeleted(key) => {
+                    let map_key = AppState::thread_map_key(&key.thread_id, key.thread_type);
+                    if self.state.popout_threads.contains(&key)
+                        || self.tracked_popout_threads.contains(&key)
+                    {
+                        self.close_popout_thread_clean_impl(ctx, &key, false);
+                        self.sync_popout_focus();
+                    }
+                    if self.state.selected_thread.as_ref() == Some(&key) {
+                        self.state.selected_thread = None;
+                        self.state.clear_transient_chat_state();
+                        self.state.in_chat_search_query.clear();
+                        self.state.in_chat_search_results.clear();
+                    }
+                    if self.state.previous_messages_thread.as_ref() == Some(&key) {
+                        self.state.previous_messages_thread = None;
+                    }
+                    if self.state.drop_target_thread.as_ref() == Some(&key) {
+                        self.state.drop_target_thread = None;
+                    }
+                    if self.main_draft_thread.as_ref() == Some(&key) {
+                        self.main_draft_thread = None;
+                        self.main_draft_seen = None;
+                        self.main_draft_pending = None;
+                    }
+                    self.state.messages_by_thread.remove(&map_key);
+                    self.state.thread_has_more.remove(&map_key);
+                    self.state.thread_msg_revs.remove(&map_key);
+                    self.state.thread_viewing_history.remove(&key);
+                    self.state.thread_has_newer_window.remove(&key);
+                    self.state.thread_pending_unreads.remove(&map_key);
+                    self.state.thread_unread_anchor.remove(&key);
+                    self.state.pinned_topics_by_thread.remove(&map_key);
+                    self.state.media_store_by_thread.remove(&map_key);
+                    self.state.drafts.remove(&key);
+                    self.last_persisted_drafts.remove(&key);
+                    let close_modal = match &self.state.modal {
+                        ModalKind::MediaGallery { thread, .. }
+                        | ModalKind::CreateBoardItem { thread, .. } => thread == &key,
+                        ModalKind::ImageLightbox { thread, .. } => thread.as_ref() == Some(&key),
+                        ModalKind::GroupManagement { group_id, .. } => {
+                            key.thread_type == ThreadType::Group && group_id == &key.thread_id
+                        }
+                        _ => false,
+                    };
+                    if close_modal {
+                        self.close_active_modal(ctx);
                     }
                 }
                 AppEvent::StickerDetailFailed(sticker_id) => {
@@ -1954,12 +2037,16 @@ impl ZaloApp {
                 }
                 AppEvent::RecentStickersLoaded(list) => {
                     for st in &list {
-                        if st.id > 0 {
+                        if st.id > 0 && !crate::state::best_sticker_detail_url(st).is_empty() {
                             let preserve_existing_anim = self
                                 .state
                                 .sticker_details_cache
                                 .get(&st.id)
-                                .is_some_and(|cur| cur.total_frames > 1 && st.total_frames <= 1);
+                                .is_some_and(|cur| {
+                                    !crate::state::best_sticker_detail_url(cur).is_empty()
+                                        && cur.total_frames > 1
+                                        && st.total_frames <= 1
+                                });
                             if !preserve_existing_anim {
                                 self.state.sticker_details_cache.insert(st.id, st.clone());
                             }
@@ -2324,6 +2411,20 @@ impl ZaloApp {
                         self.state.account_settings.archived_chat_status != 0;
                     self.state.settings.quick_message_status =
                         self.state.account_settings.quick_message_status != 0;
+                    if key == "show_online_status" {
+                        let reverted_mode = if old_value == 0 {
+                            crate::state::USER_MODE_INVISIBLE
+                        } else {
+                            crate::state::USER_MODE_AVAILABLE
+                        };
+                        if let Some(me) = &mut self.state.self_user {
+                            me.user_mode = reverted_mode;
+                        }
+                        let self_uid = self.state.self_uid.clone();
+                        if let Some(u) = self.state.users.get_mut(&self_uid) {
+                            u.user_mode = reverted_mode;
+                        }
+                    }
                 }
                 AppEvent::IncomingMessageArrived {
                     thread,
@@ -2688,18 +2789,11 @@ impl ZaloApp {
                 AppEvent::BlockSharingThreadsLoaded(set) => {
                     self.state.block_sharing_threads = set;
                 }
-                AppEvent::BlockSharingUpdated { thread_id, blocked } => {
+                AppEvent::BlockSharingUpdated { thread, blocked } => {
                     if blocked {
-                        self.state.block_sharing_threads.insert(thread_id);
+                        self.state.block_sharing_threads.insert(thread);
                     } else {
-                        self.state.block_sharing_threads.remove(&thread_id);
-                        if let Some(stripped) = thread_id.strip_prefix('g') {
-                            self.state.block_sharing_threads.remove(stripped);
-                        } else {
-                            self.state
-                                .block_sharing_threads
-                                .remove(&format!("g{thread_id}"));
-                        }
+                        self.state.block_sharing_threads.remove(&thread);
                     }
                 }
                 AppEvent::CloseFriendsLoaded(set) => {
@@ -3021,10 +3115,27 @@ impl ZaloApp {
                 }
                 AppEvent::IncomingVoipCall(call) => {
                     if !self.state.voip.in_call {
-                        self.incoming_call_received_ms = Some(Utc::now().timestamp_millis());
+                        let now_ms = Utc::now().timestamp_millis();
+                        let call_thread = if let Some(gid) =
+                            call.group_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                        {
+                            Some(ThreadKey::group(gid.to_string()))
+                        } else {
+                            let peer = call
+                                .caller_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(call.uid.trim());
+                            (!peer.is_empty()).then(|| ThreadKey::user(peer.to_string()))
+                        };
+                        let hidden_locked = call_thread
+                            .as_ref()
+                            .is_some_and(|tk| self.state.is_thread_hidden_locked(tk, now_ms));
+                        self.incoming_call_received_ms = Some(now_ms);
                         self.incoming_call_muted = false;
                         self.state.incoming_call = Some(call.clone());
-                        if !self.state.app_lock.locked {
+                        if !self.state.app_lock.locked && !hidden_locked {
                             if !matches!(
                                 self.state.modal,
                                 ModalKind::None | ModalKind::IncomingCall(_)
@@ -3086,7 +3197,11 @@ impl ZaloApp {
                                     .is_some_and(|c| !c.trim().is_empty() && c.trim() != my_uid)));
                     if is_dismiss_incoming {
                         let matches_incoming = self.state.incoming_call.as_ref().is_some_and(|cur| {
-                            call.call_id.is_none() || cur.call_id == call.call_id
+                            match (call.call_id.as_deref(), cur.call_id.as_deref()) {
+                                (Some(a), Some(b)) => a == b,
+                                (None, None) => true,
+                                _ => false,
+                            }
                         });
                         if matches_incoming {
                             self.state.incoming_call = None;
@@ -3095,7 +3210,11 @@ impl ZaloApp {
                         }
                         let matches_modal = match &self.state.modal {
                             ModalKind::IncomingCall(cur) => {
-                                call.call_id.is_none() || cur.call_id == call.call_id
+                                match (call.call_id.as_deref(), cur.call_id.as_deref()) {
+                                    (Some(a), Some(b)) => a == b,
+                                    (None, None) => true,
+                                    _ => false,
+                                }
                             }
                             _ => false,
                         };
@@ -3410,8 +3529,7 @@ impl ZaloApp {
                     self.state.account_switch.accounts = accounts;
                 }
                 AppEvent::AccountSwitchStarted => {
-                    self.flush_main_draft_now();
-                    self.close_all_popout_threads(ctx);
+                    self.close_all_popout_threads_impl(ctx, false);
                     self.main_draft_thread = None;
                     self.main_draft_seen = None;
                     self.main_draft_pending = None;
@@ -4033,25 +4151,35 @@ impl ZaloApp {
                 }
                 AppEvent::VoipCallEnded { call_id } => {
                     let matches_incoming = self.state.incoming_call.as_ref().is_some_and(|cur| {
-                        call_id.is_empty() || cur.call_id.as_deref() == Some(call_id.as_str())
+                        if call_id.is_empty() {
+                            cur.call_id.is_none()
+                        } else {
+                            cur.call_id.as_deref() == Some(call_id.as_str())
+                        }
                     });
-                    if matches_incoming || call_id.is_empty() {
+                    if matches_incoming {
                         self.state.incoming_call = None;
                         self.incoming_call_received_ms = None;
                         self.incoming_call_muted = false;
                     }
                     let matches_modal = match &self.state.modal {
                         ModalKind::IncomingCall(cur) => {
-                            call_id.is_empty() || cur.call_id.as_deref() == Some(call_id.as_str())
+                            if call_id.is_empty() {
+                                cur.call_id.is_none()
+                            } else {
+                                cur.call_id.as_deref() == Some(call_id.as_str())
+                            }
                         }
                         _ => false,
                     };
                     if matches_modal {
                         self.close_active_modal(ctx);
                     }
-                    let matches_voip = call_id.is_empty()
-                        || self.state.voip.call_id.is_none()
-                        || self.state.voip.call_id.as_deref() == Some(call_id.as_str());
+                    let matches_voip = if call_id.is_empty() {
+                        !self.state.voip.in_call || self.state.voip.call_id.is_none()
+                    } else {
+                        self.state.voip.call_id.as_deref() == Some(call_id.as_str())
+                    };
                     if matches_voip {
                         self.state.voip = VoipUiState::default();
                         ui::call_view::clear_call_textures(ctx);
@@ -4059,16 +4187,24 @@ impl ZaloApp {
                 }
                 AppEvent::VoipCallAnswered { call_id } => {
                     let matches_incoming = self.state.incoming_call.as_ref().is_some_and(|cur| {
-                        call_id.is_empty() || cur.call_id.as_deref() == Some(call_id.as_str())
+                        if call_id.is_empty() {
+                            cur.call_id.is_none()
+                        } else {
+                            cur.call_id.as_deref() == Some(call_id.as_str())
+                        }
                     });
-                    if matches_incoming || call_id.is_empty() {
+                    if matches_incoming {
                         self.state.incoming_call = None;
                         self.incoming_call_received_ms = None;
                         self.incoming_call_muted = false;
                     }
                     let matches_modal = match &self.state.modal {
                         ModalKind::IncomingCall(cur) => {
-                            call_id.is_empty() || cur.call_id.as_deref() == Some(call_id.as_str())
+                            if call_id.is_empty() {
+                                cur.call_id.is_none()
+                            } else {
+                                cur.call_id.as_deref() == Some(call_id.as_str())
+                            }
                         }
                         _ => false,
                     };
@@ -6655,11 +6791,7 @@ fn conv_matches_filter(
 }
 
 fn is_thread_capture_protected(state: &AppState, thread: &ThreadKey) -> bool {
-    state.block_sharing_threads.contains(&thread.thread_id)
-        || thread
-            .thread_id
-            .strip_prefix('g')
-            .is_some_and(|stripped| state.block_sharing_threads.contains(stripped))
+    state.is_thread_share_blocked(thread)
 }
 
 fn aggregate_transfer_progress(state: &AppState) -> (u64, u64, bool, bool) {

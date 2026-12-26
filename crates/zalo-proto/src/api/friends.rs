@@ -1189,24 +1189,55 @@ fn parse_value_if_json_str(mut val: serde_json::Value) -> Result<Option<serde_js
 }
 
 fn parse_status_response(val: serde_json::Value) -> Result<StatusResponse> {
-    let Some(parsed) = parse_value_if_json_str(val)? else {
-        return Ok(StatusResponse::default());
+    let parsed = match val {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+                return Ok(StatusResponse::default());
+            }
+            match serde_json::from_str::<serde_json::Value>(trimmed) {
+                Ok(v) => v,
+                Err(_) => return Ok(StatusResponse::default()),
+            }
+        }
+        other => other,
     };
+
     match parsed {
-        serde_json::Value::Object(_) => Ok(serde_json::from_value(parsed)?),
-        serde_json::Value::Bool(true)
-        | serde_json::Value::Array(_)
-        | serde_json::Value::Null => Ok(StatusResponse::default()),
+        serde_json::Value::Object(map) => {
+            if let Some(code) = map
+                .get("error_code")
+                .or_else(|| map.get("errorCode"))
+                .and_then(|v| match v {
+                    serde_json::Value::Number(n) => n.as_i64(),
+                    serde_json::Value::String(s) => s.trim().parse::<i64>().ok(),
+                    _ => None,
+                })
+                && code != 0
+            {
+                let message = map
+                    .get("error_message")
+                    .or_else(|| map.get("errorMessage"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                return Err(ZaloError::api(Some(code), message));
+            }
+            Ok(serde_json::from_value(serde_json::Value::Object(map)).unwrap_or_default())
+        }
         serde_json::Value::Number(n) => {
             if let Some(status) = n.as_i64() {
                 Ok(StatusResponse {
                     status: status as i32,
                 })
             } else {
-                Ok(serde_json::from_value(serde_json::Value::Number(n))?)
+                Ok(StatusResponse::default())
             }
         }
-        other => Ok(serde_json::from_value(other)?),
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Array(_)
+        | serde_json::Value::String(_) => Ok(StatusResponse::default()),
     }
 }
 
@@ -3561,5 +3592,47 @@ mod tests {
             parse_status_response(serde_json::json!(1)).unwrap(),
             StatusResponse { status: 1 }
         );
+    }
+
+    #[test]
+    fn parse_status_response_accepts_false_and_plain_string_and_checks_inner_error_code() {
+        assert_eq!(
+            parse_status_response(serde_json::json!(false)).unwrap(),
+            StatusResponse { status: 0 }
+        );
+        assert_eq!(
+            parse_status_response(serde_json::json!("ok")).unwrap(),
+            StatusResponse { status: 0 }
+        );
+        assert_eq!(
+            parse_status_response(serde_json::json!("\"ok\"")).unwrap(),
+            StatusResponse { status: 0 }
+        );
+        assert_eq!(
+            parse_status_response(serde_json::json!({ "error_code": 0, "data": false })).unwrap(),
+            StatusResponse { status: 0 }
+        );
+        assert_eq!(
+            parse_status_response(serde_json::json!("{\"error_code\":0,\"data\":\"ok\"}"))
+                .unwrap(),
+            StatusResponse { status: 0 }
+        );
+        assert_eq!(
+            parse_status_response(serde_json::json!(1.5)).unwrap(),
+            StatusResponse { status: 0 }
+        );
+
+        let err_obj = parse_status_response(serde_json::json!({
+            "error_code": 162,
+            "error_message": "Not allowed"
+        }))
+        .unwrap_err();
+        assert_eq!(err_obj.api_code(), Some(162));
+
+        let err_str = parse_status_response(serde_json::json!(
+            "{\"error_code\": 201, \"error_message\": \"Failed\"}"
+        ))
+        .unwrap_err();
+        assert_eq!(err_str.api_code(), Some(201));
     }
 }

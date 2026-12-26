@@ -6382,11 +6382,7 @@ pub(crate) fn normalize_open_url(raw: &str) -> Option<String> {
 }
 
 fn is_thread_share_blocked(state: &AppState, thread: &ThreadKey) -> bool {
-    state.block_sharing_threads.contains(&thread.thread_id)
-        || thread
-            .thread_id
-            .strip_prefix('g')
-            .is_some_and(|stripped| state.block_sharing_threads.contains(stripped))
+    state.is_thread_share_blocked(thread)
 }
 
 fn draw_images_grid(

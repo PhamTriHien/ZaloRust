@@ -593,6 +593,38 @@ fn json_id_str(val: Option<&serde_json::Value>) -> Option<String> {
     v.as_u64().map(|n| n.to_string())
 }
 
+fn block_sharing_item_to_thread_key(thread_id: &str, is_group: bool) -> Option<ThreadKey> {
+    let trimmed = thread_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (resolved_group, clean_id) = if let Some(stripped) = trimmed.strip_prefix('g') {
+        let stripped = stripped.trim();
+        if stripped.is_empty() {
+            return None;
+        }
+        (true, stripped)
+    } else {
+        (is_group, trimmed)
+    };
+    if resolved_group {
+        Some(ThreadKey::group(clean_id.to_string()))
+    } else {
+        Some(ThreadKey::user(clean_id.to_string()))
+    }
+}
+
+fn is_e2ee_decrypt_failed_msg(msg: &DbMessage) -> bool {
+    let raw = msg.extra_json.trim();
+    if raw.is_empty() || !raw.contains("decryptFailed") {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|v| v.get("decryptFailed").and_then(|f| f.as_bool()))
+        .unwrap_or(false)
+}
+
 fn is_voip_thread_hidden_and_locked(
     db: &ZaloDb,
     group_id: Option<&str>,
@@ -642,6 +674,9 @@ fn is_voip_terminal_action(act: &str) -> bool {
             | "busy"
             | "timeout"
             | "finish"
+            | "finished"
+            | "hangup"
+            | "bye"
             | "group_end"
             | "group_ended"
             | "group_end_call"
@@ -652,6 +687,8 @@ fn is_voip_terminal_action(act: &str) -> bool {
             | "group_rejected"
             | "group_timeout"
             | "group_finish"
+            | "group_finished"
+            | "group_hangup"
     )
 }
 
@@ -1363,6 +1400,7 @@ struct BackupRestoreRefreshCtx<'a> {
     hidden_auto_lock_mins: &'a Arc<AtomicU32>,
     sticker_meta: &'a Arc<std::sync::Mutex<HashMap<String, (u32, u32)>>>,
     e2ee: Option<E2eeService>,
+    board_versions: Option<&'a Arc<Mutex<HashMap<String, i64>>>>,
     zcloud_filter: ZCloudMediaFilter,
     zcloud_sort_by_size: bool,
     watched_threads: Vec<ThreadKey>,
@@ -1441,10 +1479,32 @@ async fn emit_backup_restored_refresh(
             cf.into_iter().map(|u| u.uid).collect(),
         ));
     }
-    if let Ok(board_versions) = db.load_board_versions()
-        && !board_versions.is_empty()
+    if let Ok(board_versions) = db.load_board_versions() {
+        if let Some(bv_arc) = ctx.board_versions {
+            *bv_arc.lock().await = board_versions.clone();
+        }
+        if !board_versions.is_empty() {
+            let _ = tx.send(AppEvent::BoardVersionsLoaded(board_versions));
+        }
+    }
+    if let Ok(Some(raw)) = db.load_pinned_topics_json()
+        && let Ok(map) = serde_json::from_str::<HashMap<String, Vec<PinnedTopicItem>>>(&raw)
     {
-        let _ = tx.send(AppEvent::BoardVersionsLoaded(board_versions));
+        for (k, topics) in map {
+            if let Some((tt_str, tid)) = k.split_once(':')
+                && let Ok(tt) = tt_str.parse::<i32>()
+                && let Some(thread_type) = ThreadType::from_i32(tt)
+                && !tid.is_empty()
+            {
+                let _ = tx.send(AppEvent::PinnedTopicsLoaded {
+                    thread: ThreadKey {
+                        thread_id: tid.to_string(),
+                        thread_type,
+                    },
+                    topics,
+                });
+            }
+        }
     }
     let custom_tags = db.load_cloud_custom_tags().unwrap_or_default();
     let msg_tags = db.list_cloud_message_tags_map().unwrap_or_default();
@@ -3990,6 +4050,7 @@ fn confirm_uploaded_att_msg_with_styles(
             &preview_id,
             &preview,
             "Bạn",
+            client.uid(),
             preview_ts,
         ),
         "update conv preview att",
@@ -4595,8 +4656,11 @@ fn has_internal_error_jargon(text: &str) -> bool {
 
 fn lookup_group_link_error_text(err: &zalo_proto::ZaloError) -> String {
     match err.api_code() {
+        Some(161) => "Nhóm hoặc cộng đồng không tồn tại.".into(),
+        Some(166 | 175 | 306) => "Bạn đã bị trưởng/phó nhóm chặn tham gia.".into(),
         Some(227) => "Link tham gia không tồn tại.".into(),
         Some(228) => "Link tham gia đã hết hạn.".into(),
+        Some(246 | 317) => "Link tham gia hiện không khả dụng hoặc đã bị tắt.".into(),
         _ => friendly_error_text("Không tra cứu được nhóm", err),
     }
 }
@@ -4613,11 +4677,19 @@ fn classify_join_group_link_error(
     is_community: bool,
 ) -> JoinGroupLinkErrorOutcome {
     match err.api_code() {
-        Some(240) => JoinGroupLinkErrorOutcome::PendingApproval(
+        Some(240 | 248) => JoinGroupLinkErrorOutcome::PendingApproval(
             if is_community {
                 "Yêu cầu của bạn đã được gửi đến trưởng/phó cộng đồng chờ xét duyệt."
             } else {
                 "Yêu cầu của bạn đã được gửi đến trưởng/phó nhóm chờ xét duyệt."
+            }
+            .into(),
+        ),
+        Some(252) => JoinGroupLinkErrorOutcome::PendingApproval(
+            if is_community {
+                "Bạn đã gửi yêu cầu và đang nằm trong danh sách chờ duyệt của cộng đồng."
+            } else {
+                "Bạn đã gửi yêu cầu và đang nằm trong danh sách chờ duyệt của nhóm."
             }
             .into(),
         ),
@@ -4629,9 +4701,40 @@ fn classify_join_group_link_error(
             }
             .into(),
         ),
+        Some(161) => JoinGroupLinkErrorOutcome::Failed(
+            if is_community {
+                "Cộng đồng không tồn tại."
+            } else {
+                "Nhóm không tồn tại."
+            }
+            .into(),
+        ),
         Some(227) => JoinGroupLinkErrorOutcome::Failed("Link tham gia không tồn tại.".into()),
         Some(228) => JoinGroupLinkErrorOutcome::Failed("Link tham gia đã hết hạn.".into()),
-        Some(177) => {
+        Some(246 | 317) => JoinGroupLinkErrorOutcome::Failed(
+            if is_community {
+                "Link tham gia cộng đồng hiện không khả dụng hoặc đã bị tắt."
+            } else {
+                "Link tham gia nhóm hiện không khả dụng hoặc đã bị tắt."
+            }
+            .into(),
+        ),
+        Some(172) => JoinGroupLinkErrorOutcome::Failed(
+            if is_community {
+                "Cộng đồng đã vượt quá số lượng thành viên cho phép."
+            } else {
+                "Nhóm đã vượt quá số lượng thành viên cho phép."
+            }
+            .into(),
+        ),
+        Some(183) => JoinGroupLinkErrorOutcome::Failed(
+            "Nhóm đã đạt giới hạn thành viên. Trưởng nhóm cần nâng cấp lên cộng đồng để mở rộng quy mô."
+                .into(),
+        ),
+        Some(271) => JoinGroupLinkErrorOutcome::Failed(
+            "Trưởng cộng đồng cần định danh tài khoản để bạn có thể tham gia cộng đồng này.".into(),
+        ),
+        Some(173 | 177) => {
             JoinGroupLinkErrorOutcome::Failed("Bạn đã vượt quá số nhóm cho phép.".into())
         }
         Some(166) => JoinGroupLinkErrorOutcome::Failed(
@@ -4641,6 +4744,17 @@ fn classify_join_group_link_error(
                 "Bạn đã bị trưởng nhóm chặn tham gia nhóm này."
             }
             .into(),
+        ),
+        Some(175 | 306) => JoinGroupLinkErrorOutcome::Failed(
+            if is_community {
+                "Bạn đã bị trưởng/phó cộng đồng chặn tham gia cộng đồng này."
+            } else {
+                "Bạn đã bị trưởng/phó nhóm chặn tham gia nhóm này."
+            }
+            .into(),
+        ),
+        Some(188) => JoinGroupLinkErrorOutcome::Failed(
+            "Cộng đồng không cho phép người lạ tham gia qua link vào lúc này.".into(),
         ),
         Some(257) => JoinGroupLinkErrorOutcome::Failed(
             if is_community {
@@ -5315,7 +5429,12 @@ fn replace_session_client_and_restart_ws(
         .store(sess.ws_generation, Ordering::Release);
     sess.ws_intentional_stop.store(false, Ordering::Relaxed);
     sess.needs_reconnect_catchup.store(true, Ordering::Relaxed);
-    match start_ws_bridge(&sess.client, internal_tx, sess.ws_generation) {
+    match start_ws_bridge(
+        &sess.client,
+        internal_tx,
+        sess.account_gen,
+        sess.ws_generation,
+    ) {
         Ok(new_ws) => {
             sess.ws = new_ws;
             sess.rebind_services(db);
@@ -9107,6 +9226,8 @@ async fn run_coordinator(
                         };
                         let e2ee_opt = active.as_ref().map(|s| s.e2ee.clone());
                         let cursors_opt = active.as_ref().map(|s| Arc::clone(&s.cloud_cursors));
+                        let board_versions_opt =
+                            active.as_ref().map(|s| Arc::clone(&s.board_versions));
                         let zcloud_filter = active
                             .as_ref()
                             .and_then(|s| s.zcloud_filter.lock().ok().map(|g| *g))
@@ -9150,6 +9271,7 @@ async fn run_coordinator(
                                         hidden_auto_lock_mins: &hidden_mins_clone,
                                         sticker_meta: &sticker_meta_clone,
                                         e2ee: e2ee_opt,
+                                        board_versions: board_versions_opt.as_ref(),
                                         zcloud_filter,
                                         zcloud_sort_by_size,
                                         watched_threads,
@@ -11399,8 +11521,9 @@ async fn run_coordinator(
                             }
                         }
                     }
-                    InternalEvent::Ws(ws_gen, ws_ev) => {
+                    InternalEvent::Ws(acct_gen, ws_gen, ws_ev) => {
                         if let Some(sess) = active.as_ref()
+                            && acct_gen == sess.account_gen
                             && ws_gen == sess.ws_generation
                         {
                             if matches!(ws_ev.as_ref(), WsEvent::Connected) {
@@ -11637,12 +11760,38 @@ async fn run_coordinator(
                                             error = %err,
                                             "Session refresh failed with auth error; halting WS reconnect"
                                         );
-                                        ws_reconnect_pending.store(false, Ordering::Relaxed);
-                                        sess.ws_intentional_stop.store(true, Ordering::Release);
-                                        sess.keepalive_stop.store(true, Ordering::Release);
-                                        sess.lp_active.store(false, Ordering::Release);
-                                        sess.ws.stop();
                                         platform::clear_all_toast_notifications();
+                                        app_lock_cooldown.record_success();
+                                        teardown_active_session(
+                                            &mut active,
+                                            &account_generation,
+                                            &audio,
+                                            &mut video_worker_tx,
+                                            &mut voice_recorder,
+                                            &webcam_state,
+                                            &active_transfers,
+                                            &active_download_controls,
+                                            &ws_reconnect_pending,
+                                            &ws_consecutive_disconnects,
+                                            &ws_consecutive_errors,
+                                            &mut reconnect_attempt,
+                                            false,
+                                        )
+                                        .await;
+                                        auto_translate_map.lock().await.clear();
+                                        clear_runtime_transient_caches(
+                                            &sticker_meta,
+                                            &waveform_requested,
+                                            &active_doc_preview_path,
+                                            &active_doc_preview_filename,
+                                            Some(&active_doc_preview_gen),
+                                        );
+                                        app_lock_locked.store(false, Ordering::SeqCst);
+                                        emit(AppEvent::AppLockStateLoaded {
+                                            enabled: false,
+                                            locked: false,
+                                            timeout_mins: 5,
+                                        });
                                         let msg = "Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.".to_string();
                                         emit(AppEvent::WsCriticalError(Some(msg.clone())));
                                         emit(AppEvent::SessionExpired(msg.clone()));
@@ -11663,54 +11812,112 @@ async fn run_coordinator(
                             }
                         }
                     }
+                    InternalEvent::SessionExpired {
+                        account_gen: expired_acct_gen,
+                        detail,
+                    } => {
+                        if active
+                            .as_ref()
+                            .is_some_and(|s| s.account_gen == expired_acct_gen)
+                        {
+                            platform::clear_all_toast_notifications();
+                            app_lock_cooldown.record_success();
+                            teardown_active_session(
+                                &mut active,
+                                &account_generation,
+                                &audio,
+                                &mut video_worker_tx,
+                                &mut voice_recorder,
+                                &webcam_state,
+                                &active_transfers,
+                                &active_download_controls,
+                                &ws_reconnect_pending,
+                                &ws_consecutive_disconnects,
+                                &ws_consecutive_errors,
+                                &mut reconnect_attempt,
+                                false,
+                            )
+                            .await;
+                            auto_translate_map.lock().await.clear();
+                            clear_runtime_transient_caches(
+                                &sticker_meta,
+                                &waveform_requested,
+                                &active_doc_preview_path,
+                                &active_doc_preview_filename,
+                                Some(&active_doc_preview_gen),
+                            );
+                            app_lock_locked.store(false, Ordering::SeqCst);
+                            emit(AppEvent::AppLockStateLoaded {
+                                enabled: false,
+                                locked: false,
+                                timeout_mins: 5,
+                            });
+                            emit(AppEvent::WsCriticalError(Some(detail.clone())));
+                            emit(AppEvent::SessionExpired(detail.clone()));
+                            emit(AppEvent::Toast {
+                                text: detail,
+                                is_error: true,
+                            });
+                        }
+                    }
+                    InternalEvent::SessionKickoutDetailReady(detail) => {
+                        if active.is_none() {
+                            emit(AppEvent::WsCriticalError(Some(detail.clone())));
+                            emit(AppEvent::SessionExpired(detail.clone()));
+                            emit(AppEvent::Toast {
+                                text: detail,
+                                is_error: true,
+                            });
+                        }
+                    }
                     InternalEvent::SystemProxyDetected(proxy_opt) => {
                         let clean_proxy = proxy_opt.unwrap_or_default().trim().to_string();
-                        if !clean_proxy.is_empty() {
-                            if auth_state.current_proxy.trim() != clean_proxy {
-                                auth_state.current_proxy = clean_proxy.clone();
-                                let _ = media_cache.set_proxy(Some(&clean_proxy));
-                            }
-                            let current_client_proxy = active
-                                .as_ref()
-                                .and_then(|s| s.client.proxy_url())
-                                .unwrap_or("")
-                                .trim()
-                                .to_string();
-                            if current_client_proxy != clean_proxy
-                                && let Some(sess) = active.as_mut()
+                        if auth_state.current_proxy.trim() != clean_proxy {
+                            auth_state.current_proxy = clean_proxy.clone();
+                            let _ = media_cache.set_proxy(
+                                (!clean_proxy.is_empty()).then_some(clean_proxy.as_str()),
+                            );
+                        }
+                        let current_client_proxy = active
+                            .as_ref()
+                            .and_then(|s| s.client.proxy_url())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        if current_client_proxy != clean_proxy
+                            && let Some(sess) = active.as_mut()
+                        {
+                            let mut next_session = (*sess.client.session()).clone();
+                            next_session.cookies =
+                                sess.client.http().cookies().export_cookies();
+                            if let Ok(new_client) =
+                                build_client_with_optional_proxy(next_session, &clean_proxy)
                             {
-                                let mut next_session = (*sess.client.session()).clone();
-                                next_session.cookies =
-                                    sess.client.http().cookies().export_cookies();
-                                if let Ok(new_client) =
-                                    build_client_with_optional_proxy(next_session, &clean_proxy)
-                                {
-                                    replace_session_client_and_restart_ws(
-                                        sess,
-                                        new_client,
-                                        &db,
-                                        &internal_tx,
-                                        &emit,
-                                        &egui_ctx,
-                                        None,
-                                    );
-                                }
+                                replace_session_client_and_restart_ws(
+                                    sess,
+                                    new_client,
+                                    &db,
+                                    &internal_tx,
+                                    &emit,
+                                    &egui_ctx,
+                                    None,
+                                );
                             }
-                            let mut changed = false;
-                            let updated = {
-                                let mut guard = settings_state.lock().await;
-                                if guard.proxy_url.trim() != clean_proxy {
-                                    guard.proxy_url = clean_proxy;
-                                    changed = true;
-                                }
-                                guard.clone()
-                            };
-                            if changed {
-                                if !pending_add_new_account {
-                                    persist_settings(&db, &updated);
-                                }
-                                emit(AppEvent::SettingsLoaded(updated));
+                        }
+                        let mut changed = false;
+                        let updated = {
+                            let mut guard = settings_state.lock().await;
+                            if guard.proxy_url.trim() != clean_proxy {
+                                guard.proxy_url = clean_proxy;
+                                changed = true;
                             }
+                            guard.clone()
+                        };
+                        if changed {
+                            if !pending_add_new_account {
+                                persist_settings(&db, &updated);
+                            }
+                            emit(AppEvent::SettingsLoaded(updated));
                         }
                     }
                 }
@@ -11788,7 +11995,7 @@ enum InternalEvent {
         generation: u64,
         result: Box<zalo_proto::Result<PasswordLoginOutcome>>,
     },
-    Ws(u64, Box<WsEvent>),
+    Ws(u64, u64, Box<WsEvent>),
     SyncCompleted(u64, Box<anyhow::Result<SyncPayload>>),
     OnlinesRefreshed(u64, Vec<zalo_proto::models::FriendOnlineItem>),
     StickerCategoriesLoaded(u64, Vec<StickerCategory>),
@@ -11801,6 +12008,11 @@ enum InternalEvent {
         generation: u64,
         result: Box<zalo_proto::Result<ZaloClient>>,
     },
+    SessionExpired {
+        account_gen: u64,
+        detail: String,
+    },
+    SessionKickoutDetailReady(String),
     SystemProxyDetected(Option<String>),
 }
 
@@ -12800,6 +13012,7 @@ fn start_qr_login(
 fn start_ws_bridge(
     client: &ZaloClient,
     internal_tx: &mpsc::UnboundedSender<InternalEvent>,
+    account_gen: u64,
     ws_generation: u64,
 ) -> zalo_proto::Result<WsHandle> {
     let (ws, mut ws_rx) = client.connect_ws(true, true)?;
@@ -12807,7 +13020,7 @@ fn start_ws_bridge(
     tokio::spawn(async move {
         while let Some(ev) = ws_rx.recv().await {
             if tx
-                .send(InternalEvent::Ws(ws_generation, Box::new(ev)))
+                .send(InternalEvent::Ws(account_gen, ws_generation, Box::new(ev)))
                 .is_err()
             {
                 break;
@@ -16045,6 +16258,7 @@ async fn activate_client(
                             | AppEvent::LoggedOut
                             | AppEvent::SavedAccountsLoaded { .. }
                             | AppEvent::Toast { .. }
+                            | AppEvent::VoipCallEnded { .. }
                     );
                 if allow {
                     if outer_tx.send(ev).is_err() {
@@ -16063,7 +16277,7 @@ async fn activate_client(
 
     let ws_generation = 1u64;
     let ws_generation_atomic = Arc::new(AtomicU64::new(ws_generation));
-    let ws = start_ws_bridge(&client, internal_tx, ws_generation)?;
+    let ws = start_ws_bridge(&client, internal_tx, account_gen, ws_generation)?;
     let active_thread = Arc::new(Mutex::new(None));
     let friend_onlines_404 = Arc::new(AtomicBool::new(false));
     let keepalive_stop = spawn_session_keepalive_task(
@@ -16528,10 +16742,9 @@ async fn activate_client(
     let bs_ctx = egui_ctx.clone();
     tokio::spawn(async move {
         if let Ok(items) = bs_client.get_block_sharing_convers().await {
-            let blocked: HashSet<String> = items
+            let blocked: HashSet<ThreadKey> = items
                 .into_iter()
-                .filter(|it| !it.thread_id.trim().is_empty())
-                .map(|it| it.thread_id)
+                .filter_map(|it| block_sharing_item_to_thread_key(&it.thread_id, it.is_group))
                 .collect();
             let _ = bs_ev_tx.send(AppEvent::BlockSharingThreadsLoaded(blocked));
             bs_ctx.request_repaint();
@@ -18209,6 +18422,7 @@ async fn send_recorded_voice_async(
                     &preview_id,
                     "[Tin nhắn thoại]",
                     "Bạn",
+                    client.uid(),
                     now,
                 ),
                 "update conv preview voice",
@@ -18356,6 +18570,7 @@ async fn send_screenshot_png_now(
                         &preview_id,
                         &preview,
                         "Bạn",
+                        client.uid(),
                         now,
                     ),
                     "update conv preview e2ee screenshot",
@@ -18499,6 +18714,7 @@ async fn send_screenshot_png_now(
                     &preview_id,
                     "[Hình ảnh]",
                     "Bạn",
+                    client.uid(),
                     now,
                 ),
                 "update conv preview screenshot",
@@ -19966,45 +20182,32 @@ async fn handle_ws_event(
                 } else {
                     format!("Phiên đăng nhập đã bị ngắt (mã 3003): {}", reason.trim())
                 };
+                let _ = internal_tx.send(InternalEvent::SessionExpired {
+                    account_gen: sess.account_gen,
+                    detail: fallback_msg.clone(),
+                });
                 if !viewer_key.is_empty() && !enk.is_empty() {
                     let ko_client = sess.client.clone();
-                    let ko_tx = event_tx.clone();
-                    let ko_ctx = egui_ctx.clone();
+                    let ko_int_tx = internal_tx.clone();
                     tokio::spawn(async move {
-                        let detail = match ko_client.get_session_kickout_info(&viewer_key, &enk).await
+                        if let Ok(info) = ko_client.get_session_kickout_info(&viewer_key, &enk).await
                         {
-                            Ok(info) => {
-                                let device = [
-                                    info.client_name.trim(),
-                                    info.os.trim(),
-                                    info.browser.trim(),
-                                ]
-                                .into_iter()
-                                .filter(|s| !s.is_empty())
-                                .collect::<Vec<_>>()
-                                .join(" • ");
-                                if device.is_empty() {
-                                    fallback_msg
-                                } else {
-                                    format!("Phiên đã bị đăng xuất bởi thiết bị: {device}.")
-                                }
+                            let device = [
+                                info.client_name.trim(),
+                                info.os.trim(),
+                                info.browser.trim(),
+                            ]
+                            .into_iter()
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" • ");
+                            if !device.is_empty() {
+                                let detail =
+                                    format!("Phiên đã bị đăng xuất bởi thiết bị: {device}.");
+                                let _ = ko_int_tx
+                                    .send(InternalEvent::SessionKickoutDetailReady(detail));
                             }
-                            Err(_) => fallback_msg,
-                        };
-                        let _ = ko_tx.send(AppEvent::WsCriticalError(Some(detail.clone())));
-                        let _ = ko_tx.send(AppEvent::SessionExpired(detail.clone()));
-                        let _ = ko_tx.send(AppEvent::Toast {
-                            text: detail,
-                            is_error: true,
-                        });
-                        ko_ctx.request_repaint();
-                    });
-                } else {
-                    emit(AppEvent::WsCriticalError(Some(fallback_msg.clone())));
-                    emit(AppEvent::SessionExpired(fallback_msg.clone()));
-                    emit(AppEvent::Toast {
-                        text: fallback_msg,
-                        is_error: true,
+                        }
                     });
                 }
             }
@@ -20021,6 +20224,7 @@ async fn handle_ws_event(
                     let lp_active = Arc::clone(&sess.lp_active);
                     let ws_stop = Arc::clone(&sess.ws_intentional_stop);
                     let ws_gen_atomic = Arc::clone(&sess.ws_generation_atomic);
+                    let flp_account_gen = sess.account_gen;
                     let flp_db = db.clone();
                     let ws_endpoint = flp_client
                         .login_info()
@@ -20054,6 +20258,7 @@ async fn handle_ws_event(
                                             session.zpw_ctrs_new,
                                             lp_active,
                                             ws_stop,
+                                            flp_account_gen,
                                             ws_gen_atomic,
                                             int_tx,
                                         );
@@ -20721,7 +20926,7 @@ async fn handle_ws_event(
                         .get_message(&m.thread_id, m_ttype, &m.msg_id, &m.cli_msg_id)
                         .ok()
                         .flatten()
-                        .is_some();
+                        .is_some_and(|e| e.raw_cmd != 122);
                     if m.is_self {
                         highest_self_ts_by_thread
                             .entry(tk_pair)
@@ -20806,7 +21011,7 @@ async fn handle_ws_event(
                         let covered_by_self = highest_self_ts_by_thread
                             .get(&tk)
                             .is_some_and(|&self_ts| m.ts <= self_ts);
-                        if !suppress_backfill_side_effects {
+                        if !covered_by_clear_unread {
                             delivered_receipts_by_thread
                                 .entry(key_t.clone())
                                 .or_default()
@@ -20973,7 +21178,15 @@ async fn handle_ws_event(
                 for (_, (m, sender_name)) in latest_by_thread {
                     update_conv_from_msg(db, &sess.client, &m, sender_name, false).await;
                 }
-                for (tid, ttype) in highest_self_ts_by_thread.keys() {
+                for ((tid, ttype), &self_ts) in &highest_self_ts_by_thread {
+                    let existing_last_ts = existing_conv_last_ts
+                        .get(&(tid.clone(), *ttype))
+                        .copied()
+                        .unwrap_or(0);
+                    let self_ts_ms = normalize_epoch_ms(self_ts);
+                    if existing_last_ts > 0 && self_ts_ms > 0 && self_ts_ms < existing_last_ts {
+                        continue;
+                    }
                     if ThreadType::from_i32(*ttype).is_some()
                         && let Ok(mut manual) = sess.manual_unread_threads.lock()
                     {
@@ -21132,11 +21345,11 @@ async fn handle_ws_event(
                     continued = true;
                 }
             } else if more {
-                if let Some(qlid) = queue_last_id
+                if let Some(page_cursor) = last_action_id
                     .as_deref()
                     .filter(|s| is_valid_cloud_cursor_id(s))
                 {
-                    maybe_update_cursor_kv(db, &cursor_kv, qlid);
+                    maybe_update_cursor_kv(db, &cursor_kv, page_cursor);
                 }
                 try_paginate_ws_offline_page(
                     sess,
@@ -21872,6 +22085,15 @@ async fn handle_ws_event(
                         db.delete_conversation(&gid, thread_type::GROUP),
                         "ws disperse delete_conv",
                     );
+                    log_db_err(
+                        db.delete_e2ee_group_metadata(&gid),
+                        "ws disperse delete_e2ee_group_metadata",
+                    );
+                    log_db_err(
+                        db.delete_e2ee_sender_keys_for_group(&gid),
+                        "ws disperse delete_e2ee_sender_keys",
+                    );
+                    sess.e2ee.clear_group_state(&gid);
                     clear_cloud_thread_state(db, &sess.cloud_cursors, &gid, ThreadType::Group).await;
                     let mut active_guard = sess.active_thread.lock().await;
                     if active_guard
@@ -22879,31 +23101,41 @@ async fn handle_ws_event(
                     ControlSyncEvent::OneOneReminderUpdated { uid } => {
                         if !uid.trim().is_empty() {
                             let key = ThreadKey::user(uid.trim().to_string());
-                            let reminders = client_bg
+                            match client_bg
                                 .list_reminders(&key.thread_id, ThreadType::User, 1, 50)
                                 .await
-                                .unwrap_or_default();
-                            let now = Utc::now().timestamp_millis();
-                            let db_reminders: Vec<DbBoardItem> = reminders
-                                .iter()
-                                .filter(|r| !r.id.is_empty())
-                                .map(|r| reminder_item_to_db(&key, r, now))
-                                .collect();
-                            log_db_err(
-                                db_bg.replace_board_reminders_only(
-                                    &key.thread_id,
-                                    key.db_type(),
-                                    &db_reminders,
-                                ),
-                                "replace_board_reminders_only",
-                            );
-                            let (topics, reloaded_reminders) =
-                                load_cached_board_from_db(&db_bg, &key);
-                            let _ = ev_tx_bg.send(AppEvent::BoardLoaded {
-                                thread: key,
-                                topics,
-                                reminders: reloaded_reminders,
-                            });
+                            {
+                                Ok(reminders) => {
+                                    let now = Utc::now().timestamp_millis();
+                                    let db_reminders: Vec<DbBoardItem> = reminders
+                                        .iter()
+                                        .filter(|r| !r.id.is_empty())
+                                        .map(|r| reminder_item_to_db(&key, r, now))
+                                        .collect();
+                                    log_db_err(
+                                        db_bg.replace_board_reminders_only(
+                                            &key.thread_id,
+                                            key.db_type(),
+                                            &db_reminders,
+                                        ),
+                                        "replace_board_reminders_only",
+                                    );
+                                    let (topics, reloaded_reminders) =
+                                        load_cached_board_from_db(&db_bg, &key);
+                                    let _ = ev_tx_bg.send(AppEvent::BoardLoaded {
+                                        thread: key,
+                                        topics,
+                                        reminders: reloaded_reminders,
+                                    });
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        uid = %key.thread_id,
+                                        error = %err,
+                                        "OneOneReminderUpdated list_reminders failed; preserving local reminders"
+                                    );
+                                }
+                            }
                         }
                     }
                     ControlSyncEvent::CloudMediaUpdated => {
@@ -23037,9 +23269,12 @@ async fn handle_ws_event(
                             if !(voip_bg.is_in_active_group_call()
                                 && is_voip_single_member_group_terminal(&action_lower))
                             {
-                                let _ = ev_tx_bg.send(AppEvent::VoipCallEnded {
-                                    call_id: detail.call_id.clone().unwrap_or_default(),
-                                });
+                                let ended_cid = detail.call_id.clone().unwrap_or_default();
+                                if !ended_cid.is_empty() {
+                                    let _ = ev_tx_bg.send(AppEvent::VoipCallEnded {
+                                        call_id: ended_cid,
+                                    });
+                                }
                             }
                         } else {
                             let my_uid = client_bg.uid();
@@ -23112,7 +23347,9 @@ async fn handle_ws_event(
                                         window_visible_bg.load(Ordering::Relaxed),
                                     );
                                     drop(s);
-                                    let _ = ev_tx_bg.send(AppEvent::IncomingVoipCall(detail));
+                                    if !hidden_locked {
+                                        let _ = ev_tx_bg.send(AppEvent::IncomingVoipCall(detail));
+                                    }
                                 }
                             } else {
                                 let _ = ev_tx_bg.send(AppEvent::VoipCallUpdated(detail));
@@ -23140,24 +23377,33 @@ async fn handle_ws_event(
                         if !is_fresh {
                             tracing::debug!(action = %act_lower, ts = raw_ts_ms, "Discarding stale VoipRaw frame");
                         } else {
-                            voip_bg.handle_ws_voip_raw(&raw);
+                            let is_incoming_offer = !is_ringback
+                                && !is_self_outgoing
+                                && is_voip_incoming_offer_action(&act_lower);
+                            let is_app_locked = app_lock_locked_bg.load(Ordering::Acquire);
+                            if !(is_incoming_offer && is_app_locked) {
+                                voip_bg.handle_ws_voip_raw(&raw);
+                            }
                             if is_terminal {
                                 audio_bg.stop_ringtone();
                                 if !(voip_bg.is_in_active_group_call()
                                     && is_voip_single_member_group_terminal(&act_lower))
                                 {
                                     let ended_cid = meta.call_id.unwrap_or_default();
-                                    let _ = ev_tx_bg.send(AppEvent::VoipCallEnded { call_id: ended_cid });
+                                    if !ended_cid.is_empty() {
+                                        let _ = ev_tx_bg
+                                            .send(AppEvent::VoipCallEnded { call_id: ended_cid });
+                                    }
                                 }
                             } else if is_answered {
                                 audio_bg.stop_ringtone();
                                 let answered_cid = meta.call_id.unwrap_or_default();
-                                let _ = ev_tx_bg.send(AppEvent::VoipCallAnswered {
-                                    call_id: answered_cid,
-                                });
-                            } else if !is_ringback
-                                && !is_self_outgoing
-                                && is_voip_incoming_offer_action(&act_lower)
+                                if !answered_cid.is_empty() {
+                                    let _ = ev_tx_bg.send(AppEvent::VoipCallAnswered {
+                                        call_id: answered_cid,
+                                    });
+                                }
+                            } else if is_incoming_offer
                                 && ControlSyncEvent::parse_voip_call_event(&raw).is_none()
                             {
                                 let hidden_locked = is_voip_thread_hidden_and_locked(
@@ -23167,7 +23413,7 @@ async fn handle_ws_event(
                                     &hidden_pin_arc,
                                     &hidden_unlocked_arc,
                                 );
-                                if app_lock_locked_bg.load(Ordering::Acquire) {
+                                if is_app_locked {
                                     audio_bg.stop_ringtone();
                                     let s = settings_bg.lock().await.clone();
                                     notify_incoming_voip_window(
@@ -23194,19 +23440,21 @@ async fn handle_ws_event(
                                         window_visible_bg.load(Ordering::Relaxed),
                                     );
                                     drop(s);
-                                    let _ = ev_tx_bg.send(AppEvent::IncomingVoipCall(
-                                        VoipCallDetail {
-                                            uid: meta.raw_uid.clone().unwrap_or_default(),
-                                            group_id: meta.raw_gid,
-                                            action: act_lower,
-                                            is_video: meta.is_video,
-                                            call_id: meta.call_id,
-                                            caller_id: meta.caller_id.or(meta.raw_uid),
-                                            callee_id: Some(my_uid.to_string()),
-                                            ts: (raw_ts_ms > 0).then_some(raw_ts_ms),
-                                            ..Default::default()
-                                        },
-                                    ));
+                                    if !hidden_locked {
+                                        let _ = ev_tx_bg.send(AppEvent::IncomingVoipCall(
+                                            VoipCallDetail {
+                                                uid: meta.raw_uid.clone().unwrap_or_default(),
+                                                group_id: meta.raw_gid,
+                                                action: act_lower,
+                                                is_video: meta.is_video,
+                                                call_id: meta.call_id,
+                                                caller_id: meta.caller_id.or(meta.raw_uid),
+                                                callee_id: Some(my_uid.to_string()),
+                                                ts: (raw_ts_ms > 0).then_some(raw_ts_ms),
+                                                ..Default::default()
+                                            },
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -23260,14 +23508,15 @@ async fn handle_ws_event(
                     }
                     ControlSyncEvent::BlockSharingUpdated {
                         thread_id,
-                        is_group: _,
+                        is_group,
                         is_enabled,
                         from_id: _,
                         ts: _,
                     } => {
-                        if !thread_id.trim().is_empty() {
+                        if let Some(thread) = block_sharing_item_to_thread_key(&thread_id, is_group)
+                        {
                             let _ = ev_tx_bg.send(AppEvent::BlockSharingUpdated {
-                                thread_id,
+                                thread,
                                 blocked: is_enabled,
                             });
                         }
@@ -23839,12 +24088,29 @@ async fn handle_ws_event(
                     let mut seen_group_items: Vec<serde_json::Value> = Vec::new();
                     let mut existing_conv_last_ts: HashMap<(String, i32), i64> = HashMap::new();
                     let mut highest_self_ts_by_thread: HashMap<(String, i32), i64> = HashMap::new();
+                    let mut highest_peer_ts_by_thread: HashMap<(String, i32), i64> = HashMap::new();
                     let mut self_cleared_threads: HashSet<(String, i32)> = HashSet::new();
                     let mut latest_notify_by_thread: HashMap<
                         (String, i32),
                         (DbMessage, NotificationMentionKind),
                     > = HashMap::new();
                     let is_offline_e2ee_cmd = matches!(cmd, 513 | 514 | 515 | 713 | 715);
+                    let any_decrypt_failed = decrypted.iter().any(is_e2ee_decrypt_failed_msg);
+                    for m in &decrypted {
+                        let tk_pair = (m.thread_id.clone(), m.thread_type);
+                        let m_ts = normalize_epoch_ms(m.ts);
+                        if m.is_self {
+                            highest_self_ts_by_thread
+                                .entry(tk_pair)
+                                .and_modify(|cur| *cur = (*cur).max(m_ts))
+                                .or_insert(m_ts);
+                        } else if !m.is_recalled && !m.is_deleted {
+                            highest_peer_ts_by_thread
+                                .entry(tk_pair)
+                                .and_modify(|cur| *cur = (*cur).max(m_ts))
+                                .or_insert(m_ts);
+                        }
+                    }
                     for msg in decrypted {
                         let already_exists = db_bg
                             .get_message(
@@ -23861,7 +24127,7 @@ async fn handle_ws_event(
                                 .get_conversation(&msg.thread_id, msg.thread_type)
                                 .ok()
                                 .flatten()
-                                .map_or(0, |c| c.last_msg_ts)
+                                .map_or(0, |c| normalize_epoch_ms(c.last_msg_ts))
                         });
                         if msg.is_recalled {
                             log_db_err(
@@ -23893,14 +24159,20 @@ async fn handle_ws_event(
                             } else {
                                 msg.msg_id.clone()
                             };
+                            let preview_sender = if msg.is_self {
+                                "Bạn"
+                            } else {
+                                msg.sender_name.as_str()
+                            };
                             log_db_err(
                                 db_bg.update_conversation_preview_if_newer(
                                     &msg.thread_id,
                                     msg.thread_type,
                                     &preview_id,
                                     &msg.content_text,
-                                    &msg.sender_name,
-                                    msg.ts,
+                                    preview_sender,
+                                    &msg.uid_from,
+                                    normalize_epoch_ms(msg.ts),
                                 ),
                                 "e2ee incoming preview",
                             );
@@ -23960,24 +24232,31 @@ async fn handle_ws_event(
                             );
                         }
                         if msg.is_self {
-                            highest_self_ts_by_thread
-                                .entry(tk_pair.clone())
-                                .and_modify(|cur| *cur = (*cur).max(msg.ts))
-                                .or_insert(msg.ts);
-                            self_cleared_threads.insert(tk_pair.clone());
-                            if let Ok(mut manual) = manual_unread_bg.lock() {
-                                manual.remove(&tk);
+                            let msg_ts_ms = normalize_epoch_ms(msg.ts);
+                            let existing_last_ts =
+                                existing_conv_last_ts.get(&tk_pair).copied().unwrap_or(0);
+                            let highest_peer_ts =
+                                highest_peer_ts_by_thread.get(&tk_pair).copied().unwrap_or(0);
+                            let self_covers_thread = (existing_last_ts <= 0
+                                || msg_ts_ms <= 0
+                                || msg_ts_ms >= existing_last_ts)
+                                && (highest_peer_ts <= 0 || msg_ts_ms >= highest_peer_ts);
+                            if self_covers_thread {
+                                self_cleared_threads.insert(tk_pair.clone());
+                                if let Ok(mut manual) = manual_unread_bg.lock() {
+                                    manual.remove(&tk);
+                                }
+                                log_db_err(
+                                    db_bg.clear_unread(&msg.thread_id, msg.thread_type),
+                                    "e2ee self clear_unread",
+                                );
+                                log_db_err(
+                                    db_bg.clear_unread_mentions(&msg.thread_id, msg.thread_type),
+                                    "e2ee self clear_unread_mentions",
+                                );
                             }
-                            log_db_err(
-                                db_bg.clear_unread(&msg.thread_id, msg.thread_type),
-                                "e2ee self clear_unread",
-                            );
-                            log_db_err(
-                                db_bg.clear_unread_mentions(&msg.thread_id, msg.thread_type),
-                                "e2ee self clear_unread_mentions",
-                            );
                             if let Some((pending_msg, _)) = latest_notify_by_thread.get(&tk_pair)
-                                && pending_msg.ts <= msg.ts
+                                && normalize_epoch_ms(pending_msg.ts) <= msg_ts_ms
                             {
                                 latest_notify_by_thread.remove(&tk_pair);
                             }
@@ -24010,9 +24289,10 @@ async fn handle_ws_event(
                                     }
                                 }
                             } else if already_exists.is_none() && db_msg_should_count_unread(&msg) {
+                                let msg_ts_ms = normalize_epoch_ms(msg.ts);
                                 let covered_by_self = highest_self_ts_by_thread
                                     .get(&tk_pair)
-                                    .is_some_and(|&self_ts| msg.ts <= self_ts);
+                                    .is_some_and(|&self_ts| msg_ts_ms <= self_ts);
                                 if !covered_by_self {
                                     log_db_err(
                                         db_bg.increment_unread(&msg.thread_id, msg.thread_type),
@@ -24121,11 +24401,21 @@ async fn handle_ws_event(
                         .await;
                     }
                     if matches!(cmd, 513 | 514 | 515 | 713 | 715) {
-                        let _ = e2ee_bg.request_next_offline_page(
+                        if any_decrypt_failed {
+                            tracing::warn!(
+                                cmd,
+                                sub_cmd,
+                                more,
+                                last_action_id = ?last_action_id,
+                                "E2EE offline batch contained undecrypted messages; advancing page without persisting cursor"
+                            );
+                        }
+                        let _ = e2ee_bg.request_next_offline_page_with_persist(
                             cmd,
                             sub_cmd,
                             more,
                             last_action_id.as_deref(),
+                            !any_decrypt_failed,
                         );
                     }
                     ctx_bg.request_repaint();
@@ -24453,6 +24743,7 @@ fn spawn_http_long_poll_fallback(
     ctrl_domains: Vec<String>,
     lp_active: Arc<AtomicBool>,
     ws_stop: Arc<AtomicBool>,
+    account_gen: u64,
     ws_gen_atomic: Arc<AtomicU64>,
     internal_tx: mpsc::UnboundedSender<InternalEvent>,
 ) {
@@ -24512,6 +24803,7 @@ fn spawn_http_long_poll_fallback(
                                     self_listen,
                                     item.clone(),
                                     ThreadType::User,
+                                    account_gen,
                                     current_ws_gen,
                                     &lp_tx,
                                 );
@@ -24524,6 +24816,7 @@ fn spawn_http_long_poll_fallback(
                                     self_listen,
                                     item.clone(),
                                     ThreadType::Group,
+                                    account_gen,
                                     current_ws_gen,
                                     &lp_tx,
                                 );
@@ -24535,6 +24828,7 @@ fn spawn_http_long_poll_fallback(
                                     ReactionEvent::from_raw_value(&uid, r.clone(), false)
                                 {
                                     let _ = lp_tx.send(InternalEvent::Ws(
+                                        account_gen,
                                         current_ws_gen,
                                         Box::new(WsEvent::Reaction(ev)),
                                     ));
@@ -24547,6 +24841,7 @@ fn spawn_http_long_poll_fallback(
                                     ReactionEvent::from_raw_value(&uid, r.clone(), true)
                                 {
                                     let _ = lp_tx.send(InternalEvent::Ws(
+                                        account_gen,
                                         current_ws_gen,
                                         Box::new(WsEvent::Reaction(ev)),
                                     ));
@@ -24607,7 +24902,14 @@ fn spawn_http_long_poll_fallback(
                         let current_ws_gen = lp_gen.load(Ordering::Acquire);
                         if let Some(controls) = val.get("controls").and_then(|v| v.as_array()) {
                             for ctrl in controls {
-                                dispatch_lp_ctrl_item(&lp_client, &uid, ctrl, current_ws_gen, &lp_tx);
+                                dispatch_lp_ctrl_item(
+                                    &lp_client,
+                                    &uid,
+                                    ctrl,
+                                    account_gen,
+                                    current_ws_gen,
+                                    &lp_tx,
+                                );
                             }
                         }
                         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -24628,6 +24930,7 @@ fn dispatch_lp_msg_item(
     self_listen: bool,
     item: serde_json::Value,
     thread_type: ThreadType,
+    account_gen: u64,
     ws_gen: u64,
     internal_tx: &mpsc::UnboundedSender<InternalEvent>,
 ) {
@@ -24639,6 +24942,7 @@ fn dispatch_lp_msg_item(
             && (!del.is_self || self_listen)
         {
             let _ = internal_tx.send(InternalEvent::Ws(
+                account_gen,
                 ws_gen,
                 Box::new(WsEvent::Delete(vec![del])),
             ));
@@ -24647,12 +24951,17 @@ fn dispatch_lp_msg_item(
         if let Ok(undo) = UndoEvent::from_raw(self_uid, raw, thread_type == ThreadType::Group)
             && (!undo.is_self || self_listen)
         {
-            let _ = internal_tx.send(InternalEvent::Ws(ws_gen, Box::new(WsEvent::Undo(undo))));
+            let _ = internal_tx.send(InternalEvent::Ws(
+                account_gen,
+                ws_gen,
+                Box::new(WsEvent::Undo(undo)),
+            ));
         }
     } else {
         let msg = ZaloMessage::from_raw(self_uid, raw, thread_type);
         if !msg.is_self || self_listen {
             let _ = internal_tx.send(InternalEvent::Ws(
+                account_gen,
                 ws_gen,
                 Box::new(WsEvent::Message(msg)),
             ));
@@ -24701,6 +25010,7 @@ fn dispatch_lp_ctrl_item(
     client: &ZaloClient,
     self_uid: &str,
     ctrl: &serde_json::Value,
+    account_gen: u64,
     ws_gen: u64,
     internal_tx: &mpsc::UnboundedSender<InternalEvent>,
 ) {
@@ -24722,6 +25032,7 @@ fn dispatch_lp_ctrl_item(
             if let Some(done) = extract_lp_upload_done(act_type, &content) {
                 client.complete_upload(done.clone());
                 let _ = internal_tx.send(InternalEvent::Ws(
+                    account_gen,
                     ws_gen,
                     Box::new(WsEvent::UploadAttachment(done)),
                 ));
@@ -24732,6 +25043,7 @@ fn dispatch_lp_ctrl_item(
                 && let Some(sync_ev) = ControlSyncEvent::from_raw(act, &content)
             {
                 let _ = internal_tx.send(InternalEvent::Ws(
+                    account_gen,
                     ws_gen,
                     Box::new(WsEvent::ControlSync(sync_ev)),
                 ));
@@ -24743,6 +25055,7 @@ fn dispatch_lp_ctrl_item(
                 .unwrap_or(serde_json::Value::Null);
             let ev = GroupEvent::from_raw(self_uid, act, ev_data);
             let _ = internal_tx.send(InternalEvent::Ws(
+                account_gen,
                 ws_gen,
                 Box::new(WsEvent::GroupEvent(ev)),
             ));
@@ -24754,6 +25067,7 @@ fn dispatch_lp_ctrl_item(
                 .unwrap_or(serde_json::Value::Null);
             let ev = FriendEvent::from_raw(self_uid, act, ev_data);
             let _ = internal_tx.send(InternalEvent::Ws(
+                account_gen,
                 ws_gen,
                 Box::new(WsEvent::FriendEvent(ev)),
             ));
@@ -24772,24 +25086,30 @@ fn dispatch_lp_ctrl_item(
             }
             if let Some(ev) = ControlSyncEvent::parse_voip_event(&normalized) {
                 let _ = internal_tx.send(InternalEvent::Ws(
+                    account_gen,
                     ws_gen,
                     Box::new(WsEvent::ControlSync(ev)),
                 ));
             }
             if let Some(ev) = ControlSyncEvent::parse_voip_call_event(&normalized) {
                 let _ = internal_tx.send(InternalEvent::Ws(
+                    account_gen,
                     ws_gen,
                     Box::new(WsEvent::ControlSync(ev)),
                 ));
             }
             let _ = internal_tx.send(InternalEvent::Ws(
+                account_gen,
                 ws_gen,
                 Box::new(WsEvent::ControlSync(ControlSyncEvent::VoipRaw(normalized))),
             ));
         }
         other => {
-            if let Some(ev) = ControlSyncEvent::from_raw(other, &content) {
+            if let Some(ev) = ControlSyncEvent::from_raw(other, &content)
+                .or_else(|| ControlSyncEvent::from_ctrl_action(other, act, &content))
+            {
                 let _ = internal_tx.send(InternalEvent::Ws(
+                    account_gen,
                     ws_gen,
                     Box::new(WsEvent::ControlSync(ev)),
                 ));
@@ -26629,6 +26949,7 @@ async fn handle_authenticated_cmd(
                                     &preview_id,
                                     &display_text,
                                     "Bạn",
+                                    client.uid(),
                                     link_ts,
                                 ),
                                 "update conv preview link",
@@ -27046,6 +27367,7 @@ async fn handle_authenticated_cmd(
                                         &preview_id,
                                         &text,
                                         "Bạn",
+                                        client.uid(),
                                         txt_msg.ts,
                                     ),
                                     "update conv preview text",
@@ -27465,6 +27787,7 @@ async fn handle_authenticated_cmd(
                                         &preview_id,
                                         &text,
                                         "Bạn",
+                                        client.uid(),
                                         txt_msg.ts,
                                     ),
                                     "update conv preview text",
@@ -27660,6 +27983,7 @@ async fn handle_authenticated_cmd(
                                             &preview_id,
                                             "[Video]",
                                             "Bạn",
+                                            client.uid(),
                                             vmsg.ts,
                                         ),
                                         "update conv preview video",
@@ -27737,6 +28061,7 @@ async fn handle_authenticated_cmd(
                                             &preview_id,
                                             &vmsg.content_text,
                                             "Bạn",
+                                            client.uid(),
                                             vmsg.ts,
                                         ),
                                         "update conv preview video fallback",
@@ -28257,6 +28582,7 @@ async fn handle_authenticated_cmd(
                                     &preview_id,
                                     &preview,
                                     "Bạn",
+                                    client.uid(),
                                     now,
                                 ),
                                 "update conv preview e2ee sticker",
@@ -28295,6 +28621,7 @@ async fn handle_authenticated_cmd(
                                     &msg_id,
                                     &preview,
                                     "Bạn",
+                                    client.uid(),
                                     now,
                                 ),
                                 "update conv preview sticker",
@@ -29088,6 +29415,10 @@ async fn handle_authenticated_cmd(
             let e2ee_svc = sess.e2ee.clone();
             let db_clone = db.clone();
             let active_thread = Arc::clone(&sess.active_thread);
+            let open_popout_threads = Arc::clone(&sess.open_popout_threads);
+            let focused_popout = Arc::clone(&sess.focused_popout);
+            let history_tail_cursors = Arc::clone(&sess.history_tail_cursors);
+            let manual_unread_threads = Arc::clone(&sess.manual_unread_threads);
             let cloud_cursors = Arc::clone(&sess.cloud_cursors);
             let user_page_limits = Arc::clone(&sess.user_page_limits);
             let tx_clone = event_tx.clone();
@@ -29147,6 +29478,18 @@ async fn handle_authenticated_cmd(
                         .await;
                         let cursor_key = AppState::thread_map_key(&key.thread_id, key.thread_type);
                         user_page_limits.lock().await.remove(&cursor_key);
+                        history_tail_cursors.lock().await.remove(&key);
+                        if let Ok(mut popouts) = open_popout_threads.lock() {
+                            popouts.remove(&key);
+                        }
+                        if let Ok(mut focused) = focused_popout.lock()
+                            && focused.as_ref() == Some(&key)
+                        {
+                            *focused = None;
+                        }
+                        if let Ok(mut manual) = manual_unread_threads.lock() {
+                            manual.remove(&key);
+                        }
                         let mut active_guard = active_thread.lock().await;
                         if active_guard.as_ref() == Some(&key) {
                             *active_guard = None;
@@ -29156,6 +29499,7 @@ async fn handle_authenticated_cmd(
                         if let Ok(convs) = db_clone.list_conversations() {
                             let _ = tx_clone.send(AppEvent::ConversationsUpdated(convs));
                         }
+                        let _ = tx_clone.send(AppEvent::ConversationDeleted(key.clone()));
                         let _ = tx_clone.send(AppEvent::Toast {
                             text: "Đã xóa hội thoại.".into(),
                             is_error: false,
@@ -30058,6 +30402,7 @@ async fn handle_authenticated_cmd(
                                 &msg_id,
                                 &preview,
                                 "Bạn",
+                                client.uid(),
                                 now,
                             ),
                             "send_contact_card conv preview",
@@ -30345,6 +30690,7 @@ async fn handle_authenticated_cmd(
         }
         UiCommand::LeaveGroup { group_id, silent } => {
             let client = sess.client.clone();
+            let e2ee_svc = sess.e2ee.clone();
             let db_clone = db.clone();
             let cloud_cursors_clone = Arc::clone(&sess.cloud_cursors);
             let active_thread = Arc::clone(&sess.active_thread);
@@ -30358,6 +30704,15 @@ async fn handle_authenticated_cmd(
                             db_clone.delete_conversation(&group_id, thread_type::GROUP),
                             "leave_group delete_conversation",
                         );
+                        log_db_err(
+                            db_clone.delete_e2ee_group_metadata(&group_id),
+                            "leave_group delete_e2ee_group_metadata",
+                        );
+                        log_db_err(
+                            db_clone.delete_e2ee_sender_keys_for_group(&group_id),
+                            "leave_group delete_e2ee_sender_keys",
+                        );
+                        e2ee_svc.clear_group_state(&group_id);
                         clear_cloud_thread_state(
                             &db_clone,
                             &cloud_cursors_clone,
@@ -31226,6 +31581,7 @@ async fn handle_authenticated_cmd(
                                     &pid,
                                     "[GIF]",
                                     "Bạn",
+                                    client.uid(),
                                     now,
                                 ),
                                 "update conv preview e2ee gif",
@@ -31341,6 +31697,7 @@ async fn handle_authenticated_cmd(
                                     &pid,
                                     "[GIF]",
                                     "Bạn",
+                                    client.uid(),
                                     now,
                                 ),
                                 "update conv preview gif",
@@ -33547,6 +33904,7 @@ async fn handle_authenticated_cmd(
         }
         UiCommand::DisperseGroup(group_id) => {
             let client = sess.client.clone();
+            let e2ee_svc = sess.e2ee.clone();
             let db_clone = db.clone();
             let cloud_cursors_clone = Arc::clone(&sess.cloud_cursors);
             let active_thread = Arc::clone(&sess.active_thread);
@@ -33560,6 +33918,15 @@ async fn handle_authenticated_cmd(
                             db_clone.delete_conversation(&group_id, thread_type::GROUP),
                             "disperse delete_conversation",
                         );
+                        log_db_err(
+                            db_clone.delete_e2ee_group_metadata(&group_id),
+                            "disperse delete_e2ee_group_metadata",
+                        );
+                        log_db_err(
+                            db_clone.delete_e2ee_sender_keys_for_group(&group_id),
+                            "disperse delete_e2ee_sender_keys",
+                        );
+                        e2ee_svc.clear_group_state(&group_id);
                         clear_cloud_thread_state(
                             &db_clone,
                             &cloud_cursors_clone,
@@ -35069,6 +35436,7 @@ async fn handle_authenticated_cmd(
                                         &pid,
                                         &text,
                                         "Bạn",
+                                        client.uid(),
                                         now,
                                     ),
                                     "quick e2ee text preview",
@@ -35148,6 +35516,7 @@ async fn handle_authenticated_cmd(
                                         &pid,
                                         &preview,
                                         "Bạn",
+                                        client.uid(),
                                         item_ts,
                                     ),
                                     "quick e2ee media preview",
@@ -35322,6 +35691,7 @@ async fn handle_authenticated_cmd(
                                                 &pid,
                                                 &caption,
                                                 "Bạn",
+                                                client.uid(),
                                                 now,
                                             ),
                                             "quick message text preview",
@@ -35456,6 +35826,7 @@ async fn handle_authenticated_cmd(
                                     &pid,
                                     &text,
                                     "Bạn",
+                                    client.uid(),
                                     now,
                                 ),
                                 "quick message preview",
@@ -35903,10 +36274,11 @@ async fn handle_authenticated_cmd(
             let ctx_clone = egui_ctx.clone();
             tokio::spawn(async move {
                 if let Ok(items) = client.get_block_sharing_convers().await {
-                    let blocked: HashSet<String> = items
+                    let blocked: HashSet<ThreadKey> = items
                         .into_iter()
-                        .filter(|it| !it.thread_id.trim().is_empty())
-                        .map(|it| it.thread_id)
+                        .filter_map(|it| {
+                            block_sharing_item_to_thread_key(&it.thread_id, it.is_group)
+                        })
                         .collect();
                     let _ = tx_clone.send(AppEvent::BlockSharingThreadsLoaded(blocked));
                     ctx_clone.request_repaint();
@@ -35923,10 +36295,7 @@ async fn handle_authenticated_cmd(
                     .await
                 {
                     Ok(_) => {
-                        let _ = tx_clone.send(AppEvent::BlockSharingUpdated {
-                            thread_id: thread.thread_id,
-                            blocked,
-                        });
+                        let _ = tx_clone.send(AppEvent::BlockSharingUpdated { thread, blocked });
                         let _ = tx_clone.send(AppEvent::Toast {
                             text: if blocked {
                                 "Đã bật chặn chuyển tiếp nội dung.".into()
@@ -37274,6 +37643,7 @@ async fn handle_authenticated_cmd(
                                     &pid,
                                     &text,
                                     "Bạn",
+                                    client.uid(),
                                     now,
                                 ),
                                 "broadcast preview",
@@ -37929,6 +38299,7 @@ async fn handle_authenticated_cmd(
                                 &pid,
                                 "[Sticker]",
                                 "Bạn",
+                                client.uid(),
                                 now,
                             ),
                             "send custom sticker preview",
@@ -38067,6 +38438,7 @@ async fn handle_authenticated_cmd(
                                 &pid,
                                 &text,
                                 "Bạn",
+                                client.uid(),
                                 now,
                             ),
                             "toast quick reply preview",
@@ -38309,6 +38681,7 @@ async fn handle_authenticated_cmd(
                                 &pid,
                                 &preview,
                                 "Bạn",
+                                client.uid(),
                                 now,
                             ),
                             "send_bank_card preview",
@@ -38489,6 +38862,7 @@ async fn handle_authenticated_cmd(
                                     &pid,
                                     "[Vị trí]",
                                     "Bạn",
+                                    client.uid(),
                                     now,
                                 ),
                                 "forward_location preview",
@@ -38745,6 +39119,7 @@ async fn handle_authenticated_cmd(
                                     &pid,
                                     &preview,
                                     "Bạn",
+                                    client.uid(),
                                     now,
                                 ),
                                 "confirm e2ee text draft preview",
@@ -39758,6 +40133,7 @@ async fn handle_authenticated_cmd(
                                     &confirmed_id,
                                     &msg.content_text,
                                     "Bạn",
+                                    &self_uid,
                                     now,
                                 ),
                                 "forward e2ee quote preview",
@@ -39852,6 +40228,7 @@ async fn handle_authenticated_cmd(
                                         &confirmed_id,
                                         &msg.content_text,
                                         "Bạn",
+                                        &self_uid,
                                         now,
                                     ),
                                     "forward quote preview",
@@ -39974,6 +40351,7 @@ async fn handle_authenticated_cmd(
                                     &sent_id,
                                     &comment_trimmed,
                                     "Bạn",
+                                    &self_uid,
                                     now,
                                 ),
                                 "forward quote comment preview",
@@ -42111,6 +42489,7 @@ async fn send_e2ee_message_flow(
                         &preview_id,
                         &display_text,
                         "Bạn",
+                        client.uid(),
                         now,
                     ),
                     "update conv preview e2ee link",
@@ -42220,6 +42599,7 @@ async fn send_e2ee_message_flow(
                         &preview_id,
                         &effective_text,
                         "Bạn",
+                        client.uid(),
                         now,
                     ),
                     "update conv preview e2ee text",
@@ -42473,6 +42853,7 @@ async fn send_e2ee_message_flow(
                                 &preview_id,
                                 "[Video]",
                                 "Bạn",
+                                client.uid(),
                                 now,
                             ),
                             "update conv preview e2ee video",
@@ -42669,6 +43050,7 @@ async fn send_e2ee_message_flow(
                         &preview_id,
                         &final_preview,
                         "Bạn",
+                        client.uid(),
                         now,
                     ),
                     "update conv preview e2ee att",
@@ -43450,6 +43832,7 @@ async fn execute_forward_messages(
                             &confirmed_id,
                             &src_msg.content_text,
                             "Bạn",
+                            &self_uid,
                             now,
                         ),
                         "forward e2ee message preview",
@@ -43550,6 +43933,7 @@ async fn execute_forward_messages(
                                 &confirmed_id,
                                 &src_msg.content_text,
                                 "Bạn",
+                                &self_uid,
                                 now,
                             ),
                             "forward message preview",
@@ -43663,6 +44047,7 @@ async fn execute_forward_messages(
                         &sent_id,
                         &comment_trimmed,
                         "Bạn",
+                        &self_uid,
                         now,
                     ),
                     "forward comment preview",
@@ -45241,6 +45626,7 @@ async fn retry_failed_db_message(
                     &preview_id,
                     &target.content_text,
                     "Bạn",
+                    client.uid(),
                     target.ts,
                 ),
                 "retry update conv preview",
@@ -45557,169 +45943,221 @@ async fn update_conv_from_msg(
     let ttype = msg.thread_type.as_i32();
     let preview = message_preview(msg);
     let now = Utc::now().timestamp_millis();
+    let msg_ts = normalize_epoch_ms(msg.ts);
+    let effective_msg_id = if !msg.msg_id.is_empty() && msg.msg_id != "0" {
+        msg.msg_id.as_str()
+    } else {
+        msg.cli_msg_id.as_str()
+    };
     let final_sender = if msg.uid_from == client.uid() || msg.is_self {
         "Bạn".to_string()
     } else {
         sender_name
     };
+    let is_raw_e2ee_placeholder = matches!(msg.msg_type.as_str(), "chat.e2ee" | "group.e2ee");
 
     let send2me = effective_send2me_id(client, db);
     let is_cloud = !send2me.is_empty()
         && msg.thread_type == ThreadType::User
         && msg.thread_id == send2me;
 
-    if let Ok(Some(mut existing)) = db.get_conversation(&msg.thread_id, ttype) {
-        if existing.last_msg_id.is_empty() || msg.ts >= existing.last_msg_ts {
-            existing.last_msg_id = msg.msg_id.clone();
-            existing.last_msg_preview = preview;
-            existing.last_msg_sender = final_sender;
-            existing.last_msg_sender_uid = msg.uid_from.clone();
-            existing.last_msg_ts = msg.ts;
-        }
-        if msg.thread_type == ThreadType::Group {
-            if existing.avatar.is_empty()
-                && let Some(avt) = db
-                    .get_group(&msg.thread_id)
-                    .ok()
-                    .flatten()
-                    .map(|g| g.avatar)
-                    .filter(|u| is_usable_avatar_url(u))
-            {
-                existing.avatar = avt;
+    let mut existing_opt = db.get_conversation(&msg.thread_id, ttype).ok().flatten();
+    if existing_opt.is_none() {
+        let db_user_for_new = if msg.thread_type == ThreadType::User && !is_cloud {
+            db.get_user(&msg.thread_id).ok().flatten()
+        } else {
+            None
+        };
+        let (mut title, mut avatar) = if msg.thread_type == ThreadType::Group {
+            db.get_group(&msg.thread_id)
+                .ok()
+                .flatten()
+                .map(|g| (g.name, g.avatar))
+                .unwrap_or_else(|| (format!("Nhóm {}", msg.thread_id), String::new()))
+        } else if let Some(ref u) = db_user_for_new {
+            let name = if !u.alias.trim().is_empty() {
+                u.alias.clone()
+            } else {
+                u.display_name.clone()
+            };
+            (name, u.avatar.clone())
+        } else if !msg.is_self && !msg.d_name.trim().is_empty() {
+            (msg.d_name.clone(), String::new())
+        } else {
+            (String::new(), String::new())
+        };
+
+        if !is_cloud
+            && msg.thread_type == ThreadType::User
+            && msg.thread_id != client.uid()
+            && (db_user_for_new.is_none()
+                || title.trim().is_empty()
+                || !is_usable_avatar_url(&avatar))
+            && let Ok(info) = client
+                .get_user_info(&[msg.thread_id.as_str()], AvatarSize::Small)
+                .await
+            && let Some(u) = info.find_profile(&msg.thread_id)
+        {
+            let mut du = proto_user_to_db(u, false, now);
+            if du.uid.trim().is_empty() {
+                du.uid = msg.thread_id.clone();
             }
-        } else if !is_cloud && msg.thread_id != client.uid() {
-            let db_user = db.get_user(&msg.thread_id).ok().flatten();
-            let title_looks_wrong = existing.title.trim().is_empty()
-                || existing.title.trim() == msg.thread_id
-                || (msg.is_self
-                    && !msg.d_name.trim().is_empty()
-                    && existing.title.trim() == msg.d_name.trim()
-                    && db_user.is_none());
-            if let Some(ref u) = db_user {
-                if !is_usable_avatar_url(&existing.avatar) && is_usable_avatar_url(&u.avatar) {
-                    existing.avatar = u.avatar.clone();
-                }
-                if title_looks_wrong && !u.display_name.trim().is_empty() {
-                    existing.title = if !u.alias.trim().is_empty() {
-                        u.alias.clone()
-                    } else {
-                        u.display_name.clone()
-                    };
-                }
+            if !du.display_name.trim().is_empty() {
+                title = du.display_name.clone();
             }
-            if (db_user.is_none() || !is_usable_avatar_url(&existing.avatar) || title_looks_wrong)
-                && let Ok(info) = client
-                    .get_user_info(&[msg.thread_id.as_str()], AvatarSize::Small)
-                    .await
-                && let Some(u) = info.find_profile(&msg.thread_id)
-            {
-                let mut du = proto_user_to_db(u, false, now);
-                if du.uid.trim().is_empty() {
-                    du.uid = msg.thread_id.clone();
-                }
-                if !du.display_name.trim().is_empty() {
-                    existing.title = du.display_name.clone();
-                }
-                if is_usable_avatar_url(&du.avatar) {
-                    existing.avatar = du.avatar.clone();
-                }
-                let mut batch = vec![du];
-                preserve_higher_res_avatars(db, &mut batch);
-                log_db_err(
-                    db.upsert_users_preserve_friendship(&batch),
-                    "update_conv_from_msg existing upsert user",
-                );
+            if is_usable_avatar_url(&du.avatar) {
+                avatar = du.avatar.clone();
             }
+            let mut batch = vec![du];
+            preserve_higher_res_avatars(db, &mut batch);
+            log_db_err(
+                db.upsert_users_preserve_friendship(&batch),
+                "update_conv_from_msg upsert user",
+            );
         }
-        if increment_unread {
-            existing.unread_count += 1;
+
+        if is_cloud {
+            title = "Cloud của tôi".to_string();
+        } else if title.is_empty() {
+            title = msg.thread_id.clone();
         }
-        existing.updated_at = now;
-        log_db_err(db.upsert_conversation(&existing), "update_conv_from_msg existing");
-        return;
+
+        let inserted = db
+            .upsert_conversation_if_missing(&DbConversation {
+                thread_id: msg.thread_id.clone(),
+                thread_type: ttype,
+                title,
+                avatar,
+                last_msg_id: effective_msg_id.to_string(),
+                last_msg_preview: preview.clone(),
+                last_msg_sender: final_sender.clone(),
+                last_msg_sender_uid: msg.uid_from.clone(),
+                last_msg_ts: msg_ts,
+                unread_count: i32::from(increment_unread),
+                unread_mentions: 0,
+                is_pinned: is_cloud,
+                is_muted: false,
+                is_cloud,
+                is_hidden: false,
+                is_archived: false,
+                auto_delete_ttl: 0,
+                labels_json: "[]".to_string(),
+                updated_at: now,
+            })
+            .unwrap_or(false);
+        if inserted {
+            return;
+        }
+        existing_opt = db.get_conversation(&msg.thread_id, ttype).ok().flatten();
     }
 
-    let db_user_for_new = if msg.thread_type == ThreadType::User && !is_cloud {
-        db.get_user(&msg.thread_id).ok().flatten()
-    } else {
-        None
-    };
-    let (mut title, mut avatar) = if msg.thread_type == ThreadType::Group {
-        db.get_group(&msg.thread_id)
-            .ok()
-            .flatten()
-            .map(|g| (g.name, g.avatar))
-            .unwrap_or_else(|| (format!("Nhóm {}", msg.thread_id), String::new()))
-    } else if let Some(ref u) = db_user_for_new {
-        let name = if !u.alias.trim().is_empty() {
-            u.alias.clone()
-        } else {
-            u.display_name.clone()
-        };
-        (name, u.avatar.clone())
-    } else if !msg.is_self && !msg.d_name.trim().is_empty() {
-        (msg.d_name.clone(), String::new())
-    } else {
-        (String::new(), String::new())
+    let Some(existing) = existing_opt else {
+        return;
     };
 
-    if !is_cloud
-        && msg.thread_type == ThreadType::User
-        && msg.thread_id != client.uid()
-        && (db_user_for_new.is_none() || title.trim().is_empty() || !is_usable_avatar_url(&avatar))
-        && let Ok(info) = client
-            .get_user_info(&[msg.thread_id.as_str()], AvatarSize::Small)
-            .await
-        && let Some(u) = info.find_profile(&msg.thread_id)
-    {
-        let mut du = proto_user_to_db(u, false, now);
-        if du.uid.trim().is_empty() {
-            du.uid = msg.thread_id.clone();
+    let mut next_title = String::new();
+    let mut next_avatar = String::new();
+    if msg.thread_type == ThreadType::Group {
+        if existing.avatar.is_empty()
+            && let Some(avt) = db
+                .get_group(&msg.thread_id)
+                .ok()
+                .flatten()
+                .map(|g| g.avatar)
+                .filter(|u| is_usable_avatar_url(u))
+        {
+            next_avatar = avt;
         }
-        if !du.display_name.trim().is_empty() {
-            title = du.display_name.clone();
+    } else if !is_cloud && msg.thread_id != client.uid() {
+        let db_user = db.get_user(&msg.thread_id).ok().flatten();
+        let title_looks_wrong = existing.title.trim().is_empty()
+            || existing.title.trim() == msg.thread_id
+            || (msg.is_self
+                && !msg.d_name.trim().is_empty()
+                && existing.title.trim() == msg.d_name.trim()
+                && db_user.is_none());
+        if let Some(ref u) = db_user {
+            if !is_usable_avatar_url(&existing.avatar) && is_usable_avatar_url(&u.avatar) {
+                next_avatar = u.avatar.clone();
+            }
+            if title_looks_wrong && !u.display_name.trim().is_empty() {
+                next_title = if !u.alias.trim().is_empty() {
+                    u.alias.clone()
+                } else {
+                    u.display_name.clone()
+                };
+            }
         }
-        if is_usable_avatar_url(&du.avatar) {
-            avatar = du.avatar.clone();
+        let need_fetch = db_user.is_none()
+            || (!is_usable_avatar_url(&existing.avatar) && !is_usable_avatar_url(&next_avatar))
+            || (title_looks_wrong && next_title.trim().is_empty());
+        if need_fetch
+            && let Ok(info) = client
+                .get_user_info(&[msg.thread_id.as_str()], AvatarSize::Small)
+                .await
+            && let Some(u) = info.find_profile(&msg.thread_id)
+        {
+            let mut du = proto_user_to_db(u, false, now);
+            if du.uid.trim().is_empty() {
+                du.uid = msg.thread_id.clone();
+            }
+            if !du.display_name.trim().is_empty() {
+                next_title = du.display_name.clone();
+            }
+            if is_usable_avatar_url(&du.avatar) {
+                next_avatar = du.avatar.clone();
+            }
+            let mut batch = vec![du];
+            preserve_higher_res_avatars(db, &mut batch);
+            log_db_err(
+                db.upsert_users_preserve_friendship(&batch),
+                "update_conv_from_msg existing upsert user",
+            );
         }
-        let mut batch = vec![du];
-        preserve_higher_res_avatars(db, &mut batch);
+    }
+
+    if !next_title.is_empty() || !next_avatar.is_empty() {
         log_db_err(
-            db.upsert_users_preserve_friendship(&batch),
-            "update_conv_from_msg upsert user",
+            db.update_conversation_title_avatar_if_exists(
+                &msg.thread_id,
+                ttype,
+                &next_title,
+                &next_avatar,
+                now,
+            ),
+            "update_conv_from_msg existing title/avatar",
         );
     }
 
-    if is_cloud {
-        title = "Cloud của tôi".to_string();
-    } else if title.is_empty() {
-        title = msg.thread_id.clone();
+    let skip_placeholder_preview = is_raw_e2ee_placeholder
+        && (db
+            .get_message(&msg.thread_id, ttype, &msg.msg_id, &msg.cli_msg_id)
+            .ok()
+            .flatten()
+            .is_some_and(|row| !matches!(row.msg_type.as_str(), "chat.e2ee" | "group.e2ee"))
+            || (!existing.last_msg_preview.trim().is_empty()
+                && existing.last_msg_preview.trim() != "[Tin nhắn mã hóa đầu cuối]"
+                && normalize_epoch_ms(existing.last_msg_ts) >= msg_ts));
+    if !skip_placeholder_preview {
+        log_db_err(
+            db.update_conversation_preview_if_newer(
+                &msg.thread_id,
+                ttype,
+                effective_msg_id,
+                &preview,
+                &final_sender,
+                &msg.uid_from,
+                msg_ts,
+            ),
+            "update_conv_from_msg existing preview",
+        );
     }
-
-    log_db_err(
-        db.upsert_conversation(&DbConversation {
-            thread_id: msg.thread_id.clone(),
-            thread_type: ttype,
-            title,
-            avatar,
-            last_msg_id: msg.msg_id.clone(),
-            last_msg_preview: preview,
-            last_msg_sender: final_sender,
-            last_msg_sender_uid: msg.uid_from.clone(),
-            last_msg_ts: msg.ts,
-            unread_count: i32::from(increment_unread),
-            unread_mentions: 0,
-            is_pinned: is_cloud,
-            is_muted: false,
-            is_cloud,
-            is_hidden: false,
-            is_archived: false,
-            auto_delete_ttl: 0,
-            labels_json: "[]".to_string(),
-            updated_at: now,
-        }),
-        "update_conv_from_msg new",
-    );
+    if increment_unread {
+        log_db_err(
+            db.increment_unread(&msg.thread_id, ttype),
+            "update_conv_from_msg existing increment_unread",
+        );
+    }
 }
 
 fn ensure_group_conversation(db: &ZaloDb, grp: &DbGroup, now: i64) {
@@ -47406,6 +47844,7 @@ fn confirm_simple_sent_message(
             &preview_id,
             text,
             "Bạn",
+            client.uid(),
             now,
         ),
         "update conv preview simple sent",
@@ -47535,6 +47974,7 @@ async fn process_due_scheduled_messages_pass(
                                 &pid,
                                 &item.text,
                                 "Bạn",
+                                client.uid(),
                                 now,
                             ),
                             "scheduled e2ee text preview",
@@ -47621,6 +48061,7 @@ async fn process_due_scheduled_messages_pass(
                                             &pid,
                                             "[Video]",
                                             "Bạn",
+                                            client.uid(),
                                             now,
                                         ),
                                         "scheduled e2ee video preview",
@@ -47700,6 +48141,7 @@ async fn process_due_scheduled_messages_pass(
                                             &pid,
                                             &preview,
                                             "Bạn",
+                                            client.uid(),
                                             now,
                                         ),
                                         "scheduled e2ee att preview",
@@ -47934,6 +48376,7 @@ async fn process_due_scheduled_messages_pass(
                                         &pid,
                                         "[Video]",
                                         "Bạn",
+                                        client.uid(),
                                         now,
                                     ),
                                     "scheduled video preview",
@@ -48187,7 +48630,7 @@ async fn refresh_pinned_topics_versioned(
     thread: &ThreadKey,
 ) {
     let map_key = AppState::thread_map_key(&thread.thread_id, thread.thread_type);
-    let known_ver = if let Some(bv) = board_versions {
+    let mut known_ver = if let Some(bv) = board_versions {
         bv.lock().await.get(&map_key).copied().unwrap_or(0)
     } else {
         db.load_board_versions()
@@ -48195,6 +48638,17 @@ async fn refresh_pinned_topics_versioned(
             .and_then(|m| m.get(&map_key).copied())
             .unwrap_or(0)
     };
+    if known_ver > 0 {
+        let has_cached_entry = db
+            .load_pinned_topics_json()
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<HashMap<String, Vec<PinnedTopicItem>>>(&raw).ok())
+            .is_some_and(|map| map.contains_key(&map_key));
+        if !has_cached_entry {
+            known_ver = 0;
+        }
+    }
     match client
         .get_pinned_topics_with_version(&thread.thread_id, thread.thread_type, known_ver)
         .await
@@ -50032,6 +50486,63 @@ mod tests {
             lookup_group_link_error_text(&api_err(228, "expired")),
             "Link tham gia đã hết hạn."
         );
+        assert_eq!(
+            classify_join_group_link_error(&api_err(252, "waiting"), false),
+            JoinGroupLinkErrorOutcome::PendingApproval(
+                "Bạn đã gửi yêu cầu và đang nằm trong danh sách chờ duyệt của nhóm.".into()
+            )
+        );
+        assert_eq!(
+            classify_join_group_link_error(&api_err(248, "waiting"), true),
+            JoinGroupLinkErrorOutcome::PendingApproval(
+                "Yêu cầu của bạn đã được gửi đến trưởng/phó cộng đồng chờ xét duyệt.".into()
+            )
+        );
+        assert_eq!(
+            classify_join_group_link_error(&api_err(183, "limit"), false),
+            JoinGroupLinkErrorOutcome::Failed(
+                "Nhóm đã đạt giới hạn thành viên. Trưởng nhóm cần nâng cấp lên cộng đồng để mở rộng quy mô."
+                    .into()
+            )
+        );
+        assert_eq!(
+            classify_join_group_link_error(&api_err(271, "verify"), true),
+            JoinGroupLinkErrorOutcome::Failed(
+                "Trưởng cộng đồng cần định danh tài khoản để bạn có thể tham gia cộng đồng này."
+                    .into()
+            )
+        );
+        assert_eq!(
+            classify_join_group_link_error(&api_err(246, "disabled"), false),
+            JoinGroupLinkErrorOutcome::Failed(
+                "Link tham gia nhóm hiện không khả dụng hoặc đã bị tắt.".into()
+            )
+        );
+        assert_eq!(
+            classify_join_group_link_error(&api_err(161, "missing"), true),
+            JoinGroupLinkErrorOutcome::Failed("Cộng đồng không tồn tại.".into())
+        );
+    }
+
+    #[test]
+    fn block_sharing_item_to_thread_key_separates_group_and_user_namespaces() {
+        assert_eq!(
+            block_sharing_item_to_thread_key("g12345", false),
+            Some(ThreadKey::group("12345".to_string()))
+        );
+        assert_eq!(
+            block_sharing_item_to_thread_key("12345", true),
+            Some(ThreadKey::group("12345".to_string()))
+        );
+        assert_eq!(
+            block_sharing_item_to_thread_key("12345", false),
+            Some(ThreadKey::user("12345".to_string()))
+        );
+        assert_eq!(block_sharing_item_to_thread_key("   ", false), None);
+        assert!(is_voip_terminal_action("hangup"));
+        assert!(is_voip_terminal_action("finished"));
+        assert!(is_voip_terminal_action("bye"));
+        assert!(is_voip_terminal_action("group_hangup"));
     }
 
     #[test]

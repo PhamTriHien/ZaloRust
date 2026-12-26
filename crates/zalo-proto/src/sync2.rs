@@ -41,8 +41,10 @@ pub const SYNC2_DELETE_REASON_USER_CANCEL: u8 = 0;
 pub const SYNC2_DELETE_REASON_SYNC_SUCCESS: u8 = 1;
 /// Sync v2 delete-session reason: terminated due to error (`reason = 2`).
 pub const SYNC2_DELETE_REASON_ERROR: u8 = 2;
-/// Sync v2 delete-session reason: superseded/outdated (`reason = 3`).
-pub const SYNC2_DELETE_REASON_OUTDATED: u8 = 3;
+/// Sync v2 delete-session reason: timed out (`reason = 3`; Android `zmq.java` maps `3` to `TIMEOUT`).
+pub const SYNC2_DELETE_REASON_TIMEOUT: u8 = 3;
+/// Sync v2 delete-session reason: superseded/outdated (`reason = 3`; alias of [`SYNC2_DELETE_REASON_TIMEOUT`]).
+pub const SYNC2_DELETE_REASON_OUTDATED: u8 = SYNC2_DELETE_REASON_TIMEOUT;
 /// Maximum allowed decompressed Zstd chunk size (64 MiB).
 pub const SYNC2_MAX_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 
@@ -1038,9 +1040,17 @@ fn read_len_delimited<'a>(data: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
 
 fn read_string(data: &[u8], pos: &mut usize) -> Result<String> {
     let bytes = read_len_delimited(data, pos)?;
-    std::str::from_utf8(bytes)
-        .map(str::to_owned)
-        .map_err(|e| ZaloError::Crypto(format!("Invalid UTF-8 in Sync2 protobuf string: {e}")))
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Ok(s.to_owned()),
+        Err(err) => {
+            tracing::debug!(
+                valid_up_to = err.valid_up_to(),
+                len = bytes.len(),
+                "Sync2 protobuf string contains invalid UTF-8; decoding lossily"
+            );
+            Ok(String::from_utf8_lossy(bytes).into_owned())
+        }
+    }
 }
 
 fn read_i32_varint(data: &[u8], pos: &mut usize) -> Result<i32> {
@@ -1526,5 +1536,16 @@ mod tests {
             split_sync2_batch_frames(&truncated_second_frame),
             vec![truncated_second_frame.as_slice()]
         );
+    }
+
+    #[test]
+    fn read_string_decodes_invalid_utf8_lossily() {
+        let raw = [0x06u8, b'h', b'i', 0xFF, 0xFE, b'!', b'?'];
+        let mut pos = 0;
+        let decoded = read_string(&raw, &mut pos).unwrap();
+        assert_eq!(pos, raw.len());
+        assert_eq!(decoded, "hi\u{FFFD}\u{FFFD}!?");
+        assert_eq!(SYNC2_DELETE_REASON_TIMEOUT, 3);
+        assert_eq!(SYNC2_DELETE_REASON_OUTDATED, SYNC2_DELETE_REASON_TIMEOUT);
     }
 }

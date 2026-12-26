@@ -601,16 +601,12 @@ impl MobileSyncCoordinator {
             );
             if batch_err != 0 {
                 let has_scopes = payload.get("scopes").is_some();
-                let is_non_fatal_batch_error = (batch_err == 502 || batch_err == 601)
-                    && (batch_index.is_some() || has_scopes)
-                    && {
-                        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.active.as_ref().is_some_and(|active| {
-                            sync_id_matches(&active.sync_id, &resolved_sync_id)
-                                && active.stage == SyncStage::Message
-                                && active.has_received_metadata
-                        })
-                    };
+                let is_non_fatal_batch_error = self.is_non_fatal_stage2_batch_error(
+                    &resolved_sync_id,
+                    batch_err,
+                    batch_index,
+                    has_scopes,
+                );
                 if is_non_fatal_batch_error {
                     tracing::warn!(
                         sync_id = %resolved_sync_id,
@@ -1040,6 +1036,24 @@ impl MobileSyncCoordinator {
         Ok(())
     }
 
+    fn is_non_fatal_stage2_batch_error(
+        &self,
+        sync_id: &str,
+        err: i64,
+        batch_index: Option<usize>,
+        has_scopes: bool,
+    ) -> bool {
+        (err == 502 || err == 601)
+            && (batch_index.is_some() || has_scopes)
+            && {
+                let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.active.as_ref().is_some_and(|active| {
+                    sync_id_matches(&active.sync_id, sync_id)
+                        && active.stage == SyncStage::Message
+                })
+            }
+    }
+
     async fn handle_transfer_error(
         &self,
         sync_id: &str,
@@ -1052,6 +1066,42 @@ impl MobileSyncCoordinator {
         );
         let code = pick_json_i64(payload, &["errorCode", "error_code", "err", "status"])
             .unwrap_or(i64::from(status));
+        let batch_index = pick_json_usize(payload, &["idx", "batchIndex", "batch_index"]);
+        let has_scopes = payload.get("scopes").is_some();
+        if self.is_non_fatal_stage2_batch_error(sync_id, code, batch_index, has_scopes) {
+            let explicit_is_last = pick_json_bool(
+                payload,
+                &["isLast", "is_last", "isEnd", "is_end", "isFinal", "is_final"],
+            );
+            let batch_total = pick_json_usize(
+                payload,
+                &[
+                    "totalBatch",
+                    "total_batch",
+                    "totalBatches",
+                    "total_batches",
+                    "total",
+                    "batchCount",
+                    "batch_count",
+                ],
+            );
+            tracing::warn!(
+                sync_id = %sync_id,
+                code = code,
+                idx = ?batch_index,
+                has_scopes,
+                is_last = ?explicit_is_last,
+                "Ignoring non-fatal per-batch sync2 transfer_error"
+            );
+            return self
+                .record_empty_or_skipped_batch(
+                    sync_id,
+                    batch_index,
+                    explicit_is_last.unwrap_or(false),
+                    batch_total,
+                )
+                .await;
+        }
         tracing::warn!(
             sync_id = %sync_id,
             status = status,
@@ -1466,57 +1516,58 @@ impl MobileSyncCoordinator {
                         }
                     };
                     let frames = split_sync2_batch_frames(&bytes);
-                    if frames.is_empty() {
+                    let Some((first_frame, data_frames)) = frames.split_first() else {
                         tracing::warn!(sync_id = %sid, "Downloaded empty sync2 metadata batch");
                         let msg = sanitize_sync_error(&anyhow!("Empty sync2 metadata payload"));
                         self.fail_session_if_current(sync_gen, &sid, None, msg.clone());
                         return Err(anyhow!(msg));
-                    }
-
-                    let mut meta_hints = MetadataHints {
-                        total_batches: None,
-                        total_conversations: None,
                     };
-                    let mut last_session: Option<Sync2Session> = None;
-                    let mut plaintexts: Vec<Vec<u8>> = Vec::new();
-                    for (frame_idx, frame) in frames.iter().enumerate() {
-                        let meta = match decrypt_metadata_chunk(frame, &ik, &ek) {
-                            Ok(m) => m,
+
+                    let frame_count = frames.len();
+                    let meta = match decrypt_metadata_chunk(first_frame, &ik, &ek) {
+                        Ok(m) => m,
+                        Err(err) => {
+                            tracing::warn!(
+                                sync_id = %sid,
+                                raw_len = bytes.len(),
+                                frame_idx = 0usize,
+                                frame_count,
+                                error = %err,
+                                "Failed to decrypt sync2 metadata chunk"
+                            );
+                            let msg = sanitize_sync_error(&err.into());
+                            self.fail_session_if_current(sync_gen, &sid, None, msg.clone());
+                            return Err(anyhow!(msg));
+                        }
+                    };
+                    let meta_hints = parse_metadata_plaintext_hints(&meta.plaintext);
+                    let last_session = meta.session;
+                    let mut plaintexts: Vec<(usize, Vec<u8>)> = Vec::with_capacity(frame_count);
+                    if !meta.plaintext.is_empty() {
+                        plaintexts.push((0, meta.plaintext));
+                    }
+                    for (offset, frame) in data_frames.iter().enumerate() {
+                        let frame_idx = offset + 1;
+                        let pt = match decrypt_message_chunk(frame, &last_session) {
+                            Ok(p) => p,
                             Err(err) => {
                                 tracing::warn!(
                                     sync_id = %sid,
                                     raw_len = bytes.len(),
                                     frame_idx,
-                                    frame_count = frames.len(),
+                                    frame_count,
                                     error = %err,
-                                    "Failed to decrypt sync2 metadata chunk"
+                                    "Failed to decrypt sync2 embedded data frame in metadata batch"
                                 );
                                 let msg = sanitize_sync_error(&err.into());
                                 self.fail_session_if_current(sync_gen, &sid, None, msg.clone());
                                 return Err(anyhow!(msg));
                             }
                         };
-                        let hints = parse_metadata_plaintext_hints(&meta.plaintext);
-                        meta_hints.total_batches = match (meta_hints.total_batches, hints.total_batches) {
-                            (Some(a), Some(b)) => Some(a.max(b)),
-                            (a, b) => a.or(b),
-                        };
-                        meta_hints.total_conversations =
-                            match (meta_hints.total_conversations, hints.total_conversations) {
-                                (Some(a), Some(b)) => Some(a.max(b)),
-                                (a, b) => a.or(b),
-                            };
-                        last_session = Some(meta.session);
-                        if !meta.plaintext.is_empty() {
-                            plaintexts.push(meta.plaintext);
+                        if !pt.is_empty() {
+                            plaintexts.push((frame_idx, pt));
                         }
                     }
-                    let Some(last_session) = last_session else {
-                        tracing::warn!(sync_id = %sid, "Downloaded empty sync2 metadata batch");
-                        let msg = sanitize_sync_error(&anyhow!("Empty sync2 metadata payload"));
-                        self.fail_session_if_current(sync_gen, &sid, None, msg.clone());
-                        return Err(anyhow!(msg));
-                    };
 
                     let (drained, next_stage, session_ref, progress) = {
                         let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1584,46 +1635,113 @@ impl MobileSyncCoordinator {
                     };
                     self.emit_progress(progress);
 
-                    for pt in plaintexts {
-                        if looks_like_zstd_frame(&pt)
-                            && let Ok(decompressed) =
-                                decompress_zstd(&pt, SYNC2_MAX_DECOMPRESSED_BYTES)
-                            && !decompressed.is_empty()
-                            && serde_json::from_slice::<serde_json::Value>(&decompressed).is_err()
+                    let mut batch0_conversations = Vec::new();
+                    let mut batch0_partitions = Vec::new();
+                    for (frame_idx, pt) in plaintexts {
+                        if serde_json::from_slice::<serde_json::Value>(&pt).is_ok() {
+                            continue;
+                        }
+                        if frame_idx == 0 && !looks_like_zstd_frame(&pt) {
+                            continue;
+                        }
+                        let decompressed = match decompress_zstd(&pt, SYNC2_MAX_DECOMPRESSED_BYTES) {
+                            Ok(d) => d,
+                            Err(err) => {
+                                tracing::warn!(
+                                    sync_id = %sid,
+                                    raw_len = bytes.len(),
+                                    frame_idx,
+                                    frame_count,
+                                    error = %err,
+                                    "Failed to decompress sync2 metadata batch frame"
+                                );
+                                let msg = sanitize_sync_error(&err.into());
+                                self.fail_session_if_current(sync_gen, &sid, None, msg.clone());
+                                return Err(anyhow!(msg));
+                            }
+                        };
+                        if decompressed.is_empty()
+                            || serde_json::from_slice::<serde_json::Value>(&decompressed).is_ok()
                         {
-                            match next_stage {
-                                SyncStage::Conversation => {
-                                    if let Ok(chunk) = decode_conversation_chunk(&decompressed)
-                                        && !chunk.conversations.is_empty()
-                                    {
-                                        self.import_conversation_chunk(
+                            continue;
+                        }
+                        match next_stage {
+                            SyncStage::Conversation => {
+                                let mut chunk = match decode_conversation_chunk(&decompressed) {
+                                    Ok(c) => c,
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            sync_id = %sid,
+                                            raw_len = bytes.len(),
+                                            frame_idx,
+                                            frame_count,
+                                            error = %err,
+                                            "Failed to decode sync2 conversation chunk in metadata batch"
+                                        );
+                                        let msg = sanitize_sync_error(&err.into());
+                                        self.fail_session_if_current(
                                             sync_gen,
                                             &sid,
-                                            chunk.conversations,
                                             None,
-                                            false,
-                                            false,
-                                        )
-                                        .await?;
+                                            msg.clone(),
+                                        );
+                                        return Err(anyhow!(msg));
                                     }
-                                }
-                                SyncStage::Message | SyncStage::SingleThread => {
-                                    if let Ok(chunk) = decode_message_chunk(&decompressed)
-                                        && !chunk.partitions.is_empty()
-                                    {
-                                        self.import_message_chunk(
+                                };
+                                batch0_conversations.append(&mut chunk.conversations);
+                            }
+                            SyncStage::Message | SyncStage::SingleThread => {
+                                let mut chunk = match decode_message_chunk(&decompressed) {
+                                    Ok(c) => c,
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            sync_id = %sid,
+                                            raw_len = bytes.len(),
+                                            frame_idx,
+                                            frame_count,
+                                            error = %err,
+                                            "Failed to decode sync2 message chunk in metadata batch"
+                                        );
+                                        let msg = sanitize_sync_error(&err.into());
+                                        self.fail_session_if_current(
                                             sync_gen,
                                             &sid,
-                                            chunk.partitions,
                                             None,
-                                            false,
-                                            false,
-                                        )
-                                        .await?;
+                                            msg.clone(),
+                                        );
+                                        return Err(anyhow!(msg));
                                     }
-                                }
+                                };
+                                batch0_partitions.append(&mut chunk.partitions);
                             }
                         }
+                    }
+                    match next_stage {
+                        SyncStage::Conversation if !batch0_conversations.is_empty() => {
+                            self.import_conversation_chunk(
+                                sync_gen,
+                                &sid,
+                                batch0_conversations,
+                                None,
+                                false,
+                                false,
+                            )
+                            .await?;
+                        }
+                        SyncStage::Message | SyncStage::SingleThread
+                            if !batch0_partitions.is_empty() =>
+                        {
+                            self.import_message_chunk(
+                                sync_gen,
+                                &sid,
+                                batch0_partitions,
+                                None,
+                                false,
+                                false,
+                            )
+                            .await?;
+                        }
+                        _ => {}
                     }
 
                     for queued_batch in drained {
@@ -1960,8 +2078,9 @@ impl MobileSyncCoordinator {
             let mut local_gids = Vec::new();
             for c in self.inner.db.list_conversations().unwrap_or_default() {
                 if c.thread_type == thread_type::GROUP {
-                    let tid = c.thread_id.trim().trim_start_matches('g');
+                    let tid = strip_sync2_group_prefix(&c.thread_id);
                     if !tid.is_empty()
+                        && tid.chars().all(|ch| ch.is_ascii_digit())
                         && !existing_group_l2g.contains_key(tid)
                         && seen_local_gids.insert(tid.to_string())
                     {
@@ -1970,8 +2089,9 @@ impl MobileSyncCoordinator {
                 }
             }
             for g in self.inner.db.list_groups().unwrap_or_default() {
-                let gid = g.group_id.trim().trim_start_matches('g');
+                let gid = strip_sync2_group_prefix(&g.group_id);
                 if !gid.is_empty()
+                    && gid.chars().all(|ch| ch.is_ascii_digit())
                     && !existing_group_l2g.contains_key(gid)
                     && seen_local_gids.insert(gid.to_string())
                 {
@@ -1998,6 +2118,12 @@ impl MobileSyncCoordinator {
             if !clean_nuid.is_empty() {
                 merged_g2n.insert(gid.clone(), clean_nuid.to_string());
                 new_n2g.insert(clean_nuid.to_string(), gid.clone());
+                if !my_uid.is_empty()
+                    && clean_nuid == my_uid
+                    && !send2me_id.trim().is_empty()
+                {
+                    new_n2g.insert(send2me_id.trim().to_string(), gid.clone());
+                }
             }
         }
 
@@ -2092,12 +2218,21 @@ impl MobileSyncCoordinator {
             }
             for gid in new_group_ids {
                 if !gid.is_empty() {
-                    let local = active
-                        .group_global_to_local
-                        .get(&gid)
-                        .cloned()
-                        .unwrap_or(gid);
-                    active.group_conv_ids.insert(local);
+                    if let Some(local) = active.group_global_to_local.get(&gid).cloned() {
+                        active.group_conv_ids.insert(local);
+                    } else {
+                        active.group_conv_ids.insert(gid.clone());
+                        if !gid.chars().all(|ch| ch.is_ascii_digit()) {
+                            active
+                                .group_local_to_global
+                                .entry(gid.clone())
+                                .or_insert_with(|| gid.clone());
+                            active
+                                .group_global_to_local
+                                .entry(gid.clone())
+                                .or_insert(gid);
+                        }
+                    }
                 }
             }
             st.progress.phase = MobileSyncPhase::ImportingConversations;
@@ -2234,6 +2369,7 @@ impl MobileSyncCoordinator {
                 &part.id,
                 target_thread.as_ref(),
                 &my_uid,
+                &send2me_id,
                 &merged_g2n,
                 &known_groups,
                 &group_g2l,
@@ -2280,13 +2416,25 @@ impl MobileSyncCoordinator {
                 &self.recent_sticker_sync_ctx(),
                 &db_msgs,
             );
-            if let Some(newest) = db_msgs.iter().max_by_key(|m| m.ts) {
+            if let Some(newest) = db_msgs
+                .iter()
+                .filter(|m| {
+                    !m.is_deleted && !matches!(m.msg_type.as_str(), "chat.e2ee" | "group.e2ee")
+                })
+                .max_by_key(|m| m.ts)
+            {
+                let sender_label = if newest.is_self {
+                    "Bạn"
+                } else {
+                    newest.sender_name.as_str()
+                };
                 let _ = self.inner.db.update_conversation_preview_if_newer(
                     &newest.thread_id,
                     newest.thread_type,
                     &newest.msg_id,
                     &newest.content_text,
-                    &newest.sender_name,
+                    sender_label,
+                    &newest.uid_from,
                     newest.ts,
                 );
             }
@@ -2503,7 +2651,12 @@ impl MobileSyncCoordinator {
                         active.stage_batches_total.max(active.stage_batches_done);
                 }
             }
-            if !active.has_received_metadata || !active.pending_message_batches.is_empty() {
+            let can_finalize_without_metadata = active.stage == SyncStage::Message
+                && active.stage_end_signaled
+                && active.pending_message_batches.is_empty();
+            if (!active.has_received_metadata && !can_finalize_without_metadata)
+                || !active.pending_message_batches.is_empty()
+            {
                 None
             } else {
                 let ready = if active.stage_batches_total > 0 {
@@ -2705,8 +2858,12 @@ impl MobileSyncCoordinator {
         let missing_group_ids: Vec<String> = top_convs
             .iter()
             .filter(|c| c.thread_type == thread_type::GROUP)
-            .map(|c| c.thread_id.trim().trim_start_matches('g').to_string())
-            .filter(|bare| !bare.is_empty() && !existing_g_l2g.contains_key(bare))
+            .map(|c| strip_sync2_group_prefix(&c.thread_id).to_string())
+            .filter(|bare| {
+                !bare.is_empty()
+                    && bare.chars().all(|ch| ch.is_ascii_digit())
+                    && !existing_g_l2g.contains_key(bare)
+            })
             .collect();
 
         let client = self.client();
@@ -2765,16 +2922,24 @@ impl MobileSyncCoordinator {
             for conv in &top_convs {
                 let tid = conv.thread_id.trim();
                 if conv.thread_type == thread_type::GROUP {
-                    let bare = tid.trim_start_matches('g');
+                    let bare = strip_sync2_group_prefix(tid);
                     active.group_conv_ids.insert(bare.to_string());
-                    if let Some(g_global) = active
+                    let resolved_global = active
                         .group_local_to_global
                         .get(bare)
-                        .map(|s| s.trim())
+                        .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty())
-                    {
+                        .or_else(|| {
+                            (!bare.is_empty() && !bare.chars().all(|ch| ch.is_ascii_digit()))
+                                .then(|| bare.to_string())
+                        });
+                    if let Some(g_global) = resolved_global {
+                        active
+                            .group_global_to_local
+                            .entry(g_global.clone())
+                            .or_insert_with(|| bare.to_string());
                         queries.push(Sync2Query {
-                            partition: format_sync2_partition(true, g_global),
+                            partition: format_sync2_partition(true, &g_global),
                             from: from_ts,
                             to: to_ts,
                             limit: SYNC2_PER_THREAD_MSG_LIMIT,
@@ -3031,6 +3196,7 @@ fn sync2_conversation_to_db_with_groups(
         {
             return None;
         }
+        let uid = normalize_cloud_thread_id(uid, self_uid, send2me_id);
         (uid, thread_type::USER)
     };
 
@@ -3077,18 +3243,63 @@ fn sync2_conversation_to_db_with_groups(
             .unwrap_or_else(|| (thread_id.clone(), String::new()))
     };
 
-    let last_msg_id = if conv.last_global_id > 0 {
+    let existing = db.get_conversation(&thread_id, ttype).ok().flatten();
+    let candidate_msg_id = if conv.last_global_id > 0 {
         conv.last_global_id.to_string()
     } else if conv.last_client_id > 0 {
         format!("cli_{}", conv.last_client_id)
     } else {
         String::new()
     };
-    let last_msg_ts = if !last_msg_id.is_empty() && conv.last_ts > 0 {
+    let candidate_ts = if !candidate_msg_id.is_empty() && conv.last_ts > 0 {
         normalize_epoch_ms(conv.last_ts as i64)
     } else {
         0
     };
+    let existing_has_real_msg_id = existing
+        .as_ref()
+        .is_some_and(|ex| !ex.last_msg_id.is_empty() && !ex.last_msg_id.starts_with("cli_"));
+    let last_msg_id = if existing_has_real_msg_id
+        && (candidate_msg_id.is_empty() || candidate_msg_id.starts_with("cli_"))
+    {
+        existing
+            .as_ref()
+            .map(|ex| ex.last_msg_id.clone())
+            .unwrap_or(candidate_msg_id)
+    } else {
+        candidate_msg_id
+    };
+    let last_msg_preview = existing
+        .as_ref()
+        .filter(|ex| !ex.last_msg_preview.is_empty())
+        .map(|ex| ex.last_msg_preview.clone())
+        .unwrap_or_default();
+    let last_msg_ts = existing
+        .as_ref()
+        .map(|ex| ex.last_msg_ts.max(candidate_ts))
+        .unwrap_or(candidate_ts);
+    let last_msg_sender = existing
+        .as_ref()
+        .filter(|ex| !ex.last_msg_sender.is_empty())
+        .map(|ex| ex.last_msg_sender.clone())
+        .unwrap_or_else(|| {
+            if conv.responded_by_me {
+                "Bạn".to_string()
+            } else {
+                String::new()
+            }
+        });
+    let last_msg_sender_uid = existing
+        .as_ref()
+        .filter(|ex| !ex.last_msg_sender_uid.is_empty())
+        .map(|ex| ex.last_msg_sender_uid.clone())
+        .unwrap_or_else(|| {
+            if conv.responded_by_me {
+                self_uid.to_string()
+            } else {
+                String::new()
+            }
+        });
 
     Some(DbConversation {
         thread_id,
@@ -3096,12 +3307,8 @@ fn sync2_conversation_to_db_with_groups(
         title,
         avatar,
         last_msg_id,
-        last_msg_preview: String::new(),
-        last_msg_sender: if conv.responded_by_me {
-            "Bạn".to_string()
-        } else {
-            String::new()
-        },
+        last_msg_preview,
+        last_msg_sender,
         last_msg_ts,
         unread_count: 0,
         is_pinned: is_cloud,
@@ -3113,11 +3320,7 @@ fn sync2_conversation_to_db_with_groups(
         is_archived: false,
         auto_delete_ttl: 0,
         unread_mentions: 0,
-        last_msg_sender_uid: if conv.responded_by_me {
-            self_uid.to_string()
-        } else {
-            String::new()
-        },
+        last_msg_sender_uid,
     })
 }
 
@@ -3668,8 +3871,11 @@ async fn resolve_group_global_ids(
     let mut seen = HashSet::new();
     let mut unique_ids = Vec::new();
     for raw in group_ids {
-        let bare = raw.trim().trim_start_matches('g').trim();
-        if !bare.is_empty() && seen.insert(bare.to_string()) {
+        let bare = strip_sync2_group_prefix(raw);
+        if !bare.is_empty()
+            && bare.chars().all(|ch| ch.is_ascii_digit())
+            && seen.insert(bare.to_string())
+        {
             unique_ids.push(bare.to_string());
         }
     }
@@ -3777,42 +3983,50 @@ async fn resolve_user_global_ids(
     out
 }
 
+fn normalize_cloud_thread_id(thread_id: String, self_uid: &str, send2me_id: &str) -> String {
+    let clean_send2me = send2me_id.trim();
+    let clean_self = self_uid.trim();
+    if !clean_send2me.is_empty() && !clean_self.is_empty() && thread_id == clean_self {
+        clean_send2me.to_string()
+    } else {
+        thread_id
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn resolve_partition_thread(
     raw_partition_id: &str,
     target_thread: Option<&ThreadKey>,
     self_uid: &str,
+    send2me_id: &str,
     global_to_noise: &HashMap<String, String>,
     known_groups: &HashSet<String>,
     group_global_to_local: &HashMap<String, String>,
     db: &ZaloDb,
 ) -> (String, i32) {
     let trimmed = raw_partition_id.trim();
-    if trimmed.is_empty() {
-        return match target_thread {
+    let (tid, ttype) = if trimmed.is_empty() {
+        match target_thread {
             Some(tt) => (tt.thread_id.clone(), tt.db_type()),
             None => (String::new(), thread_type::USER),
-        };
-    }
-
-    if let Some(rest) = trimmed.strip_prefix("group/") {
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("group/") {
         let rest_trimmed = rest.trim();
         let bare_rest = strip_sync2_group_prefix(rest_trimmed);
         if let Some(local) = group_global_to_local
             .get(rest_trimmed)
             .or_else(|| group_global_to_local.get(bare_rest))
         {
-            return (local.clone(), thread_type::GROUP);
-        }
-        if let Some(tt) = target_thread.filter(|t| t.thread_type == ThreadType::Group) {
-            return (
-                tt.thread_id.trim_start_matches('g').to_string(),
+            (local.clone(), thread_type::GROUP)
+        } else if let Some(tt) = target_thread.filter(|t| t.thread_type == ThreadType::Group) {
+            (
+                strip_sync2_group_prefix(&tt.thread_id).to_string(),
                 thread_type::GROUP,
-            );
+            )
+        } else {
+            (bare_rest.to_string(), thread_type::GROUP)
         }
-        return (bare_rest.to_string(), thread_type::GROUP);
-    }
-
-    if let Some(rest) = trimmed.strip_prefix("oneone/") {
+    } else if let Some(rest) = trimmed.strip_prefix("oneone/") {
         let rest = rest.trim();
         if let Some(tt) = target_thread.filter(|t| t.thread_type == ThreadType::User)
             && (rest == tt.thread_id
@@ -3820,47 +4034,46 @@ fn resolve_partition_thread(
                     .get(rest)
                     .is_some_and(|m| m == &tt.thread_id))
         {
-            return (tt.thread_id.clone(), thread_type::USER);
+            (tt.thread_id.clone(), thread_type::USER)
+        } else {
+            let (uid, _) = resolve_user_id(rest, self_uid, global_to_noise);
+            (uid, thread_type::USER)
         }
-        let (uid, _) = resolve_user_id(rest, self_uid, global_to_noise);
-        return (uid, thread_type::USER);
-    }
-
-    if let Some(local) = group_global_to_local.get(trimmed) {
-        return (local.clone(), thread_type::GROUP);
-    }
-
-    if is_prefixed_group_conv_id(trimmed) {
+    } else if let Some(local) = group_global_to_local.get(trimmed) {
+        (local.clone(), thread_type::GROUP)
+    } else if is_prefixed_group_conv_id(trimmed) {
         let gid = trimmed.trim_start_matches('g').trim().to_string();
-        return (gid, thread_type::GROUP);
-    }
-
-    if known_groups.contains(trimmed) {
-        return (trimmed.to_string(), thread_type::GROUP);
-    }
-
-    if let Some(tt) = target_thread {
-        if tt.thread_type == ThreadType::Group {
-            let bare_target = tt.thread_id.trim_start_matches('g');
-            let bare_part = trimmed.trim_start_matches('g');
-            if bare_part == bare_target {
-                return (bare_target.to_string(), thread_type::GROUP);
-            }
-        } else if trimmed == tt.thread_id
+        (gid, thread_type::GROUP)
+    } else if known_groups.contains(trimmed) {
+        (trimmed.to_string(), thread_type::GROUP)
+    } else if let Some(tt) = target_thread
+        && tt.thread_type == ThreadType::Group
+        && strip_sync2_group_prefix(trimmed) == strip_sync2_group_prefix(&tt.thread_id)
+    {
+        (
+            strip_sync2_group_prefix(&tt.thread_id).to_string(),
+            thread_type::GROUP,
+        )
+    } else if let Some(tt) = target_thread
+        && tt.thread_type == ThreadType::User
+        && (trimmed == tt.thread_id
             || global_to_noise
                 .get(trimmed)
-                .is_some_and(|mapped| mapped == &tt.thread_id)
-        {
-            return (tt.thread_id.clone(), thread_type::USER);
-        }
-    }
+                .is_some_and(|mapped| mapped == &tt.thread_id))
+    {
+        (tt.thread_id.clone(), thread_type::USER)
+    } else if db.get_group(trimmed).ok().flatten().is_some() {
+        (trimmed.to_string(), thread_type::GROUP)
+    } else {
+        let (uid, _) = resolve_user_id(trimmed, self_uid, global_to_noise);
+        (uid, thread_type::USER)
+    };
 
-    if db.get_group(trimmed).ok().flatten().is_some() {
-        return (trimmed.to_string(), thread_type::GROUP);
+    if ttype == thread_type::USER {
+        (normalize_cloud_thread_id(tid, self_uid, send2me_id), ttype)
+    } else {
+        (tid, ttype)
     }
-
-    let (uid, _) = resolve_user_id(trimmed, self_uid, global_to_noise);
-    (uid, thread_type::USER)
 }
 
 fn is_prefixed_group_conv_id(id: &str) -> bool {
@@ -6299,6 +6512,7 @@ mod tests {
                 "group/group_gid_3012",
                 None,
                 "10001",
+                "",
                 &g2n,
                 &known_groups,
                 &group_g2l,
@@ -6311,6 +6525,7 @@ mod tests {
                 "group/g99887766",
                 None,
                 "10001",
+                "",
                 &g2n,
                 &known_groups,
                 &group_g2l,
@@ -6324,6 +6539,7 @@ mod tests {
                 "group/group_unknown",
                 Some(&group_target),
                 "10001",
+                "",
                 &g2n,
                 &known_groups,
                 &group_g2l,
@@ -6336,6 +6552,7 @@ mod tests {
                 "group_gid_3012",
                 None,
                 "10001",
+                "",
                 &g2n,
                 &known_groups,
                 &group_g2l,
@@ -6348,6 +6565,7 @@ mod tests {
                 "oneone/gid_20002",
                 None,
                 "10001",
+                "cloud_self",
                 &g2n,
                 &known_groups,
                 &group_g2l,
@@ -6360,6 +6578,7 @@ mod tests {
                 "oneone/0",
                 None,
                 "10001",
+                "",
                 &g2n,
                 &known_groups,
                 &group_g2l,
@@ -6367,12 +6586,39 @@ mod tests {
             ),
             ("10001".to_string(), thread_type::USER)
         );
+        assert_eq!(
+            resolve_partition_thread(
+                "oneone/0",
+                None,
+                "10001",
+                "cloud_self",
+                &g2n,
+                &known_groups,
+                &group_g2l,
+                &db,
+            ),
+            ("cloud_self".to_string(), thread_type::USER)
+        );
+        assert_eq!(
+            resolve_partition_thread(
+                "10001",
+                None,
+                "10001",
+                "cloud_self",
+                &g2n,
+                &known_groups,
+                &group_g2l,
+                &db,
+            ),
+            ("cloud_self".to_string(), thread_type::USER)
+        );
         let user_target = ThreadKey::user("60006");
         assert_eq!(
             resolve_partition_thread(
                 "oneone/gid_target",
                 Some(&user_target),
                 "10001",
+                "cloud_self",
                 &g2n,
                 &known_groups,
                 &group_g2l,
@@ -6385,6 +6631,7 @@ mod tests {
                 "g123456",
                 None,
                 "10001",
+                "",
                 &g2n,
                 &known_groups,
                 &group_g2l,
@@ -6397,6 +6644,7 @@ mod tests {
                 "555555",
                 None,
                 "10001",
+                "",
                 &g2n,
                 &known_groups,
                 &group_g2l,
@@ -6442,6 +6690,57 @@ mod tests {
         .unwrap();
         assert_eq!(db_user.thread_id, "20002");
         assert_eq!(db_user.thread_type, thread_type::USER);
+
+        let self_conv = Sync2Conversation {
+            conv_id: "0".into(),
+            conv_type: 1,
+            ..Default::default()
+        };
+        let db_cloud = sync2_conversation_to_db_with_groups(
+            &self_conv,
+            "10001",
+            "cloud_self",
+            &g2n,
+            &group_g2l,
+            &db,
+            1_700_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(db_cloud.thread_id, "cloud_self");
+        assert!(db_cloud.is_cloud);
+
+        db.upsert_conversation_if_missing(&DbConversation {
+            thread_id: "20002".into(),
+            thread_type: thread_type::USER,
+            title: "An".into(),
+            last_msg_id: "900001".into(),
+            last_msg_preview: "Tin nhắn cũ".into(),
+            last_msg_sender: "An".into(),
+            last_msg_sender_uid: "20002".into(),
+            last_msg_ts: 1_700_000_100_000,
+            ..Default::default()
+        })
+        .unwrap();
+        let cli_only_conv = Sync2Conversation {
+            conv_id: "oneone/gid_20002".into(),
+            conv_type: 1,
+            last_global_id: 0,
+            last_client_id: 555,
+            last_ts: 1_700_000_200_000,
+            ..Default::default()
+        };
+        let preserved = sync2_conversation_to_db_with_groups(
+            &cli_only_conv,
+            "10001",
+            "cloud_self",
+            &g2n,
+            &group_g2l,
+            &db,
+            1_700_000_200_000,
+        )
+        .unwrap();
+        assert_eq!(preserved.last_msg_id, "900001");
+        assert_eq!(preserved.last_msg_preview, "Tin nhắn cũ");
     }
 
     #[tokio::test]
@@ -6835,5 +7134,394 @@ mod tests {
             i += 1;
         }
         String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[tokio::test]
+    async fn batch0_multiframe_decrypts_metadata_frame0_and_message_frames_1_and_2() {
+        let bob_ik = EcKeyPair {
+            pub_key: hex_arr33(BOB_IK_PUB_HEX),
+            priv_key: hex_arr32(BOB_IK_PRIV_HEX),
+        };
+        let bob_ek = EcKeyPair {
+            pub_key: hex_arr33(BOB_EK_PUB_HEX),
+            priv_key: hex_arr32(BOB_EK_PRIV_HEX),
+        };
+        let meta_ct = decode_hex(META_CT_HEX);
+        let decrypted_meta = decrypt_metadata_chunk(&meta_ct, &bob_ik, &bob_ek).unwrap();
+
+        let make_msg_frame = |gid: &[u8], cid: u64, ts: u64, msg_type_num: u64, body: &[u8]| -> Vec<u8> {
+            let mut msg_pb = Vec::new();
+            write_proto_bytes(&mut msg_pb, 1, b"20002");
+            write_proto_varint(&mut msg_pb, 2, cid);
+            write_proto_varint(&mut msg_pb, 3, 5);
+            write_proto_varint(&mut msg_pb, 4, msg_type_num);
+            write_proto_varint(&mut msg_pb, 5, ts);
+            write_proto_bytes(&mut msg_pb, 6, gid);
+            write_proto_bytes(&mut msg_pb, 7, body);
+
+            let mut part_pb = Vec::new();
+            write_proto_bytes(&mut part_pb, 1, b"20002");
+            write_proto_bytes(&mut part_pb, 2, &msg_pb);
+
+            let mut chunk_pb = Vec::new();
+            write_proto_varint(&mut chunk_pb, 1, 1);
+            write_proto_bytes(&mut chunk_pb, 2, &part_pb);
+
+            encrypt_sync2_data_chunk(&decrypted_meta.session, &wrap_zstd_raw_frame(&chunk_pb))
+        };
+
+        let enc_frame_1 = make_msg_frame(b"880001", 801, 1_700_000_801_000, 0, b"Batch 0 frame 1");
+        let enc_frame_2 = make_msg_frame(b"880002", 802, 1_700_000_802_000, 0, b"Batch 0 frame 2");
+        let enc_deleted_newer =
+            make_msg_frame(b"880003", 803, 1_700_000_803_000, 33, b"deleted newer");
+        let batch0_payload =
+            wrap_le32_frames(&[&meta_ct, &enc_frame_1, &enc_frame_2, &enc_deleted_newer]);
+
+        let db = ZaloDb::open_in_memory().unwrap();
+        db.upsert_users(&[DbUser {
+            uid: "20002".into(),
+            display_name: "An".into(),
+            ..Default::default()
+        }])
+        .unwrap();
+        let (client, ws) = make_test_client_and_stopped_ws(None);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let coord = MobileSyncCoordinator::new(db.clone(), client, ws, tx);
+
+        let sync_id = "sync_batch0_multiframe".to_string();
+        {
+            let mut st = coord.inner.state.lock().unwrap();
+            st.generation = 1;
+            let now = Instant::now();
+            st.active = Some(ActiveSyncSession {
+                sync_id: sync_id.clone(),
+                ek: bob_ek.clone(),
+                ik: bob_ik.clone(),
+                sync_type: SYNC2_SYNC_FULL,
+                stage: SyncStage::Message,
+                target_thread: None,
+                session: None,
+                pending_message_batches: Vec::new(),
+                started_at: now,
+                last_activity_at: now,
+                last_synced_at_ms: 0,
+                stage_started_ms: 1_700_000_800_000,
+                stage_batches_done: 0,
+                stage_batches_total: 0,
+                has_received_metadata: false,
+                stage_end_signaled: false,
+                global_to_noise: HashMap::new(),
+                noise_to_global: HashMap::new(),
+                group_conv_ids: HashSet::new(),
+                group_global_to_local: HashMap::new(),
+                group_local_to_global: HashMap::new(),
+                seen_batch_indices: HashSet::new(),
+                completed_batch_indices: HashSet::new(),
+                stage2_pending_chunks: VecDeque::new(),
+                stage2_chunks_done: 0,
+                stage2_chunks_total: 0,
+                next_ussidx: 1,
+            });
+            st.progress.phase = MobileSyncPhase::DownloadingMessages;
+            st.progress.sync_id = Some(sync_id.clone());
+        }
+
+        coord
+            .handle_control_event(
+                "transfer_sync2",
+                "upload_batch",
+                &sync_id,
+                0,
+                &serde_json::json!({
+                    "syncId": sync_id,
+                    "batchType": 2,
+                    "idx": 0,
+                    "isLast": true,
+                    "chunk": encode_b64_bytes(&batch0_payload),
+                }),
+            )
+            .await
+            .unwrap();
+
+        let msgs = db
+            .get_messages("20002", thread_type::USER, 50, None)
+            .unwrap();
+        assert!(msgs.iter().any(|m| m.msg_id == "880001" && m.content_text == "Batch 0 frame 1"));
+        assert!(msgs.iter().any(|m| m.msg_id == "880002" && m.content_text == "Batch 0 frame 2"));
+        let conv = db
+            .get_conversation("20002", thread_type::USER)
+            .unwrap()
+            .unwrap();
+        assert_eq!(conv.last_msg_id, "880002");
+        assert_eq!(conv.last_msg_preview, "Batch 0 frame 2");
+        assert_eq!(conv.last_msg_sender, "An");
+        assert_eq!(conv.last_msg_sender_uid, "20002");
+        assert_eq!(coord.current_progress().phase, MobileSyncPhase::Completed);
+
+        // Corrupted embedded frame in Batch 0 must fail instead of being silently swallowed.
+        let corrupt_cases = [
+            encrypt_sync2_data_chunk(&decrypted_meta.session, b"NOT_VALID_ZSTD_OR_JSON"),
+            encrypt_sync2_data_chunk(
+                &decrypted_meta.session,
+                &wrap_zstd_raw_frame(&[0xFF, 0xFF, 0xFF, 0xFF]),
+            ),
+        ];
+        for (i, bad_frame) in corrupt_cases.into_iter().enumerate() {
+            let bad_sid = format!("sync_batch0_corrupt_{i}");
+            {
+                let mut st = coord.inner.state.lock().unwrap();
+                st.generation += 1;
+                let now = Instant::now();
+                st.active = Some(ActiveSyncSession {
+                    sync_id: bad_sid.clone(),
+                    ek: bob_ek.clone(),
+                    ik: bob_ik.clone(),
+                    sync_type: SYNC2_SYNC_FULL,
+                    stage: SyncStage::Message,
+                    target_thread: None,
+                    session: None,
+                    pending_message_batches: Vec::new(),
+                    started_at: now,
+                    last_activity_at: now,
+                    last_synced_at_ms: 0,
+                    stage_started_ms: 1_700_000_810_000,
+                    stage_batches_done: 0,
+                    stage_batches_total: 0,
+                    has_received_metadata: false,
+                    stage_end_signaled: false,
+                    global_to_noise: HashMap::new(),
+                    noise_to_global: HashMap::new(),
+                    group_conv_ids: HashSet::new(),
+                    group_global_to_local: HashMap::new(),
+                    group_local_to_global: HashMap::new(),
+                    seen_batch_indices: HashSet::new(),
+                    completed_batch_indices: HashSet::new(),
+                    stage2_pending_chunks: VecDeque::new(),
+                    stage2_chunks_done: 0,
+                    stage2_chunks_total: 0,
+                    next_ussidx: 1,
+                });
+                st.progress.phase = MobileSyncPhase::DownloadingMessages;
+                st.progress.sync_id = Some(bad_sid.clone());
+            }
+            let bad_payload = wrap_le32_frames(&[&meta_ct, &bad_frame]);
+            let res = coord
+                .handle_control_event(
+                    "transfer_sync2",
+                    "upload_batch",
+                    &bad_sid,
+                    0,
+                    &serde_json::json!({
+                        "syncId": bad_sid,
+                        "batchType": 2,
+                        "idx": 0,
+                        "isLast": true,
+                        "chunk": encode_b64_bytes(&bad_payload),
+                    }),
+                )
+                .await;
+            assert!(res.is_err());
+            assert_eq!(coord.current_progress().phase, MobileSyncPhase::Failed);
+        }
+    }
+
+    #[tokio::test]
+    async fn stage2_non_fatal_502_601_on_idx0_and_transfer_error_finalizes_without_metadata() {
+        let db = ZaloDb::open_in_memory().unwrap();
+        let (client, ws) = make_test_client_and_stopped_ws(None);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let coord = MobileSyncCoordinator::new(db, client, ws, tx);
+
+        let seed_stage2 = |sid: &str| {
+            let mut st = coord.inner.state.lock().unwrap();
+            st.generation += 1;
+            let now = Instant::now();
+            st.active = Some(ActiveSyncSession {
+                sync_id: sid.to_string(),
+                ek: generate_random_key_pair(),
+                ik: generate_random_key_pair(),
+                sync_type: SYNC2_SYNC_FULL,
+                stage: SyncStage::Message,
+                target_thread: None,
+                session: None,
+                pending_message_batches: Vec::new(),
+                started_at: now,
+                last_activity_at: now,
+                last_synced_at_ms: 0,
+                stage_started_ms: 1_700_000_900_000,
+                stage_batches_done: 0,
+                stage_batches_total: 0,
+                has_received_metadata: false,
+                stage_end_signaled: false,
+                global_to_noise: HashMap::new(),
+                noise_to_global: HashMap::new(),
+                group_conv_ids: HashSet::new(),
+                group_global_to_local: HashMap::new(),
+                group_local_to_global: HashMap::new(),
+                seen_batch_indices: HashSet::new(),
+                completed_batch_indices: HashSet::new(),
+                stage2_pending_chunks: VecDeque::new(),
+                stage2_chunks_done: 0,
+                stage2_chunks_total: 0,
+                next_ussidx: 1,
+            });
+            st.progress.phase = MobileSyncPhase::DownloadingMessages;
+            st.progress.sync_id = Some(sid.to_string());
+            st.progress.error_message = None;
+        };
+
+        seed_stage2("s2_err502_idx0_last");
+        coord
+            .handle_control_event(
+                "transfer_sync2",
+                "upload_batch",
+                "s2_err502_idx0_last",
+                0,
+                &serde_json::json!({
+                    "syncId": "s2_err502_idx0_last",
+                    "err": 502,
+                    "idx": 0,
+                    "isLast": true,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(coord.current_progress().phase, MobileSyncPhase::Completed);
+        assert!(coord.inner.state.lock().unwrap().active.is_none());
+
+        seed_stage2("s2_err601_idx0_then_transfer_error");
+        coord
+            .handle_control_event(
+                "transfer_sync2",
+                "upload_batch",
+                "s2_err601_idx0_then_transfer_error",
+                0,
+                &serde_json::json!({
+                    "syncId": "s2_err601_idx0_then_transfer_error",
+                    "err": 601,
+                    "idx": 0,
+                    "isLast": false,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            coord.current_progress().phase,
+            MobileSyncPhase::DownloadingMessages
+        );
+        coord
+            .handle_control_event(
+                "transfer_sync2",
+                "transfer_error",
+                "s2_err601_idx0_then_transfer_error",
+                502,
+                &serde_json::json!({
+                    "syncId": "s2_err601_idx0_then_transfer_error",
+                    "err": 502,
+                    "idx": 1,
+                    "isLast": true,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(coord.current_progress().phase, MobileSyncPhase::Completed);
+        assert!(coord.inner.state.lock().unwrap().active.is_none());
+
+        seed_stage2("s2_transfer_error_scopes_last");
+        coord
+            .handle_control_event(
+                "transfer_sync2",
+                "transfer_error",
+                "s2_transfer_error_scopes_last",
+                601,
+                &serde_json::json!({
+                    "syncId": "s2_transfer_error_scopes_last",
+                    "err": 601,
+                    "scopes": ["oneone/gid_missing"],
+                    "isLast": true,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(coord.current_progress().phase, MobileSyncPhase::Completed);
+        assert!(coord.inner.state.lock().unwrap().active.is_none());
+    }
+
+    #[tokio::test]
+    async fn stage1_unseen_mobile_group_is_queried_directly_in_stage2() {
+        let (addr, captured_requests, srv) =
+            spawn_mock_sync2_http_server(1, serde_json::json!({})).await;
+        let db = ZaloDb::open_in_memory().unwrap();
+        let (client, ws) = make_test_client_and_stopped_ws(Some(format!("http://{addr}")));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let coord = MobileSyncCoordinator::new(db.clone(), client, ws, tx);
+
+        let stage1_sid = "s_stage1_unseen_group".to_string();
+        {
+            let mut st = coord.inner.state.lock().unwrap();
+            st.generation = 1;
+            let now = Instant::now();
+            st.active = Some(ActiveSyncSession {
+                sync_id: stage1_sid.clone(),
+                ek: generate_random_key_pair(),
+                ik: generate_random_key_pair(),
+                sync_type: SYNC2_SYNC_FULL,
+                stage: SyncStage::Conversation,
+                target_thread: None,
+                session: None,
+                pending_message_batches: Vec::new(),
+                started_at: now,
+                last_activity_at: now,
+                last_synced_at_ms: 0,
+                stage_started_ms: 1_700_000_950_000,
+                stage_batches_done: 0,
+                stage_batches_total: 0,
+                has_received_metadata: true,
+                stage_end_signaled: false,
+                global_to_noise: HashMap::new(),
+                noise_to_global: HashMap::new(),
+                group_conv_ids: HashSet::new(),
+                group_global_to_local: HashMap::new(),
+                group_local_to_global: HashMap::new(),
+                seen_batch_indices: HashSet::new(),
+                completed_batch_indices: HashSet::new(),
+                stage2_pending_chunks: VecDeque::new(),
+                stage2_chunks_done: 0,
+                stage2_chunks_total: 0,
+                next_ussidx: 1,
+            });
+            st.progress.phase = MobileSyncPhase::ImportingConversations;
+            st.progress.sync_id = Some(stage1_sid.clone());
+        }
+
+        coord
+            .import_conversation_chunk(
+                1,
+                &stage1_sid,
+                vec![Sync2Conversation {
+                    conv_id: "group_gid_unseen_99".into(),
+                    conv_type: 2,
+                    last_ts: 1_700_000_950_000,
+                    last_global_id: 777,
+                    ..Default::default()
+                }],
+                Some(0),
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+
+        coord
+            .finalize_active_stage(1, &stage1_sid, SyncStage::Conversation)
+            .await
+            .unwrap();
+
+        let _ = srv.await;
+        let reqs = captured_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].0, "/api/transfer-sync-v2/request-sync");
+        let data_str = reqs[0].1["data"].as_str().unwrap();
+        assert!(data_str.contains("group/group_gid_unseen_99"));
     }
 }

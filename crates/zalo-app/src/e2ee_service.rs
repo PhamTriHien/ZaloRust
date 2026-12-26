@@ -585,6 +585,30 @@ impl E2eeService {
             .is_some_and(|meta| meta.status == 1)
     }
 
+    /// Evicts cached in-memory and persisted Group E2EE metadata and Sender Key state for `group_id`.
+    pub fn clear_group_state(&self, group_id: &str) {
+        let clean_gid = clean_group_id_str(group_id);
+        if clean_gid.is_empty() {
+            return;
+        }
+        {
+            let mut cache = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.sent_group_messages.retain(|(gid, _), _| gid != &clean_gid);
+            cache.sent_group_order.retain(|(gid, _)| gid != &clean_gid);
+        }
+        {
+            let prefix = format!("sk::{clean_gid}::");
+            let mut locks = self
+                .inner
+                .ratchet_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            locks.retain(|key, weak| !key.starts_with(&prefix) && weak.strong_count() > 0);
+        }
+        let _ = self.inner.db.delete_e2ee_sender_keys_for_group(&clean_gid);
+        let _ = self.inner.db.delete_e2ee_group_metadata(&clean_gid);
+    }
+
     /// Returns `true` when Group E2EE is currently enabled (`status == 1`) for `group_id`.
     pub fn is_group_e2ee_enabled(&self, group_id: &str) -> bool {
         let clean = clean_group_id_str(group_id);
@@ -2868,7 +2892,7 @@ impl E2eeService {
                 .or_else(|| (!msg_id.is_empty()).then(|| msg_id.clone()));
             let msg_type = json_str(item, "msgType").unwrap_or_else(|| "webchat".to_string());
             let d_name = json_str(item, "dName").unwrap_or_default();
-            let ts = json_i64(item.get("ts")).unwrap_or(now_ms);
+            let ts = crate::state::normalize_epoch_ms(json_i64(item.get("ts")).unwrap_or(now_ms));
             let ttl = json_i64(item.get("ttl")).unwrap_or(0);
             let st = json_i64(item.get("st")).unwrap_or(0) as i32;
             let at = json_i64(item.get("at")).unwrap_or(0) as i32;
@@ -3097,7 +3121,7 @@ impl E2eeService {
                         sender_uid = %sender_uid,
                         sender_dev,
                         error = %err,
-                        "E2EE incoming message decryption failed; persisting safe placeholder and requesting resend"
+                        "E2EE incoming message decryption failed; returning safe placeholder and requesting resend"
                     );
                     let placeholder = DbMessage {
                         id: 0,
@@ -3132,7 +3156,6 @@ impl E2eeService {
                         ttl,
                         is_starred: false,
                     };
-                    let _ = self.inner.db.upsert_message(&placeholder);
                     out.push(placeholder);
 
                     if !is_self {
@@ -3202,7 +3225,7 @@ impl E2eeService {
                 .or_else(|| (!msg_id.is_empty()).then(|| msg_id.clone()));
             let msg_type = json_str(item, "msgType").unwrap_or_else(|| "webchat".to_string());
             let d_name = json_str(item, "dName").unwrap_or_default();
-            let ts = json_i64(item.get("ts")).unwrap_or(now_ms);
+            let ts = crate::state::normalize_epoch_ms(json_i64(item.get("ts")).unwrap_or(now_ms));
             let ttl = json_i64(item.get("ttl")).unwrap_or(0);
             let st = json_i64(item.get("st")).unwrap_or(0) as i32;
             let at = json_i64(item.get("at")).unwrap_or(0) as i32;
@@ -3425,7 +3448,7 @@ impl E2eeService {
                         group_id = %group_id,
                         sender_uid = %sender_uid,
                         error = %err,
-                        "Group E2EE incoming message decryption failed; persisting safe placeholder"
+                        "Group E2EE incoming message decryption failed; returning safe placeholder"
                     );
                     let placeholder = DbMessage {
                         id: 0,
@@ -3460,7 +3483,6 @@ impl E2eeService {
                         ttl,
                         is_starred: false,
                     };
-                    let _ = self.inner.db.upsert_message(&placeholder);
                     out.push(placeholder);
 
                     if !is_self {
@@ -7069,6 +7091,20 @@ impl E2eeService {
 
     fn clear_group_e2ee_local_state(&self, group_id: &str, now_ms: i64) -> Result<()> {
         let clean_gid = clean_group_id_str(group_id);
+        {
+            let mut cache = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.sent_group_messages.retain(|(gid, _), _| gid != &clean_gid);
+            cache.sent_group_order.retain(|(gid, _)| gid != &clean_gid);
+        }
+        {
+            let prefix = format!("sk::{clean_gid}::");
+            let mut locks = self
+                .inner
+                .ratchet_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            locks.retain(|key, weak| !key.starts_with(&prefix) && weak.strong_count() > 0);
+        }
         let _ = self.inner.db.delete_e2ee_sender_keys_for_group(&clean_gid)?;
         self.inner
             .db
@@ -9844,13 +9880,13 @@ mod tests {
         let recalled_row = db_msgs.iter().find(|m| m.cli_msg_id == "2001").unwrap();
         assert!(recalled_row.is_recalled);
 
-        // Failed item persisted as safe chat.e2ee placeholder without leaking input string
+        // Failed item returned as safe chat.e2ee placeholder without leaking input string or premature DB write
         assert_eq!(out[2].msg_type, "chat.e2ee");
         assert_eq!(out[2].content_text, SAFE_E2EE_PLACEHOLDER_TEXT);
         assert!(!out[2].content_json.contains("PLAINTEXT_LEAK_CHECK"));
-        let placeholder_row = db_msgs.iter().find(|m| m.cli_msg_id == "2003").unwrap();
-        assert_eq!(placeholder_row.msg_type, "chat.e2ee");
-        assert_eq!(placeholder_row.content_text, SAFE_E2EE_PLACEHOLDER_TEXT);
+        let placeholder_extra: serde_json::Value = serde_json::from_str(&out[2].extra_json).unwrap();
+        assert_eq!(placeholder_extra["decryptFailed"], true);
+        assert!(db_msgs.iter().all(|m| m.cli_msg_id != "2003"));
 
         // 3. Test send_seen_acks err != 0 gating on DB state
         alice_db
@@ -13358,5 +13394,73 @@ mod tests {
             assert_eq!(frame.2["first"], false);
             assert_eq!(frame.2["lastId"], "1");
         }
+    }
+
+    #[tokio::test]
+    async fn clear_group_state_evicts_memory_caches_and_db_records_for_target_group() {
+        let db = ZaloDb::open_in_memory().unwrap();
+        let client = test_client_for_uid("111111", "http://127.0.0.1:1", DESKTOP_WIN_API_TYPE);
+        let ws = test_ws_handle(&client);
+        let svc = E2eeService::new(db.clone(), client, ws.clone());
+        let now_ms = Utc::now().timestamp_millis();
+
+        db.upsert_e2ee_group_metadata(&StoredE2eeGroupMetadata {
+            group_id: "9001".to_string(),
+            status: 1,
+            sender_key_ready: true,
+            updated_at: now_ms,
+        })
+        .unwrap();
+        db.upsert_e2ee_group_metadata(&StoredE2eeGroupMetadata {
+            group_id: "9002".to_string(),
+            status: 1,
+            sender_key_ready: true,
+            updated_at: now_ms,
+        })
+        .unwrap();
+        db.store_e2ee_sender_key("9001", "111111", "{}").unwrap();
+        db.store_e2ee_sender_key("9002", "111111", "{}").unwrap();
+
+        {
+            let mut cache = svc.inner.cache.lock().unwrap();
+            for (gid, cid) in [("9001", 10i64), ("9002", 20i64)] {
+                let key = (gid.to_string(), cid);
+                cache.sent_group_order.push_back(key.clone());
+                cache.sent_group_messages.insert(
+                    key,
+                    CachedGroupSentMessage {
+                        group_id: gid.to_string(),
+                        client_id: cid,
+                        created_at_ms: now_ms,
+                        resend_attempts: 0,
+                        kind: CachedGroupSendKind::Text {
+                            text: "hello".to_string(),
+                            ttl: 0,
+                        },
+                    },
+                );
+            }
+        }
+        let _lock_9001 = svc.acquire_ratchet_lock(&sender_key_lock_key("9001", "111111", DEVICE_PC));
+        let _lock_9002 = svc.acquire_ratchet_lock(&sender_key_lock_key("9002", "111111", DEVICE_PC));
+
+        svc.clear_group_state("g9001");
+
+        assert!(db.get_e2ee_group_metadata("9001").unwrap().is_none());
+        assert!(db.list_e2ee_sender_keys_for_group("9001").unwrap().is_empty());
+        assert!(db.get_e2ee_group_metadata("9002").unwrap().is_some());
+        assert_eq!(db.list_e2ee_sender_keys_for_group("9002").unwrap().len(), 1);
+        {
+            let cache = svc.inner.cache.lock().unwrap();
+            assert!(!cache.sent_group_messages.contains_key(&("9001".to_string(), 10)));
+            assert!(cache.sent_group_messages.contains_key(&("9002".to_string(), 20)));
+            assert_eq!(cache.sent_group_order.len(), 1);
+        }
+        {
+            let locks = svc.inner.ratchet_locks.lock().unwrap();
+            assert!(!locks.contains_key(&sender_key_lock_key("9001", "111111", DEVICE_PC)));
+            assert!(locks.contains_key(&sender_key_lock_key("9002", "111111", DEVICE_PC)));
+        }
+        ws.stop();
     }
 }

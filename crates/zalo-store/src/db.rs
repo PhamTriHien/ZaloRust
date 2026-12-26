@@ -65,6 +65,7 @@ const BACKUP_SAFE_KV_KEYS: &[&str] = &[
     KV_CLOUD_CUSTOM_TAGS,
     KV_MEDIA_STORE_TAGS,
     KV_TODO_COMMENTS_LOCAL,
+    KV_PINNED_TOPICS_CACHE,
     "custom_stickers_json",
 ];
 
@@ -471,6 +472,9 @@ const UPSERT_BOARD_ITEM_SQL: &str = "
         updated_at = excluded.updated_at
 ";
 
+const MESSAGE_EXISTING_META_LOOKUP_SQL: &str =
+    "SELECT extra_json, reactions_json, msg_type FROM messages WHERE thread_id = ?1 AND thread_type = ?2 AND cli_msg_id = ?3 LIMIT 1";
+
 const UPSERT_MESSAGE_SQL: &str = "
     INSERT INTO messages (
         msg_id, cli_msg_id, thread_id, thread_type, uid_from, sender_name,
@@ -517,6 +521,7 @@ const UPSERT_MESSAGE_SQL: &str = "
             THEN excluded.reactions_json
             ELSE messages.reactions_json
         END,
+        is_self = MAX(messages.is_self, excluded.is_self),
         is_recalled = MAX(messages.is_recalled, excluded.is_recalled),
         is_deleted = MAX(messages.is_deleted, excluded.is_deleted),
         raw_cmd = CASE
@@ -1883,6 +1888,31 @@ impl ZaloDb {
         Ok(changed > 0)
     }
 
+    /// Atomically updates non-empty `title`, non-empty `avatar`, and monotonic `updated_at`
+    /// on an existing conversation row without touching preview, unread, or local state columns.
+    pub fn update_conversation_title_avatar_if_exists(
+        &self,
+        thread_id: &str,
+        thread_type: i32,
+        title: &str,
+        avatar_url: &str,
+        updated_at: i64,
+    ) -> Result<()> {
+        if thread_id.trim().is_empty() {
+            return Ok(());
+        }
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE conversations \
+             SET title = CASE WHEN ?3 != '' THEN ?3 ELSE title END, \
+                 avatar = CASE WHEN ?4 != '' THEN ?4 ELSE avatar END, \
+                 updated_at = MAX(updated_at, ?5) \
+             WHERE thread_id = ?1 AND thread_type = ?2",
+            params![thread_id, thread_type, title, avatar_url, updated_at],
+        )?;
+        Ok(())
+    }
+
     /// Ensures a conversation row exists without clobbering existing title or local flags.
     pub fn ensure_conversation_exists(
         &self,
@@ -2249,6 +2279,7 @@ impl ZaloDb {
     }
 
     /// Updates a conversation's latest message preview metadata.
+    #[allow(clippy::too_many_arguments)]
     pub fn update_conversation_preview(
         &self,
         thread_id: &str,
@@ -2256,12 +2287,13 @@ impl ZaloDb {
         last_msg_id: &str,
         last_msg_preview: &str,
         last_msg_sender: &str,
+        last_msg_sender_uid: &str,
         last_msg_ts: i64,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let conn = self.lock()?;
-        let changed = conn.execute(
+        conn.execute(
             "UPDATE conversations \
-             SET last_msg_id = ?3, last_msg_preview = ?4, last_msg_sender = ?5, last_msg_ts = ?6, updated_at = ?7 \
+             SET last_msg_id = ?3, last_msg_preview = ?4, last_msg_sender = ?5, last_msg_sender_uid = ?6, last_msg_ts = ?7, updated_at = ?8 \
              WHERE thread_id = ?1 AND thread_type = ?2",
             params![
                 thread_id,
@@ -2269,39 +2301,51 @@ impl ZaloDb {
                 last_msg_id,
                 last_msg_preview,
                 last_msg_sender,
+                last_msg_sender_uid,
                 last_msg_ts,
                 now_millis()
             ],
         )?;
-        Ok(changed > 0)
+        Ok(())
     }
 
-    /// Updates a conversation's latest message preview only when `ts >= last_msg_ts`,
+    /// Updates a conversation's latest message preview only when `last_msg_ts >= conversations.last_msg_ts`,
     /// creating a missing eligible conversation row first so out-of-order updates cannot rewind previews.
+    #[allow(clippy::too_many_arguments)]
     pub fn update_conversation_preview_if_newer(
         &self,
         thread_id: &str,
         thread_type: i32,
         last_msg_id: &str,
-        preview: &str,
-        sender_uid: &str,
-        ts: i64,
-    ) -> Result<()> {
+        last_msg_preview: &str,
+        last_msg_sender: &str,
+        last_msg_sender_uid: &str,
+        last_msg_ts: i64,
+    ) -> Result<bool> {
         if thread_id.trim().is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let now = now_millis();
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
         ensure_missing_conversation_tx(&tx, thread_id, thread_type, now, false)?;
-        tx.execute(
+        let changed = tx.execute(
             "UPDATE conversations \
-             SET last_msg_id = ?3, last_msg_preview = ?4, last_msg_sender = ?5, last_msg_ts = ?6, updated_at = ?7 \
-             WHERE thread_id = ?1 AND thread_type = ?2 AND last_msg_ts <= ?6",
-            params![thread_id, thread_type, last_msg_id, preview, sender_uid, ts, now],
+             SET last_msg_id = ?3, last_msg_preview = ?4, last_msg_sender = ?5, last_msg_sender_uid = ?6, last_msg_ts = ?7, updated_at = ?8 \
+             WHERE thread_id = ?1 AND thread_type = ?2 AND last_msg_ts <= ?7",
+            params![
+                thread_id,
+                thread_type,
+                last_msg_id,
+                last_msg_preview,
+                last_msg_sender,
+                last_msg_sender_uid,
+                last_msg_ts,
+                now
+            ],
         )?;
         tx.commit()?;
-        Ok(())
+        Ok(changed > 0)
     }
 
     /// Atomically syncs pinned states with `pinned_threads`, preserving `is_cloud` pin unless `cloud_unpinned` is `"1"`.
@@ -2723,9 +2767,7 @@ impl ZaloDb {
             let mut lookup_stmt = tx.prepare(
                 "SELECT cli_msg_id FROM messages WHERE thread_id = ?1 AND thread_type = ?2 AND msg_id = ?3 LIMIT 1",
             )?;
-            let mut extra_lookup_stmt = tx.prepare(
-                "SELECT extra_json FROM messages WHERE thread_id = ?1 AND thread_type = ?2 AND cli_msg_id = ?3 LIMIT 1",
-            )?;
+            let mut extra_lookup_stmt = tx.prepare(MESSAGE_EXISTING_META_LOOKUP_SQL)?;
             let mut upsert_stmt = tx.prepare(UPSERT_MESSAGE_SQL)?;
             execute_message_upsert(
                 &tx,
@@ -2750,9 +2792,7 @@ impl ZaloDb {
             let mut lookup_stmt = tx.prepare(
                 "SELECT cli_msg_id FROM messages WHERE thread_id = ?1 AND thread_type = ?2 AND msg_id = ?3 LIMIT 1",
             )?;
-            let mut extra_lookup_stmt = tx.prepare(
-                "SELECT extra_json FROM messages WHERE thread_id = ?1 AND thread_type = ?2 AND cli_msg_id = ?3 LIMIT 1",
-            )?;
+            let mut extra_lookup_stmt = tx.prepare(MESSAGE_EXISTING_META_LOOKUP_SQL)?;
             let mut upsert_stmt = tx.prepare(UPSERT_MESSAGE_SQL)?;
             for msg in msgs {
                 execute_message_upsert(
@@ -5932,9 +5972,7 @@ impl ZaloDb {
             let mut lookup_stmt = tx.prepare(
                 "SELECT cli_msg_id FROM messages WHERE thread_id = ?1 AND thread_type = ?2 AND msg_id = ?3 LIMIT 1",
             )?;
-            let mut extra_lookup_stmt = tx.prepare(
-                "SELECT extra_json FROM messages WHERE thread_id = ?1 AND thread_type = ?2 AND cli_msg_id = ?3 LIMIT 1",
-            )?;
+            let mut extra_lookup_stmt = tx.prepare(MESSAGE_EXISTING_META_LOOKUP_SQL)?;
             let mut upsert_stmt = tx.prepare(UPSERT_MESSAGE_SQL)?;
             for item in &payload.messages {
                 if item.message.thread_id.trim().is_empty() {
@@ -10069,7 +10107,10 @@ fn merge_extra_json_formatting(existing_extra: &str, incoming_extra: &str) -> St
         || existing_extra.contains("styles")
         || existing_extra.contains("textProperties")
         || existing_extra.contains("propertyExt")
-        || existing_extra.contains("\"e2ee\"");
+        || existing_extra.contains("\"e2ee\"")
+        || existing_extra.contains("mentions")
+        || existing_extra.contains("retryPath")
+        || existing_extra.contains("sendFailed");
     if !has_preserved {
         return incoming_extra.to_string();
     }
@@ -10130,6 +10171,41 @@ fn merge_extra_json_formatting(existing_extra: &str, incoming_extra: &str) -> St
         }
     }
 
+    let incoming_lacks_mentions = match incoming_map.get("mentions") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Array(arr)) => arr.is_empty(),
+        _ => false,
+    };
+    if incoming_lacks_mentions
+        && let Some(mentions) = existing_map.get("mentions")
+        && mentions.as_array().is_some_and(|arr| !arr.is_empty())
+    {
+        incoming_map.insert("mentions".to_string(), mentions.clone());
+    }
+
+    let incoming_lacks_retry_path = match incoming_map.get("retryPath") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::String(s)) => s.trim().is_empty(),
+        _ => false,
+    };
+    if incoming_lacks_retry_path
+        && let Some(retry_path) = existing_map.get("retryPath")
+        && retry_path
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        incoming_map.insert("retryPath".to_string(), retry_path.clone());
+    }
+
+    if !incoming_map.contains_key("sendFailed")
+        && existing_map
+            .get("sendFailed")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    {
+        incoming_map.insert("sendFailed".to_string(), serde_json::Value::Bool(true));
+    }
+
     if !incoming_map.contains_key("e2ee")
         && existing_map
             .get("e2ee")
@@ -10169,6 +10245,93 @@ fn merge_extra_json_formatting(existing_extra: &str, incoming_extra: &str) -> St
     }
 
     serde_json::Value::Object(incoming_map).to_string()
+}
+
+fn merge_discarded_extra_json(keep_extra: &str, discard_extra: &str) -> String {
+    let keep_trimmed = keep_extra.trim();
+    let discard_trimmed = discard_extra.trim();
+    if discard_trimmed.is_empty() {
+        return keep_extra.to_string();
+    }
+    if keep_trimmed.is_empty() {
+        return discard_extra.to_string();
+    }
+    let merged = merge_extra_json_formatting(discard_extra, keep_extra);
+    let Ok(serde_json::Value::Object(discard_map)) =
+        serde_json::from_str::<serde_json::Value>(discard_trimmed)
+    else {
+        return merged;
+    };
+    let Ok(serde_json::Value::Object(mut merged_map)) =
+        serde_json::from_str::<serde_json::Value>(&merged)
+    else {
+        return merged;
+    };
+    for (k, v) in discard_map {
+        if !merged_map.contains_key(&k) && !v.is_null() {
+            merged_map.insert(k, v);
+        }
+    }
+    serde_json::Value::Object(merged_map).to_string()
+}
+
+fn merge_reactions_json(existing_json: &str, incoming_json: &str) -> String {
+    let existing_trimmed = existing_json.trim();
+    let incoming_trimmed = incoming_json.trim();
+    let existing_empty = existing_trimmed.is_empty() || existing_trimmed == "[]";
+    let incoming_empty = incoming_trimmed.is_empty() || incoming_trimmed == "[]";
+    if existing_empty && incoming_empty {
+        return "[]".to_string();
+    }
+    if incoming_empty {
+        return existing_trimmed.to_string();
+    }
+    if existing_empty {
+        return incoming_trimmed.to_string();
+    }
+
+    if let (Ok(mut merged), Ok(incoming)) = (
+        serde_json::from_str::<Vec<DbReaction>>(existing_trimmed),
+        serde_json::from_str::<Vec<DbReaction>>(incoming_trimmed),
+    ) {
+        for inc in incoming {
+            if inc.count <= 0 || inc.r_type < 0 {
+                continue;
+            }
+            if let Some(existing) = merged.iter_mut().find(|r| {
+                r.uid == inc.uid
+                    && r.icon == inc.icon
+                    && (!r.icon.is_empty() || (r.r_type == inc.r_type && r.ts == inc.ts))
+            }) {
+                if inc.r_type != 0 && (existing.r_type == 0 || inc.ts >= existing.ts) {
+                    existing.r_type = inc.r_type;
+                }
+                existing.count = existing.count.max(inc.count);
+                existing.ts = existing.ts.max(inc.ts);
+            } else {
+                merged.push(inc);
+            }
+        }
+        if let Ok(json) = serde_json::to_string(&merged) {
+            return json;
+        }
+    }
+
+    if let (Ok(mut merged), Ok(incoming)) = (
+        serde_json::from_str::<Vec<serde_json::Value>>(existing_trimmed),
+        serde_json::from_str::<Vec<serde_json::Value>>(incoming_trimmed),
+    ) {
+        for inc in incoming {
+            if !merged.contains(&inc) {
+                merged.push(inc);
+            }
+        }
+        if let Ok(json) = serde_json::to_string(&merged) {
+            return json;
+        }
+    }
+
+    incoming_trimmed.to_string()
 }
 
 fn json_scalar_matches_uid(val: &serde_json::Value, clean_uid: &str) -> bool {
@@ -10467,6 +10630,64 @@ fn normalize_message_id(id: &str) -> &str {
     if trimmed == "0" { "" } else { trimmed }
 }
 
+struct DiscardedMessageMeta {
+    reactions_json: String,
+    is_starred: i32,
+    is_recalled: i32,
+    is_deleted: i32,
+    extra_json: String,
+    cloud_tag: String,
+    delivery_state: i32,
+    is_self: i32,
+}
+
+fn is_e2ee_placeholder_msg_type(msg_type: &str) -> bool {
+    matches!(msg_type, "chat.e2ee" | "group.e2ee")
+}
+
+fn has_decrypt_failed_true(extra_json: &str) -> bool {
+    extra_json.contains("decryptFailed")
+        && serde_json::from_str::<serde_json::Value>(extra_json)
+            .ok()
+            .and_then(|v| v.get("decryptFailed").and_then(serde_json::Value::as_bool))
+            .unwrap_or(false)
+}
+
+fn extra_json_has_key(extra_json: &str, key: &str) -> bool {
+    extra_json.contains(key)
+        && serde_json::from_str::<serde_json::Value>(extra_json)
+            .ok()
+            .and_then(|v| v.as_object().map(|m| m.contains_key(key)))
+            .unwrap_or(false)
+}
+
+fn strip_decrypt_failed(extra_json: &str) -> Option<String> {
+    if !extra_json.contains("decryptFailed") {
+        return None;
+    }
+    let Ok(serde_json::Value::Object(mut map)) =
+        serde_json::from_str::<serde_json::Value>(extra_json)
+    else {
+        return None;
+    };
+    map.remove("decryptFailed")
+        .map(|_| serde_json::Value::Object(map).to_string())
+}
+
+fn ensure_decrypt_failed_if_absent(extra_json: &str) -> Option<String> {
+    let Ok(serde_json::Value::Object(mut map)) =
+        serde_json::from_str::<serde_json::Value>(extra_json)
+    else {
+        return None;
+    };
+    if !map.contains_key("decryptFailed") {
+        map.insert("decryptFailed".to_string(), serde_json::Value::Bool(true));
+        Some(serde_json::Value::Object(map).to_string())
+    } else {
+        None
+    }
+}
+
 fn execute_message_upsert(
     tx: &Transaction<'_>,
     lookup_stmt: &mut rusqlite::Statement<'_>,
@@ -10488,6 +10709,7 @@ fn execute_message_upsert_with_tag(
     let normalized_cli = normalize_message_id(&msg.cli_msg_id);
     let normalized_msg_id = normalize_message_id(&msg.msg_id);
 
+    let mut discarded_meta: Option<DiscardedMessageMeta> = None;
     let resolved_cli_msg_id: String;
     let effective_cli_msg_id: &str = if !normalized_msg_id.is_empty() {
         if let Some(existing_cli) = lookup_stmt
@@ -10518,6 +10740,25 @@ fn execute_message_upsert_with_tag(
                 } else {
                     (resolved_cli_msg_id.as_str(), normalized_cli)
                 };
+                discarded_meta = tx
+                    .query_row(
+                        "SELECT reactions_json, is_starred, is_recalled, is_deleted, extra_json, cloud_tag, delivery_state, is_self \
+                         FROM messages WHERE thread_id = ?1 AND thread_type = ?2 AND cli_msg_id = ?3 LIMIT 1",
+                        params![msg.thread_id, msg.thread_type, discard_cli],
+                        |row| {
+                            Ok(DiscardedMessageMeta {
+                                reactions_json: row.get(0)?,
+                                is_starred: row.get(1)?,
+                                is_recalled: row.get(2)?,
+                                is_deleted: row.get(3)?,
+                                extra_json: row.get(4)?,
+                                cloud_tag: row.get(5)?,
+                                delivery_state: row.get(6)?,
+                                is_self: row.get(7)?,
+                            })
+                        },
+                    )
+                    .optional()?;
                 tx.execute(
                     "DELETE FROM messages_fts WHERE rowid IN ( \
                          SELECT id FROM messages WHERE thread_id = ?1 AND thread_type = ?2 AND cli_msg_id = ?3 \
@@ -10546,25 +10787,111 @@ fn execute_message_upsert_with_tag(
         resolved_cli_msg_id.as_str()
     };
 
-    let effective_extra_json: Cow<'_, str> = if msg.extra_json.trim().is_empty() {
-        Cow::Borrowed("")
-    } else {
-        let existing_extra: Option<String> = extra_lookup_stmt
-            .query_row(
-                params![msg.thread_id, msg.thread_type, effective_cli_msg_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        match existing_extra {
-            Some(ref prev) if !prev.trim().is_empty() => {
-                Cow::Owned(merge_extra_json_formatting(prev, &msg.extra_json))
-            }
-            _ => Cow::Borrowed(msg.extra_json.as_str()),
-        }
+    let existing_row_meta: Option<(String, String, String)> = extra_lookup_stmt
+        .query_row(
+            params![msg.thread_id, msg.thread_type, effective_cli_msg_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let (existing_extra, existing_reactions, existing_msg_type) = match existing_row_meta {
+        Some((e, r, t)) => (Some(e), Some(r), Some(t)),
+        None => (None, None, None),
     };
 
+    let combined_existing_extra: String = match (
+        existing_extra.as_deref(),
+        discarded_meta.as_ref().map(|d| d.extra_json.as_str()),
+    ) {
+        (Some(keep), Some(disc)) => merge_discarded_extra_json(keep, disc),
+        (Some(keep), None) => keep.to_string(),
+        (None, Some(disc)) => disc.to_string(),
+        (None, None) => String::new(),
+    };
+    let discard_contributed_extra = discarded_meta
+        .as_ref()
+        .is_some_and(|d| !d.extra_json.trim().is_empty());
+
+    let incoming_is_e2ee_placeholder = is_e2ee_placeholder_msg_type(&msg.msg_type);
+    let existing_is_decrypted = existing_msg_type
+        .as_deref()
+        .is_some_and(|t| !t.is_empty() && !is_e2ee_placeholder_msg_type(t));
+    let incoming_is_decrypted = !msg.msg_type.is_empty() && !incoming_is_e2ee_placeholder;
+    let incoming_explicit_decrypt_failed = extra_json_has_key(&msg.extra_json, "decryptFailed");
+
+    let mut effective_extra_json: Cow<'_, str> = if msg.extra_json.trim().is_empty() {
+        if discard_contributed_extra {
+            Cow::Owned(combined_existing_extra.clone())
+        } else if incoming_is_decrypted && has_decrypt_failed_true(&combined_existing_extra) {
+            strip_decrypt_failed(&combined_existing_extra).map_or(Cow::Borrowed(""), Cow::Owned)
+        } else {
+            Cow::Borrowed("")
+        }
+    } else if !combined_existing_extra.trim().is_empty() {
+        Cow::Owned(merge_extra_json_formatting(
+            &combined_existing_extra,
+            &msg.extra_json,
+        ))
+    } else {
+        Cow::Borrowed(msg.extra_json.as_str())
+    };
+
+    if incoming_is_e2ee_placeholder {
+        if existing_is_decrypted {
+            if let Some(cleaned) = strip_decrypt_failed(effective_extra_json.as_ref()) {
+                effective_extra_json = Cow::Owned(cleaned);
+            }
+        } else if !incoming_explicit_decrypt_failed
+            && has_decrypt_failed_true(&combined_existing_extra)
+            && !effective_extra_json.trim().is_empty()
+            && let Some(preserved) = ensure_decrypt_failed_if_absent(effective_extra_json.as_ref())
+        {
+            effective_extra_json = Cow::Owned(preserved);
+        }
+    } else if incoming_is_decrypted
+        && !incoming_explicit_decrypt_failed
+        && let Some(cleaned) = strip_decrypt_failed(effective_extra_json.as_ref())
+    {
+        effective_extra_json = Cow::Owned(cleaned);
+    }
+
     let quote_json = msg.quote.as_ref().map(serde_json::to_string).transpose()?;
-    let reactions_json = serde_json::to_string(&msg.reactions)?;
+    let incoming_reactions_json = serde_json::to_string(&msg.reactions)?;
+    let base_reactions = match (existing_reactions.as_deref(), discarded_meta.as_ref()) {
+        (Some(keep), Some(disc)) => merge_reactions_json(keep, &disc.reactions_json),
+        (Some(keep), None) => keep.to_string(),
+        (None, Some(disc)) => disc.reactions_json.clone(),
+        (None, None) => String::new(),
+    };
+    let reactions_json = merge_reactions_json(&base_reactions, &incoming_reactions_json);
+
+    let effective_is_self =
+        i32::from(msg.is_self).max(discarded_meta.as_ref().map_or(0, |d| d.is_self));
+    let effective_is_recalled =
+        i32::from(msg.is_recalled).max(discarded_meta.as_ref().map_or(0, |d| d.is_recalled));
+    let effective_is_deleted =
+        i32::from(msg.is_deleted).max(discarded_meta.as_ref().map_or(0, |d| d.is_deleted));
+    let effective_is_starred =
+        i32::from(msg.is_starred).max(discarded_meta.as_ref().map_or(0, |d| d.is_starred));
+    let effective_delivery_state = match discarded_meta.as_ref() {
+        Some(d) => {
+            if msg.delivery_state == delivery_state::FAILED && d.delivery_state <= 0 {
+                delivery_state::FAILED
+            } else {
+                msg.delivery_state.max(d.delivery_state)
+            }
+        }
+        None => msg.delivery_state,
+    };
+    let effective_cloud_tag: &str = if !cloud_tag.trim().is_empty() {
+        cloud_tag
+    } else if let Some(d) = discarded_meta.as_ref()
+        && !d.cloud_tag.trim().is_empty()
+    {
+        d.cloud_tag.as_str()
+    } else {
+        cloud_tag
+    };
+
     upsert_stmt.execute(params![
         normalized_msg_id,
         effective_cli_msg_id,
@@ -10578,17 +10905,17 @@ fn execute_message_upsert_with_tag(
         quote_json,
         reactions_json,
         msg.ts,
-        i32::from(msg.is_self),
-        i32::from(msg.is_recalled),
-        i32::from(msg.is_deleted),
-        msg.delivery_state,
+        effective_is_self,
+        effective_is_recalled,
+        effective_is_deleted,
+        effective_delivery_state,
         msg.raw_cmd,
         msg.raw_st,
         msg.raw_at,
         effective_extra_json.as_ref(),
         msg.ttl.max(0),
-        i32::from(msg.is_starred),
-        cloud_tag,
+        effective_is_starred,
+        effective_cloud_tag,
     ])?;
     sync_message_fts_by_key_tx(tx, &msg.thread_id, msg.thread_type, effective_cli_msg_id)?;
     Ok(())
@@ -11316,14 +11643,22 @@ mod tests {
         assert!(db.set_muted("g1", thread_type::GROUP, true).expect("mute g1"));
         assert!(db.set_unread_count("g1", thread_type::GROUP, 2).expect("set unread"));
         assert!(db.increment_unread("g1", thread_type::GROUP).expect("inc unread"));
-        assert!(
-            db.update_conversation_preview("u1", thread_type::USER, "m9", "Hello!", "Alice", 5000)
-                .expect("update preview")
-        );
+        db.update_conversation_preview(
+            "u1",
+            thread_type::USER,
+            "m9",
+            "Hello!",
+            "Alice",
+            "u1",
+            5000,
+        )
+        .expect("update preview");
 
         let list_after = db.list_conversations().expect("list after");
         assert_eq!(list_after[0].thread_id, "u1");
         assert_eq!(list_after[0].last_msg_preview, "Hello!");
+        assert_eq!(list_after[0].last_msg_sender, "Alice");
+        assert_eq!(list_after[0].last_msg_sender_uid, "u1");
         assert_eq!(
             db.get_conversation("g1", thread_type::GROUP)
                 .expect("get g1")
@@ -18676,47 +19011,62 @@ mod tests {
         let db = ZaloDb::open_in_memory().expect("open memory db");
         db.upsert_users(&[sample_user("u1", "Alice", true)]).unwrap();
 
-        db.update_conversation_preview_if_newer(
-            "u1",
-            thread_type::USER,
-            "m20",
-            "Newer msg",
-            "Alice",
-            2_000,
-        )
-        .unwrap();
+        assert!(
+            db.update_conversation_preview_if_newer(
+                "u1",
+                thread_type::USER,
+                "m20",
+                "Self msg",
+                "Bạn",
+                "self_uid",
+                2_000,
+            )
+            .unwrap()
+        );
         let conv = db.get_conversation("u1", thread_type::USER).unwrap().unwrap();
         assert_eq!(conv.last_msg_id, "m20");
+        assert_eq!(conv.last_msg_sender, "Bạn");
+        assert_eq!(conv.last_msg_sender_uid, "self_uid");
         assert_eq!(conv.last_msg_ts, 2_000);
 
-        // Older timestamp must NOT rewind preview or last_msg_ts.
-        db.update_conversation_preview_if_newer(
-            "u1",
-            thread_type::USER,
-            "m10",
-            "Stale msg",
-            "Alice",
-            1_000,
-        )
-        .unwrap();
+        // Older timestamp must NOT rewind preview, sender_uid, or last_msg_ts.
+        assert!(
+            !db.update_conversation_preview_if_newer(
+                "u1",
+                thread_type::USER,
+                "m10",
+                "Stale msg",
+                "Alice",
+                "u1",
+                1_000,
+            )
+            .unwrap()
+        );
         let after_stale = db.get_conversation("u1", thread_type::USER).unwrap().unwrap();
         assert_eq!(after_stale.last_msg_id, "m20");
-        assert_eq!(after_stale.last_msg_preview, "Newer msg");
+        assert_eq!(after_stale.last_msg_preview, "Self msg");
+        assert_eq!(after_stale.last_msg_sender, "Bạn");
+        assert_eq!(after_stale.last_msg_sender_uid, "self_uid");
         assert_eq!(after_stale.last_msg_ts, 2_000);
 
-        // Equal or newer timestamp updates cleanly.
-        db.update_conversation_preview_if_newer(
-            "u1",
-            thread_type::USER,
-            "m21",
-            "Latest msg",
-            "Bạn",
-            3_000,
-        )
-        .unwrap();
+        // Equal or newer timestamp updates cleanly and transitions last_msg_sender_uid.
+        assert!(
+            db.update_conversation_preview_if_newer(
+                "u1",
+                thread_type::USER,
+                "m21",
+                "Latest msg",
+                "Alice",
+                "u1",
+                3_000,
+            )
+            .unwrap()
+        );
         let after_newer = db.get_conversation("u1", thread_type::USER).unwrap().unwrap();
         assert_eq!(after_newer.last_msg_id, "m21");
         assert_eq!(after_newer.last_msg_preview, "Latest msg");
+        assert_eq!(after_newer.last_msg_sender, "Alice");
+        assert_eq!(after_newer.last_msg_sender_uid, "u1");
         assert_eq!(after_newer.last_msg_ts, 3_000);
     }
 
@@ -21800,5 +22150,397 @@ mod tests {
             serde_json::json!("1735141877123")
         );
         assert_eq!(merged["paramsExt"]["countUnread"], serde_json::json!(1));
+    }
+
+    #[test]
+    fn update_conversation_preview_transitions_sender_uid_from_self_to_peer() {
+        let db = ZaloDb::open_in_memory().expect("open memory db");
+        db.upsert_conversation(&DbConversation {
+            thread_id: "u1".to_string(),
+            thread_type: thread_type::USER,
+            title: "Alice".to_string(),
+            last_msg_id: "m1".to_string(),
+            last_msg_preview: "Mine".to_string(),
+            last_msg_sender: "Bạn".to_string(),
+            last_msg_sender_uid: "self_uid".to_string(),
+            last_msg_ts: 1_000,
+            ..Default::default()
+        })
+        .unwrap();
+
+        db.update_conversation_preview(
+            "u1",
+            thread_type::USER,
+            "m2",
+            "Reply",
+            "Alice",
+            "u1",
+            2_000,
+        )
+        .unwrap();
+        let after_direct = db.get_conversation("u1", thread_type::USER).unwrap().unwrap();
+        assert_eq!(after_direct.last_msg_id, "m2");
+        assert_eq!(after_direct.last_msg_sender, "Alice");
+        assert_eq!(after_direct.last_msg_sender_uid, "u1");
+        assert_eq!(after_direct.last_msg_ts, 2_000);
+
+        assert!(
+            !db.update_conversation_preview_if_newer(
+                "  ",
+                thread_type::USER,
+                "m3",
+                "Blank",
+                "Alice",
+                "u1",
+                3_000,
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn both_exist_dedup_preserves_discarded_metadata_reactions_and_cloud_tag() {
+        let db = ZaloDb::open_in_memory().expect("open memory db");
+
+        let mut synthetic_row = sample_msg("msg_g777", "g777", 1_000, "Server copy");
+        synthetic_row.reactions = vec![DbReaction {
+            uid: "u1".to_string(),
+            icon: "❤️".to_string(),
+            r_type: 5,
+            count: 2,
+            ts: 1_010,
+        }];
+        synthetic_row.is_starred = true;
+        synthetic_row.is_recalled = true;
+        synthetic_row.is_self = true;
+        synthetic_row.delivery_state = delivery_state::DELIVERED;
+        synthetic_row.extra_json = serde_json::json!({
+            "mentions": [{"uid": "u9", "pos": 0, "len": 4}],
+            "retryPath": "C:\\tmp\\retry.png",
+            "seenUids": ["u1"],
+            "urgency": 2,
+        })
+        .to_string();
+        db.upsert_message(&synthetic_row).unwrap();
+        db.set_message_cloud_tag("u1", thread_type::USER, "msg_g777", "work")
+            .unwrap();
+
+        let mut local_row = sample_msg("cli_real_777", "", 995, "Optimistic copy");
+        local_row.reactions = vec![DbReaction {
+            uid: "u2".to_string(),
+            icon: "👍".to_string(),
+            r_type: 3,
+            count: 1,
+            ts: 1_020,
+        }];
+        local_row.delivery_state = delivery_state::SENDING;
+        local_row.is_self = false;
+        local_row.extra_json = serde_json::json!({
+            "deliverUids": ["u2"],
+        })
+        .to_string();
+        db.upsert_message(&local_row).unwrap();
+
+        let mut ack = sample_msg("cli_real_777", "g777", 1_030, "Acked copy");
+        ack.reactions = vec![DbReaction {
+            uid: "u3".to_string(),
+            icon: "😂".to_string(),
+            r_type: 1,
+            count: 1,
+            ts: 1_030,
+        }];
+        ack.delivery_state = delivery_state::SENT;
+        ack.is_self = false;
+        ack.is_starred = false;
+        ack.is_recalled = false;
+        ack.extra_json = String::new();
+        db.upsert_message(&ack).unwrap();
+
+        let rows = db.get_messages("u1", thread_type::USER, 20, None).unwrap();
+        assert_eq!(rows.len(), 1);
+        let kept = &rows[0];
+        assert_eq!(kept.cli_msg_id, "cli_real_777");
+        assert_eq!(kept.msg_id, "g777");
+        assert!(kept.is_starred);
+        assert!(kept.is_recalled);
+        assert!(kept.is_self);
+        assert_eq!(kept.delivery_state, delivery_state::DELIVERED);
+        assert_eq!(kept.reactions.len(), 3);
+        assert!(kept.reactions.iter().any(|r| r.uid == "u1" && r.count == 2));
+        assert!(kept.reactions.iter().any(|r| r.uid == "u2" && r.icon == "👍"));
+        assert!(kept.reactions.iter().any(|r| r.uid == "u3" && r.icon == "😂"));
+
+        let extra: serde_json::Value = serde_json::from_str(&kept.extra_json).unwrap();
+        assert_eq!(extra["mentions"][0]["uid"], "u9");
+        assert_eq!(extra["retryPath"], "C:\\tmp\\retry.png");
+        assert_eq!(extra["seenUids"], serde_json::json!(["u1"]));
+        assert_eq!(extra["deliverUids"], serde_json::json!(["u2"]));
+        assert_eq!(extra["urgency"], 2);
+
+        let tag_map = db.list_cloud_message_tags_map().unwrap();
+        assert_eq!(tag_map.get("g777").map(String::as_str), Some("work"));
+    }
+
+    #[test]
+    fn upsert_message_preserves_is_self_and_merges_reactions_json() {
+        let db = ZaloDb::open_in_memory().expect("open memory db");
+
+        let mut initial = sample_msg("cli_self_react", "msg_self_react", 2_000, "Hello");
+        initial.is_self = true;
+        initial.reactions = vec![DbReaction {
+            uid: "u1".to_string(),
+            icon: "❤️".to_string(),
+            r_type: 5,
+            count: 2,
+            ts: 2_010,
+        }];
+        db.upsert_message(&initial).unwrap();
+
+        let mut empty_reactions = sample_msg("cli_self_react", "msg_self_react", 2_000, "Hello");
+        empty_reactions.is_self = false;
+        empty_reactions.reactions = Vec::new();
+        db.upsert_message(&empty_reactions).unwrap();
+
+        let after_empty = db
+            .get_message("u1", thread_type::USER, "msg_self_react", "")
+            .unwrap()
+            .unwrap();
+        assert!(after_empty.is_self);
+        assert_eq!(after_empty.reactions.len(), 1);
+        assert_eq!(after_empty.reactions[0].uid, "u1");
+        assert_eq!(after_empty.reactions[0].count, 2);
+
+        let mut incoming_reactions = sample_msg("cli_self_react", "msg_self_react", 2_000, "Hello");
+        incoming_reactions.is_self = false;
+        incoming_reactions.reactions = vec![
+            DbReaction {
+                uid: "u1".to_string(),
+                icon: "❤️".to_string(),
+                r_type: 5,
+                count: 1,
+                ts: 2_005,
+            },
+            DbReaction {
+                uid: "u2".to_string(),
+                icon: "👍".to_string(),
+                r_type: 3,
+                count: 1,
+                ts: 2_020,
+            },
+        ];
+        db.upsert_message(&incoming_reactions).unwrap();
+
+        let merged = db
+            .get_message("u1", thread_type::USER, "msg_self_react", "")
+            .unwrap()
+            .unwrap();
+        assert!(merged.is_self);
+        assert_eq!(merged.reactions.len(), 2);
+        let u1_react = merged.reactions.iter().find(|r| r.uid == "u1").unwrap();
+        assert_eq!(u1_react.count, 2);
+        assert_eq!(u1_react.ts, 2_010);
+        let u2_react = merged.reactions.iter().find(|r| r.uid == "u2").unwrap();
+        assert_eq!(u2_react.icon, "👍");
+    }
+
+    #[test]
+    fn merge_extra_json_preserves_mentions_retry_send_failed_and_clears_decrypt_failed() {
+        let existing = serde_json::json!({
+            "e2ee": true,
+            "decryptFailed": true,
+            "mentions": [{"uid": "u1", "pos": 0, "len": 5}],
+            "retryPath": "C:\\tmp\\failed.jpg",
+            "sendFailed": true
+        })
+        .to_string();
+        let decrypted = serde_json::json!({
+            "e2ee": true,
+            "mentions": []
+        })
+        .to_string();
+
+        let merged_str = merge_extra_json_formatting(&existing, &decrypted);
+        let merged: serde_json::Value = serde_json::from_str(&merged_str).unwrap();
+        assert_eq!(merged["e2ee"], serde_json::json!(true));
+        assert_eq!(merged["mentions"][0]["uid"], "u1");
+        assert_eq!(merged["retryPath"], "C:\\tmp\\failed.jpg");
+        assert_eq!(merged["sendFailed"], serde_json::json!(true));
+        assert!(merged.get("decryptFailed").is_none());
+
+        let db = ZaloDb::open_in_memory().expect("open memory db");
+        let mut failed_placeholder = sample_msg("cli_dec_1", "msg_dec_1", 1_000, "[Encrypted]");
+        failed_placeholder.msg_type = "chat.e2ee".to_string();
+        failed_placeholder.extra_json = serde_json::json!({
+            "e2ee": true,
+            "decryptFailed": true
+        })
+        .to_string();
+        db.upsert_message(&failed_placeholder).unwrap();
+
+        let mut still_encrypted = sample_msg("cli_dec_1", "msg_dec_1", 1_000, "[Encrypted]");
+        still_encrypted.msg_type = "chat.e2ee".to_string();
+        still_encrypted.extra_json = serde_json::json!({
+            "paramsExt": {"countUnread": 1}
+        })
+        .to_string();
+        db.upsert_message(&still_encrypted).unwrap();
+        let after_stub = db
+            .get_message("u1", thread_type::USER, "msg_dec_1", "")
+            .unwrap()
+            .unwrap();
+        let stub_extra: serde_json::Value = serde_json::from_str(&after_stub.extra_json).unwrap();
+        assert_eq!(stub_extra["decryptFailed"], serde_json::json!(true));
+
+        let mut real_decrypted = sample_msg("cli_dec_1", "msg_dec_1", 1_000, "Secret plaintext");
+        real_decrypted.msg_type = "webchat".to_string();
+        real_decrypted.extra_json = serde_json::json!({
+            "e2ee": true
+        })
+        .to_string();
+        db.upsert_message(&real_decrypted).unwrap();
+        let after_decrypt = db
+            .get_message("u1", thread_type::USER, "msg_dec_1", "")
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_decrypt.msg_type, "webchat");
+        let dec_extra: serde_json::Value = serde_json::from_str(&after_decrypt.extra_json).unwrap();
+        assert_eq!(dec_extra["e2ee"], serde_json::json!(true));
+        assert!(dec_extra.get("decryptFailed").is_none());
+
+        // A late failed placeholder must never re-inject decryptFailed onto an already-decrypted row.
+        db.upsert_message(&failed_placeholder).unwrap();
+        let after_late_placeholder = db
+            .get_message("u1", thread_type::USER, "msg_dec_1", "")
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_late_placeholder.msg_type, "webchat");
+        let late_extra: serde_json::Value =
+            serde_json::from_str(&after_late_placeholder.extra_json).unwrap();
+        assert!(late_extra.get("decryptFailed").is_none());
+    }
+
+    #[test]
+    fn upsert_conversation_if_missing_and_update_title_avatar_preserve_local_flags() {
+        let db = ZaloDb::open_in_memory().expect("open memory db");
+
+        db.update_conversation_title_avatar_if_exists(
+            "missing_u",
+            thread_type::USER,
+            "Ghost",
+            "https://cdn.example/ghost.jpg",
+            1_000,
+        )
+        .unwrap();
+        assert!(
+            db.get_conversation("missing_u", thread_type::USER)
+                .unwrap()
+                .is_none()
+        );
+
+        let initial = DbConversation {
+            thread_id: "u_atomic".to_string(),
+            thread_type: thread_type::USER,
+            title: "Original Name".to_string(),
+            avatar: "https://cdn.example/old.jpg".to_string(),
+            last_msg_id: "m_5".to_string(),
+            last_msg_preview: "Hi".to_string(),
+            last_msg_sender: "Original Name".to_string(),
+            last_msg_sender_uid: "u_atomic".to_string(),
+            last_msg_ts: 4_000,
+            unread_count: 7,
+            unread_mentions: 3,
+            is_pinned: true,
+            is_muted: true,
+            is_hidden: true,
+            is_archived: true,
+            updated_at: 5_000,
+            ..Default::default()
+        };
+        assert!(db.upsert_conversation_if_missing(&initial).unwrap());
+        assert!(!db.upsert_conversation_if_missing(&DbConversation {
+            thread_id: "u_atomic".to_string(),
+            thread_type: thread_type::USER,
+            title: "Clobber".to_string(),
+            is_pinned: false,
+            is_muted: false,
+            unread_count: 0,
+            ..Default::default()
+        })
+        .unwrap());
+
+        db.update_conversation_title_avatar_if_exists(
+            "u_atomic",
+            thread_type::USER,
+            "Updated Name",
+            "",
+            2_000,
+        )
+        .unwrap();
+        let after_title = db
+            .get_conversation("u_atomic", thread_type::USER)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_title.title, "Updated Name");
+        assert_eq!(after_title.avatar, "https://cdn.example/old.jpg");
+        assert_eq!(after_title.updated_at, 5_000);
+        assert!(after_title.is_pinned);
+        assert!(after_title.is_muted);
+        assert!(after_title.is_hidden);
+        assert!(after_title.is_archived);
+        assert_eq!(after_title.unread_count, 7);
+        assert_eq!(after_title.unread_mentions, 3);
+
+        db.update_conversation_title_avatar_if_exists(
+            "u_atomic",
+            thread_type::USER,
+            "",
+            "https://cdn.example/new.jpg",
+            9_000,
+        )
+        .unwrap();
+        let after_avatar = db
+            .get_conversation("u_atomic", thread_type::USER)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_avatar.title, "Updated Name");
+        assert_eq!(after_avatar.avatar, "https://cdn.example/new.jpg");
+        assert_eq!(after_avatar.updated_at, 9_000);
+        assert!(after_avatar.is_pinned);
+        assert!(after_avatar.is_muted);
+        assert!(after_avatar.is_hidden);
+        assert!(after_avatar.is_archived);
+        assert_eq!(after_avatar.unread_count, 7);
+        assert_eq!(after_avatar.unread_mentions, 3);
+    }
+
+    #[test]
+    fn backup_safe_kv_keys_includes_pinned_topics_cache_and_roundtrips_zbak() {
+        assert!(BACKUP_SAFE_KV_KEYS.contains(&KV_PINNED_TOPICS_CACHE));
+        assert!(is_backup_safe_kv_key(KV_PINNED_TOPICS_CACHE));
+
+        let db = ZaloDb::open_in_memory().expect("open memory db");
+        let payload = r#"{"g1:1":[{"id":"t1","title":"Release checklist"}]}"#;
+        db.save_pinned_topics_json(payload).unwrap();
+
+        let dir = std::env::temp_dir().join(format!(
+            "zalorust_pinned_topics_zbak_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let zbak_path = dir.join("pinned_topics.zbak");
+
+        db.export_encrypted_backup(&zbak_path, "Pinned-Pass-123!")
+            .expect("export zbak");
+        let restored = ZaloDb::open_in_memory().expect("open restored db");
+        restored
+            .import_encrypted_backup(&zbak_path, "Pinned-Pass-123!")
+            .expect("import zbak");
+        assert_eq!(
+            restored.load_pinned_topics_json().unwrap().as_deref(),
+            Some(payload)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
