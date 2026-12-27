@@ -1544,6 +1544,7 @@ impl ZaloApp {
                 AppEvent::ConversationsUpdated(convs) => {
                     self.state.conversations = convs;
                     self.state.bump_conversations_rev();
+                    self.state.resolve_pending_scroll_selected_conv();
                     let now_ms = Utc::now().timestamp_millis();
                     if !self.state.is_hidden_unlocked(now_ms) {
                         self.enforce_hidden_lock_state(ctx, now_ms);
@@ -1946,6 +1947,7 @@ impl ZaloApp {
                     self.state.selected_thread = Some(thread.clone());
                     self.state.nav_tab = NavTab::Messages;
                     self.state.modal = ModalKind::None;
+                    self.state.request_scroll_to_selected_conv(&thread);
                     self.runtime.send(UiCommand::SelectConversation(thread));
                 }
                 AppEvent::GroupDispersedOrLeft(group_id) => {
@@ -2478,7 +2480,7 @@ impl ZaloApp {
                         self.state.nav_tab = NavTab::Messages;
                         self.state.clear_transient_chat_state();
                         self.state.selected_thread = Some(thread.clone());
-                        self.state.scroll_to_selected_conv = true;
+                        self.state.request_scroll_to_selected_conv(&thread);
                         if matches!(
                             self.state.modal,
                             ModalKind::JoinGroupByLink { .. }
@@ -4120,7 +4122,7 @@ impl ZaloApp {
                             self.state.clear_transient_chat_state();
                             self.state.nav_tab = NavTab::Messages;
                             self.state.selected_thread = Some(thread.clone());
-                            self.state.scroll_to_selected_conv = true;
+                            self.state.request_scroll_to_selected_conv(&thread);
                             self.runtime.send(UiCommand::SelectConversation(thread));
                         }
                     } else {

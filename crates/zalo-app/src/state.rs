@@ -2140,6 +2140,7 @@ pub struct AppState {
     pub previous_messages_thread: Option<ThreadKey>,
     pub voice_items_by_thread: HashMap<String, Vec<DbMessage>>,
     pub scroll_to_selected_conv: bool,
+    pub pending_scroll_selected_conv: Option<ThreadKey>,
     pub video_player: Option<VideoPlayerState>,
     pub popout_threads: Vec<ThreadKey>,
     pub board_versions: HashMap<String, i64>,
@@ -2440,6 +2441,7 @@ impl AppState {
             previous_messages_thread: None,
             voice_items_by_thread: HashMap::new(),
             scroll_to_selected_conv: false,
+            pending_scroll_selected_conv: None,
             video_player: None,
             popout_threads: Vec::new(),
             board_versions: HashMap::new(),
@@ -2922,6 +2924,41 @@ impl AppState {
         self.in_chat_search_open = false;
         self.in_chat_search_loading = false;
         self.in_chat_search_sender_filter = None;
+        self.pending_scroll_selected_conv = None;
+    }
+
+    pub fn request_scroll_to_selected_conv(&mut self, thread: &ThreadKey) {
+        let ready = self.conversations.iter().any(|c| {
+            c.thread_id == thread.thread_id
+                && c.thread_type == thread.db_type()
+                && (c.is_pinned || c.last_msg_ts > 0)
+        });
+        if ready {
+            self.scroll_to_selected_conv = true;
+            self.pending_scroll_selected_conv = None;
+        } else {
+            self.scroll_to_selected_conv = false;
+            self.pending_scroll_selected_conv = Some(thread.clone());
+        }
+    }
+
+    pub fn resolve_pending_scroll_selected_conv(&mut self) {
+        let Some(pending) = self.pending_scroll_selected_conv.clone() else {
+            return;
+        };
+        if self.selected_thread.as_ref() != Some(&pending) {
+            self.pending_scroll_selected_conv = None;
+            return;
+        }
+        let ready = self.conversations.iter().any(|c| {
+            c.thread_id == pending.thread_id
+                && c.thread_type == pending.db_type()
+                && (c.is_pinned || c.last_msg_ts > 0)
+        });
+        if ready {
+            self.pending_scroll_selected_conv = None;
+            self.scroll_to_selected_conv = true;
+        }
     }
 
     pub fn reset_transient_modal_state(&mut self) {
@@ -3831,6 +3868,7 @@ impl AppState {
         self.previous_messages_thread = None;
         self.voice_items_by_thread.clear();
         self.scroll_to_selected_conv = false;
+        self.pending_scroll_selected_conv = None;
         self.conv_filter = ConvFilter::Priority;
         self.recent_emojis.clear();
         self.video_player = None;
@@ -13624,5 +13662,54 @@ mod tests {
         let blocked_badges = st.collect_user_status_badges("blocked_1", false, false, "vi");
         assert_eq!(blocked_badges.len(), 1);
         assert_eq!(blocked_badges[0].label, "Đã chặn");
+    }
+
+    #[test]
+    fn request_scroll_to_selected_conv_defers_unsynced_zero_ts_until_timestamp_arrives() {
+        let mut st = AppState::new(ThemeMode::Light);
+        let grp = ThreadKey::group("g_new");
+        let other = ThreadKey::user("u_other");
+
+        st.conversations = vec![
+            DbConversation {
+                thread_id: "u_other".into(),
+                thread_type: thread_type::USER,
+                title: "Other".into(),
+                last_msg_ts: 1_798_000_000_000,
+                ..Default::default()
+            },
+            DbConversation {
+                thread_id: "g_new".into(),
+                thread_type: thread_type::GROUP,
+                title: "New Group".into(),
+                last_msg_ts: 0,
+                ..Default::default()
+            },
+        ];
+
+        st.selected_thread = Some(grp.clone());
+        st.request_scroll_to_selected_conv(&grp);
+        assert!(!st.scroll_to_selected_conv);
+        assert_eq!(st.pending_scroll_selected_conv.as_ref(), Some(&grp));
+
+        // ConversationsUpdated with real timestamp resolves the deferred scroll.
+        st.conversations[1].last_msg_ts = 1_798_359_095_000;
+        st.resolve_pending_scroll_selected_conv();
+        assert!(st.scroll_to_selected_conv);
+        assert!(st.pending_scroll_selected_conv.is_none());
+
+        // Switching threads cancels any pending deferred scroll.
+        st.conversations[1].last_msg_ts = 0;
+        st.scroll_to_selected_conv = false;
+        st.request_scroll_to_selected_conv(&grp);
+        assert_eq!(st.pending_scroll_selected_conv.as_ref(), Some(&grp));
+        st.selected_thread = Some(other.clone());
+        st.clear_transient_chat_state();
+        assert!(st.pending_scroll_selected_conv.is_none());
+
+        // Selecting a dated conversation requests immediate scroll.
+        st.request_scroll_to_selected_conv(&other);
+        assert!(st.scroll_to_selected_conv);
+        assert!(st.pending_scroll_selected_conv.is_none());
     }
 }

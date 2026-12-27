@@ -2348,6 +2348,43 @@ impl ZaloDb {
         Ok(changed > 0)
     }
 
+    /// Updates a group conversation's latest preview from a group event when `event_ts` is at least
+    /// as recent as the stored preview or supersedes a provisional local join/create marker within
+    /// a small clock-skew window, creating a missing conversation row from `groups` when available.
+    pub fn update_group_event_preview_if_newer(
+        &self,
+        thread_id: &str,
+        last_msg_id: &str,
+        last_msg_preview: &str,
+        last_msg_sender_uid: &str,
+        event_ts: i64,
+    ) -> Result<bool> {
+        if thread_id.trim().is_empty() || event_ts <= 0 {
+            return Ok(false);
+        }
+        let now = now_millis();
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        ensure_missing_conversation_tx(&tx, thread_id, thread_type::GROUP, now, false)?;
+        let changed = tx.execute(
+            "UPDATE conversations \
+             SET last_msg_id = ?3, last_msg_preview = ?4, last_msg_sender = '', last_msg_sender_uid = ?5, last_msg_ts = ?6, updated_at = ?7 \
+             WHERE thread_id = ?1 AND thread_type = ?2 \
+               AND (last_msg_ts <= ?6 OR ((last_msg_id LIKE 'local_join_%' OR last_msg_id LIKE 'local_create_%') AND ?6 >= last_msg_ts - 120000))",
+            params![
+                thread_id,
+                thread_type::GROUP,
+                last_msg_id,
+                last_msg_preview,
+                last_msg_sender_uid,
+                event_ts,
+                now
+            ],
+        )?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
     /// Atomically syncs pinned states with `pinned_threads`, preserving `is_cloud` pin unless `cloud_unpinned` is `"1"`.
     pub fn bulk_sync_pins(&self, pinned_threads: &[(String, i32)]) -> Result<()> {
         let ts = now_millis();
@@ -4435,6 +4472,80 @@ impl ZaloDb {
         refresh_conversation_last_preview_tx(&tx, thread_id, thread_type)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Recomputes a conversation's preview from `messages` only when a newer non-deleted message
+    /// exists (or a recent server `group.event` supersedes a provisional local join/create marker).
+    /// Never resets an existing preview back to `0`.
+    pub fn refresh_conversation_last_preview_if_newer(
+        &self,
+        thread_id: &str,
+        thread_type: i32,
+    ) -> Result<bool> {
+        if thread_id.trim().is_empty() {
+            return Ok(false);
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let current: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT last_msg_id, last_msg_ts FROM conversations WHERE thread_id = ?1 AND thread_type = ?2",
+                params![thread_id, thread_type],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((cur_msg_id, cur_ts)) = current else {
+            return Ok(false);
+        };
+        let latest_sql = format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages \
+             WHERE thread_id = ?1 AND thread_type = ?2 AND is_deleted = 0 \
+             ORDER BY ts DESC, id DESC LIMIT 1"
+        );
+        let latest = tx
+            .query_row(&latest_sql, params![thread_id, thread_type], map_message_row)
+            .optional()?;
+        let Some(msg) = latest else {
+            return Ok(false);
+        };
+        let is_provisional =
+            cur_msg_id.starts_with("local_join_") || cur_msg_id.starts_with("local_create_");
+        let supersedes_provisional = is_provisional
+            && msg.msg_type == "group.event"
+            && msg.ts >= cur_ts.saturating_sub(120_000);
+        if msg.ts <= cur_ts && !supersedes_provisional {
+            return Ok(false);
+        }
+        let last_msg_id = if !msg.msg_id.is_empty() && msg.msg_id != "0" {
+            msg.msg_id.as_str()
+        } else {
+            msg.cli_msg_id.as_str()
+        };
+        let preview = summarize_message_preview(&msg);
+        let sender = if msg.msg_type == "group.event" {
+            String::new()
+        } else if msg.is_self {
+            "Bạn".to_string()
+        } else {
+            msg.sender_name.clone()
+        };
+        let changed = tx.execute(
+            "UPDATE conversations \
+             SET last_msg_id = ?3, last_msg_preview = ?4, last_msg_sender = ?5, last_msg_sender_uid = ?6, last_msg_ts = ?7, updated_at = ?8 \
+             WHERE thread_id = ?1 AND thread_type = ?2",
+            params![
+                thread_id,
+                thread_type,
+                last_msg_id,
+                preview,
+                sender,
+                msg.uid_from,
+                msg.ts,
+                now_millis()
+            ],
+        )?;
+        tx.commit()?;
+        Ok(changed > 0)
     }
 
     /// Recomputes `last_msg_*` preview fields for every conversation that has a non-deleted
@@ -8647,7 +8758,9 @@ fn refresh_conversation_last_preview_tx(
                 msg.cli_msg_id.as_str()
             };
             let preview = summarize_message_preview(&msg);
-            let sender = if msg.is_self {
+            let sender = if msg.msg_type == "group.event" {
+                String::new()
+            } else if msg.is_self {
                 "Bạn".to_string()
             } else {
                 msg.sender_name.clone()
@@ -22542,5 +22655,133 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn group_join_preview_updates_sort_to_top_and_handles_provisional_supersede() {
+        let db = ZaloDb::open_in_memory().expect("open memory db");
+
+        db.upsert_conversation(&DbConversation {
+            thread_id: "u_old".to_string(),
+            thread_type: thread_type::USER,
+            title: "Older Chat".to_string(),
+            last_msg_id: "m_old".to_string(),
+            last_msg_preview: "Hi".to_string(),
+            last_msg_ts: 1_750_000_000_000,
+            ..Default::default()
+        })
+        .unwrap();
+        db.upsert_conversation(&DbConversation {
+            thread_id: "u_pinned".to_string(),
+            thread_type: thread_type::USER,
+            title: "Pinned Chat".to_string(),
+            last_msg_id: "m_pin".to_string(),
+            last_msg_preview: "Pin".to_string(),
+            last_msg_ts: 1_740_000_000_000,
+            is_pinned: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let join_ts = 1_798_359_095_000_i64;
+        db.upsert_conversation_metadata(
+            "g_joined",
+            thread_type::GROUP,
+            "New Community",
+            "",
+            false,
+            join_ts,
+        )
+        .unwrap();
+
+        assert!(
+            db.update_conversation_preview_if_newer(
+                "g_joined",
+                thread_type::GROUP,
+                "local_join_1798359095000",
+                "Bạn đã tham gia nhóm",
+                "",
+                "u_me",
+                join_ts,
+            )
+            .unwrap()
+        );
+
+        let convs = db.list_conversations().unwrap();
+        assert_eq!(convs[0].thread_id, "u_pinned");
+        assert_eq!(convs[1].thread_id, "g_joined");
+        assert_eq!(convs[2].thread_id, "u_old");
+
+        // Pre-join historical cloud message must not downgrade the join timestamp.
+        assert!(
+            !db.update_conversation_preview_if_newer(
+                "g_joined",
+                thread_type::GROUP,
+                "m_prejoin",
+                "Old group message",
+                "Admin",
+                "u_admin",
+                join_ts - 86_400_000,
+            )
+            .unwrap()
+        );
+
+        // Server join event with minor clock skew cleanly replaces provisional local_join_*.
+        let server_event_ts = join_ts - 2_000;
+        assert!(
+            db.update_group_event_preview_if_newer(
+                "g_joined",
+                "gev_join_1798359093000",
+                "Bạn vừa tham gia nhóm",
+                "0",
+                server_event_ts,
+            )
+            .unwrap()
+        );
+        let after_ev = db
+            .get_conversation("g_joined", thread_type::GROUP)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_ev.last_msg_id, "gev_join_1798359093000");
+        assert_eq!(after_ev.last_msg_ts, server_event_ts);
+        assert_eq!(after_ev.last_msg_sender, "");
+        assert_eq!(after_ev.last_msg_preview, "Bạn vừa tham gia nhóm");
+
+        // Startup empty-timestamp repair must preserve the joined group's non-empty preview.
+        assert_eq!(db.repair_empty_conversation_timestamps().unwrap(), 0);
+
+        // Empty-preview refresh_conversation_last_preview_if_newer picks up a stored group.event.
+        db.upsert_conversation_metadata(
+            "g_ws_only",
+            thread_type::GROUP,
+            "WS Added Group",
+            "",
+            false,
+            join_ts,
+        )
+        .unwrap();
+        let mut gev_msg = sample_msg(
+            "gev_join_999",
+            "gev_join_999",
+            join_ts + 5_000,
+            "Bạn vừa tham gia nhóm",
+        );
+        gev_msg.thread_id = "g_ws_only".to_string();
+        gev_msg.thread_type = thread_type::GROUP;
+        gev_msg.msg_type = "group.event".to_string();
+        gev_msg.sender_name = "Hệ thống".to_string();
+        db.upsert_message(&gev_msg).unwrap();
+
+        assert!(
+            db.refresh_conversation_last_preview_if_newer("g_ws_only", thread_type::GROUP)
+                .unwrap()
+        );
+        let ws_conv = db
+            .get_conversation("g_ws_only", thread_type::GROUP)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ws_conv.last_msg_id, "gev_join_999");
+        assert_eq!(ws_conv.last_msg_ts, join_ts + 5_000);
+        assert_eq!(ws_conv.last_msg_sender, "");
     }
 }

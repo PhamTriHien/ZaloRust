@@ -3668,27 +3668,11 @@ fn draw_stranger_or_blocked_banner(
             .fill(pal.danger_banner_bg)
             .inner_margin(Margin::symmetric(16, 6))
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let (ic_rect, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
-                    icons::paint_icon(
-                        ui.painter(),
-                        ic_rect.center(),
-                        13.0,
-                        IconKind::Lock,
-                        pal.danger_red,
-                    );
-                    ui.add(
-                        Label::new(theme::semibold(
-                            crate::i18n::tr(&lang, "Bạn đã chặn người này"),
-                            12.5,
-                            pal.danger_red,
-                        ))
-                        .selectable(false)
-                        .truncate(),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let row_w = ui.available_width();
+                ui.allocate_ui_with_layout(
+                    Vec2::new(row_w, 26.0),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         if ui
                             .add(
@@ -3724,8 +3708,37 @@ fn draw_stranger_or_blocked_banner(
                         {
                             click_unblock = true;
                         }
-                    });
-                });
+                        let text_w = ui.available_width().max(24.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(text_w, 26.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let (ic_rect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+                                icons::paint_icon(
+                                    ui.painter(),
+                                    ic_rect.center(),
+                                    13.0,
+                                    IconKind::Lock,
+                                    pal.danger_red,
+                                );
+                                let blocked_text =
+                                    crate::i18n::tr(&lang, "Bạn đã chặn người này");
+                                ui.add(
+                                    Label::new(theme::semibold(
+                                        blocked_text,
+                                        12.5,
+                                        pal.danger_red,
+                                    ))
+                                    .selectable(false)
+                                    .truncate(),
+                                )
+                                .on_hover_text(blocked_text);
+                            },
+                        );
+                    },
+                );
             });
         let r = ui.available_rect_before_wrap();
         ui.painter()
@@ -3804,21 +3817,11 @@ fn draw_stranger_or_blocked_banner(
         .fill(bg)
         .inner_margin(Margin::symmetric(16, 6))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let (ic_rect, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
-                icons::paint_icon(ui.painter(), ic_rect.center(), 13.5, icon_kind, accent);
-                ui.add(
-                    Label::new(theme::regular(
-                        banner_text,
-                        12.5,
-                        if is_risk { accent } else { pal.text_primary },
-                    ))
-                    .selectable(false)
-                    .truncate(),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let row_w = ui.available_width();
+            ui.allocate_ui_with_layout(
+                Vec2::new(row_w, 26.0),
+                Layout::right_to_left(Align::Center),
+                |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if is_risk {
                         if ui
@@ -3868,6 +3871,8 @@ fn draw_stranger_or_blocked_banner(
                             do_block = true;
                         }
                     } else {
+                        let popup_id = Id::unique(("stranger_banner_more", uid.as_str()));
+                        let more_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
                         let more_resp = icons::icon_button(
                             ui,
                             Vec2::splat(26.0),
@@ -3877,19 +3882,16 @@ fn draw_stranger_or_blocked_banner(
                             Color32::TRANSPARENT,
                             pal.hover_bg,
                             pal.selected_bg,
-                            false,
+                            more_open,
                             6.0,
                             crate::i18n::tr(&lang, "Thêm"),
                         );
-                        let popup_id = Id::unique(("stranger_banner_more", uid.as_str()));
-                        if more_resp.clicked() {
-                            egui::Popup::toggle_id(ui.ctx(), popup_id);
-                        }
-                        egui::Popup::from_response(&more_resp)
+                        egui::Popup::menu(&more_resp)
                             .id(popup_id)
+                            .align(egui::RectAlign::BOTTOM_END)
                             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                             .show(|ui| {
-                                ui.set_min_width(140.0);
+                                ui.set_min_width(152.0);
                                 if ui
                                     .button(crate::i18n::tr(&lang, "Chặn người này"))
                                     .clicked()
@@ -3983,8 +3985,36 @@ fn draw_stranger_or_blocked_banner(
                     {
                         do_add = true;
                     }
-                });
-            });
+
+                    let text_w = ui.available_width().max(24.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(text_w, 26.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let (ic_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+                            icons::paint_icon(
+                                ui.painter(),
+                                ic_rect.center(),
+                                13.5,
+                                icon_kind,
+                                accent,
+                            );
+                            ui.add(
+                                Label::new(theme::regular(
+                                    banner_text,
+                                    12.5,
+                                    if is_risk { accent } else { pal.text_primary },
+                                ))
+                                .selectable(false)
+                                .truncate(),
+                            )
+                            .on_hover_text(banner_text);
+                        },
+                    );
+                },
+            );
         });
     let r = ui.available_rect_before_wrap();
     ui.painter()
@@ -4042,10 +4072,12 @@ fn draw_ws_banner(ui: &mut egui::Ui, state: &AppState, runtime: &RuntimeHandle, 
         .fill(pal.hover_bg)
         .inner_margin(Margin::symmetric(16, 6))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(theme::regular(warning_msg, 12.5, pal.danger_red));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let row_w = ui.available_width();
+            ui.allocate_ui_with_layout(
+                Vec2::new(row_w, 24.0),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     if ui
                         .add(
                             Button::new(theme::regular(
@@ -4053,15 +4085,28 @@ fn draw_ws_banner(ui: &mut egui::Ui, state: &AppState, runtime: &RuntimeHandle, 
                                 12.0,
                                 pal.text_primary,
                             ))
-                                .small(),
+                            .small(),
                         )
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .clicked()
                     {
                         runtime.send(UiCommand::ReconnectWs);
                     }
-                });
-            });
+                    let text_w = ui.available_width().max(24.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(text_w, 24.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.add(
+                                Label::new(theme::regular(warning_msg, 12.5, pal.danger_red))
+                                    .selectable(false)
+                                    .truncate(),
+                            )
+                            .on_hover_text(warning_msg);
+                        },
+                    );
+                },
+            );
         });
     let r = ui.available_rect_before_wrap();
     ui.painter()

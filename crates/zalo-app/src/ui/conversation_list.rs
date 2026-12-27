@@ -5008,6 +5008,7 @@ fn format_conv_preview_with_sender(
         format!("{}: {body}", tr(lang, "Bạn"))
     } else if conv.thread_type == thread_type::GROUP
         && !sender.is_empty()
+        && sender != "Hệ thống"
         && !looks_like_numeric_uid(sender)
     {
         format!("{sender}: {body}")

@@ -22375,6 +22375,8 @@ async fn handle_ws_event(
                             | GroupEventType::ChangeOwner
                             | GroupEventType::Disperse
                     );
+                let should_update_conv_preview = should_emit_synthetic
+                    && matches!(ev_type, GroupEventType::Join | GroupEventType::JoinAccept);
                 if should_emit_synthetic {
                     let event_suffix = ["eventId", "id", "actionId", "topicId", "ts", "time", "createTime"]
                         .iter()
@@ -22420,6 +22422,20 @@ async fn handle_ws_event(
                             is_starred: false,
                         };
                         log_db_err(db.upsert_message(&sys_msg), "ws group event msg upsert");
+                        if should_update_conv_preview
+                            && db
+                                .update_group_event_preview_if_newer(
+                                    &gid,
+                                    &sys_msg.msg_id,
+                                    &sys_msg.content_text,
+                                    &sys_msg.uid_from,
+                                    sys_msg.ts,
+                                )
+                                .unwrap_or(false)
+                            && let Ok(convs) = db.list_conversations()
+                        {
+                            emit(AppEvent::ConversationsUpdated(convs));
+                        }
                     }
                 }
 
@@ -22508,6 +22524,15 @@ async fn handle_ws_event(
                         }
                         if !updated.is_empty() {
                             log_db_err(db_bg.upsert_groups(&updated), "ws group event upsert");
+                            if should_update_conv_preview {
+                                log_db_err(
+                                    db_bg.refresh_conversation_last_preview_if_newer(
+                                        &gid,
+                                        thread_type::GROUP,
+                                    ),
+                                    "ws group event refresh preview",
+                                );
+                            }
                             if matches!(ev_type, GroupEventType::UpdateAvatar) {
                                 let mut evict_keys = Vec::new();
                                 let new_avt = updated
@@ -26177,6 +26202,10 @@ async fn handle_authenticated_cmd(
                                     key_clone.clone(),
                                 ]));
                             }
+                            let _ = db_clone.refresh_conversation_last_preview_if_newer(
+                                &key_clone.thread_id,
+                                key_clone.db_type(),
+                            );
                             if let Ok(convs) = db_clone.list_conversations() {
                                 let _ = tx_clone.send(AppEvent::ConversationsUpdated(convs));
                             }
@@ -30847,9 +30876,17 @@ async fn handle_authenticated_cmd(
                             let mut db_groups = Vec::new();
                             for (_, grp) in info.grid_info_map {
                                 let dbg = proto_group_to_db(&grp, &db_clone, now);
-                                ensure_group_conversation(&db_clone, &dbg, now);
                                 if dbg.group_id == res.group_id {
+                                    ensure_joined_group_conversation_ready(
+                                        &db_clone,
+                                        &dbg,
+                                        client.uid(),
+                                        now,
+                                        true,
+                                    );
                                     created_group = Some(dbg.clone());
+                                } else {
+                                    ensure_group_conversation(&db_clone, &dbg, now);
                                 }
                                 db_groups.push(dbg);
                             }
@@ -34390,6 +34427,10 @@ async fn handle_authenticated_cmd(
                                 let resolved_gid = dbg.group_id.trim().to_string();
                                 if !resolved_gid.is_empty() {
                                     ensure_group_conversation(&db_clone, &dbg, now);
+                                    let _ = db_clone.refresh_conversation_last_preview_if_newer(
+                                        &resolved_gid,
+                                        thread_type::GROUP,
+                                    );
                                     log_db_err(
                                         db_clone.upsert_groups(&[dbg]),
                                         "lookup group link sync",
@@ -34458,6 +34499,8 @@ async fn handle_authenticated_cmd(
                     .filter(|s| !s.is_empty());
                 match client.join_group_by_link(&join_link).await {
                     Ok(_) => {
+                        let join_ts = Utc::now().timestamp_millis();
+                        let mut target_group_synced = false;
                         if let Ok(all) = client.get_all_groups().await {
                             let gids: Vec<String> = all.grid_ver_map.keys().cloned().collect();
                             for chunk in gids.chunks(50) {
@@ -34467,7 +34510,19 @@ async fn handle_authenticated_cmd(
                                     let mut db_groups = Vec::new();
                                     for (_, grp) in info.grid_info_map {
                                         let dbg = proto_group_to_db(&grp, &db_clone, now);
-                                        ensure_group_conversation(&db_clone, &dbg, now);
+                                        if target_gid_opt.as_deref() == Some(dbg.group_id.as_str())
+                                        {
+                                            ensure_joined_group_conversation_ready(
+                                                &db_clone,
+                                                &dbg,
+                                                client.uid(),
+                                                join_ts,
+                                                false,
+                                            );
+                                            target_group_synced = true;
+                                        } else {
+                                            ensure_group_conversation(&db_clone, &dbg, now);
+                                        }
                                         db_groups.push(dbg);
                                     }
                                     if !db_groups.is_empty() {
@@ -34478,6 +34533,24 @@ async fn handle_authenticated_cmd(
                                     }
                                 }
                             }
+                        }
+                        if !target_group_synced
+                            && let Some(ref gid) = target_gid_opt
+                            && let Ok(mut info) = client.get_group_info(&[gid.as_str()]).await
+                            && let Some(grp) = info
+                                .grid_info_map
+                                .remove(gid)
+                                .or_else(|| info.grid_info_map.into_values().next())
+                        {
+                            let dbg = proto_group_to_db(&grp, &db_clone, join_ts);
+                            ensure_joined_group_conversation_ready(
+                                &db_clone,
+                                &dbg,
+                                client.uid(),
+                                join_ts,
+                                false,
+                            );
+                            log_db_err(db_clone.upsert_groups(&[dbg]), "join link target group");
                         }
                         if let Ok(groups) = db_clone.list_groups() {
                             let _ = tx_clone.send(AppEvent::GroupsUpdated(groups));
@@ -34525,6 +34598,16 @@ async fn handle_authenticated_cmd(
                                 if db_clone.get_group(&gid).ok().flatten().is_none() {
                                     refresh_single_group(&client, &db_clone, &tx_clone, &gid)
                                         .await;
+                                }
+                                if db_clone
+                                    .refresh_conversation_last_preview_if_newer(
+                                        &gid,
+                                        thread_type::GROUP,
+                                    )
+                                    .unwrap_or(false)
+                                    && let Ok(convs) = db_clone.list_conversations()
+                                {
+                                    let _ = tx_clone.send(AppEvent::ConversationsUpdated(convs));
                                 }
                                 if db_clone.get_group(&gid).ok().flatten().is_some() {
                                     let _ = tx_clone.send(AppEvent::OpenConversationThread(
@@ -34606,7 +34689,20 @@ async fn handle_authenticated_cmd(
             tokio::spawn(async move {
                 match client.join_group_invitation(&group_id).await {
                     Ok(_) => {
+                        let join_ts = Utc::now().timestamp_millis();
                         refresh_single_group(&client, &db_clone, &tx_clone, &group_id).await;
+                        if let Ok(Some(grp)) = db_clone.get_group(&group_id) {
+                            ensure_joined_group_conversation_ready(
+                                &db_clone,
+                                &grp,
+                                client.uid(),
+                                join_ts,
+                                false,
+                            );
+                            if let Ok(convs) = db_clone.list_conversations() {
+                                let _ = tx_clone.send(AppEvent::ConversationsUpdated(convs));
+                            }
+                        }
                         let invs = client
                             .get_group_invitations(1, 50)
                             .await
@@ -46529,6 +46625,44 @@ fn ensure_group_conversation(db: &ZaloDb, grp: &DbGroup, now: i64) {
     );
 }
 
+fn ensure_joined_group_conversation_ready(
+    db: &ZaloDb,
+    grp: &DbGroup,
+    self_uid: &str,
+    join_ts: i64,
+    is_create: bool,
+) {
+    ensure_group_conversation(db, grp, join_ts);
+    let _ = db.refresh_conversation_last_preview_if_newer(&grp.group_id, thread_type::GROUP);
+    let existing = db
+        .get_conversation(&grp.group_id, thread_type::GROUP)
+        .ok()
+        .flatten();
+    let already_has_recent_join = existing.as_ref().is_some_and(|c| {
+        c.last_msg_ts >= join_ts.saturating_sub(60_000)
+            && (c.last_msg_id.starts_with("gev_") || c.last_msg_ts >= join_ts)
+    });
+    if !already_has_recent_join {
+        let (provisional_id, provisional_preview) = if is_create {
+            (format!("local_create_{join_ts}"), "Đã tạo nhóm")
+        } else {
+            (format!("local_join_{join_ts}"), "Bạn đã tham gia nhóm")
+        };
+        log_db_err(
+            db.update_conversation_preview_if_newer(
+                &grp.group_id,
+                thread_type::GROUP,
+                &provisional_id,
+                provisional_preview,
+                "",
+                self_uid,
+                join_ts,
+            ),
+            "ensure_joined_group_conversation_ready preview",
+        );
+    }
+}
+
 fn apply_proto_reaction(
     db: &ZaloDb,
     react: &zalo_proto::models::ReactionEvent,
@@ -50370,6 +50504,7 @@ async fn resolve_zalo_uri_target(
                 let dbg = proto_group_to_db(&grp, db, now);
                 let gid = dbg.group_id.clone();
                 ensure_group_conversation(db, &dbg, now);
+                let _ = db.refresh_conversation_last_preview_if_newer(&gid, thread_type::GROUP);
                 log_db_err(db.upsert_groups(&[dbg]), "resolve group uri");
                 if let Ok(groups) = db.list_groups() {
                     let _ = event_tx.send(AppEvent::GroupsUpdated(groups));
@@ -50397,6 +50532,7 @@ async fn resolve_zalo_uri_target(
             let dbg = proto_group_to_db(&grp, db, now);
             let gid = dbg.group_id.clone();
             ensure_group_conversation(db, &dbg, now);
+            let _ = db.refresh_conversation_last_preview_if_newer(&gid, thread_type::GROUP);
             log_db_err(db.upsert_groups(&[dbg]), "resolve fallback group uri");
             if let Ok(groups) = db.list_groups() {
                 let _ = event_tx.send(AppEvent::GroupsUpdated(groups));
@@ -50552,6 +50688,10 @@ async fn emit_qr_scan_result(
                             let resolved_gid = dbg.group_id.trim().to_string();
                             if !resolved_gid.is_empty() {
                                 ensure_group_conversation(db_clone, &dbg, now);
+                                let _ = db_clone.refresh_conversation_last_preview_if_newer(
+                                    &resolved_gid,
+                                    thread_type::GROUP,
+                                );
                                 log_db_err(db_clone.upsert_groups(&[dbg]), "qr group link sync");
                                 if let Ok(groups) = db_clone.list_groups() {
                                     let _ = event_tx.send(AppEvent::GroupsUpdated(groups));
