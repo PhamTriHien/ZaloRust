@@ -1120,7 +1120,13 @@ impl WebcamSessionCompat {
     fn start(_device_index: usize) -> anyhow::Result<Self> {
         Err(anyhow::anyhow!("Webcam chỉ hỗ trợ trên Windows."))
     }
+    fn start_for_qr(_device_index: usize) -> anyhow::Result<Self> {
+        Err(anyhow::anyhow!("Webcam chỉ hỗ trợ trên Windows."))
+    }
     fn latest_frame(&self) -> Option<(u32, u32, Vec<u8>)> {
+        None
+    }
+    fn latest_frame_if_newer(&self, _last_seq: &mut u64) -> Option<(u32, u32, Vec<u8>)> {
         None
     }
     fn take_stream_error(&self) -> Option<String> {
@@ -1175,13 +1181,38 @@ struct WebcamRuntimeSession {
     pump_stop: Arc<AtomicBool>,
 }
 
-fn stop_webcam_runtime_session(slot: &Arc<std::sync::Mutex<Option<WebcamRuntimeSession>>>) {
-    let active = slot.lock().ok().and_then(|mut g| g.take());
+#[derive(Default)]
+struct WebcamStateSlot {
+    generation: u64,
+    active: Option<WebcamRuntimeSession>,
+}
+
+fn stop_webcam_runtime_session(slot: &Arc<std::sync::Mutex<WebcamStateSlot>>) {
+    let active = slot.lock().ok().and_then(|mut g| {
+        g.generation = g.generation.wrapping_add(1);
+        g.active.take()
+    });
     if let Some(rt) = active {
         rt.pump_stop.store(true, Ordering::Release);
         tokio::task::spawn_blocking(move || {
             rt.session.stop();
         });
+    }
+}
+
+fn claim_webcam_generation_and_take_prev(
+    slot: &Arc<std::sync::Mutex<WebcamStateSlot>>,
+) -> (u64, Option<WebcamRuntimeSession>) {
+    if let Ok(mut g) = slot.lock() {
+        g.generation = g.generation.wrapping_add(1);
+        let generation = g.generation;
+        let prev = g.active.take();
+        if let Some(ref rt) = prev {
+            rt.pump_stop.store(true, Ordering::Release);
+        }
+        (generation, prev)
+    } else {
+        (0, None)
     }
 }
 
@@ -5967,8 +5998,8 @@ async fn run_coordinator(
     let ws_last_connected_ms = Arc::new(AtomicI64::new(0));
     let auto_translate_map: Arc<Mutex<HashMap<String, TranslateSetting>>> =
         Arc::new(Mutex::new(HashMap::new()));
-    let webcam_state: Arc<std::sync::Mutex<Option<WebcamRuntimeSession>>> =
-        Arc::new(std::sync::Mutex::new(None));
+    let webcam_state: Arc<std::sync::Mutex<WebcamStateSlot>> =
+        Arc::new(std::sync::Mutex::new(WebcamStateSlot::default()));
     let selected_webcam_device_name: Arc<std::sync::Mutex<Option<String>>> =
         Arc::new(std::sync::Mutex::new(None));
     let scheduled_dispatch_in_flight = Arc::new(AtomicBool::new(false));
@@ -6912,6 +6943,7 @@ async fn run_coordinator(
                                         height: cap.height,
                                         rgba: Arc::new(cap.rgba),
                                         target_thread: target,
+                                        qr_scan_mode: false,
                                     });
                                 }
                                 Ok(Err(err)) => {
@@ -9378,43 +9410,6 @@ async fn run_coordinator(
                         stop_webcam_runtime_session(&webcam_state);
                     }
                     UiCommand::StartQrWebcamScan { device_index } => {
-                        let name_slot = Arc::clone(&selected_webcam_device_name);
-                        let sess_cam_slot = active
-                            .as_ref()
-                            .map(|s| Arc::clone(&s.selected_webcam_device_name));
-                        let sess_voip = active.as_ref().map(|s| s.voip.clone());
-                        let settings_arc = Arc::clone(&settings_state);
-                        tokio::spawn(async move {
-                            let dev_name = tokio::task::spawn_blocking(move || {
-                                list_video_capture_devices_compat()
-                                    .into_iter()
-                                    .find(|(idx, _)| *idx == device_index)
-                                    .map(|(_, name)| name)
-                            })
-                            .await
-                            .ok()
-                            .flatten();
-                            if let Ok(mut g) = name_slot.lock() {
-                                *g = dev_name.clone();
-                            }
-                            if let Some(s_slot) = sess_cam_slot
-                                && let Ok(mut g) = s_slot.lock()
-                            {
-                                *g = dev_name.clone();
-                            }
-                            if let Some(voip) = sess_voip {
-                                let (mic_id, noise_gate, auto_gain) = {
-                                    let s = settings_arc.lock().await;
-                                    (s.mic_device_id, s.mic_noise_gate, s.mic_auto_gain)
-                                };
-                                voip.update_audio_input_settings(
-                                    mic_id,
-                                    dev_name.filter(|d| !d.trim().is_empty()),
-                                    noise_gate,
-                                    auto_gain,
-                                );
-                            }
-                        });
                         let client_opt = active.as_ref().map(|s| s.client.clone());
                         spawn_webcam_session_task(
                             device_index,
@@ -9426,12 +9421,13 @@ async fn run_coordinator(
                     }
                     UiCommand::StopQrWebcamScan => {
                         stop_webcam_runtime_session(&webcam_state);
+                        emit(AppEvent::QrWebcamStopped);
                     }
                     UiCommand::CaptureWebcamPhoto { thread } => {
                         let cam_opt = webcam_state
                             .lock()
                             .ok()
-                            .and_then(|g| g.as_ref().map(|rt| Arc::clone(&rt.session)));
+                            .and_then(|g| g.active.as_ref().map(|rt| Arc::clone(&rt.session)));
                         let tx_clone = event_tx.clone();
                         let ctx_clone = egui_ctx.clone();
                         tokio::spawn(async move {
@@ -9478,7 +9474,7 @@ async fn run_coordinator(
                         let cam_opt = webcam_state
                             .lock()
                             .ok()
-                            .and_then(|g| g.as_ref().map(|rt| Arc::clone(&rt.session)));
+                            .and_then(|g| g.active.as_ref().map(|rt| Arc::clone(&rt.session)));
                         if let Some(cam) = cam_opt {
                             if let Err(err) = start_webcam_recording_compat(
                                 &cam,
@@ -9501,7 +9497,7 @@ async fn run_coordinator(
                         let cam_opt = webcam_state
                             .lock()
                             .ok()
-                            .and_then(|g| g.as_ref().map(|rt| Arc::clone(&rt.session)));
+                            .and_then(|g| g.active.as_ref().map(|rt| Arc::clone(&rt.session)));
                         let tx_clone = event_tx.clone();
                         let ctx_clone = egui_ctx.clone();
                         tokio::spawn(async move {
@@ -9947,20 +9943,32 @@ async fn run_coordinator(
                         });
                     }
                     UiCommand::ScanQrFromImagePath(path) => {
+                        const MAX_QR_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
                         let tx_clone = event_tx.clone();
                         let ctx_clone = egui_ctx.clone();
                         let client_opt = active.as_ref().map(|s| s.client.clone());
                         let db_opt = Some(db.clone());
+                        let source_label = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| "Ảnh từ máy tính".to_string());
                         tokio::spawn(async move {
-                            let bytes_res = tokio::fs::read(&path).await;
-                            let text_opt = match bytes_res {
-                                Ok(bytes) => tokio::task::spawn_blocking(move || {
-                                    platform::media_win::decode_qr_from_image_bytes(&bytes)
-                                })
-                                .await
-                                .ok()
-                                .flatten(),
+                            if let Ok(meta) = tokio::fs::metadata(&path).await
+                                && meta.len() > MAX_QR_IMAGE_BYTES
+                            {
+                                let _ = tx_clone.send(AppEvent::QrScanFinished);
+                                let _ = tx_clone.send(AppEvent::Toast {
+                                    text: "Tệp ảnh quá lớn (tối đa 32 MB).".into(),
+                                    is_error: true,
+                                });
+                                ctx_clone.request_repaint();
+                                return;
+                            }
+                            let bytes = match tokio::fs::read(&path).await {
+                                Ok(b) => b,
                                 Err(err) => {
+                                    let _ = tx_clone.send(AppEvent::QrScanFinished);
                                     let _ = tx_clone.send(AppEvent::Toast {
                                         text: friendly_error_text("Không đọc được ảnh mã QR", &err),
                                         is_error: true,
@@ -9969,28 +9977,165 @@ async fn run_coordinator(
                                     return;
                                 }
                             };
-                            emit_qr_scan_result(text_opt, client_opt, db_opt, &tx_clone, &ctx_clone).await;
+                            let decode_res = tokio::task::spawn_blocking(move || {
+                                crate::qr::decode_qr_from_image_bytes_checked(&bytes)
+                            })
+                            .await
+                            .ok();
+                            match decode_res {
+                                Some(Ok(decoded)) => {
+                                    emit_qr_scan_result(
+                                        Some(decoded.text),
+                                        client_opt,
+                                        db_opt,
+                                        &tx_clone,
+                                        &ctx_clone,
+                                        source_label,
+                                    )
+                                    .await;
+                                }
+                                Some(Err(crate::qr::QrDecodeError::InvalidImage)) => {
+                                    let _ = tx_clone.send(AppEvent::QrScanFinished);
+                                    let _ = tx_clone.send(AppEvent::Toast {
+                                        text: "Không thể đọc định dạng ảnh này.".into(),
+                                        is_error: true,
+                                    });
+                                    ctx_clone.request_repaint();
+                                }
+                                _ => {
+                                    emit_qr_scan_result(
+                                        None,
+                                        client_opt,
+                                        db_opt,
+                                        &tx_clone,
+                                        &ctx_clone,
+                                        source_label,
+                                    )
+                                    .await;
+                                }
+                            }
                         });
                     }
                     UiCommand::ScanQrFromClipboard => {
+                        const MAX_QR_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
                         let tx_clone = event_tx.clone();
                         let ctx_clone = egui_ctx.clone();
                         let client_opt = active.as_ref().map(|s| s.client.clone());
                         let db_opt = Some(db.clone());
                         tokio::spawn(async move {
-                            let text_opt = tokio::task::spawn_blocking(|| {
-                                let mut cb = arboard::Clipboard::new().ok()?;
-                                let img = cb.get_image().ok()?;
-                                platform::media_win::decode_qr_from_rgba(
-                                    img.width as u32,
-                                    img.height as u32,
-                                    img.bytes.as_ref(),
-                                )
+                            enum ClipboardQrOutcome {
+                                Decoded(String),
+                                NoImage,
+                                InvalidImage,
+                                NotFound,
+                            }
+                            let outcome = tokio::task::spawn_blocking(|| {
+                                if let Some((_name, png_bytes)) =
+                                    platform::read_clipboard_image_png()
+                                {
+                                    return match crate::qr::decode_qr_from_image_bytes_checked(
+                                        &png_bytes,
+                                    ) {
+                                        Ok(d) => ClipboardQrOutcome::Decoded(d.text),
+                                        Err(crate::qr::QrDecodeError::InvalidImage) => {
+                                            ClipboardQrOutcome::InvalidImage
+                                        }
+                                        Err(crate::qr::QrDecodeError::NotFound) => {
+                                            ClipboardQrOutcome::NotFound
+                                        }
+                                    };
+                                }
+                                for path in platform::read_clipboard_file_paths() {
+                                    let ext = path
+                                        .extension()
+                                        .and_then(|e| e.to_str())
+                                        .map(str::to_ascii_lowercase)
+                                        .unwrap_or_default();
+                                    if !matches!(
+                                        ext.as_str(),
+                                        "png"
+                                            | "jpg"
+                                            | "jpeg"
+                                            | "jfif"
+                                            | "webp"
+                                            | "bmp"
+                                            | "gif"
+                                            | "ico"
+                                    ) {
+                                        continue;
+                                    }
+                                    if let Ok(meta) = std::fs::metadata(&path)
+                                        && meta.len() <= MAX_QR_IMAGE_BYTES
+                                        && let Ok(bytes) = std::fs::read(&path)
+                                    {
+                                        return match crate::qr::decode_qr_from_image_bytes_checked(
+                                            &bytes,
+                                        ) {
+                                            Ok(d) => ClipboardQrOutcome::Decoded(d.text),
+                                            Err(crate::qr::QrDecodeError::InvalidImage) => {
+                                                ClipboardQrOutcome::InvalidImage
+                                            }
+                                            Err(crate::qr::QrDecodeError::NotFound) => {
+                                                ClipboardQrOutcome::NotFound
+                                            }
+                                        };
+                                    }
+                                }
+                                if let Ok(mut cb) = arboard::Clipboard::new()
+                                    && let Ok(img) = cb.get_image()
+                                {
+                                    return match crate::qr::decode_qr_from_rgba(
+                                        img.width as u32,
+                                        img.height as u32,
+                                        img.bytes.as_ref(),
+                                    ) {
+                                        Some(text) => ClipboardQrOutcome::Decoded(text),
+                                        None => ClipboardQrOutcome::NotFound,
+                                    };
+                                }
+                                ClipboardQrOutcome::NoImage
                             })
                             .await
-                            .ok()
-                            .flatten();
-                            emit_qr_scan_result(text_opt, client_opt, db_opt, &tx_clone, &ctx_clone).await;
+                            .unwrap_or(ClipboardQrOutcome::NoImage);
+
+                            match outcome {
+                                ClipboardQrOutcome::Decoded(text) => {
+                                    emit_qr_scan_result(
+                                        Some(text),
+                                        client_opt,
+                                        db_opt,
+                                        &tx_clone,
+                                        &ctx_clone,
+                                        "Bộ nhớ tạm".to_string(),
+                                    )
+                                    .await;
+                                }
+                                ClipboardQrOutcome::NoImage => {
+                                    let _ = tx_clone.send(AppEvent::QrScanFinished);
+                                    let _ = tx_clone.send(AppEvent::Toast {
+                                        text: "Bộ nhớ tạm không chứa hình ảnh mã QR.".into(),
+                                        is_error: true,
+                                    });
+                                    ctx_clone.request_repaint();
+                                }
+                                ClipboardQrOutcome::InvalidImage => {
+                                    let _ = tx_clone.send(AppEvent::QrScanFinished);
+                                    let _ = tx_clone.send(AppEvent::Toast {
+                                        text: "Không thể giải mã ảnh trong bộ nhớ tạm.".into(),
+                                        is_error: true,
+                                    });
+                                    ctx_clone.request_repaint();
+                                }
+                                ClipboardQrOutcome::NotFound => {
+                                    let _ = tx_clone.send(AppEvent::QrScanFinished);
+                                    let _ = tx_clone.send(AppEvent::Toast {
+                                        text: "Ảnh trong bộ nhớ tạm không chứa mã QR hợp lệ."
+                                            .into(),
+                                        is_error: true,
+                                    });
+                                    ctx_clone.request_repaint();
+                                }
+                            }
                         });
                     }
                     UiCommand::ScanQrFromScreen => {
@@ -9999,18 +10144,180 @@ async fn run_coordinator(
                         let client_opt = active.as_ref().map(|s| s.client.clone());
                         let db_opt = Some(db.clone());
                         tokio::spawn(async move {
-                            let text_opt = tokio::task::spawn_blocking(|| {
-                                let cap = platform::media_win::capture_virtual_screen_rgba().ok()?;
-                                platform::media_win::decode_qr_from_rgba(
-                                    cap.width,
-                                    cap.height,
-                                    &cap.rgba,
-                                )
+                            platform::set_main_window_visible(false);
+                            tokio::time::sleep(Duration::from_millis(240)).await;
+                            let cap_res = tokio::task::spawn_blocking(
+                                platform::media_win::capture_virtual_screen_rgba,
+                            )
+                            .await;
+                            platform::set_main_window_visible(true);
+
+                            let cap = match cap_res {
+                                Ok(Ok(c)) => c,
+                                Ok(Err(err)) => {
+                                    let _ = tx_clone.send(AppEvent::QrScanFinished);
+                                    let _ = tx_clone.send(AppEvent::Toast {
+                                        text: friendly_error_text(
+                                            "Không chụp được màn hình để quét QR",
+                                            &err,
+                                        ),
+                                        is_error: true,
+                                    });
+                                    ctx_clone.request_repaint();
+                                    return;
+                                }
+                                Err(err) => {
+                                    let _ = tx_clone.send(AppEvent::QrScanFinished);
+                                    let _ = tx_clone.send(AppEvent::Toast {
+                                        text: friendly_error_text(
+                                            "Không chụp được màn hình để quét QR",
+                                            &err,
+                                        ),
+                                        is_error: true,
+                                    });
+                                    ctx_clone.request_repaint();
+                                    return;
+                                }
+                            };
+
+                            let cap_w = cap.width;
+                            let cap_h = cap.height;
+                            let cap_rgba = Arc::new(cap.rgba);
+                            let decode_rgba = Arc::clone(&cap_rgba);
+                            let decoded = tokio::task::spawn_blocking(move || {
+                                crate::qr::decode_qr_from_rgba(cap_w, cap_h, &decode_rgba)
                             })
                             .await
                             .ok()
                             .flatten();
-                            emit_qr_scan_result(text_opt, client_opt, db_opt, &tx_clone, &ctx_clone).await;
+
+                            if let Some(payload) = decoded {
+                                emit_qr_scan_result(
+                                    Some(payload),
+                                    client_opt,
+                                    db_opt,
+                                    &tx_clone,
+                                    &ctx_clone,
+                                    "Màn hình".to_string(),
+                                )
+                                .await;
+                            } else {
+                                let _ = tx_clone.send(AppEvent::QrScanFinished);
+                                let _ = tx_clone.send(AppEvent::ScreenshotCaptured {
+                                    width: cap_w,
+                                    height: cap_h,
+                                    rgba: cap_rgba,
+                                    target_thread: None,
+                                    qr_scan_mode: true,
+                                });
+                                ctx_clone.request_repaint();
+                            }
+                        });
+                    }
+                    UiCommand::ScanQrFromRgba {
+                        rgba,
+                        width,
+                        height,
+                        source_label,
+                    } => {
+                        let tx_clone = event_tx.clone();
+                        let ctx_clone = egui_ctx.clone();
+                        let client_opt = active.as_ref().map(|s| s.client.clone());
+                        let db_opt = Some(db.clone());
+                        tokio::spawn(async move {
+                            let decoded = tokio::task::spawn_blocking(move || {
+                                crate::qr::decode_qr_from_rgba(width, height, &rgba)
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            emit_qr_scan_result(
+                                decoded,
+                                client_opt,
+                                db_opt,
+                                &tx_clone,
+                                &ctx_clone,
+                                source_label,
+                            )
+                            .await;
+                        });
+                    }
+                    UiCommand::DetectLightboxQr {
+                        url,
+                        local_path,
+                        msg_id,
+                        thread: _,
+                    } => {
+                        const MAX_QR_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+                        let cache_clone = media_cache.clone();
+                        let renew_ctx = active.as_ref().map(|s| {
+                            (
+                                s.client.clone(),
+                                Arc::clone(&s.next_client_id),
+                                Arc::clone(&s.media_renewing_ids),
+                                db.clone(),
+                                Some(s.e2ee.clone()),
+                            )
+                        });
+                        let tx_clone = event_tx.clone();
+                        let ctx_clone = egui_ctx.clone();
+                        tokio::spawn(async move {
+                            let mut bytes_opt = None;
+                            if let Some(path) = local_path
+                                && let Ok(meta) = tokio::fs::metadata(&path).await
+                                && meta.len() <= MAX_QR_IMAGE_BYTES
+                                && let Ok(b) = tokio::fs::read(&path).await
+                            {
+                                bytes_opt = Some(b);
+                            }
+                            if bytes_opt.is_none() && !url.trim().is_empty() {
+                                let msg_id_opt = msg_id
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                if let Ok(b) = fetch_or_cached_with_renew(
+                                    &cache_clone,
+                                    &url,
+                                    msg_id_opt,
+                                    0,
+                                    renew_ctx.as_ref(),
+                                    Some(&tx_clone),
+                                )
+                                .await
+                                    && (b.len() as u64) <= MAX_QR_IMAGE_BYTES
+                                {
+                                    bytes_opt = Some(b);
+                                }
+                            }
+                            let result = if let Some(bytes) = bytes_opt {
+                                tokio::task::spawn_blocking(move || {
+                                    crate::qr::decode_qr_from_image_bytes_checked(&bytes).ok()
+                                })
+                                .await
+                                .ok()
+                                .flatten()
+                            } else {
+                                None
+                            };
+                            let _ = tx_clone.send(AppEvent::LightboxQrDetected { url, result });
+                            ctx_clone.request_repaint();
+                        });
+                    }
+                    UiCommand::HandleScannedQrPayload { text, source_label } => {
+                        let tx_clone = event_tx.clone();
+                        let ctx_clone = egui_ctx.clone();
+                        let client_opt = active.as_ref().map(|s| s.client.clone());
+                        let db_opt = Some(db.clone());
+                        tokio::spawn(async move {
+                            emit_qr_scan_result(
+                                Some(text),
+                                client_opt,
+                                db_opt,
+                                &tx_clone,
+                                &ctx_clone,
+                                source_label,
+                            )
+                            .await;
                         });
                     }
                     UiCommand::CompactDatabase => {
@@ -12067,7 +12374,7 @@ async fn teardown_active_session(
     audio: &AudioEngine,
     video_worker_tx: &mut Option<std::sync::mpsc::Sender<VideoWorkerCmd>>,
     voice_recorder: &mut Option<(ThreadKey, VoiceRecorder)>,
-    webcam_state: &Arc<std::sync::Mutex<Option<WebcamRuntimeSession>>>,
+    webcam_state: &Arc<std::sync::Mutex<WebcamStateSlot>>,
     active_transfers: &Arc<std::sync::Mutex<HashMap<String, UploadCancelFlag>>>,
     active_download_controls: &ActiveDownloadControlsMap,
     ws_reconnect_pending: &Arc<AtomicBool>,
@@ -12703,37 +13010,59 @@ fn desktop_outcome_to_password_outcome(outcome: DesktopLoginOutcome) -> Password
 
 fn spawn_webcam_session_task(
     device_index: usize,
-    webcam_state: &Arc<std::sync::Mutex<Option<WebcamRuntimeSession>>>,
+    webcam_state: &Arc<std::sync::Mutex<WebcamStateSlot>>,
     qr_scan_ctx: Option<(Option<ZaloClient>, Option<ZaloDb>)>,
     event_tx: &mpsc::UnboundedSender<AppEvent>,
     egui_ctx: &egui::Context,
 ) {
-    stop_webcam_runtime_session(webcam_state);
+    let (my_gen, prev_session) = claim_webcam_generation_and_take_prev(webcam_state);
     let slot = Arc::clone(webcam_state);
+    let is_qr_mode = qr_scan_ctx.is_some();
     let tx_clone = event_tx.clone();
     let ctx_clone = egui_ctx.clone();
     tokio::spawn(async move {
-        let start_res =
-            tokio::task::spawn_blocking(move || WebcamSessionCompat::start(device_index)).await;
+        let start_res = tokio::task::spawn_blocking(move || {
+            if let Some(prev) = prev_session {
+                prev.session.stop();
+            }
+            if is_qr_mode {
+                WebcamSessionCompat::start_for_qr(device_index)
+            } else {
+                WebcamSessionCompat::start(device_index)
+            }
+        })
+        .await;
         match start_res {
             Ok(Ok(session)) => {
                 let session = Arc::new(session);
                 let pump_stop = Arc::new(AtomicBool::new(false));
-                {
-                    if let Ok(mut guard) = slot.lock() {
-                        if let Some(prev) = guard.take() {
+                let installed = if let Ok(mut guard) = slot.lock() {
+                    if guard.generation != my_gen {
+                        false
+                    } else {
+                        if let Some(prev) = guard.active.take() {
                             prev.pump_stop.store(true, Ordering::Release);
                             tokio::task::spawn_blocking(move || {
                                 prev.session.stop();
                             });
                         }
-                        *guard = Some(WebcamRuntimeSession {
+                        guard.active = Some(WebcamRuntimeSession {
                             session: Arc::clone(&session),
                             pump_stop: Arc::clone(&pump_stop),
                         });
+                        true
                     }
+                } else {
+                    false
+                };
+                if !installed {
+                    tokio::task::spawn_blocking(move || {
+                        session.stop();
+                    });
+                    return;
                 }
                 let qr_in_flight = Arc::new(AtomicBool::new(false));
+                let mut last_frame_seq = 0u64;
                 let mut last_qr_at =
                     std::time::Instant::now() - Duration::from_millis(250);
                 let mut frame_tick = tokio::time::interval(Duration::from_millis(33));
@@ -12796,7 +13125,9 @@ fn spawn_webcam_session_task(
                             ctx_cap.request_repaint();
                         });
                     }
-                    if let Some((width, height, rgba)) = session.latest_frame() {
+                    if let Some((width, height, rgba)) =
+                        session.latest_frame_if_newer(&mut last_frame_seq)
+                    {
                         if let Some((ref client_opt, ref db_opt)) = qr_scan_ctx
                             && last_qr_at.elapsed() >= Duration::from_millis(250)
                             && !qr_in_flight.swap(true, Ordering::AcqRel)
@@ -12812,7 +13143,7 @@ fn spawn_webcam_session_task(
                             let ctx_qr = ctx_clone.clone();
                             tokio::spawn(async move {
                                 let decoded = tokio::task::spawn_blocking(move || {
-                                    platform::media_win::decode_qr_from_rgba(
+                                    crate::qr::decode_qr_from_rgba_mirrorable(
                                         width, height, &rgba_qr,
                                     )
                                 })
@@ -12824,12 +13155,14 @@ fn spawn_webcam_session_task(
                                 if let Some(payload) = decoded {
                                     if !stop_qr.swap(true, Ordering::AcqRel) {
                                         stop_webcam_runtime_session(&slot_qr);
+                                        let _ = tx_qr.send(AppEvent::QrWebcamStopped);
                                         emit_qr_scan_result(
                                             Some(payload),
                                             client_qr,
                                             db_qr,
                                             &tx_qr,
                                             &ctx_qr,
+                                            "Webcam".to_string(),
                                         )
                                         .await;
                                     }
@@ -12860,17 +13193,23 @@ fn spawn_webcam_session_task(
                 }
             }
             Ok(Err(err)) => {
-                let _ = tx_clone.send(AppEvent::WebcamCaptureError(friendly_error_text(
-                    "Không khởi động được camera",
-                    &err,
-                )));
-                ctx_clone.request_repaint();
+                let stale = slot.lock().map(|g| g.generation != my_gen).unwrap_or(false);
+                if !stale {
+                    let _ = tx_clone.send(AppEvent::WebcamCaptureError(friendly_error_text(
+                        "Không khởi động được camera",
+                        &err,
+                    )));
+                    ctx_clone.request_repaint();
+                }
             }
             Err(err) => {
-                let _ = tx_clone.send(AppEvent::WebcamCaptureError(format!(
-                    "Không khởi động được luồng camera: {err}"
-                )));
-                ctx_clone.request_repaint();
+                let stale = slot.lock().map(|g| g.generation != my_gen).unwrap_or(false);
+                if !stale {
+                    let _ = tx_clone.send(AppEvent::WebcamCaptureError(format!(
+                        "Không khởi động được luồng camera: {err}"
+                    )));
+                    ctx_clone.request_repaint();
+                }
             }
         }
     });
@@ -42172,6 +42511,9 @@ async fn handle_authenticated_cmd(
         | UiCommand::StopWebcamSession
         | UiCommand::StartQrWebcamScan { .. }
         | UiCommand::StopQrWebcamScan
+        | UiCommand::ScanQrFromRgba { .. }
+        | UiCommand::DetectLightboxQr { .. }
+        | UiCommand::HandleScannedQrPayload { .. }
         | UiCommand::PlaySpeakerTestTone
         | UiCommand::StartMicTest { .. }
         | UiCommand::StopMicTest
@@ -50150,78 +50492,19 @@ async fn resolve_zalo_uri_target(
     None
 }
 
-fn parse_qr_zalo_target(raw: &str) -> Option<(Option<String>, Option<String>, Option<String>)> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    let normalized = if lower.starts_with("zalo.me/") || lower.starts_with("www.zalo.me/") {
-        format!("https://{trimmed}")
-    } else {
-        trimmed.to_string()
-    };
-    let norm_lower = normalized.to_ascii_lowercase();
-    if platform::normalize_group_invite_link(&normalized).is_some()
-        || norm_lower.contains("chat.zalo.me/")
-    {
-        return None;
-    }
-    if let Some(after_scheme) = norm_lower
-        .strip_prefix("zalo://")
-        .map(|_| &normalized[7..])
-        .or_else(|| {
-            let rest = norm_lower
-                .strip_prefix("https://")
-                .map(|_| &normalized[8..])
-                .or_else(|| norm_lower.strip_prefix("http://").map(|_| &normalized[7..]))?;
-            let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-            let host = &rest[..host_end];
-            (host.eq_ignore_ascii_case("zalo.me") || host.eq_ignore_ascii_case("www.zalo.me"))
-                .then(|| &rest[host_end..])
-        })
-    {
-        let without_frag = after_scheme.split('#').next().unwrap_or(after_scheme);
-        let (path_raw, _) = without_frag.split_once('?').unwrap_or((without_frag, ""));
-        let segs: Vec<&str> = path_raw
-            .trim_matches('/')
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .collect();
-        if segs.len() >= 2 {
-            let head = segs[0].to_ascii_lowercase();
-            let val = segs[1].trim();
-            if !val.is_empty() {
-                if head == "phone" {
-                    return Some((None, Some(val.to_string()), None));
-                }
-                if head == "alias" {
-                    return Some((None, None, Some(val.to_string())));
-                }
-            }
-        }
-    }
-    for action in platform::parse_launch_action_args([normalized.as_str()]) {
-        if let platform::ToastAction::OpenZaloUri {
-            id,
-            phone,
-            username,
-        } = action
-        {
-            return Some((id, phone, username));
-        }
-    }
-    None
-}
-
 async fn emit_qr_scan_result(
     text_opt: Option<String>,
     client_opt: Option<ZaloClient>,
     db_opt: Option<ZaloDb>,
     event_tx: &mpsc::UnboundedSender<AppEvent>,
     egui_ctx: &egui::Context,
+    source_label: String,
 ) {
-    let Some(text) = text_opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+    let _ = event_tx.send(AppEvent::QrScanFinished);
+    let Some(text) = text_opt
+        .map(|s| s.trim_start_matches('\u{feff}').trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
         let _ = event_tx.send(AppEvent::Toast {
             text: "Không tìm thấy mã QR hợp lệ trong ảnh.".into(),
             is_error: true,
@@ -50230,34 +50513,122 @@ async fn emit_qr_scan_result(
         return;
     };
 
-    let normalized_group_link = platform::normalize_group_invite_link(&text);
-    let is_group_link =
-        normalized_group_link.is_some() || text.to_ascii_lowercase().contains("chat.zalo.me/");
-    if !is_group_link
-        && let Some((id, phone, username)) = parse_qr_zalo_target(&text)
-        && let (Some(client), Some(db)) = (client_opt.as_ref(), db_opt.as_ref())
-        && let Some(resolved) =
-            resolve_zalo_uri_target(client, db, id, phone, username, event_tx).await
-    {
-        let _ = event_tx.send(AppEvent::Toast {
-            text: format!("Đã quét mã QR: {text}"),
-            is_error: false,
-        });
-        let _ = event_tx.send(AppEvent::ZaloUriTargetResolved(Some(resolved)));
-        egui_ctx.request_repaint();
-        return;
+    match crate::qr::classify_qr_payload(&text) {
+        crate::qr::QrPayloadKind::ZaloGroupInvite {
+            normalized_link, ..
+        } => {
+            if let Some(client) = client_opt {
+                match client.get_group_info_by_link(&normalized_link).await {
+                    Ok(preview) => {
+                        let gid = preview.group_id.trim().to_string();
+                        let self_uid = client.uid().to_string();
+                        let in_local_db = !gid.is_empty()
+                            && db_opt
+                                .as_ref()
+                                .and_then(|d| d.get_group(&gid).ok().flatten())
+                                .is_some();
+                        let in_preview_members = !gid.is_empty()
+                            && !self_uid.is_empty()
+                            && (preview.creator_id == self_uid
+                                || preview.admin_ids.iter().any(|id| id == &self_uid)
+                                || preview.admins.iter().any(|m| m.id == self_uid)
+                                || preview.current_mems.iter().any(|m| m.id == self_uid));
+                        if in_local_db {
+                            let _ = event_tx
+                                .send(AppEvent::OpenConversationThread(ThreadKey::group(gid)));
+                            egui_ctx.request_repaint();
+                            return;
+                        }
+                        if in_preview_members
+                            && let Some(ref db_clone) = db_opt
+                            && let Ok(mut info_resp) = client.get_group_info(&[gid.as_str()]).await
+                            && let Some(grp) = info_resp
+                                .grid_info_map
+                                .remove(&gid)
+                                .or_else(|| info_resp.grid_info_map.into_values().next())
+                        {
+                            let now = Utc::now().timestamp_millis();
+                            let dbg = proto_group_to_db(&grp, db_clone, now);
+                            let resolved_gid = dbg.group_id.trim().to_string();
+                            if !resolved_gid.is_empty() {
+                                ensure_group_conversation(db_clone, &dbg, now);
+                                log_db_err(db_clone.upsert_groups(&[dbg]), "qr group link sync");
+                                if let Ok(groups) = db_clone.list_groups() {
+                                    let _ = event_tx.send(AppEvent::GroupsUpdated(groups));
+                                }
+                                if let Ok(convs) = db_clone.list_conversations() {
+                                    let _ = event_tx.send(AppEvent::ConversationsUpdated(convs));
+                                }
+                                let _ = event_tx.send(AppEvent::OpenConversationThread(
+                                    ThreadKey::group(resolved_gid),
+                                ));
+                                egui_ctx.request_repaint();
+                                return;
+                            }
+                        }
+                        let _ = event_tx.send(AppEvent::QrDecodedResult {
+                            text: normalized_link,
+                            group_preview: Some(preview),
+                            lookup_error: None,
+                            source_label,
+                        });
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            link = %normalized_link,
+                            code = ?err.api_code(),
+                            error = %err,
+                            "QR get_group_info_by_link failed"
+                        );
+                        let _ = event_tx.send(AppEvent::QrDecodedResult {
+                            text: normalized_link,
+                            group_preview: None,
+                            lookup_error: Some(lookup_group_link_error_text(&err)),
+                            source_label,
+                        });
+                    }
+                }
+            } else {
+                let _ = event_tx.send(AppEvent::QrDecodedResult {
+                    text: normalized_link,
+                    group_preview: None,
+                    lookup_error: Some(
+                        "Vui lòng đăng nhập Zalo trước khi xem hoặc tham gia nhóm.".into(),
+                    ),
+                    source_label,
+                });
+            }
+        }
+        crate::qr::QrPayloadKind::ZaloUserTarget {
+            id,
+            phone,
+            username,
+            raw,
+        } => {
+            if let (Some(client), Some(db)) = (client_opt.as_ref(), db_opt.as_ref())
+                && let Some(resolved) =
+                    resolve_zalo_uri_target(client, db, id, phone, username, event_tx).await
+            {
+                let _ = event_tx.send(AppEvent::ZaloUriTargetResolved(Some(resolved)));
+                egui_ctx.request_repaint();
+                return;
+            }
+            let _ = event_tx.send(AppEvent::QrDecodedResult {
+                text: raw,
+                group_preview: None,
+                lookup_error: Some("Không tìm thấy tài khoản Zalo từ mã QR này.".into()),
+                source_label,
+            });
+        }
+        _ => {
+            let _ = event_tx.send(AppEvent::QrDecodedResult {
+                text,
+                group_preview: None,
+                lookup_error: None,
+                source_label,
+            });
+        }
     }
-
-    let group_preview = if is_group_link
-        && let Some(client) = client_opt
-    {
-        let lookup_link = normalized_group_link.as_deref().unwrap_or(&text);
-        client.get_group_info_by_link(lookup_link).await.ok()
-    } else {
-        None
-    };
-
-    let _ = event_tx.send(AppEvent::QrDecodedResult { text, group_preview });
     egui_ctx.request_repaint();
 }
 
@@ -53031,18 +53402,24 @@ mod tests {
     #[test]
     fn parse_qr_zalo_target_excludes_group_links_and_parses_user_uris() {
         assert_eq!(
-            parse_qr_zalo_target("zalo://zalo.me/g/zmwbtfgtpdvufwqipfco"),
+            crate::qr::parse_zalo_user_target("zalo://zalo.me/g/zmwbtfgtpdvufwqipfco"),
             None
         );
-        assert_eq!(parse_qr_zalo_target("zalo://zaloapp.com/g/abc123"), None);
-        assert_eq!(parse_qr_zalo_target("https://zalo.me/g/abc123"), None);
+        assert_eq!(
+            crate::qr::parse_zalo_user_target("zalo://zaloapp.com/g/abc123"),
+            None
+        );
+        assert_eq!(
+            crate::qr::parse_zalo_user_target("https://zalo.me/g/abc123"),
+            None
+        );
 
         assert_eq!(
-            parse_qr_zalo_target("zalo://zalo.me/phone/0901234567"),
+            crate::qr::parse_zalo_user_target("zalo://zalo.me/phone/0901234567"),
             Some((None, Some("0901234567".to_string()), None))
         );
         assert_eq!(
-            parse_qr_zalo_target("zalo://zaloapp.com/alias/myalias"),
+            crate::qr::parse_zalo_user_target("zalo://zaloapp.com/alias/myalias"),
             Some((None, None, Some("myalias".to_string())))
         );
     }

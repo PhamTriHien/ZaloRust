@@ -987,6 +987,7 @@ impl ZaloApp {
                 | ModalKind::CreateBoardItem { .. }
                 | ModalKind::WebcamCapture { .. }
                 | ModalKind::QrScanner
+                | ModalKind::QrResult(_)
                 | ModalKind::ScreenshotCrop
                 | ModalKind::OcrResult
                 | ModalKind::TextFileEditor
@@ -1014,9 +1015,10 @@ impl ZaloApp {
             self.runtime.send(UiCommand::StopMicTest);
         }
         if self.state.qr_webcam_scanning {
-            self.state.qr_webcam_scanning = false;
+            self.state.clear_qr_webcam_state();
             self.runtime.send(UiCommand::StopQrWebcamScan);
         }
+        self.state.qr_scan_busy = false;
         if self.state.webcam_state.active || self.state.webcam_state.recording {
             self.state.webcam_state.active = false;
             self.state.webcam_state.recording = false;
@@ -1274,9 +1276,15 @@ impl ZaloApp {
             }
             ModalKind::QrScanner => {
                 if self.state.qr_webcam_scanning {
-                    self.state.qr_webcam_scanning = false;
                     self.runtime.send(UiCommand::StopQrWebcamScan);
                 }
+                self.state.clear_qr_webcam_state();
+                self.state.qr_scan_busy = false;
+                ctx.data_mut(|d| {
+                    d.remove::<std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>>(
+                        egui::Id::unique(("modals_picked_path", "qr_scanner_picked_image")),
+                    );
+                });
             }
             ModalKind::Settings { .. } => {
                 if self.state.mic_test_active {
@@ -2135,7 +2143,10 @@ impl ZaloApp {
                     height,
                     rgba,
                     target_thread,
+                    qr_scan_mode,
                 } => {
+                    self.state.clear_qr_webcam_state();
+                    self.state.qr_scan_busy = false;
                     let color_img = color_image_from_rgba(width as usize, height as usize, &rgba);
                     let tex = ctx.load_texture(
                         "zalo_screenshot_crop",
@@ -2154,6 +2165,7 @@ impl ZaloApp {
                         text_input: String::new(),
                         annotations: Vec::new(),
                         redo_stack: Vec::new(),
+                        qr_scan_mode,
                     });
                     self.state.modal = ModalKind::ScreenshotCrop;
                 }
@@ -2467,7 +2479,17 @@ impl ZaloApp {
                         self.state.clear_transient_chat_state();
                         self.state.selected_thread = Some(thread.clone());
                         self.state.scroll_to_selected_conv = true;
-                        if matches!(self.state.modal, ModalKind::JoinGroupByLink { .. }) {
+                        if matches!(
+                            self.state.modal,
+                            ModalKind::JoinGroupByLink { .. }
+                                | ModalKind::QrScanner
+                                | ModalKind::QrResult(_)
+                                | ModalKind::ImageLightbox { .. }
+                        ) {
+                            if matches!(self.state.modal, ModalKind::QrScanner) {
+                                self.state.clear_qr_webcam_state();
+                                self.state.qr_scan_busy = false;
+                            }
                             self.state.modal = ModalKind::None;
                         }
                         self.runtime.send(UiCommand::SelectConversation(thread));
@@ -3269,7 +3291,11 @@ impl ZaloApp {
                 AppEvent::QrDecodedResult {
                     text,
                     group_preview,
+                    lookup_error,
+                    source_label,
                 } => {
+                    self.state.clear_qr_webcam_state();
+                    self.state.qr_scan_busy = false;
                     if let Some(preview) = group_preview {
                         self.state.modal = ModalKind::JoinGroupByLink {
                             link_input: text,
@@ -3278,36 +3304,58 @@ impl ZaloApp {
                             error: None,
                         };
                     } else if let Some(group_link) = platform::normalize_group_invite_link(&text) {
-                        ui::open_group_invite_link_in_app(&mut self.state, &self.runtime, group_link);
+                        if let Some(err) = lookup_error {
+                            self.state.modal = ModalKind::JoinGroupByLink {
+                                link_input: group_link,
+                                loading: false,
+                                preview: None,
+                                error: Some(err),
+                            };
+                        } else {
+                            ui::open_group_invite_link_in_app(
+                                &mut self.state,
+                                &self.runtime,
+                                group_link,
+                            );
+                        }
                         ctx.request_repaint();
-                    } else if let Some((id, phone, username)) = parse_zalo_qr_uri_target(&text) {
-                        self.runtime.send(UiCommand::ResolveZaloUriTarget {
-                            id,
-                            phone,
-                            username,
-                        });
-                    } else if text.starts_with("http://") || text.starts_with("https://") {
-                        let lang = self.state.settings.ui_language.clone();
-                        self.state.show_toast(
-                            format!("{}: {text}", crate::i18n::tr(&lang, "Đã quét mã QR")),
-                            false,
-                        );
-                        ctx.open_url(egui::OpenUrl::new_tab(text));
                     } else {
-                        let lang = self.state.settings.ui_language.clone();
-                        let copied_msg = format!(
-                            "{}: {text}",
-                            crate::i18n::tr(&lang, "Đã sao chép nội dung QR")
-                        );
-                        let failed_msg =
-                            crate::i18n::tr(&lang, "Không thể sao chép nội dung mã QR.");
-                        ui::right_drawer::copy_text_to_clipboard(
-                            &mut self.state,
-                            &text,
-                            &copied_msg,
-                            failed_msg,
-                        );
+                        if matches!(
+                            crate::qr::classify_qr_payload(&text),
+                            crate::qr::QrPayloadKind::VietQr(_)
+                        ) && self.state.bank_transfer.banks.is_empty()
+                        {
+                            self.runtime.send(UiCommand::LoadBankListAndCards);
+                        }
+                        self.state.modal = ModalKind::QrResult(crate::state::QrResultState {
+                            raw_text: text,
+                            source_label,
+                            lookup_error,
+                            show_wifi_password: false,
+                        });
                     }
+                }
+                AppEvent::LightboxQrDetected { url, result } => {
+                    if self.state.lightbox_qr_cache.len() >= 64
+                        && !self.state.lightbox_qr_cache.contains_key(&url)
+                    {
+                        self.state.lightbox_qr_cache.clear();
+                    }
+                    let entry = match result {
+                        Some(decoded) => crate::state::LightboxQrScanState::Found {
+                            payload: decoded.text,
+                            center_norm: decoded.center_norm,
+                        },
+                        None => crate::state::LightboxQrScanState::NotFound,
+                    };
+                    self.state.lightbox_qr_cache.insert(url, entry);
+                    ctx.request_repaint();
+                }
+                AppEvent::QrWebcamStopped => {
+                    self.state.clear_qr_webcam_state();
+                }
+                AppEvent::QrScanFinished => {
+                    self.state.qr_scan_busy = false;
                 }
                 AppEvent::PopoutThreadRequested(thread) => {
                     let now_ms = Utc::now().timestamp_millis();
@@ -3817,8 +3865,7 @@ impl ZaloApp {
                     self.state.webcam_state.elapsed_ms = elapsed_ms;
                 }
                 AppEvent::WebcamCaptureError(err) => {
-                    self.state.webcam_state.active = false;
-                    self.state.webcam_state.recording = false;
+                    self.state.clear_qr_webcam_state();
                     self.state.webcam_state.error = Some(err);
                 }
                 AppEvent::WebcamCapturedAttachment {
@@ -4051,9 +4098,14 @@ impl ZaloApp {
                     self.state.doc_preview_meta.pdf_error = None;
                 }
                 AppEvent::ZaloUriTargetResolved(thread_opt) => {
+                    self.state.clear_qr_webcam_state();
+                    self.state.qr_scan_busy = false;
                     if let Some(thread) = thread_opt {
                         let now_ms = Utc::now().timestamp_millis();
                         if self.is_thread_locked_hidden(&thread, now_ms) {
+                            if matches!(self.state.modal, ModalKind::QrScanner) {
+                                self.state.modal = ModalKind::None;
+                            }
                             self.enforce_hidden_lock_state(ctx, now_ms);
                             let lang = self.state.settings.ui_language.clone();
                             self.state.show_toast(
@@ -6746,153 +6798,6 @@ fn json_non_empty_id(val: &serde_json::Value, keys: &[&str]) -> Option<String> {
         }
     }
     None
-}
-
-fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    let head = s.get(..prefix.len())?;
-    head.eq_ignore_ascii_case(prefix).then(|| &s[prefix.len()..])
-}
-
-fn non_empty_uri_part(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
-}
-
-fn parse_zalo_qr_uri_target(
-    raw: &str,
-) -> Option<(Option<String>, Option<String>, Option<String>)> {
-    let trimmed = raw.trim().trim_matches('"');
-    enum UriKind {
-        Scheme,
-        ZaloMe,
-        ZaloApp,
-    }
-    let (after_host, kind) = if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "zalo://")
-    {
-        (rest, UriKind::Scheme)
-    } else {
-        let without_scheme = strip_prefix_ignore_ascii_case(trimmed, "https://")
-            .or_else(|| strip_prefix_ignore_ascii_case(trimmed, "http://"))
-            .unwrap_or(trimmed);
-        let host_end = without_scheme
-            .find(['/', '?', '#'])
-            .unwrap_or(without_scheme.len());
-        let host = &without_scheme[..host_end];
-        if host.eq_ignore_ascii_case("zalo.me") || host.eq_ignore_ascii_case("www.zalo.me") {
-            (&without_scheme[host_end..], UriKind::ZaloMe)
-        } else if host.eq_ignore_ascii_case("zaloapp.com")
-            || host.eq_ignore_ascii_case("www.zaloapp.com")
-        {
-            (&without_scheme[host_end..], UriKind::ZaloApp)
-        } else {
-            return None;
-        }
-    };
-
-    let without_frag = after_host.split('#').next().unwrap_or(after_host);
-    let (path_raw, query_raw) = without_frag.split_once('?').unwrap_or((without_frag, ""));
-
-    let mut id: Option<String> = None;
-    let mut phone: Option<String> = None;
-    let mut username: Option<String> = None;
-
-    for pair in query_raw.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (k_raw, v_raw) = pair.split_once('=').unwrap_or((pair, ""));
-        match k_raw.trim().to_ascii_lowercase().as_str() {
-            "id" | "uid" | "user_id" | "code" | "invite" if id.is_none() => {
-                id = non_empty_uri_part(v_raw);
-            }
-            "phone" | "tel" if phone.is_none() => {
-                phone = non_empty_uri_part(v_raw);
-            }
-            "username" | "user" | "alias" if username.is_none() => {
-                username = non_empty_uri_part(v_raw);
-            }
-            _ => {}
-        }
-    }
-
-    let segments: Vec<&str> = path_raw
-        .trim_matches('/')
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    if segments.len() >= 2 {
-        let head = segments[0].to_ascii_lowercase();
-        match (kind, head.as_str()) {
-            (UriKind::ZaloApp | UriKind::ZaloMe | UriKind::Scheme, "phone")
-                if phone.is_none() =>
-            {
-                phone = non_empty_uri_part(segments[1]);
-            }
-            (UriKind::ZaloMe | UriKind::Scheme, "alias") if username.is_none() => {
-                username = non_empty_uri_part(segments[1]);
-            }
-            (
-                UriKind::ZaloMe,
-                "conversation" | "chat" | "user" | "u" | "profile",
-            ) if id.is_none() => {
-                id = non_empty_uri_part(segments[1]);
-            }
-            (
-                UriKind::Scheme,
-                "conversation" | "chat" | "user" | "group" | "u" | "g" | "profile",
-            ) if id.is_none() => {
-                id = non_empty_uri_part(segments[1]);
-            }
-            _ => {}
-        }
-    } else if segments.len() == 1 {
-        let head = segments[0].to_ascii_lowercase();
-        match kind {
-            UriKind::ZaloMe => {
-                if !matches!(
-                    head.as_str(),
-                    "pc" | "download"
-                        | "about"
-                        | "help"
-                        | "privacy"
-                        | "terms"
-                        | "g"
-                        | "group"
-                        | "open"
-                        | "qr"
-                        | "profile"
-                        | "phone"
-                        | "alias"
-                ) && let Some(slug) = non_empty_uri_part(segments[0])
-                {
-                    let looks_like_phone = slug.starts_with('+')
-                        || (slug.len() >= 8 && slug.bytes().all(|b| b.is_ascii_digit()));
-                    if looks_like_phone && phone.is_none() {
-                        phone = Some(slug);
-                    } else if username.is_none() {
-                        username = Some(slug);
-                    }
-                }
-            }
-            UriKind::Scheme => {
-                if !matches!(head.as_str(), "open" | "qr" | "cloud" | "friend-requests")
-                    && let Some(slug) = non_empty_uri_part(segments[0])
-                {
-                    let looks_like_phone = slug.starts_with('+')
-                        || (slug.len() >= 8 && slug.bytes().all(|b| b.is_ascii_digit()));
-                    if looks_like_phone && phone.is_none() {
-                        phone = Some(slug);
-                    } else if id.is_none() {
-                        id = Some(slug);
-                    }
-                }
-            }
-            UriKind::ZaloApp => {}
-        }
-    }
-
-    (id.is_some() || phone.is_some() || username.is_some()).then_some((id, phone, username))
 }
 
 fn apply_theme_visuals(ctx: &egui::Context, settings: &AppSettings) {

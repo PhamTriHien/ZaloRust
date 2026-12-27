@@ -345,6 +345,7 @@ fn canonical_zalo_host(host: &str) -> Option<&'static str> {
     } else if host.eq_ignore_ascii_case("zalo.me")
         || host.eq_ignore_ascii_case("www.zalo.me")
         || host.eq_ignore_ascii_case("chat.zalo.me")
+        || host.eq_ignore_ascii_case("qr.zalo.me")
     {
         Some("zalo.me")
     } else {
@@ -398,12 +399,17 @@ pub fn normalize_group_invite_link(raw: &str) -> Option<String> {
         (default_host, segments.as_slice())
     };
 
-    let code = if rem_segments.len() == 2 && rem_segments[0].eq_ignore_ascii_case("g") {
-        clean_group_invite_code(rem_segments[1])?
+    let (canonical_host, code) = if rem_segments.len() == 2 && rem_segments[0].eq_ignore_ascii_case("g") {
+        (canonical_host, clean_group_invite_code(rem_segments[1])?)
+    } else if rem_segments.len() == 3
+        && rem_segments[0].eq_ignore_ascii_case("qr")
+        && rem_segments[1].eq_ignore_ascii_case("g")
+    {
+        ("zalo.me", clean_group_invite_code(rem_segments[2])?)
     } else if rem_segments.len() == 1
         && let Some(raw_code) = strip_prefix_ignore_ascii_case(rem_segments[0], "g=")
     {
-        clean_group_invite_code(raw_code)?
+        (canonical_host, clean_group_invite_code(raw_code)?)
     } else {
         return None;
     };
@@ -511,9 +517,13 @@ fn parse_zalo_uri_action(raw: &str) -> Option<ToastAction> {
                         | "username"
                 ) && let Some(slug) = non_empty_decoded_param(seg)
                 {
-                    let looks_like_phone = slug.starts_with('+')
-                        || (slug.len() >= 8 && slug.bytes().all(|b| b.is_ascii_digit()));
-                    if looks_like_phone {
+                    let all_digits = slug.bytes().all(|b| b.is_ascii_digit());
+                    if all_digits && slug.len() >= 16 {
+                        if id.is_none() {
+                            id = Some(slug);
+                        }
+                    } else if slug.starts_with('+') || (all_digits && (8..=15).contains(&slug.len()))
+                    {
                         if phone.is_none() {
                             phone = Some(slug);
                         }
@@ -3008,12 +3018,12 @@ pub mod media_win {
         Vec::new()
     }
 
-    pub fn decode_qr_from_rgba(_width: u32, _height: u32, _rgba: &[u8]) -> Option<String> {
-        None
+    pub fn decode_qr_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<String> {
+        crate::qr::decode_qr_from_rgba(width, height, rgba)
     }
 
-    pub fn decode_qr_from_image_bytes(_bytes: &[u8]) -> Option<String> {
-        None
+    pub fn decode_qr_from_image_bytes(bytes: &[u8]) -> Option<String> {
+        crate::qr::decode_qr_from_image_bytes(bytes)
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3034,6 +3044,10 @@ pub mod media_win {
             Err(anyhow::anyhow!("Webcam chỉ hỗ trợ trên Windows."))
         }
 
+        pub fn start_for_qr(_device_index: usize) -> anyhow::Result<Self> {
+            Err(anyhow::anyhow!("Webcam chỉ hỗ trợ trên Windows."))
+        }
+
         pub fn start_for_voip(
             _device_name: Option<&str>,
             _target_w: u32,
@@ -3044,6 +3058,10 @@ pub mod media_win {
         }
 
         pub fn latest_frame(&self) -> Option<(u32, u32, Vec<u8>)> {
+            None
+        }
+
+        pub fn latest_frame_if_newer(&self, _last_seq: &mut u64) -> Option<(u32, u32, Vec<u8>)> {
             None
         }
 

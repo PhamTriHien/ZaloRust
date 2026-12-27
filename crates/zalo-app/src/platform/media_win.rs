@@ -10,7 +10,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::{
-    DynamicImage, ExtendedColorType, GrayImage, ImageEncoder, RgbaImage, imageops::FilterType,
+    DynamicImage, ExtendedColorType, ImageEncoder, RgbaImage, imageops::FilterType,
 };
 use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
@@ -3780,58 +3780,14 @@ pub fn extract_video_audio_wav(path: &Path) -> Option<Vec<u8>> {
     Some(encode_i16_pcm_to_wav(&pcm_i16, sample_rate, channels))
 }
 
-fn try_decode_qr_luma(gray: GrayImage) -> Option<String> {
-    let mut prepared = rqrr::PreparedImage::prepare(gray);
-    for grid in prepared.detect_grids() {
-        if let Ok((_meta, content)) = grid.decode()
-            && !content.is_empty()
-        {
-            return Some(content);
-        }
-    }
-    None
-}
-
 /// Decodes the first QR code found in an RGBA8 pixel buffer (compositing alpha over white).
 pub fn decode_qr_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<String> {
-    if width == 0 || height == 0 {
-        return None;
-    }
-    let expected = (width as usize)
-        .checked_mul(height as usize)?
-        .checked_mul(4)?;
-    if rgba.len() < expected {
-        return None;
-    }
-
-    let mut luma_buf = Vec::with_capacity((width as usize) * (height as usize));
-    for px in rgba[..expected].as_chunks::<4>().0 {
-        let a = u32::from(px[3]);
-        let r = (u32::from(px[0]) * a + 255 * (255 - a)) / 255;
-        let g = (u32::from(px[1]) * a + 255 * (255 - a)) / 255;
-        let b = (u32::from(px[2]) * a + 255 * (255 - a)) / 255;
-        let y = ((r * 299 + g * 587 + b * 114) / 1000).min(255) as u8;
-        luma_buf.push(y);
-    }
-
-    let gray = GrayImage::from_raw(width, height, luma_buf.clone())?;
-    if let Some(decoded) = try_decode_qr_luma(gray) {
-        return Some(decoded);
-    }
-
-    // Fallback for dark-mode / light-on-dark QR codes.
-    let inv_buf: Vec<u8> = luma_buf.into_iter().map(|v| 255u8.saturating_sub(v)).collect();
-    let inv_gray = GrayImage::from_raw(width, height, inv_buf)?;
-    try_decode_qr_luma(inv_gray)
+    crate::qr::decode_qr_from_rgba(width, height, rgba)
 }
 
 /// Decodes a QR code from encoded image bytes (PNG, JPEG, WebP, GIF, BMP, ICO).
 pub fn decode_qr_from_image_bytes(bytes: &[u8]) -> Option<String> {
-    if bytes.is_empty() {
-        return None;
-    }
-    let rgba = image::load_from_memory(bytes).ok()?.to_rgba8();
-    decode_qr_from_rgba(rgba.width(), rgba.height(), rgba.as_raw())
+    crate::qr::decode_qr_from_image_bytes(bytes)
 }
 
 const MAX_PDF_BYTES: usize = 64 * 1024 * 1024;
@@ -5071,6 +5027,7 @@ impl WebcamRecordingState {
 /// Live Windows Media Foundation webcam preview & H.264/AAC MP4 recording session.
 pub struct WebcamCaptureSession {
     latest_frame: WebcamFrameSlot,
+    frame_seq: Arc<AtomicU64>,
     recording: Arc<Mutex<WebcamRecordingState>>,
     recording_active: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
@@ -5107,6 +5064,11 @@ impl WebcamCaptureSession {
         Self::start_inner(device_index, None, None)
     }
 
+    /// Opens the webcam at `device_index` targeting crisp 720p frames for QR code scanning.
+    pub fn start_for_qr(device_index: usize) -> anyhow::Result<Self> {
+        Self::start_inner(device_index, Some((1280, 720)), None)
+    }
+
     /// Opens the named (or default) webcam and streams even-cropped NV12 frames for VoIP encoding
     /// while also updating `latest_frame` RGBA for local PiP preview.
     pub fn start_for_voip(
@@ -5127,6 +5089,7 @@ impl WebcamCaptureSession {
         voip_nv12_tx: Option<std::sync::mpsc::SyncSender<(u32, u32, Vec<u8>)>>,
     ) -> anyhow::Result<Self> {
         let latest_frame = Arc::new(Mutex::new(None));
+        let frame_seq = Arc::new(AtomicU64::new(0));
         let recording = Arc::new(Mutex::new(WebcamRecordingState::default()));
         let recording_active = Arc::new(AtomicBool::new(false));
         let stopped = Arc::new(AtomicBool::new(false));
@@ -5135,6 +5098,7 @@ impl WebcamCaptureSession {
         let cap_reached = Arc::new(AtomicBool::new(false));
 
         let w_latest = Arc::clone(&latest_frame);
+        let w_frame_seq = Arc::clone(&frame_seq);
         let w_rec = Arc::clone(&recording);
         let w_rec_active = Arc::clone(&recording_active);
         let w_stopped = Arc::clone(&stopped);
@@ -5151,6 +5115,7 @@ impl WebcamCaptureSession {
                     voip_target,
                     voip_nv12_tx,
                     w_latest,
+                    w_frame_seq,
                     w_rec,
                     w_rec_active,
                     w_stopped,
@@ -5165,6 +5130,7 @@ impl WebcamCaptureSession {
         match init_rx.recv() {
             Ok(Ok(())) => Ok(Self {
                 latest_frame,
+                frame_seq,
                 recording,
                 recording_active,
                 stopped,
@@ -5189,6 +5155,17 @@ impl WebcamCaptureSession {
     /// Returns the most recently captured `(width, height, rgba)` camera preview frame.
     pub fn latest_frame(&self) -> Option<(u32, u32, Vec<u8>)> {
         self.latest_frame.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Returns the newest captured frame only if its sequence number advanced past `last_seq`.
+    pub fn latest_frame_if_newer(&self, last_seq: &mut u64) -> Option<(u32, u32, Vec<u8>)> {
+        let cur = self.frame_seq.load(Ordering::Acquire);
+        if cur == 0 || cur == *last_seq {
+            return None;
+        }
+        let frame = self.latest_frame.lock().ok().and_then(|g| g.clone())?;
+        *last_seq = cur;
+        Some(frame)
     }
 
     /// Returns and clears the latest camera stream error, if any.
@@ -5386,6 +5363,7 @@ fn run_webcam_capture_loop(
     voip_target: Option<(u32, u32)>,
     voip_nv12_tx: Option<std::sync::mpsc::SyncSender<(u32, u32, Vec<u8>)>>,
     latest_frame: WebcamFrameSlot,
+    frame_seq: Arc<AtomicU64>,
     recording: Arc<Mutex<WebcamRecordingState>>,
     recording_active: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
@@ -5639,6 +5617,7 @@ fn run_webcam_capture_loop(
 
             if let Ok(mut latest) = latest_frame.lock() {
                 *latest = Some((fmt.width, fmt.height, rgba));
+                frame_seq.fetch_add(1, Ordering::Release);
             }
         } else if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
             tracing::warn!("Webcam stream ended unexpectedly (MF_SOURCE_READERF_ENDOFSTREAM)");

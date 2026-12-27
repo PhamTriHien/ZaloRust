@@ -28,9 +28,9 @@ use crate::sticker_maker::{
 };
 use crate::state::{
     AppState, AttachmentRenderKind, CallSignalingAction, ConfirmAction, DocumentPreviewMeta,
-    GroupMgmtTab, LightboxGalleryItem, MobileSyncPhase, ModalKind, NavTab, OcrResultState,
-    RightDrawerMediaTab, SettingsTab, StatusBadgeTone, ThreadKey, TodoFilterTab, UiCommand,
-    USER_MODE_AVAILABLE, USER_MODE_INVISIBLE, UserPresenceStatus,
+    GroupMgmtTab, LightboxGalleryItem, LightboxQrScanState, MobileSyncPhase, ModalKind, NavTab,
+    OcrResultState, RightDrawerMediaTab, SettingsTab, StatusBadgeTone, ThreadKey,
+    TodoFilterTab, UiCommand, USER_MODE_AVAILABLE, USER_MODE_INVISIBLE, UserPresenceStatus,
     UserStatusBadge, VideoPlayerState, WsConnectionStatus, ZCloudMediaFilter, ZCloudTab,
     format_file_size, format_last_online_i18n, format_short_time, format_user_presence_label,
     parse_message_attachment, presence_dot_color, presence_status_color,
@@ -84,16 +84,30 @@ fn spawn_pick_image_dialog_exts(
     filter_label: &str,
     exts: &'static [&'static str],
 ) {
+    let busy_id = egui::Id::unique(("modals_picker_busy", slot_key));
+    let busy = ctx.data_mut(|d| {
+        if let Some(flag) = d.get_temp::<Arc<std::sync::atomic::AtomicBool>>(busy_id) {
+            flag
+        } else {
+            let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            d.insert_temp(busy_id, flag.clone());
+            flag
+        }
+    });
+    if busy.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
     let slot = pending_picked_path(ctx, slot_key);
     let ctx_clone = ctx.clone();
     let title = title.to_string();
     let filter_label = filter_label.to_string();
     std::thread::spawn(move || {
-        if let Some(path) = rfd::FileDialog::new()
+        let picked = rfd::FileDialog::new()
             .set_title(&title)
             .add_filter(&filter_label, exts)
-            .pick_file()
-        {
+            .pick_file();
+        busy.store(false, std::sync::atomic::Ordering::Release);
+        if let Some(path) = picked {
             if let Ok(mut guard) = slot.lock() {
                 *guard = Some(path);
             }
@@ -108,7 +122,7 @@ fn spawn_pick_image_dialog(ctx: &egui::Context, slot_key: &'static str, title: &
         slot_key,
         title,
         tr(lang, "Hình ảnh"),
-        &["png", "jpg", "jpeg", "webp", "bmp"],
+        &["png", "jpg", "jpeg", "jfif", "webp", "bmp", "gif", "ico"],
     );
 }
 
@@ -448,6 +462,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, runtime: &RuntimeHandle) {
         ModalKind::LinkedDevices => draw_linked_devices_modal(ui, state, runtime, &pal),
         ModalKind::BackupExport => draw_backup_export_modal(ui, state, runtime, &pal),
         ModalKind::QrScanner => draw_qr_scanner_modal(ui, state, runtime, &pal),
+        ModalKind::QrResult(_) => draw_qr_result_modal(ui, state, runtime, &pal, &mut modal),
         ModalKind::IncomingCall(_) => draw_incoming_call_modal(ui, state, runtime, &pal, &modal),
         ModalKind::Confirm(_) => draw_confirm_modal(ui, state, runtime, &pal, &mut modal),
         ModalKind::CatalogManager => draw_catalog_manager_modal(ui, state, runtime, &pal),
@@ -740,6 +755,10 @@ fn clear_non_profile_modal_sessions(d: &mut egui::util::IdTypeMap) {
     d.remove::<CachedStickerSourceImage>(custom_sticker_src_cache_id());
     d.remove::<CachedStickerPreview>(custom_sticker_preview_cache_id());
     d.remove::<VideoPlayerLookupCache>(video_player_lookup_cache_id());
+    d.remove::<PendingPickedPath>(egui::Id::unique((
+        "modals_picked_path",
+        "qr_scanner_picked_image",
+    )));
 }
 
 fn clear_all_modal_sessions(ctx: &egui::Context) {
@@ -4560,6 +4579,26 @@ fn draw_image_lightbox_modal(
             None
         };
 
+    if !url.trim().is_empty() && !state.lightbox_qr_cache.contains_key(url.as_str()) {
+        if state.lightbox_qr_cache.len() >= 64 {
+            state.lightbox_qr_cache.clear();
+        }
+        state
+            .lightbox_qr_cache
+            .insert(url.clone(), LightboxQrScanState::Scanning);
+        let local_path = find_local_image_path_for_url(state, url);
+        runtime.send(UiCommand::DetectLightboxQr {
+            url: url.clone(),
+            local_path,
+            msg_id: msg_id.clone(),
+            thread: thread.clone(),
+        });
+    }
+    let detected_qr_payload: Option<String> = match state.lightbox_qr_cache.get(url.as_str()) {
+        Some(LightboxQrScanState::Found { payload, .. }) => Some(payload.clone()),
+        _ => None,
+    };
+
     let gallery: Vec<LightboxGalleryItem> = if !gallery_items.is_empty() {
         gallery_items.clone()
     } else {
@@ -5072,6 +5111,32 @@ fn draw_image_lightbox_modal(
                     keep_open = false;
                 }
 
+                if let Some(ref qr_payload) = detected_qr_payload
+                    && ui
+                        .add(
+                            Button::new(theme::semibold(
+                                tr(&lang, "Quét mã QR"),
+                                12.0,
+                                Color32::WHITE,
+                            ))
+                            .fill(pal.accent_blue)
+                            .min_size(Vec2::new(88.0, 26.0)),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                {
+                    let source_label = if title.trim().is_empty() {
+                        tr(&lang, "Hình ảnh").to_string()
+                    } else {
+                        title.trim().to_string()
+                    };
+                    runtime.send(UiCommand::HandleScannedQrPayload {
+                        text: qr_payload.clone(),
+                        source_label,
+                    });
+                    keep_open = false;
+                }
+
                 if !url.is_empty()
                     && ui
                         .add(
@@ -5257,9 +5322,16 @@ fn draw_image_lightbox_modal(
                 ui.allocate_exact_size(Vec2::new(view_w, view_h), Sense::click_and_drag());
 
             if !url.is_empty() && !is_share_blocked {
+                let mut ctx_qr_clicked = false;
                 let mut ctx_copy_clicked = false;
                 let mut ctx_save_clicked = false;
                 view_resp.context_menu(|ui| {
+                    if detected_qr_payload.is_some()
+                        && ui.button(tr(&lang, "Quét mã QR")).clicked()
+                    {
+                        ctx_qr_clicked = true;
+                        ui.close();
+                    }
                     if ui.button(tr(&lang, "Sao chép hình ảnh")).clicked() {
                         ctx_copy_clicked = true;
                         ui.close();
@@ -5269,7 +5341,20 @@ fn draw_image_lightbox_modal(
                         ui.close();
                     }
                 });
-                if ctx_copy_clicked {
+                if ctx_qr_clicked
+                    && let Some(ref qr_payload) = detected_qr_payload
+                {
+                    let source_label = if title.trim().is_empty() {
+                        tr(&lang, "Hình ảnh").to_string()
+                    } else {
+                        title.trim().to_string()
+                    };
+                    runtime.send(UiCommand::HandleScannedQrPayload {
+                        text: qr_payload.clone(),
+                        source_label,
+                    });
+                    keep_open = false;
+                } else if ctx_copy_clicked {
                     let mut fallback_urls = Vec::new();
                     if let Some((_, ref m)) = matched_msg {
                         let att = parse_message_attachment(m);
@@ -5482,6 +5567,169 @@ fn draw_image_lightbox_modal(
                     ui.spinner();
                     ui.label(RichText::new(tr(&lang, "Đang tải ảnh...")).color(Color32::WHITE));
                 });
+            }
+
+            if let Some(ref qr_payload) = detected_qr_payload {
+                let kind = crate::qr::classify_qr_payload(qr_payload);
+                let (summary_text, primary_label, copy_value, copy_toast_label) = match &kind {
+                    crate::qr::QrPayloadKind::ZaloGroupInvite {
+                        normalized_link, ..
+                    } => (
+                        tr(&lang, "Phát hiện mã QR nhóm Zalo").to_string(),
+                        tr(&lang, "Xem & Tham gia"),
+                        Some(normalized_link.clone()),
+                        tr(&lang, "Đã sao chép liên kết nhóm"),
+                    ),
+                    crate::qr::QrPayloadKind::ZaloUserTarget { raw, .. } => (
+                        tr(&lang, "Phát hiện mã QR tài khoản Zalo").to_string(),
+                        tr(&lang, "Mở trò chuyện"),
+                        Some(raw.clone()),
+                        tr(&lang, "Đã sao chép liên kết"),
+                    ),
+                    crate::qr::QrPayloadKind::ZaloQrShortLink { url: qurl } => (
+                        tr(&lang, "Phát hiện mã QR liên kết Zalo").to_string(),
+                        tr(&lang, "Xem chi tiết"),
+                        Some(qurl.clone()),
+                        tr(&lang, "Đã sao chép liên kết"),
+                    ),
+                    crate::qr::QrPayloadKind::VietQr(vqr) => {
+                        let bank_label = resolve_bank_name_for_bin(state, &vqr.bank_bin);
+                        let summary = if let Some(ref amt) = vqr.amount {
+                            format!(
+                                "VietQR • {bank_label} • {} • {}",
+                                vqr.account_number,
+                                crate::qr::format_vietqr_amount(amt)
+                            )
+                        } else {
+                            format!("VietQR • {bank_label} • {}", vqr.account_number)
+                        };
+                        (
+                            summary,
+                            tr(&lang, "Xem chi tiết"),
+                            Some(vqr.account_number.clone()),
+                            tr(&lang, "Đã sao chép số tài khoản"),
+                        )
+                    }
+                    crate::qr::QrPayloadKind::Wifi(wifi) => (
+                        format!("{}: {}", tr(&lang, "Mã QR Wi-Fi"), wifi.ssid),
+                        tr(&lang, "Xem chi tiết"),
+                        None,
+                        "",
+                    ),
+                    crate::qr::QrPayloadKind::PhoneNumber { phone, .. } => (
+                        format!("{}: {phone}", tr(&lang, "Mã QR số điện thoại")),
+                        tr(&lang, "Xem chi tiết"),
+                        Some(phone.clone()),
+                        tr(&lang, "Đã sao chép số điện thoại"),
+                    ),
+                    crate::qr::QrPayloadKind::WebUrl { url: qurl } => {
+                        let short = truncate_qr_preview(qurl, 44);
+                        (
+                            short,
+                            tr(&lang, "Xem & Mở"),
+                            Some(qurl.clone()),
+                            tr(&lang, "Đã sao chép liên kết"),
+                        )
+                    }
+                    crate::qr::QrPayloadKind::ZaloPcLoginQr { .. } => (
+                        tr(&lang, "Mã QR đăng nhập Zalo").to_string(),
+                        tr(&lang, "Xem chi tiết"),
+                        None,
+                        "",
+                    ),
+                    crate::qr::QrPayloadKind::PlainText { text } => (
+                        truncate_qr_preview(text, 44),
+                        tr(&lang, "Xem nội dung"),
+                        Some(text.clone()),
+                        tr(&lang, "Đã sao chép nội dung QR"),
+                    ),
+                };
+
+                let bar_w = (view_rect.width() - 28.0).clamp(260.0, 580.0);
+                let bar_rect = Rect::from_center_size(
+                    Pos2::new(view_rect.center().x, view_rect.bottom() - 28.0),
+                    Vec2::new(bar_w, 40.0),
+                );
+                let mut qr_bar_ui = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(bar_rect)
+                        .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+                );
+                Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(18, 22, 30, 232))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::symmetric(12, 6))
+                    .stroke(Stroke::new(1.0, pal.accent_blue.gamma_multiply(0.75)))
+                    .show(&mut qr_bar_ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let (ic_r, _) =
+                                ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                            icons::paint_icon(
+                                ui.painter(),
+                                ic_r.center(),
+                                16.0,
+                                IconKind::QrScan,
+                                pal.accent_blue,
+                            );
+                            ui.add(
+                                Label::new(
+                                    RichText::new(summary_text)
+                                        .size(theme::scaled_size(12.0))
+                                        .color(Color32::WHITE),
+                                )
+                                .truncate(),
+                            );
+                            if ui
+                                .add(
+                                    Button::new(theme::semibold(
+                                        primary_label,
+                                        12.0,
+                                        Color32::WHITE,
+                                    ))
+                                    .fill(pal.primary_btn_bg)
+                                    .corner_radius(CornerRadius::same(7)),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                let source_label = if title.trim().is_empty() {
+                                    tr(&lang, "Hình ảnh").to_string()
+                                } else {
+                                    title.trim().to_string()
+                                };
+                                runtime.send(UiCommand::HandleScannedQrPayload {
+                                    text: qr_payload.clone(),
+                                    source_label,
+                                });
+                                keep_open = false;
+                            }
+                            if let Some(copy_val) = copy_value
+                                && ui
+                                    .add(
+                                        Button::new(
+                                            RichText::new(tr(&lang, "Sao chép"))
+                                                .size(theme::scaled_size(11.5))
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(Color32::from_white_alpha(26))
+                                        .stroke(Stroke::new(1.0, Color32::from_white_alpha(48)))
+                                        .corner_radius(CornerRadius::same(7)),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                            {
+                                let ok_msg = copy_toast_label.to_string();
+                                let fail_msg = tr(&lang, "Không thể sao chép nội dung mã QR.");
+                                right_drawer::copy_text_to_clipboard(
+                                    state,
+                                    &copy_val,
+                                    &ok_msg,
+                                    fail_msg,
+                                );
+                            }
+                        });
+                    });
             }
 
             if let Some(idx) = current_idx
@@ -17559,11 +17807,11 @@ fn draw_screenshot_crop_modal(
     let wants_kbd = ui.ctx().egui_wants_keyboard_input();
     let copy_shortcut = !wants_kbd && ui.input(|i| i.modifiers.ctrl && i.key_pressed(Key::C));
     let enter_shortcut = !wants_kbd
-        && target_thread.is_some()
+        && (shot.qr_scan_mode || target_thread.is_some())
         && ui.input(|i| !i.modifiers.any() && i.key_pressed(Key::Enter));
 
     let mut keep_open = true;
-    if copy_shortcut {
+    if copy_shortcut && !shot.qr_scan_mode {
         if let Some(mut cropped) =
             crate::state::crop_rgba_bytes(&shot.rgba, shot.width, shot.height, x0, y0, crop_w, crop_h)
         {
@@ -17589,6 +17837,18 @@ fn draw_screenshot_crop_modal(
                     state.show_toast(tr(&lang, "Không sao chép được ảnh"), true);
                 }
             }
+        }
+    } else if enter_shortcut && shot.qr_scan_mode {
+        if let Some(cropped) =
+            crate::state::crop_rgba_bytes(&shot.rgba, shot.width, shot.height, x0, y0, crop_w, crop_h)
+        {
+            runtime.send(UiCommand::ScanQrFromRgba {
+                rgba: cropped,
+                width: crop_w,
+                height: crop_h,
+                source_label: tr(&lang, "Ảnh chụp màn hình").to_string(),
+            });
+            keep_open = false;
         }
     } else if enter_shortcut
         && let Some(target) = target_thread.clone()
@@ -17617,12 +17877,28 @@ fn draw_screenshot_crop_modal(
         |ui| {
             ui.set_min_width(view_w.max(460.0).min(max_w));
 
-            if draw_modal_header(ui, pal, &lang, tr(&lang, "Cắt & chú thích ảnh chụp màn hình")) {
+            let header_title = if shot.qr_scan_mode {
+                tr(&lang, "Chọn vùng màn hình chứa mã QR")
+            } else {
+                tr(&lang, "Cắt & chú thích ảnh chụp màn hình")
+            };
+            if draw_modal_header(ui, pal, &lang, header_title) {
                 keep_open = false;
             }
             ui.add_space(6.0);
 
-            ui.horizontal_wrapped(|ui| {
+            if shot.qr_scan_mode {
+                shot.active_tool = ScreenshotTool::Select;
+                ui.label(
+                    RichText::new(tr(
+                        &lang,
+                        "Không tìm thấy mã QR trên toàn màn hình. Kéo khung chọn quanh mã QR cần đọc rồi nhấn Quét mã QR.",
+                    ))
+                    .size(theme::scaled_size(12.5))
+                    .color(pal.text_secondary),
+                );
+            } else {
+                ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
                 for (tool, lbl) in [
                     (ScreenshotTool::Select, tr(&lang, "Cắt vùng")),
@@ -17732,7 +18008,8 @@ fn draw_screenshot_crop_modal(
                 {
                     shot.annotations.push(item);
                 }
-            });
+                });
+            }
 
             if shot.active_tool == ScreenshotTool::Text {
                 ui.add_space(6.0);
@@ -18054,9 +18331,79 @@ fn draw_screenshot_crop_modal(
             );
 
             ui.add_space(12.0);
+            if shot.qr_scan_mode {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(tr(&lang, "Chọn toàn bộ")).clicked() {
+                        uv_rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                    }
+                });
+                ui.add_space(6.0);
+                allocate_right_row(ui, 34.0, |ui| {
+                    if ui.button(tr(&lang, "Đóng")).clicked() {
+                        keep_open = false;
+                    }
+                    if ui
+                        .add(
+                            Button::new(theme::semibold(
+                                tr(&lang, "Quét mã QR"),
+                                13.0,
+                                Color32::WHITE,
+                            ))
+                            .fill(pal.primary_btn_bg),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        if let Some(cropped) = crate::state::crop_rgba_bytes(
+                            &shot.rgba,
+                            shot.width,
+                            shot.height,
+                            x0,
+                            y0,
+                            crop_w,
+                            crop_h,
+                        ) {
+                            runtime.send(UiCommand::ScanQrFromRgba {
+                                rgba: cropped,
+                                width: crop_w,
+                                height: crop_h,
+                                source_label: tr(&lang, "Ảnh chụp màn hình").to_string(),
+                            });
+                            keep_open = false;
+                        } else {
+                            state.show_toast(tr(&lang, "Không xử lý được vùng ảnh cắt"), true);
+                        }
+                    }
+                });
+            } else {
             ui.horizontal_wrapped(|ui| {
                 if ui.button(tr(&lang, "Chọn toàn bộ")).clicked() {
                     uv_rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                }
+                if ui
+                    .button(tr(&lang, "Quét mã QR"))
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    if let Some(cropped) = crate::state::crop_rgba_bytes(
+                        &shot.rgba,
+                        shot.width,
+                        shot.height,
+                        x0,
+                        y0,
+                        crop_w,
+                        crop_h,
+                    ) {
+                        runtime.send(UiCommand::ScanQrFromRgba {
+                            rgba: cropped,
+                            width: crop_w,
+                            height: crop_h,
+                            source_label: tr(&lang, "Ảnh chụp màn hình").to_string(),
+                        });
+                        keep_open = false;
+                    } else {
+                        state.show_toast(tr(&lang, "Không xử lý được vùng ảnh cắt"), true);
+                    }
                 }
                 if ui
                     .button(tr(&lang, "Nhận diện chữ"))
@@ -18224,6 +18571,7 @@ fn draw_screenshot_crop_modal(
                     }
                 }
             });
+            }
         });
 
     ui.ctx().data_mut(|d| {
@@ -24386,36 +24734,70 @@ fn draw_backup_export_modal(
 }
 
 
+fn resolve_bank_name_for_bin(state: &AppState, bin: &str) -> String {
+    let trimmed = bin.trim();
+    if let Some(bank) = state
+        .bank_transfer
+        .banks
+        .iter()
+        .find(|b| b.bin.trim() == trimmed)
+    {
+        if !bank.short_name.trim().is_empty() {
+            return bank.short_name.trim().to_string();
+        }
+        if !bank.name.trim().is_empty() {
+            return bank.name.trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn truncate_qr_preview(text: &str, max_chars: usize) -> String {
+    let single_line: String = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut iter = single_line.chars();
+    let head: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
 fn draw_qr_scanner_modal(
     ui: &mut egui::Ui,
     state: &mut AppState,
     runtime: &RuntimeHandle,
     pal: &ZaloPalette,
 ) -> bool {
-    if let Some(path) = poll_picked_path(ui.ctx(), "qr_scanner_picked_image") {
-        if state.qr_webcam_scanning {
-            state.qr_webcam_scanning = false;
-            state.webcam_state.active = false;
-            state.webcam_preview_texture = None;
-            runtime.send(UiCommand::StopQrWebcamScan);
-        }
-        runtime.send(UiCommand::ScanQrFromImagePath(path));
-        return false;
+    if should_trigger_modal_once(ui.ctx(), egui::Id::unique("modal_once_qr_scanner"), "open") {
+        let _ = poll_picked_path(ui.ctx(), "qr_scanner_picked_image");
+        state.webcam_state.error = None;
+        state.qr_scan_busy = false;
+        runtime.send(UiCommand::ListWebcamDevices);
     }
 
-    if should_trigger_modal_once(ui.ctx(), egui::Id::unique("modal_once_qr_scanner"), "open") {
-        state.webcam_state.error = None;
-        runtime.send(UiCommand::ListWebcamDevices);
+    if let Some(path) = poll_picked_path(ui.ctx(), "qr_scanner_picked_image") {
+        if state.qr_webcam_scanning {
+            state.clear_qr_webcam_state();
+            runtime.send(UiCommand::StopQrWebcamScan);
+        }
+        state.qr_scan_busy = true;
+        runtime.send(UiCommand::ScanQrFromImagePath(path));
     }
 
     let lang = state.settings.ui_language.clone();
     let mut keep_open = true;
     let resp = show_themed_modal(ui.ctx(), egui::Id::unique("modal_qr_scanner"), pal, |ui| {
-        let (max_w, max_body_h) = modal_bounds(ui.ctx(), 460.0);
-        ui.set_min_width(360.0_f32.min(max_w));
+        let (max_w, max_body_h) = modal_bounds(ui.ctx(), 470.0);
+        ui.set_min_width(370.0_f32.min(max_w));
         ui.set_max_width(max_w);
 
-        if draw_modal_header(ui, pal, &lang, crate::i18n::tr(&lang, "Quét mã QR")) {
+        if draw_modal_header(ui, pal, &lang, tr(&lang, "Quét mã QR")) {
             keep_open = false;
         }
         ui.add_space(6.0);
@@ -24424,14 +24806,35 @@ fn draw_qr_scanner_modal(
                 &lang,
                 "Chọn nguồn ảnh hoặc máy ảnh để quét mã QR nhanh chóng.",
             ))
-                .size(theme::scaled_size(12.5))
-                .color(pal.text_secondary),
+            .size(theme::scaled_size(12.5))
+            .color(pal.text_secondary),
         );
         ui.add_space(10.0);
 
+        if state.qr_scan_busy {
+            Frame::new()
+                .fill(pal.selected_bg)
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(10, 8))
+                .stroke(Stroke::new(1.0, pal.accent_blue.gamma_multiply(0.5)))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(tr(&lang, "Đang xử lý mã QR..."))
+                                .size(theme::scaled_size(12.5))
+                                .color(pal.text_primary),
+                        );
+                    });
+                });
+            ui.add_space(8.0);
+        }
+
         ScrollArea::vertical()
             .id_salt("modal_qr_scanner_body")
-            .max_height((max_body_h - 60.0).clamp(200.0, 440.0))
+            .max_height((max_body_h - 60.0).clamp(220.0, 460.0))
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 Frame::new()
@@ -24464,9 +24867,10 @@ fn draw_qr_scanner_modal(
                                         .unwrap_or_else(|| tr(&lang, "Máy ảnh mặc định").to_string())
                                 });
                             let devices = state.webcam_state.devices.clone();
-                            ui.add_enabled_ui(!state.qr_webcam_scanning, |ui| {
+                            let prev_idx = state.webcam_state.selected_device_idx;
+                            ui.add_enabled_ui(!state.qr_scan_busy, |ui| {
                                 egui::ComboBox::from_id_salt("qr_webcam_device_picker")
-                                    .width((ui.available_width() - 180.0).clamp(130.0, 220.0))
+                                    .width((ui.available_width() - 215.0).clamp(120.0, 200.0))
                                     .selected_text(cam_lbl)
                                     .show_ui(ui, |ui| {
                                         for (idx, name) in devices {
@@ -24480,13 +24884,42 @@ fn draw_qr_scanner_modal(
                                         }
                                     });
                             });
+                            if state.webcam_state.selected_device_idx != prev_idx
+                                && state.qr_webcam_scanning
+                            {
+                                state.webcam_state.error = None;
+                                state.webcam_preview_texture = None;
+                                runtime.send(UiCommand::StartQrWebcamScan {
+                                    device_index: state.webcam_state.selected_device_idx,
+                                });
+                            }
+
+                            if ui
+                                .add_enabled(
+                                    !state.qr_webcam_scanning && !state.qr_scan_busy,
+                                    Button::new(
+                                        RichText::new(tr(&lang, "Làm mới"))
+                                            .size(theme::scaled_size(12.0))
+                                            .color(pal.text_secondary),
+                                    )
+                                    .fill(pal.sidebar_bg)
+                                    .stroke(Stroke::new(1.0, pal.border)),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                state.webcam_state.error = None;
+                                runtime.send(UiCommand::ListWebcamDevices);
+                            }
+
                             let scan_btn_lbl = if state.qr_webcam_scanning {
-                                crate::i18n::tr(&lang, "Dừng quét")
+                                tr(&lang, "Dừng quét")
                             } else {
-                                crate::i18n::tr(&lang, "Quét bằng Webcam")
+                                tr(&lang, "Quét bằng Webcam")
                             };
                             let scan_btn = ui
-                                .add(
+                                .add_enabled(
+                                    !state.qr_scan_busy,
                                     Button::new(theme::semibold(
                                         scan_btn_lbl,
                                         12.5,
@@ -24508,9 +24941,7 @@ fn draw_qr_scanner_modal(
                             });
                             if scan_btn.clicked() {
                                 if state.qr_webcam_scanning {
-                                    state.qr_webcam_scanning = false;
-                                    state.webcam_state.active = false;
-                                    state.webcam_preview_texture = None;
+                                    state.clear_qr_webcam_state();
                                     runtime.send(UiCommand::StopQrWebcamScan);
                                 } else {
                                     state.webcam_state.error = None;
@@ -24523,10 +24954,30 @@ fn draw_qr_scanner_modal(
                             }
                         });
 
+                        if let Some(err) = state.webcam_state.error.as_deref() {
+                            ui.add_space(8.0);
+                            Frame::new()
+                                .fill(pal.sidebar_bg)
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(10, 7))
+                                .stroke(Stroke::new(1.0, pal.danger_red.gamma_multiply(0.75)))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(err)
+                                                .size(theme::scaled_size(12.0))
+                                                .color(pal.danger_red),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                        }
+
                         if state.qr_webcam_scanning {
                             ui.add_space(8.0);
-                            let preview_w = (ui.available_width() - 4.0).clamp(240.0, 410.0);
-                            let preview_h = 210.0;
+                            let preview_w = (ui.available_width() - 4.0).clamp(240.0, 420.0);
+                            let preview_h = 215.0;
                             let (canvas_r, _) = ui.allocate_exact_size(
                                 Vec2::new(preview_w, preview_h),
                                 Sense::hover(),
@@ -24557,112 +25008,692 @@ fn draw_qr_scanner_modal(
                                     .fit_to_exact_size(img_r.size())
                                     .corner_radius(CornerRadius::same(6))
                                     .paint_at(ui, img_r);
-                            } else {
-                                let msg = state
-                                    .webcam_state
-                                    .error
-                                    .as_deref()
-                                    .unwrap_or(tr(&lang, "Đang kết nối máy ảnh..."));
-                                ui.painter().text(
+
+                                // Subtle QR viewfinder corners
+                                let box_side = (draw_w.min(draw_h) * 0.62).clamp(90.0, 150.0);
+                                let vf = Rect::from_center_size(
                                     canvas_r.center(),
-                                    Align2::CENTER_CENTER,
-                                    msg,
-                                    egui::FontId::proportional(theme::scaled_size(12.5)),
-                                    if state.webcam_state.error.is_some() {
-                                        pal.danger_red
-                                    } else {
-                                        Color32::from_white_alpha(200)
-                                    },
+                                    Vec2::splat(box_side),
                                 );
+                                let arm = 18.0;
+                                let st = Stroke::new(2.5, pal.accent_blue);
+                                let p = ui.painter();
+                                p.line_segment([vf.left_top(), vf.left_top() + Vec2::new(arm, 0.0)], st);
+                                p.line_segment([vf.left_top(), vf.left_top() + Vec2::new(0.0, arm)], st);
+                                p.line_segment([vf.right_top(), vf.right_top() + Vec2::new(-arm, 0.0)], st);
+                                p.line_segment([vf.right_top(), vf.right_top() + Vec2::new(0.0, arm)], st);
+                                p.line_segment([vf.left_bottom(), vf.left_bottom() + Vec2::new(arm, 0.0)], st);
+                                p.line_segment([vf.left_bottom(), vf.left_bottom() + Vec2::new(0.0, -arm)], st);
+                                p.line_segment([vf.right_bottom(), vf.right_bottom() + Vec2::new(-arm, 0.0)], st);
+                                p.line_segment([vf.right_bottom(), vf.right_bottom() + Vec2::new(0.0, -arm)], st);
+                            } else {
+                                let mut spin_ui = ui.new_child(
+                                    UiBuilder::new()
+                                        .max_rect(canvas_r)
+                                        .layout(Layout::centered_and_justified(
+                                            egui::Direction::LeftToRight,
+                                        )),
+                                );
+                                spin_ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(
+                                        RichText::new(tr(&lang, "Đang kết nối máy ảnh..."))
+                                            .size(theme::scaled_size(12.5))
+                                            .color(Color32::from_white_alpha(210)),
+                                    );
+                                });
                             }
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(tr(
+                                    &lang,
+                                    "Đưa mã QR vào khung hình để tự động nhận diện...",
+                                ))
+                                .size(theme::scaled_size(11.5))
+                                .color(pal.text_muted),
+                            );
                         }
                     });
                 ui.add_space(8.0);
 
-                for (icon, title, subtitle, action_idx) in [
-                    (
-                        IconKind::CameraScreenshot,
-                        tr(&lang, "Quét từ màn hình"),
-                        tr(&lang, "Tự động chụp vùng màn hình hiện tại để đọc mã QR"),
-                        0u8,
-                    ),
-                    (
-                        IconKind::Copy,
-                        tr(&lang, "Quét từ bộ nhớ tạm"),
-                        tr(&lang, "Đọc ảnh mã QR vừa sao chép vào bộ nhớ tạm"),
-                        1u8,
-                    ),
-                    (
-                        IconKind::Image,
-                        tr(&lang, "Chọn ảnh mã QR từ máy..."),
-                        tr(&lang, "Mở ảnh có sẵn trên máy tính để nhận diện mã QR"),
-                        2u8,
-                    ),
-                ] {
-                    let btn_resp = Frame::new()
+                ui.add_enabled_ui(!state.qr_scan_busy, |ui| {
+                    for (icon, title, subtitle, action_idx) in [
+                        (
+                            IconKind::CameraScreenshot,
+                            tr(&lang, "Quét từ màn hình"),
+                            tr(&lang, "Tự động chụp vùng màn hình hiện tại để đọc mã QR"),
+                            0u8,
+                        ),
+                        (
+                            IconKind::Copy,
+                            tr(&lang, "Quét từ bộ nhớ tạm"),
+                            tr(&lang, "Đọc ảnh mã QR vừa sao chép vào bộ nhớ tạm"),
+                            1u8,
+                        ),
+                        (
+                            IconKind::Image,
+                            tr(&lang, "Chọn ảnh mã QR từ máy..."),
+                            tr(&lang, "Mở ảnh có sẵn trên máy tính để nhận diện mã QR"),
+                            2u8,
+                        ),
+                    ] {
+                        let btn_resp = Frame::new()
+                            .fill(pal.input_bg)
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::same(10))
+                            .stroke(Stroke::new(1.0, pal.border))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    let (ic_r, _) =
+                                        ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
+                                    icons::paint_icon(
+                                        ui.painter(),
+                                        ic_r.center(),
+                                        20.0,
+                                        icon,
+                                        pal.accent_blue,
+                                    );
+                                    ui.add_space(8.0);
+                                    ui.vertical(|ui| {
+                                        ui.label(theme::semibold(title, 13.5, pal.text_primary));
+                                        ui.label(
+                                            RichText::new(subtitle)
+                                                .size(theme::scaled_size(11.5))
+                                                .color(pal.text_muted),
+                                        );
+                                    });
+                                });
+                            })
+                            .response
+                            .interact(Sense::click())
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        btn_resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, title)
+                        });
+                        if btn_resp.clicked() {
+                            if state.qr_webcam_scanning {
+                                state.clear_qr_webcam_state();
+                                runtime.send(UiCommand::StopQrWebcamScan);
+                            }
+                            match action_idx {
+                                0 => {
+                                    state.qr_scan_busy = true;
+                                    runtime.send(UiCommand::ScanQrFromScreen);
+                                    keep_open = false;
+                                }
+                                1 => {
+                                    state.qr_scan_busy = true;
+                                    runtime.send(UiCommand::ScanQrFromClipboard);
+                                }
+                                _ => {
+                                    spawn_pick_image_dialog(
+                                        ui.ctx(),
+                                        "qr_scanner_picked_image",
+                                        tr(&lang, "Chọn ảnh chứa mã QR"),
+                                        &lang,
+                                    );
+                                }
+                            }
+                        }
+                        ui.add_space(8.0);
+                    }
+                });
+            });
+
+        ui.add_space(6.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), 34.0),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                let close_lbl = tr(&lang, "Đóng");
+                let close_btn = ui
+                    .button(close_lbl)
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                close_btn
+                    .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, close_lbl));
+                if close_btn.clicked() {
+                    keep_open = false;
+                }
+            },
+        );
+    });
+
+    if resp.should_close() {
+        keep_open = false;
+    }
+    if !keep_open {
+        let _ = poll_picked_path(ui.ctx(), "qr_scanner_picked_image");
+        if state.qr_webcam_scanning {
+            state.clear_qr_webcam_state();
+            runtime.send(UiCommand::StopQrWebcamScan);
+        }
+    }
+    keep_open
+}
+
+fn draw_qr_result_modal(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    runtime: &RuntimeHandle,
+    pal: &ZaloPalette,
+    modal: &mut ModalKind,
+) -> bool {
+    let ModalKind::QrResult(qr_res) = modal else {
+        return false;
+    };
+    let lang = state.settings.ui_language.clone();
+    let kind = crate::qr::classify_qr_payload(&qr_res.raw_text);
+    let mut keep_open = true;
+    let mut reopen_scanner = false;
+
+    let resp = show_themed_modal(ui.ctx(), egui::Id::unique("modal_qr_result"), pal, |ui| {
+        let (max_w, max_body_h) = modal_bounds(ui.ctx(), 500.0);
+        ui.set_min_width(380.0_f32.min(max_w));
+        ui.set_max_width(max_w);
+
+        if draw_modal_header(ui, pal, &lang, tr(&lang, "Kết quả quét mã QR")) {
+            keep_open = false;
+        }
+        if !qr_res.source_label.trim().is_empty() {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "{}: {}",
+                    tr(&lang, "Nguồn"),
+                    qr_res.source_label.trim()
+                ))
+                .size(theme::scaled_size(12.0))
+                .color(pal.text_secondary),
+            );
+        }
+        if let Some(err) = qr_res.lookup_error.as_deref() {
+            ui.add_space(6.0);
+            Frame::new()
+                .fill(pal.input_bg)
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(10, 7))
+                .stroke(Stroke::new(1.0, pal.danger_red.gamma_multiply(0.75)))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        Label::new(
+                            RichText::new(err)
+                                .size(theme::scaled_size(12.0))
+                                .color(pal.danger_red),
+                        )
+                        .wrap(),
+                    );
+                });
+        }
+        ui.add_space(10.0);
+
+        ScrollArea::vertical()
+            .id_salt("modal_qr_result_body")
+            .max_height((max_body_h - 110.0).clamp(160.0, 380.0))
+            .auto_shrink([false, true])
+            .show(ui, |ui| match &kind {
+                crate::qr::QrPayloadKind::VietQr(vqr) => {
+                    let bank_name = resolve_bank_name_for_bin(state, &vqr.bank_bin);
+                    ui.label(theme::semibold(
+                        tr(&lang, "Chuyển khoản VietQR"),
+                        13.5,
+                        pal.accent_blue,
+                    ));
+                    ui.add_space(6.0);
+                    Frame::new()
+                        .fill(pal.input_bg)
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(12))
+                        .stroke(Stroke::new(1.0, pal.border))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let bank_disp = if bank_name == vqr.bank_bin {
+                                vqr.bank_bin.clone()
+                            } else {
+                                format!("{bank_name} ({})", vqr.bank_bin)
+                            };
+                            draw_qr_kv_row(ui, pal, tr(&lang, "Ngân hàng"), &bank_disp);
+                            draw_qr_kv_row(ui, pal, tr(&lang, "Số tài khoản"), &vqr.account_number);
+                            if let Some(ref amt) = vqr.amount {
+                                let fmt_amt = crate::qr::format_vietqr_amount(amt);
+                                draw_qr_kv_row(ui, pal, tr(&lang, "Số tiền"), &fmt_amt);
+                            }
+                            if let Some(ref memo) = vqr.memo {
+                                draw_qr_kv_row(ui, pal, tr(&lang, "Nội dung chuyển khoản"), memo);
+                            }
+                        });
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add(
+                                Button::new(theme::semibold(
+                                    tr(&lang, "Sao chép STK"),
+                                    12.5,
+                                    Color32::WHITE,
+                                ))
+                                .fill(pal.primary_btn_bg),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            right_drawer::copy_text_to_clipboard(
+                                state,
+                                &vqr.account_number,
+                                tr(&lang, "Đã sao chép số tài khoản"),
+                                tr(&lang, "Không thể sao chép nội dung mã QR."),
+                            );
+                        }
+                        if let Some(ref memo) = vqr.memo
+                            && ui
+                                .button(tr(&lang, "Sao chép nội dung"))
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                        {
+                            right_drawer::copy_text_to_clipboard(
+                                state,
+                                memo,
+                                tr(&lang, "Đã sao chép nội dung chuyển khoản"),
+                                tr(&lang, "Không thể sao chép nội dung mã QR."),
+                            );
+                        }
+                        if ui
+                            .button(tr(&lang, "Thẻ ngân hàng"))
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            state.modal = ModalKind::BankTransfer;
+                            keep_open = false;
+                        }
+                    });
+                }
+                crate::qr::QrPayloadKind::Wifi(wifi) => {
+                    ui.label(theme::semibold(
+                        tr(&lang, "Mạng Wi-Fi"),
+                        13.5,
+                        pal.accent_blue,
+                    ));
+                    ui.add_space(6.0);
+                    Frame::new()
+                        .fill(pal.input_bg)
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(12))
+                        .stroke(Stroke::new(1.0, pal.border))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            draw_qr_kv_row(ui, pal, tr(&lang, "Tên mạng (SSID)"), &wifi.ssid);
+                            draw_qr_kv_row(ui, pal, tr(&lang, "Bảo mật"), &wifi.security);
+                            if !wifi.password.is_empty() {
+                                let pw_disp = if qr_res.show_wifi_password {
+                                    wifi.password.clone()
+                                } else {
+                                    "•".repeat(wifi.password.chars().count().clamp(6, 16))
+                                };
+                                draw_qr_kv_row(ui, pal, tr(&lang, "Mật khẩu"), &pw_disp);
+                            }
+                            if wifi.hidden {
+                                draw_qr_kv_row(ui, pal, tr(&lang, "Mạng ẩn"), "Có");
+                            }
+                        });
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if !wifi.password.is_empty() {
+                            if ui
+                                .add(
+                                    Button::new(theme::semibold(
+                                        tr(&lang, "Sao chép mật khẩu"),
+                                        12.5,
+                                        Color32::WHITE,
+                                    ))
+                                    .fill(pal.primary_btn_bg),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                right_drawer::copy_text_to_clipboard(
+                                    state,
+                                    &wifi.password,
+                                    tr(&lang, "Đã sao chép mật khẩu Wi-Fi"),
+                                    tr(&lang, "Không thể sao chép nội dung mã QR."),
+                                );
+                            }
+                            let toggle_lbl = if qr_res.show_wifi_password {
+                                tr(&lang, "Ẩn")
+                            } else {
+                                tr(&lang, "Hiện")
+                            };
+                            if ui
+                                .button(toggle_lbl)
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                qr_res.show_wifi_password = !qr_res.show_wifi_password;
+                            }
+                        }
+                        if ui
+                            .button(tr(&lang, "Sao chép"))
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            right_drawer::copy_text_to_clipboard(
+                                state,
+                                &wifi.ssid,
+                                tr(&lang, "Đã sao chép nội dung QR"),
+                                tr(&lang, "Không thể sao chép nội dung mã QR."),
+                            );
+                        }
+                    });
+                }
+                crate::qr::QrPayloadKind::WebUrl { url }
+                | crate::qr::QrPayloadKind::ZaloQrShortLink { url } => {
+                    let is_zalo_qr =
+                        matches!(kind, crate::qr::QrPayloadKind::ZaloQrShortLink { .. });
+                    ui.label(theme::semibold(
+                        if is_zalo_qr {
+                            tr(&lang, "Liên kết QR Zalo")
+                        } else {
+                            tr(&lang, "Liên kết trang web")
+                        },
+                        13.5,
+                        pal.accent_blue,
+                    ));
+                    ui.add_space(6.0);
+                    Frame::new()
                         .fill(pal.input_bg)
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(Margin::same(10))
                         .stroke(Stroke::new(1.0, pal.border))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                let (ic_r, _) =
-                                    ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
-                                icons::paint_icon(
-                                    ui.painter(),
-                                    ic_r.center(),
-                                    20.0,
-                                    icon,
-                                    pal.accent_blue,
-                                );
-                                ui.add_space(8.0);
-                                ui.vertical(|ui| {
-                                    ui.label(theme::semibold(title, 13.5, pal.text_primary));
-                                    ui.label(
-                                        RichText::new(subtitle)
-                                            .size(theme::scaled_size(11.5))
-                                            .color(pal.text_muted),
-                                    );
-                                });
-                            });
+                            let mut url_buf = url.clone();
+                            ui.add(
+                                TextEdit::multiline(&mut url_buf)
+                                    .frame(Frame::NONE)
+                                    .desired_rows(3)
+                                    .desired_width(ui.available_width())
+                                    .interactive(true),
+                            );
+                        });
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(if is_zalo_qr {
+                            tr(
+                                &lang,
+                                "Mã QR này cần được quét trực tiếp trên ứng dụng Zalo di động hoặc mở bằng trình duyệt.",
+                            )
+                        } else {
+                            tr(
+                                &lang,
+                                "Vui lòng kiểm tra kỹ địa chỉ trước khi mở trong trình duyệt.",
+                            )
                         })
-                        .response
-                        .interact(Sense::click())
-                        .on_hover_cursor(CursorIcon::PointingHand);
-                    btn_resp.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::Role::Button, true, title)
-                    });
-                    if btn_resp.clicked() {
-                        match action_idx {
-                            0 => {
-                                runtime.send(UiCommand::ScanQrFromScreen);
-                                keep_open = false;
-                            }
-                            1 => {
-                                runtime.send(UiCommand::ScanQrFromClipboard);
-                                keep_open = false;
-                            }
-                            _ => {
-                                spawn_pick_image_dialog(
-                                    ui.ctx(),
-                                    "qr_scanner_picked_image",
-                                    tr(&lang, "Chọn ảnh chứa mã QR"),
-                                    &lang,
-                                );
-                            }
+                        .size(theme::scaled_size(11.5))
+                        .color(pal.text_muted),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add(
+                                Button::new(theme::semibold(
+                                    tr(&lang, "Mở trong trình duyệt"),
+                                    12.5,
+                                    Color32::WHITE,
+                                ))
+                                .fill(pal.primary_btn_bg),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(url.clone()));
+                            keep_open = false;
                         }
+                        if ui
+                            .button(tr(&lang, "Sao chép liên kết"))
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            right_drawer::copy_text_to_clipboard(
+                                state,
+                                url,
+                                tr(&lang, "Đã sao chép liên kết"),
+                                tr(&lang, "Không thể sao chép nội dung mã QR."),
+                            );
+                        }
+                    });
+                }
+                crate::qr::QrPayloadKind::PhoneNumber { phone, .. } => {
+                    ui.label(theme::semibold(
+                        tr(&lang, "Mã QR số điện thoại"),
+                        13.5,
+                        pal.accent_blue,
+                    ));
+                    ui.add_space(6.0);
+                    Frame::new()
+                        .fill(pal.input_bg)
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(12))
+                        .stroke(Stroke::new(1.0, pal.border))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(theme::semibold(phone, 15.0, pal.text_primary));
+                        });
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add(
+                                Button::new(theme::semibold(
+                                    tr(&lang, "Tìm trên Zalo"),
+                                    12.5,
+                                    Color32::WHITE,
+                                ))
+                                .fill(pal.primary_btn_bg),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            let greeting = state.friend_suggestion_greeting.clone();
+                            state.modal = ModalKind::AddFriend {
+                                phone: phone.clone(),
+                                searching: true,
+                                result: None,
+                                greeting,
+                                error: None,
+                            };
+                            runtime.send(UiCommand::FindUserByPhone(phone.clone()));
+                            keep_open = false;
+                        }
+                        if ui
+                            .button(tr(&lang, "Sao chép"))
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            right_drawer::copy_text_to_clipboard(
+                                state,
+                                phone,
+                                tr(&lang, "Đã sao chép số điện thoại"),
+                                tr(&lang, "Không thể sao chép nội dung mã QR."),
+                            );
+                        }
+                    });
+                }
+                crate::qr::QrPayloadKind::ZaloPcLoginQr { raw } => {
+                    ui.label(theme::semibold(
+                        tr(&lang, "Mã QR đăng nhập Zalo"),
+                        13.5,
+                        pal.accent_blue,
+                    ));
+                    ui.add_space(6.0);
+                    Frame::new()
+                        .fill(pal.input_bg)
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(12))
+                        .stroke(Stroke::new(1.0, pal.border))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(
+                                Label::new(
+                                    RichText::new(tr(
+                                        &lang,
+                                        "Đây là mã QR đăng nhập Zalo trên máy tính/web. Vui lòng mở ứng dụng Zalo trên điện thoại để quét mã này.",
+                                    ))
+                                    .size(theme::scaled_size(12.5))
+                                    .color(pal.text_primary),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    ui.add_space(10.0);
+                    if ui
+                        .button(tr(&lang, "Sao chép"))
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        right_drawer::copy_text_to_clipboard(
+                            state,
+                            raw,
+                            tr(&lang, "Đã sao chép mã QR"),
+                            tr(&lang, "Không thể sao chép nội dung mã QR."),
+                        );
                     }
-                    ui.add_space(8.0);
+                }
+                crate::qr::QrPayloadKind::ZaloGroupInvite {
+                    normalized_link, ..
+                } => {
+                    ui.label(theme::semibold(
+                        tr(&lang, "Phát hiện mã QR nhóm Zalo"),
+                        13.5,
+                        pal.accent_blue,
+                    ));
+                    ui.add_space(6.0);
+                    Frame::new()
+                        .fill(pal.input_bg)
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(10))
+                        .stroke(Stroke::new(1.0, pal.border))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let mut link_buf = normalized_link.clone();
+                            ui.add(
+                                TextEdit::multiline(&mut link_buf)
+                                    .frame(Frame::NONE)
+                                    .desired_rows(2)
+                                    .desired_width(ui.available_width()),
+                            );
+                        });
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add(
+                                Button::new(theme::semibold(
+                                    tr(&lang, "Xem & Tham gia"),
+                                    12.5,
+                                    Color32::WHITE,
+                                ))
+                                .fill(pal.primary_btn_bg),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            crate::ui::open_group_invite_link_in_app(
+                                state,
+                                runtime,
+                                normalized_link.clone(),
+                            );
+                            keep_open = false;
+                        }
+                        if ui
+                            .button(tr(&lang, "Sao chép liên kết"))
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            right_drawer::copy_text_to_clipboard(
+                                state,
+                                normalized_link,
+                                tr(&lang, "Đã sao chép liên kết nhóm"),
+                                tr(&lang, "Không thể sao chép nội dung mã QR."),
+                            );
+                        }
+                    });
+                }
+                crate::qr::QrPayloadKind::PlainText { text }
+                | crate::qr::QrPayloadKind::ZaloUserTarget { raw: text, .. } => {
+                    ui.label(theme::semibold(
+                        tr(&lang, "Nội dung văn bản"),
+                        13.5,
+                        pal.accent_blue,
+                    ));
+                    ui.add_space(6.0);
+                    Frame::new()
+                        .fill(pal.input_bg)
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(10))
+                        .stroke(Stroke::new(1.0, pal.border))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let mut txt_buf = text.clone();
+                            ui.add(
+                                TextEdit::multiline(&mut txt_buf)
+                                    .frame(Frame::NONE)
+                                    .desired_rows(5)
+                                    .desired_width(ui.available_width()),
+                            );
+                        });
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add(
+                                Button::new(theme::semibold(
+                                    tr(&lang, "Sao chép"),
+                                    12.5,
+                                    Color32::WHITE,
+                                ))
+                                .fill(pal.primary_btn_bg),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            right_drawer::copy_text_to_clipboard(
+                                state,
+                                text,
+                                tr(&lang, "Đã sao chép nội dung QR"),
+                                tr(&lang, "Không thể sao chép nội dung mã QR."),
+                            );
+                        }
+                        if let Some(target) = state.selected_thread.clone()
+                            && ui
+                                .button(tr(&lang, "Chèn vào ô chat"))
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                        {
+                            let draft = state.drafts.entry(target).or_default();
+                            if !draft.text.is_empty()
+                                && !draft.text.ends_with('\n')
+                                && !draft.text.ends_with(' ')
+                            {
+                                draft.text.push(' ');
+                            }
+                            draft.text.push_str(text);
+                            keep_open = false;
+                        }
+                    });
                 }
             });
 
-        ui.add_space(6.0);
-        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
-            let close_lbl = crate::i18n::tr(&lang, "Đóng");
-            let close_btn = ui.button(close_lbl).on_hover_cursor(CursorIcon::PointingHand);
-            close_btn.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, close_lbl));
-            if close_btn.clicked() {
+        ui.add_space(10.0);
+        allocate_right_row(ui, 34.0, |ui| {
+            if ui
+                .button(tr(&lang, "Đóng"))
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .clicked()
+            {
+                keep_open = false;
+            }
+            if ui
+                .button(tr(&lang, "Quét mã khác"))
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .clicked()
+            {
+                reopen_scanner = true;
                 keep_open = false;
             }
         });
@@ -24671,13 +25702,31 @@ fn draw_qr_scanner_modal(
     if resp.should_close() {
         keep_open = false;
     }
-    if !keep_open && state.qr_webcam_scanning {
-        state.qr_webcam_scanning = false;
-        state.webcam_state.active = false;
-        state.webcam_preview_texture = None;
-        runtime.send(UiCommand::StopQrWebcamScan);
+    if reopen_scanner {
+        state.modal = ModalKind::QrScanner;
+        return false;
     }
     keep_open
+}
+
+fn draw_qr_kv_row(ui: &mut egui::Ui, pal: &ZaloPalette, label: &str, value: &str) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(format!("{label}:"))
+                .size(theme::scaled_size(12.0))
+                .color(pal.text_secondary),
+        );
+        ui.add(
+            Label::new(
+                RichText::new(value)
+                    .size(theme::scaled_size(12.5))
+                    .color(pal.text_primary)
+                    .strong(),
+            )
+            .wrap(),
+        );
+    });
+    ui.add_space(3.0);
 }
 
 

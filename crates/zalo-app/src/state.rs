@@ -810,6 +810,25 @@ pub struct ScreenshotCropState {
     pub text_input: String,
     pub annotations: Vec<ScreenshotAnnotation>,
     pub redo_stack: Vec<ScreenshotAnnotation>,
+    pub qr_scan_mode: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum LightboxQrScanState {
+    Scanning,
+    Found {
+        payload: String,
+        center_norm: Option<(f32, f32)>,
+    },
+    NotFound,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QrResultState {
+    pub raw_text: String,
+    pub source_label: String,
+    pub lookup_error: Option<String>,
+    pub show_wifi_password: bool,
 }
 
 #[derive(Clone)]
@@ -1155,6 +1174,7 @@ pub enum ModalKind {
     LinkedDevices,
     BackupExport,
     QrScanner,
+    QrResult(QrResultState),
     IncomingCall(VoipCallDetail),
     Confirm(ConfirmAction),
     CatalogManager,
@@ -2231,6 +2251,8 @@ pub struct AppState {
     pub mic_test_level: f32,
     pub mic_test_loopback: bool,
     pub qr_webcam_scanning: bool,
+    pub qr_scan_busy: bool,
+    pub lightbox_qr_cache: HashMap<String, LightboxQrScanState>,
     pub contact_tab_last_read_ts: i64,
     pub mobile_sync: MobileSyncProgress,
     pub profile_loading_uids: HashSet<String>,
@@ -2529,6 +2551,8 @@ impl AppState {
             mic_test_level: 0.0,
             mic_test_loopback: false,
             qr_webcam_scanning: false,
+            qr_scan_busy: false,
+            lightbox_qr_cache: HashMap::new(),
             contact_tab_last_read_ts: 0,
             mobile_sync: MobileSyncProgress::default(),
             profile_loading_uids: HashSet::new(),
@@ -3939,6 +3963,8 @@ impl AppState {
         self.mic_test_level = 0.0;
         self.mic_test_loopback = false;
         self.qr_webcam_scanning = false;
+        self.qr_scan_busy = false;
+        self.lightbox_qr_cache.clear();
         self.contact_tab_last_read_ts = 0;
         self.mobile_sync = MobileSyncProgress::default();
         self.profile_loading_uids.clear();
@@ -3972,6 +3998,13 @@ impl AppState {
         self.app_lock = AppLockState::default();
         self.modal = ModalKind::None;
         self.ws_status = WsConnectionStatus::Disconnected;
+    }
+
+    pub fn clear_qr_webcam_state(&mut self) {
+        self.qr_webcam_scanning = false;
+        self.webcam_state.active = false;
+        self.webcam_state.recording = false;
+        self.webcam_preview_texture = None;
     }
 
     pub fn enter_background_low_ram_mode(&mut self, ctx: &egui::Context) {
@@ -4706,6 +4739,22 @@ pub enum UiCommand {
     ScanQrFromImagePath(PathBuf),
     ScanQrFromClipboard,
     ScanQrFromScreen,
+    ScanQrFromRgba {
+        rgba: Vec<u8>,
+        width: u32,
+        height: u32,
+        source_label: String,
+    },
+    DetectLightboxQr {
+        url: String,
+        local_path: Option<PathBuf>,
+        msg_id: Option<String>,
+        thread: Option<ThreadKey>,
+    },
+    HandleScannedQrPayload {
+        text: String,
+        source_label: String,
+    },
     SetCloudMessageTag {
         thread: ThreadKey,
         msg_id: String,
@@ -5327,6 +5376,7 @@ pub enum AppEvent {
         height: u32,
         rgba: Arc<Vec<u8>>,
         target_thread: Option<ThreadKey>,
+        qr_scan_mode: bool,
     },
     ScreenshotProcessedAttach {
         thread: ThreadKey,
@@ -5621,7 +5671,15 @@ pub enum AppEvent {
     QrDecodedResult {
         text: String,
         group_preview: Option<GroupLinkInfo>,
+        lookup_error: Option<String>,
+        source_label: String,
     },
+    LightboxQrDetected {
+        url: String,
+        result: Option<crate::qr::QrDecodedImage>,
+    },
+    QrWebcamStopped,
+    QrScanFinished,
     PopoutThreadRequested(ThreadKey),
     BackupImported {
         restored_messages: usize,
