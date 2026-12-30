@@ -9539,12 +9539,12 @@ async fn run_coordinator(
                     }
                     UiCommand::EnsureStickerAiModel => {
                         use crate::sticker_maker::{
-                            AiModelDownloadStatus, RMBG_MODEL_FILENAME, RMBG_MODEL_SHA256,
-                            RMBG_MODEL_SIZE_BYTES, RMBG_MODEL_URL, ai_model_status,
-                            is_rmbg_model_ready, set_ai_model_status,
+                            AI_MODEL_FILENAME, AI_MODEL_SHA256, AI_MODEL_SIZE_BYTES, AI_MODEL_URL,
+                            AiModelDownloadStatus, LEGACY_RMBG_MODEL_FILENAME, ai_model_status,
+                            is_ai_model_ready, set_ai_model_status,
                         };
                         static STICKER_AI_DL_ACTIVE: AtomicBool = AtomicBool::new(false);
-                        let skip_spawn = is_rmbg_model_ready()
+                        let skip_spawn = is_ai_model_ready()
                             || matches!(
                                 ai_model_status(),
                                 AiModelDownloadStatus::Downloading { .. }
@@ -9571,13 +9571,13 @@ async fn run_coordinator(
 
                                 set_ai_model_status(AiModelDownloadStatus::Downloading {
                                     downloaded: 0,
-                                    total: RMBG_MODEL_SIZE_BYTES,
+                                    total: AI_MODEL_SIZE_BYTES,
                                 });
                                 ctx_clone.request_repaint();
 
                                 let res = match zalo_store::models_dir() {
                                     Ok(dest_dir) => {
-                                        let dest_path = dest_dir.join(RMBG_MODEL_FILENAME);
+                                        let dest_path = dest_dir.join(AI_MODEL_FILENAME);
                                         let progress_ctx = ctx_clone.clone();
                                         let last_emit = std::sync::Mutex::new(
                                             std::time::Instant::now()
@@ -9585,10 +9585,10 @@ async fn run_coordinator(
                                                 .unwrap_or_else(std::time::Instant::now),
                                         );
                                         zalo_store::download_verified_model_file(
-                                            RMBG_MODEL_URL,
+                                            AI_MODEL_URL,
                                             &dest_path,
-                                            RMBG_MODEL_SIZE_BYTES,
-                                            RMBG_MODEL_SHA256,
+                                            AI_MODEL_SIZE_BYTES,
+                                            AI_MODEL_SHA256,
                                             move |downloaded, total| {
                                                 let should_emit =
                                                     if total > 0 && downloaded >= total {
@@ -9624,6 +9624,11 @@ async fn run_coordinator(
                                 match res {
                                     Ok(_) => {
                                         set_ai_model_status(AiModelDownloadStatus::Ready);
+                                        if let Ok(dest_dir) = zalo_store::models_dir() {
+                                            let _ = std::fs::remove_file(
+                                                dest_dir.join(LEGACY_RMBG_MODEL_FILENAME),
+                                            );
+                                        }
                                     }
                                     Err(err) => {
                                         tracing::warn!("Sticker AI model download failed: {err}");

@@ -1191,7 +1191,7 @@ pub enum ModalKind {
         bg_tolerance: u8,
         caption_text: String,
         caption_pos: crate::sticker_maker::StickerTextPosition,
-        seed_point: Option<(f32, f32)>,
+        refinement_points: Vec<crate::sticker_maker::StickerRefinementPoint>,
         error: Option<String>,
     },
     AccountSwitcher,
@@ -1240,7 +1240,7 @@ impl ModalKind {
             bg_tolerance: defaults.bg_tolerance,
             caption_text: defaults.caption_text,
             caption_pos: defaults.caption_pos,
-            seed_point: defaults.seed_point,
+            refinement_points: defaults.refinement_points,
             error: None,
         }
     }

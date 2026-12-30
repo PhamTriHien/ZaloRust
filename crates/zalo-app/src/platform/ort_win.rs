@@ -17,9 +17,20 @@ const ORT_ARENA_ALLOCATOR: c_int = 1;
 const ORT_MEM_TYPE_DEFAULT: c_int = 0;
 const ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT: c_int = 1;
 
-const RMBG_INPUT_LEN: usize = 3 * 1024 * 1024;
-const RMBG_MATTE_LEN: usize = 1024 * 1024;
-const RMBG_INTRA_OP_THREADS: c_int = 4;
+#[derive(Debug, Clone, Copy)]
+pub struct SegmentationModelSpec {
+    pub input_name: &'static CStr,
+    pub output_name: &'static CStr,
+    pub width: u32,
+    pub height: u32,
+}
+
+fn default_intra_op_threads() -> c_int {
+    let cores = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4);
+    (cores / 2).clamp(2, 8) as c_int
+}
 
 // Verified 0-based OrtApi vtable slot indices from onnxruntime_c_api.h v1.17.1.
 const SLOT_GET_ERROR_MESSAGE: usize = 2;
@@ -376,7 +387,7 @@ fn create_session(rt: &OrtRuntime, model_path: &Path) -> Result<OrtSessionGuard>
     check_status(&rt.api, status)?;
 
     // SAFETY: `opts.ptr` is a live `OrtSessionOptions*`.
-    let status = unsafe { (rt.api.set_intra_op_num_threads)(opts.ptr, RMBG_INTRA_OP_THREADS) };
+    let status = unsafe { (rt.api.set_intra_op_num_threads)(opts.ptr, default_intra_op_threads()) };
     check_status(&rt.api, status)?;
 
     let mut wide_path: Vec<u16> = model_path.as_os_str().encode_wide().collect();
@@ -403,8 +414,14 @@ fn create_session(rt: &OrtRuntime, model_path: &Path) -> Result<OrtSessionGuard>
 fn run_session_matte(
     rt: &OrtRuntime,
     session_ptr: *mut c_void,
+    spec: &SegmentationModelSpec,
     input_nchw_f32: &[f32],
 ) -> Result<Vec<f32>> {
+    let matte_len = (spec.width as usize)
+        .checked_mul(spec.height as usize)
+        .filter(|&n| n > 0)
+        .ok_or_else(|| anyhow!("Kích thước mặt nạ AI không hợp lệ"))?;
+
     let mut mem_info_ptr: *mut c_void = ptr::null_mut();
     // SAFETY: `mem_info_ptr` is a valid out-pointer for `CreateCpuMemoryInfo`.
     let status = unsafe {
@@ -414,12 +431,12 @@ fn run_session_matte(
     check_status(&rt.api, status)?;
     let mem_info = mem_info.ok_or_else(|| anyhow!("CreateCpuMemoryInfo returned null handle"))?;
 
-    let input_shape: [i64; 4] = [1, 3, 1024, 1024];
+    let input_shape: [i64; 4] = [1, 3, i64::from(spec.height), i64::from(spec.width)];
     let input_bytes = std::mem::size_of_val(input_nchw_f32);
     let mut input_tensor_ptr: *mut c_void = ptr::null_mut();
     // SAFETY:
     // - `mem_info.ptr` is a live `OrtMemoryInfo*`.
-    // - `input_nchw_f32` has exact length `RMBG_INPUT_LEN` matching `input_bytes` and `input_shape`.
+    // - `input_nchw_f32` matches `input_bytes` and `input_shape`.
     // - ONNX Runtime only reads the input buffer; `InputTensorGuard` drops before the slice borrow ends.
     let status = unsafe {
         (rt.api.create_tensor_with_data_as_ort_value)(
@@ -440,8 +457,8 @@ fn run_session_matte(
         _data: PhantomData,
     };
 
-    let input_names: [*const c_char; 1] = [c"input".as_ptr()];
-    let output_names: [*const c_char; 1] = [c"output".as_ptr()];
+    let input_names: [*const c_char; 1] = [spec.input_name.as_ptr()];
+    let output_names: [*const c_char; 1] = [spec.output_name.as_ptr()];
     let inputs: [*const c_void; 1] = [input_tensor.value.ptr.cast_const()];
     let mut output_ptr: *mut c_void = ptr::null_mut();
 
@@ -484,14 +501,14 @@ fn run_session_matte(
         (rt.api.get_tensor_shape_element_count)(shape_info.ptr.cast_const(), &mut elem_count)
     };
     check_status(&rt.api, status)?;
-    if elem_count != RMBG_MATTE_LEN {
+    if elem_count != matte_len {
         return Err(anyhow!(
-            "Kích thước tensor đầu ra RMBG-1.4 không khớp: nhận {elem_count} phần tử, cần {RMBG_MATTE_LEN}"
+            "Kích thước tensor đầu ra AI không khớp: nhận {elem_count} phần tử, cần {matte_len}"
         ));
     }
 
     let mut out_data: *mut c_void = ptr::null_mut();
-    // SAFETY: `output_tensor.ptr` is a live tensor with `RMBG_MATTE_LEN` elements.
+    // SAFETY: `output_tensor.ptr` is a live tensor with `matte_len` elements.
     let status = unsafe { (rt.api.get_tensor_mutable_data)(output_tensor.ptr, &mut out_data) };
     check_status(&rt.api, status)?;
     if out_data.is_null() {
@@ -499,21 +516,29 @@ fn run_session_matte(
     }
 
     let out_f32_ptr = out_data.cast::<f32>();
-    if !out_f32_ptr.is_aligned() {
-        let mut matte = vec![0.0_f32; RMBG_MATTE_LEN];
-        // SAFETY: `out_data` points to `RMBG_MATTE_LEN` floats owned by `output_tensor`.
+    let matte = if !out_f32_ptr.is_aligned() {
+        let mut buf = vec![0.0_f32; matte_len];
+        // SAFETY: `out_data` points to `matte_len` floats owned by `output_tensor`.
         unsafe {
             ptr::copy_nonoverlapping(
                 out_data.cast::<u8>(),
-                matte.as_mut_ptr().cast::<u8>(),
-                RMBG_MATTE_LEN * std::mem::size_of::<f32>(),
+                buf.as_mut_ptr().cast::<u8>(),
+                matte_len * std::mem::size_of::<f32>(),
             );
         }
-        return Ok(matte);
+        buf
+    } else {
+        // SAFETY: `out_f32_ptr` is non-null, aligned for `f32`, and valid for `matte_len` floats while `output_tensor` is alive.
+        unsafe { std::slice::from_raw_parts(out_f32_ptr.cast_const(), matte_len).to_vec() }
+    };
+
+    if matte.iter().any(|v| !v.is_finite()) {
+        return Err(anyhow!(
+            "Mặt nạ AI chứa giá trị không hợp lệ (NaN/Inf)"
+        ));
     }
 
-    // SAFETY: `out_f32_ptr` is non-null, aligned for `f32`, and valid for `RMBG_MATTE_LEN` floats while `output_tensor` is alive.
-    Ok(unsafe { std::slice::from_raw_parts(out_f32_ptr.cast_const(), RMBG_MATTE_LEN).to_vec() })
+    Ok(matte)
 }
 
 /// Returns `true` if Windows `onnxruntime.dll` loaded and initialized cleanly.
@@ -521,18 +546,31 @@ pub fn is_onnxruntime_available() -> bool {
     ort_runtime().is_ok()
 }
 
-/// Runs RMBG-1.4 (`[1, 3, 1024, 1024]` NCHW `f32`) inference and returns the `1024x1024` matte.
-pub fn run_rmbg_1_4_matte(model_path: &Path, input_nchw_f32: &[f32]) -> Result<Vec<f32>> {
-    if input_nchw_f32.len() != RMBG_INPUT_LEN {
+/// Runs `[1, 3, H, W]` NCHW `f32` segmentation inference and returns the `H * W` output tensor.
+pub fn run_segmentation_matte(
+    model_path: &Path,
+    spec: &SegmentationModelSpec,
+    input_nchw_f32: &[f32],
+) -> Result<Vec<f32>> {
+    if spec.width == 0 || spec.height == 0 {
+        return Err(anyhow!("Kích thước mô hình tách nền AI không hợp lệ"));
+    }
+    let expected_input_len = (spec.width as usize)
+        .checked_mul(spec.height as usize)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or_else(|| anyhow!("Kích thước tensor đầu vào AI bị tràn"))?;
+    if input_nchw_f32.len() != expected_input_len {
         return Err(anyhow!(
-            "Kích thước tensor đầu vào RMBG-1.4 không hợp lệ: nhận {} phần tử, cần {} (1x3x1024x1024)",
+            "Kích thước tensor đầu vào AI không hợp lệ: nhận {} phần tử, cần {} (1x3x{}x{})",
             input_nchw_f32.len(),
-            RMBG_INPUT_LEN
+            expected_input_len,
+            spec.height,
+            spec.width
         ));
     }
     if !model_path.is_file() {
         return Err(anyhow!(
-            "Không tìm thấy tệp mô hình ONNX RMBG-1.4: {}",
+            "Không tìm thấy tệp mô hình ONNX tách nền: {}",
             model_path.display()
         ));
     }
@@ -560,7 +598,7 @@ pub fn run_rmbg_1_4_matte(model_path: &Path, input_nchw_f32: &[f32]) -> Result<V
         .map(|entry| entry.session.ptr)
         .ok_or_else(|| anyhow!("Không thể khởi tạo phiên ONNX Runtime"))?;
 
-    run_session_matte(rt, session_ptr, input_nchw_f32)
+    run_session_matte(rt, session_ptr, spec, input_nchw_f32)
 }
 
 /// Releases any cached ONNX Runtime inference session.
@@ -579,29 +617,43 @@ pub fn release_cached_session() {
 mod tests {
     use super::*;
 
+    const TEST_SPEC: SegmentationModelSpec = SegmentationModelSpec {
+        input_name: c"input_image",
+        output_name: c"output_image",
+        width: 512,
+        height: 512,
+    };
+
     #[test]
     fn runtime_availability_and_release_do_not_panic() {
         let _available = is_onnxruntime_available();
+        assert!((2..=8).contains(&default_intra_op_threads()));
         release_cached_session();
         release_cached_session();
     }
 
     #[test]
-    fn run_rmbg_rejects_wrong_input_length() {
-        let err = run_rmbg_1_4_matte(Path::new("unused_model.onnx"), &[0.0_f32; 16])
+    fn run_segmentation_rejects_wrong_input_length_and_zero_dim() {
+        let err = run_segmentation_matte(Path::new("unused_model.onnx"), &TEST_SPEC, &[0.0_f32; 16])
             .expect_err("wrong input tensor length must return Err");
-        assert!(err.to_string().contains("1024"));
+        assert!(err.to_string().contains("512"));
+
+        let zero_spec = SegmentationModelSpec {
+            width: 0,
+            ..TEST_SPEC
+        };
+        assert!(run_segmentation_matte(Path::new("unused_model.onnx"), &zero_spec, &[]).is_err());
     }
 
     #[test]
-    fn run_rmbg_rejects_missing_model_path() {
+    fn run_segmentation_rejects_missing_model_path() {
         let missing = std::env::temp_dir().join(format!(
-            "zalorust_missing_rmbg_model_{}.onnx",
+            "zalorust_missing_seg_model_{}.onnx",
             std::process::id()
         ));
         assert!(!missing.exists());
-        let input = vec![0.0_f32; RMBG_INPUT_LEN];
-        let err = run_rmbg_1_4_matte(&missing, &input)
+        let input = vec![0.0_f32; 3 * 512 * 512];
+        let err = run_segmentation_matte(&missing, &TEST_SPEC, &input)
             .expect_err("missing ONNX model path must return Err");
         assert!(!err.to_string().is_empty());
         release_cached_session();

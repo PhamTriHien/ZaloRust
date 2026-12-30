@@ -3182,14 +3182,24 @@ pub mod media_win {
 
 #[cfg(not(windows))]
 pub mod ort_win {
+    use std::ffi::CStr;
     use std::path::Path;
+
+    #[derive(Debug, Clone, Copy)]
+    pub struct SegmentationModelSpec {
+        pub input_name: &'static CStr,
+        pub output_name: &'static CStr,
+        pub width: u32,
+        pub height: u32,
+    }
 
     pub fn is_onnxruntime_available() -> bool {
         false
     }
 
-    pub fn run_rmbg_1_4_matte(
+    pub fn run_segmentation_matte(
         _model_path: &Path,
+        _spec: &SegmentationModelSpec,
         _input_nchw_f32: &[f32],
     ) -> anyhow::Result<Vec<f32>> {
         Err(anyhow::anyhow!(

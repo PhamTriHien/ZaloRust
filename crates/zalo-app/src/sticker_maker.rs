@@ -13,12 +13,24 @@ use image::{
 pub const STICKER_MAX_DIM: u32 = 512;
 pub const STICKER_PREVIEW_MAX_DIM: u32 = 256;
 
-pub const RMBG_MODEL_FILENAME: &str = "rmbg-1.4-quantized.onnx";
-pub const RMBG_MODEL_URL: &str =
-    "https://huggingface.co/briaai/RMBG-1.4/resolve/main/onnx/model_quantized.onnx";
-pub const RMBG_MODEL_SIZE_BYTES: u64 = 44_403_226;
-pub const RMBG_MODEL_SHA256: &str =
-    "a6648479275dfd0ede0f3a8abc20aa5c437b394681b05e5af6d268250aaf40f3";
+pub const AI_MODEL_FILENAME: &str = "birefnet-lite-512.onnx";
+pub const AI_MODEL_URL: &str =
+    "https://huggingface.co/shozebDev/birefnet-lite-512-onnx/resolve/main/onnx/model.onnx";
+pub const AI_MODEL_SIZE_BYTES: u64 = 191_856_366;
+pub const AI_MODEL_SHA256: &str =
+    "23215a457640f57e4852f6fc9fd1f21761b29793b9970d09cd9f0d8e15309bcd";
+pub const LEGACY_RMBG_MODEL_FILENAME: &str = "rmbg-1.4-quantized.onnx";
+
+const AI_MODEL_DIM: u32 = 512;
+const AI_MODEL_SPEC: crate::platform::ort_win::SegmentationModelSpec =
+    crate::platform::ort_win::SegmentationModelSpec {
+        input_name: c"input_image",
+        output_name: c"output_image",
+        width: AI_MODEL_DIM,
+        height: AI_MODEL_DIM,
+    };
+const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
+const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
 
 #[cfg(any(windows, test))]
 const EDT_INF: f32 = 1e20;
@@ -55,18 +67,27 @@ pub fn set_ai_model_status(status: AiModelDownloadStatus) {
         .unwrap_or_else(|e| e.into_inner()) = status;
 }
 
-pub fn rmbg_model_path() -> Option<PathBuf> {
-    zalo_store::peek_models_dir().map(|d| d.join(RMBG_MODEL_FILENAME))
+pub fn reset_failed_ai_model_status() {
+    let mut guard = ai_model_status_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if matches!(*guard, AiModelDownloadStatus::Failed(_)) {
+        *guard = AiModelDownloadStatus::NotStarted;
+    }
 }
 
-fn file_matches_rmbg_size(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == RMBG_MODEL_SIZE_BYTES)
+pub fn ai_model_path() -> Option<PathBuf> {
+    zalo_store::peek_models_dir().map(|d| d.join(AI_MODEL_FILENAME))
 }
 
-pub fn is_rmbg_model_ready() -> bool {
+fn file_matches_ai_model_size(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == AI_MODEL_SIZE_BYTES)
+}
+
+pub fn is_ai_model_ready() -> bool {
     match ai_model_status() {
         AiModelDownloadStatus::Ready => {
-            if rmbg_model_path().is_some_and(|p| file_matches_rmbg_size(&p)) {
+            if ai_model_path().is_some_and(|p| file_matches_ai_model_size(&p)) {
                 true
             } else {
                 set_ai_model_status(AiModelDownloadStatus::NotStarted);
@@ -75,11 +96,11 @@ pub fn is_rmbg_model_ready() -> bool {
         }
         AiModelDownloadStatus::Downloading { .. } | AiModelDownloadStatus::Failed(_) => false,
         AiModelDownloadStatus::NotStarted => {
-            let Some(path) = rmbg_model_path() else {
+            let Some(path) = ai_model_path() else {
                 return false;
             };
-            if file_matches_rmbg_size(&path)
-                && zalo_store::verify_file_sha256(&path, RMBG_MODEL_SHA256).unwrap_or(false)
+            if file_matches_ai_model_size(&path)
+                && zalo_store::verify_file_sha256(&path, AI_MODEL_SHA256).unwrap_or(false)
             {
                 set_ai_model_status(AiModelDownloadStatus::Ready);
                 true
@@ -95,6 +116,7 @@ pub struct CachedAiMatte {
     pub width: u32,
     pub height: u32,
     pub alpha: Vec<f32>,
+    pub logits: Option<Vec<f32>>,
 }
 
 type MatteCacheQueue = VecDeque<(u64, Arc<CachedAiMatte>)>;
@@ -172,6 +194,15 @@ pub fn image_has_transparent_border(img: &DynamicImage) -> bool {
     total > 0 && transparent * 100 >= total * 8
 }
 
+#[inline]
+fn sigmoid_clamped(z: f32) -> f32 {
+    if !z.is_finite() {
+        0.0
+    } else {
+        1.0 / (1.0 + (-z.clamp(-40.0, 40.0)).exp())
+    }
+}
+
 pub fn infer_ai_background_matte(img: &DynamicImage) -> anyhow::Result<Arc<CachedAiMatte>> {
     if img.width() == 0 || img.height() == 0 {
         return Err(anyhow::anyhow!("Ảnh sticker nguồn có kích thước bằng 0"));
@@ -191,70 +222,52 @@ pub fn infer_ai_background_matte(img: &DynamicImage) -> anyhow::Result<Arc<Cache
         }
     }
 
-    if !is_rmbg_model_ready() {
+    if !is_ai_model_ready() {
         return Err(anyhow::anyhow!("Mô hình tách nền AI chưa sẵn sàng"));
     }
     if !crate::platform::ort_win::is_onnxruntime_available() {
         return Err(anyhow::anyhow!("ONNX Runtime chưa khả dụng trên hệ thống"));
     }
-    let model_path = rmbg_model_path()
+    let model_path = ai_model_path()
         .ok_or_else(|| anyhow::anyhow!("Không xác định được thư mục lưu mô hình AI"))?;
 
-    let rgb = if (img.width(), img.height()) == (1024, 1024) {
+    let rgb = if (img.width(), img.height()) == (AI_MODEL_DIM, AI_MODEL_DIM) {
         img.to_rgb8()
     } else {
-        img.resize_exact(1024, 1024, FilterType::Triangle).to_rgb8()
+        img.resize_exact(AI_MODEL_DIM, AI_MODEL_DIM, FilterType::Triangle)
+            .to_rgb8()
     };
 
-    const PLANE_LEN: usize = 1024 * 1024;
+    const PLANE_LEN: usize = (AI_MODEL_DIM as usize) * (AI_MODEL_DIM as usize);
     let mut nchw = vec![0.0_f32; 3 * PLANE_LEN];
     let (r_plane, gb_planes) = nchw.split_at_mut(PLANE_LEN);
     let (g_plane, b_plane) = gb_planes.split_at_mut(PLANE_LEN);
+    let inv_std = [
+        1.0 / IMAGENET_STD[0],
+        1.0 / IMAGENET_STD[1],
+        1.0 / IMAGENET_STD[2],
+    ];
     for (i, px) in rgb.as_raw().as_chunks::<3>().0.iter().enumerate() {
-        r_plane[i] = f32::from(px[0]) / 255.0 - 0.5;
-        g_plane[i] = f32::from(px[1]) / 255.0 - 0.5;
-        b_plane[i] = f32::from(px[2]) / 255.0 - 0.5;
+        r_plane[i] = (f32::from(px[0]) / 255.0 - IMAGENET_MEAN[0]) * inv_std[0];
+        g_plane[i] = (f32::from(px[1]) / 255.0 - IMAGENET_MEAN[1]) * inv_std[1];
+        b_plane[i] = (f32::from(px[2]) / 255.0 - IMAGENET_MEAN[2]) * inv_std[2];
     }
 
-    let mut alpha = crate::platform::ort_win::run_rmbg_1_4_matte(&model_path, &nchw)?;
-    if alpha.len() != PLANE_LEN {
+    let logits = crate::platform::ort_win::run_segmentation_matte(&model_path, &AI_MODEL_SPEC, &nchw)?;
+    if logits.len() != PLANE_LEN {
         return Err(anyhow::anyhow!(
             "Kích thước mặt nạ AI không hợp lệ: {}",
-            alpha.len()
+            logits.len()
         ));
     }
 
-    let mut min_v = f32::INFINITY;
-    let mut max_v = f32::NEG_INFINITY;
-    for &v in &alpha {
-        if v.is_finite() {
-            min_v = min_v.min(v);
-            max_v = max_v.max(v);
-        }
-    }
-    let span = max_v - min_v;
-    if !min_v.is_finite() || !max_v.is_finite() || span <= 1e-6 {
-        let fill = if min_v.is_finite() {
-            min_v.clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        alpha.fill(fill);
-    } else {
-        let inv_span = 1.0 / span;
-        for v in &mut alpha {
-            *v = if v.is_finite() {
-                ((*v - min_v) * inv_span).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-        }
-    }
+    let alpha: Vec<f32> = logits.iter().map(|&z| sigmoid_clamped(z)).collect();
 
     let matte = Arc::new(CachedAiMatte {
-        width: 1024,
-        height: 1024,
+        width: AI_MODEL_DIM,
+        height: AI_MODEL_DIM,
         alpha,
+        logits: Some(logits),
     });
 
     let mut cache = ai_matte_cache_lock()
@@ -287,6 +300,19 @@ pub enum StickerTextPosition {
     Top,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StickerRefinementKind {
+    EraseBackground,
+    KeepForeground,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StickerRefinementPoint {
+    pub x: f32,
+    pub y: f32,
+    pub kind: StickerRefinementKind,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct StickerBuildOptions {
     pub cutout_mode: StickerCutoutMode,
@@ -294,7 +320,7 @@ pub struct StickerBuildOptions {
     pub padding_px: u8,
     pub caption_text: String,
     pub caption_pos: StickerTextPosition,
-    pub seed_point: Option<(f32, f32)>,
+    pub refinement_points: Vec<StickerRefinementPoint>,
 }
 
 impl Default for StickerBuildOptions {
@@ -305,7 +331,7 @@ impl Default for StickerBuildOptions {
             padding_px: 10,
             caption_text: String::new(),
             caption_pos: StickerTextPosition::Bottom,
-            seed_point: None,
+            refinement_points: Vec::new(),
         }
     }
 }
@@ -377,9 +403,18 @@ pub fn build_sticker_rgba_with_matte(
         StickerCutoutMode::KeepOriginal => {}
         StickerCutoutMode::AutoBackground => {
             if let Some(matte) = ai_matte {
-                apply_ai_matte_to_rgba(&mut work_rgba, matte, opts.bg_tolerance, opts.seed_point);
+                apply_ai_matte_to_rgba(
+                    &mut work_rgba,
+                    matte,
+                    opts.bg_tolerance,
+                    &opts.refinement_points,
+                );
             } else {
-                apply_auto_background_cutout(&mut work_rgba, opts.bg_tolerance, opts.seed_point);
+                apply_auto_background_cutout(
+                    &mut work_rgba,
+                    opts.bg_tolerance,
+                    &opts.refinement_points,
+                );
             }
         }
         StickerCutoutMode::RoundedSquare => {
@@ -556,7 +591,7 @@ pub fn build_custom_sticker_file(
         .map_err(|e| anyhow::anyhow!("Không mở được ảnh tạo sticker: {e}"))?;
     let ai_matte = if opts.cutout_mode == StickerCutoutMode::AutoBackground
         && !image_has_transparent_border(&img)
-        && is_rmbg_model_ready()
+        && is_ai_model_ready()
         && crate::platform::ort_win::is_onnxruntime_available()
     {
         infer_ai_background_matte(&img).ok()
@@ -724,34 +759,25 @@ fn min_palette_lab_dist(lab: [f32; 3], palette: &[[f32; 3]]) -> f32 {
         .fold(f32::INFINITY, f32::min)
 }
 
-fn decontaminate_foreground_edges(rgba: &mut RgbaImage, solid_threshold: u8) {
-    let (w, h) = rgba.dimensions();
-    let total = (w as usize).saturating_mul(h as usize);
-    if w == 0 || h == 0 || total == 0 {
-        return;
-    }
-
+fn dilate_color_field(
+    col: &mut [[f32; 3]],
+    valid: &mut [bool],
+    w: u32,
+    h: u32,
+    passes: usize,
+) {
     let wu = w as usize;
-    let mut fg_col = vec![[0.0_f32; 3]; total];
-    let mut fg_valid = vec![false; total];
-    for (idx, px) in rgba.as_raw().as_chunks::<4>().0.iter().enumerate() {
-        if px[3] >= solid_threshold {
-            fg_col[idx] = [f32::from(px[0]), f32::from(px[1]), f32::from(px[2])];
-            fg_valid[idx] = true;
-        }
-    }
-
-    let mut next_col = fg_col.clone();
-    let mut next_valid = fg_valid.clone();
     let wi = w as isize;
     let hi = h as isize;
+    let mut next_col = col.to_vec();
+    let mut next_valid = valid.to_vec();
 
-    for _ in 0..5 {
+    for _ in 0..passes {
         let mut changed = false;
         for y in 0..h {
             for x in 0..w {
                 let idx = (y as usize) * wu + (x as usize);
-                if fg_valid[idx] {
+                if valid[idx] {
                     continue;
                 }
                 let mut sum = [0.0_f32; 3];
@@ -770,15 +796,15 @@ fn decontaminate_foreground_edges(rgba: &mut RgbaImage, solid_threshold: u8) {
                             continue;
                         }
                         let nidx = (ny as usize) * wu + (nx as usize);
-                        if fg_valid[nidx] {
+                        if valid[nidx] {
                             let weight = if dx == 0 || dy == 0 {
                                 1.0
                             } else {
                                 std::f32::consts::FRAC_1_SQRT_2
                             };
-                            sum[0] += fg_col[nidx][0] * weight;
-                            sum[1] += fg_col[nidx][1] * weight;
-                            sum[2] += fg_col[nidx][2] * weight;
+                            sum[0] += col[nidx][0] * weight;
+                            sum[1] += col[nidx][1] * weight;
+                            sum[2] += col[nidx][2] * weight;
                             w_sum += weight;
                         }
                     }
@@ -790,35 +816,309 @@ fn decontaminate_foreground_edges(rgba: &mut RgbaImage, solid_threshold: u8) {
                 }
             }
         }
-        fg_col.copy_from_slice(&next_col);
-        fg_valid.copy_from_slice(&next_valid);
+        col.copy_from_slice(&next_col);
+        valid.copy_from_slice(&next_valid);
         if !changed {
             break;
+        }
+    }
+}
+
+fn decontaminate_foreground_edges_with_source(
+    rgba: &mut RgbaImage,
+    orig_rgba: Option<&[u8]>,
+    solid_threshold: u8,
+    bg_threshold: u8,
+) {
+    let (w, h) = rgba.dimensions();
+    let total = (w as usize).saturating_mul(h as usize);
+    if w == 0 || h == 0 || total == 0 {
+        return;
+    }
+
+    let mut fg_col = vec![[0.0_f32; 3]; total];
+    let mut fg_valid = vec![false; total];
+    for (idx, px) in rgba.as_raw().as_chunks::<4>().0.iter().enumerate() {
+        if px[3] >= solid_threshold {
+            fg_col[idx] = [f32::from(px[0]), f32::from(px[1]), f32::from(px[2])];
+            fg_valid[idx] = true;
+        }
+    }
+    dilate_color_field(&mut fg_col, &mut fg_valid, w, h, 6);
+
+    let mut bg_col = vec![[0.0_f32; 3]; total];
+    let mut bg_valid = vec![false; total];
+    let mut has_bg_samples = false;
+    if let Some(orig) = orig_rgba
+        && orig.len() == total * 4
+    {
+        for ((idx, cur_px), src_px) in rgba
+            .as_raw()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .zip(orig.as_chunks::<4>().0.iter())
+        {
+            if cur_px[3] <= bg_threshold && src_px[3] >= BORDER_TRANSPARENT_ALPHA {
+                bg_col[idx] = [
+                    f32::from(src_px[0]),
+                    f32::from(src_px[1]),
+                    f32::from(src_px[2]),
+                ];
+                bg_valid[idx] = true;
+                has_bg_samples = true;
+            }
+        }
+        if has_bg_samples {
+            dilate_color_field(&mut bg_col, &mut bg_valid, w, h, 6);
         }
     }
 
     let solid_f = f32::from(solid_threshold.max(1));
     for (idx, px) in rgba.as_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let a = px[3];
-        if a > 0 && a < solid_threshold && fg_valid[idx] {
-            let blend = ((solid_f - f32::from(a)) / solid_f).clamp(0.0, 1.0) * 0.92;
-            let inv = 1.0 - blend;
-            px[0] = (f32::from(px[0]) * inv + fg_col[idx][0] * blend)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            px[1] = (f32::from(px[1]) * inv + fg_col[idx][1] * blend)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            px[2] = (f32::from(px[2]) * inv + fg_col[idx][2] * blend)
-                .round()
-                .clamp(0.0, 255.0) as u8;
+        if a == 0 {
+            *px = [0, 0, 0, 0];
+            continue;
+        }
+        if a >= solid_threshold {
+            continue;
+        }
+
+        let af = f32::from(a) / 255.0;
+        let has_fg = fg_valid[idx];
+        let has_bg = has_bg_samples && bg_valid[idx];
+        if !has_fg && !has_bg {
+            continue;
+        }
+
+        let unmix_channel = |c: usize| -> f32 {
+            let obs = f32::from(px[c]);
+            ((obs - (1.0 - af) * bg_col[idx][c]) / af.max(0.12)).clamp(0.0, 255.0)
+        };
+
+        let f_est = match (has_fg, has_bg) {
+            (true, true) => {
+                let w_unmix = ((af - 0.15) / 0.40).clamp(0.0, 1.0);
+                let inv_u = 1.0 - w_unmix;
+                [
+                    fg_col[idx][0] * inv_u + unmix_channel(0) * w_unmix,
+                    fg_col[idx][1] * inv_u + unmix_channel(1) * w_unmix,
+                    fg_col[idx][2] * inv_u + unmix_channel(2) * w_unmix,
+                ]
+            }
+            (true, false) => fg_col[idx],
+            (false, true) => [unmix_channel(0), unmix_channel(1), unmix_channel(2)],
+            (false, false) => unreachable!(),
+        };
+
+        let blend = if has_bg {
+            let taper_start = (solid_f - 28.0).max(1.0);
+            if f32::from(a) <= taper_start {
+                0.96
+            } else {
+                ((solid_f - f32::from(a)) / (solid_f - taper_start).max(1.0)).clamp(0.0, 1.0) * 0.96
+            }
+        } else {
+            ((solid_f - f32::from(a)) / solid_f).clamp(0.0, 1.0) * 0.95
+        };
+        let inv = 1.0 - blend;
+        px[0] = (f32::from(px[0]) * inv + f_est[0] * blend)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        px[1] = (f32::from(px[1]) * inv + f_est[1] * blend)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        px[2] = (f32::from(px[2]) * inv + f_est[2] * blend)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+    }
+}
+
+#[cfg(test)]
+fn decontaminate_foreground_edges(rgba: &mut RgbaImage, solid_threshold: u8) {
+    decontaminate_foreground_edges_with_source(rgba, None, solid_threshold, 16);
+}
+
+fn box_filter_f32(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    let total = w.saturating_mul(h);
+    if w == 0 || h == 0 || src.len() != total {
+        return Vec::new();
+    }
+    if r == 0 {
+        return src.to_vec();
+    }
+
+    let mut tmp = vec![0.0_f32; total];
+    let mut row_pref = vec![0.0_f64; w + 1];
+    for y in 0..h {
+        let row_off = y * w;
+        row_pref[0] = 0.0;
+        for x in 0..w {
+            row_pref[x + 1] = row_pref[x] + f64::from(src[row_off + x]);
+        }
+        for x in 0..w {
+            let x0 = x.saturating_sub(r);
+            let x1 = (x + r).min(w - 1);
+            let cnt = (x1 - x0 + 1) as f64;
+            tmp[row_off + x] = ((row_pref[x1 + 1] - row_pref[x0]) / cnt) as f32;
+        }
+    }
+
+    let mut col_pref = vec![0.0_f64; (h + 1) * w];
+    for y in 0..h {
+        let cur_off = y * w;
+        let next_off = (y + 1) * w;
+        for x in 0..w {
+            col_pref[next_off + x] = col_pref[cur_off + x] + f64::from(tmp[cur_off + x]);
+        }
+    }
+
+    let mut out = vec![0.0_f32; total];
+    for y in 0..h {
+        let y0 = y.saturating_sub(r);
+        let y1 = (y + r).min(h - 1);
+        let inv_cnt = 1.0 / ((y1 - y0 + 1) as f64);
+        let p0 = y0 * w;
+        let p1 = (y1 + 1) * w;
+        let row_off = y * w;
+        for x in 0..w {
+            out[row_off + x] = ((col_pref[p1 + x] - col_pref[p0 + x]) * inv_cnt) as f32;
+        }
+    }
+    out
+}
+
+fn guided_filter_rgb_edge_band(rgba: &RgbaImage, alpha_f: &mut [f32]) {
+    let (w, h) = rgba.dimensions();
+    let wu = w as usize;
+    let hu = h as usize;
+    let total = wu.saturating_mul(hu);
+    if w < 4 || h < 4 || alpha_f.len() != total {
+        return;
+    }
+
+    let mut band = vec![0.0_f32; total];
+    let mut has_transition = false;
+    for (b, &a) in band.iter_mut().zip(alpha_f.iter()) {
+        if a > 0.01 && a < 0.99 {
+            *b = 1.0;
+            has_transition = true;
+        }
+    }
+    if !has_transition {
+        return;
+    }
+
+    let min_dim = w.min(h);
+    let r: usize = if min_dim < 128 {
+        1
+    } else if min_dim <= 320 {
+        2
+    } else {
+        3
+    };
+    const EPS: f32 = 2e-3;
+
+    let mut ir = Vec::with_capacity(total);
+    let mut ig = Vec::with_capacity(total);
+    let mut ib = Vec::with_capacity(total);
+    for px in rgba.as_raw().as_chunks::<4>().0 {
+        ir.push(f32::from(px[0]) / 255.0);
+        ig.push(f32::from(px[1]) / 255.0);
+        ib.push(f32::from(px[2]) / 255.0);
+    }
+
+    let mul_vecs = |a: &[f32], b: &[f32]| -> Vec<f32> {
+        a.iter().zip(b.iter()).map(|(&x, &y)| x * y).collect()
+    };
+
+    let mir = box_filter_f32(&ir, wu, hu, r);
+    let mig = box_filter_f32(&ig, wu, hu, r);
+    let mib = box_filter_f32(&ib, wu, hu, r);
+    let mp = box_filter_f32(alpha_f, wu, hu, r);
+
+    let m_rr = box_filter_f32(&mul_vecs(&ir, &ir), wu, hu, r);
+    let m_rg = box_filter_f32(&mul_vecs(&ir, &ig), wu, hu, r);
+    let m_rb = box_filter_f32(&mul_vecs(&ir, &ib), wu, hu, r);
+    let m_gg = box_filter_f32(&mul_vecs(&ig, &ig), wu, hu, r);
+    let m_gb = box_filter_f32(&mul_vecs(&ig, &ib), wu, hu, r);
+    let m_bb = box_filter_f32(&mul_vecs(&ib, &ib), wu, hu, r);
+
+    let m_rp = box_filter_f32(&mul_vecs(&ir, alpha_f), wu, hu, r);
+    let m_gp = box_filter_f32(&mul_vecs(&ig, alpha_f), wu, hu, r);
+    let m_bp = box_filter_f32(&mul_vecs(&ib, alpha_f), wu, hu, r);
+
+    let mut ar = vec![0.0_f32; total];
+    let mut ag = vec![0.0_f32; total];
+    let mut ab = vec![0.0_f32; total];
+    let mut b_coef = vec![0.0_f32; total];
+    let mut contrast_w = vec![0.0_f32; total];
+
+    for i in 0..total {
+        let crr = (m_rr[i] - mir[i] * mir[i]).max(0.0) + EPS;
+        let crg = m_rg[i] - mir[i] * mig[i];
+        let crb = m_rb[i] - mir[i] * mib[i];
+        let cgg = (m_gg[i] - mig[i] * mig[i]).max(0.0) + EPS;
+        let cgb = m_gb[i] - mig[i] * mib[i];
+        let cbb = (m_bb[i] - mib[i] * mib[i]).max(0.0) + EPS;
+
+        let cov_rp = m_rp[i] - mir[i] * mp[i];
+        let cov_gp = m_gp[i] - mig[i] * mp[i];
+        let cov_bp = m_bp[i] - mib[i] * mp[i];
+
+        let inv_rr = cgg * cbb - cgb * cgb;
+        let inv_rg = crb * cgb - crg * cbb;
+        let inv_rb = crg * cgb - crb * cgg;
+        let inv_gg = crr * cbb - crb * crb;
+        let inv_gb = crb * crg - crr * cgb;
+        let inv_bb = crr * cgg - crg * crg;
+
+        let det = crr * inv_rr + crg * inv_rg + crb * inv_rb;
+        let safe_det = if det.abs() < 1e-12 {
+            1e-12_f32.copysign(det)
+        } else {
+            det
+        };
+
+        let a_r = (inv_rr * cov_rp + inv_rg * cov_gp + inv_rb * cov_bp) / safe_det;
+        let a_g = (inv_rg * cov_rp + inv_gg * cov_gp + inv_gb * cov_bp) / safe_det;
+        let a_b = (inv_rb * cov_rp + inv_gb * cov_gp + inv_bb * cov_bp) / safe_det;
+
+        ar[i] = a_r;
+        ag[i] = a_g;
+        ab[i] = a_b;
+        b_coef[i] = mp[i] - a_r * mir[i] - a_g * mig[i] - a_b * mib[i];
+
+        let var_rgb = (crr + cgg + cbb - 3.0 * EPS).max(0.0);
+        contrast_w[i] = (var_rgb * 20.0).clamp(0.0, 1.0);
+    }
+
+    let mar = box_filter_f32(&ar, wu, hu, r);
+    let mag = box_filter_f32(&ag, wu, hu, r);
+    let mab = box_filter_f32(&ab, wu, hu, r);
+    let mb = box_filter_f32(&b_coef, wu, hu, r);
+    let band_dil = box_filter_f32(&band, wu, hu, r);
+
+    for i in 0..total {
+        if band_dil[i] > 1e-5 {
+            let q = (mar[i] * ir[i] + mag[i] * ig[i] + mab[i] * ib[i] + mb[i]).clamp(0.0, 1.0);
+            let w_blend = contrast_w[i];
+            alpha_f[i] = (alpha_f[i] * (1.0 - w_blend) + q * w_blend).clamp(0.0, 1.0);
         }
     }
 }
 
-fn sample_matte_bilinear(matte: &CachedAiMatte, x: u32, y: u32, dst_w: u32, dst_h: u32) -> f32 {
-    let mw = matte.width;
-    let mh = matte.height;
+fn sample_plane_bilinear(
+    plane: &[f32],
+    mw: u32,
+    mh: u32,
+    x: u32,
+    y: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> f32 {
     let mwu = mw as usize;
     let u = (((x as f32 + 0.5) / dst_w as f32) * mw as f32 - 0.5).clamp(0.0, (mw - 1) as f32);
     let v = (((y as f32 + 0.5) / dst_h as f32) * mh as f32 - 0.5).clamp(0.0, (mh - 1) as f32);
@@ -831,40 +1131,89 @@ fn sample_matte_bilinear(matte: &CachedAiMatte, x: u32, y: u32, dst_w: u32, dst_
 
     let r0 = (y0 as usize) * mwu;
     let r1 = (y1 as usize) * mwu;
-    let v00 = matte.alpha[r0 + x0 as usize];
-    let v10 = matte.alpha[r0 + x1 as usize];
-    let v01 = matte.alpha[r1 + x0 as usize];
-    let v11 = matte.alpha[r1 + x1 as usize];
+    let v00 = plane[r0 + x0 as usize];
+    let v10 = plane[r0 + x1 as usize];
+    let v01 = plane[r1 + x0 as usize];
+    let v11 = plane[r1 + x1 as usize];
 
     let top = v00 + (v10 - v00) * fx;
     let bot = v01 + (v11 - v01) * fx;
-    (top + (bot - top) * fy).clamp(0.0, 1.0)
+    top + (bot - top) * fy
 }
 
-fn erase_seed_connected_region(
+fn sample_matte_prob_bilinear(
+    matte: &CachedAiMatte,
+    x: u32,
+    y: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> f32 {
+    let expected = (matte.width as usize).saturating_mul(matte.height as usize);
+    if let Some(ref logits) = matte.logits
+        && logits.len() == expected
+    {
+        let z = sample_plane_bilinear(logits, matte.width, matte.height, x, y, dst_w, dst_h);
+        sigmoid_clamped(z)
+    } else {
+        sample_plane_bilinear(&matte.alpha, matte.width, matte.height, x, y, dst_w, dst_h)
+            .clamp(0.0, 1.0)
+    }
+}
+
+fn remap_ai_alpha(p: f32, bg_tolerance: u8) -> f32 {
+    let p = if p.is_finite() {
+        p.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if bg_tolerance == 28 {
+        return ((p - 0.03) / 0.92).clamp(0.0, 1.0);
+    }
+    if bg_tolerance < 28 {
+        let u = (28.0 - f32::from(bg_tolerance)) / 28.0;
+        let low = 0.03 + u * 0.03;
+        let high = 0.95 - u * 0.10;
+        let gamma = 1.0 - u * 0.58;
+        let norm = ((p - low) / (high - low).max(0.05)).clamp(0.0, 1.0);
+        if norm <= 0.0 {
+            0.0
+        } else {
+            norm.powf(gamma).clamp(0.0, 1.0)
+        }
+    } else {
+        let s = (f32::from(bg_tolerance.min(80)) - 28.0) / 52.0;
+        let low = 0.03 + s * 0.52;
+        let high = (0.95 - s * 0.05).max(low + 0.15);
+        ((p - low) / (high - low)).clamp(0.0, 1.0)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_lab_connected_region(
     rgba: &RgbaImage,
-    alpha_f: &mut [f32],
-    bg_tolerance: u8,
+    labs: &[[f32; 3]],
+    edges: &[f32],
     seed_xy: (u32, u32),
-) {
+    base_tol: f32,
+    max_area_pct: usize,
+    mut can_visit: impl FnMut(usize) -> bool,
+) -> Vec<usize> {
     let (w, h) = rgba.dimensions();
-    let total = (w as usize).saturating_mul(h as usize);
-    if w == 0 || h == 0 || alpha_f.len() != total {
-        return;
+    let wu = w as usize;
+    let total = wu.saturating_mul(h as usize);
+    if w == 0 || h == 0 || labs.len() != total || edges.len() != total {
+        return Vec::new();
     }
 
     let (sx, sy) = seed_xy;
-    let sidx = (sy as usize) * (w as usize) + (sx as usize);
-    let seed_px = rgba.get_pixel(sx, sy).0;
-    if seed_px[3] < BORDER_TRANSPARENT_ALPHA || alpha_f[sidx] < 0.08 {
-        return;
-    }
-
+    let sidx = (sy as usize) * wu + (sx as usize);
     let raw = rgba.as_raw();
-    let seed_lab = rgb_to_lab([seed_px[0], seed_px[1], seed_px[2]]);
-    let base_tol = 6.0 + f32::from(bg_tolerance) * 0.85;
+    if raw[sidx * 4 + 3] < BORDER_TRANSPARENT_ALPHA || !can_visit(sidx) {
+        return Vec::new();
+    }
+    let seed_lab = labs[sidx];
 
-    let run_bfs = |tol_lab: f32| -> Vec<usize> {
+    let mut run_bfs = |tol_lab: f32| -> Vec<usize> {
         let step_tol = (tol_lab * 0.60).max(8.0);
         let mut visited = vec![false; total];
         let mut matched = Vec::new();
@@ -873,9 +1222,9 @@ fn erase_seed_connected_region(
         queue.push_back((sx, sy, seed_lab));
 
         while let Some((x, y, cur_lab)) = queue.pop_front() {
-            let idx = (y as usize) * (w as usize) + (x as usize);
+            let idx = (y as usize) * wu + (x as usize);
             matched.push(idx);
-            if matched.len() * 100 > total * 70 {
+            if matched.len() * 100 > total * max_area_pct {
                 return matched;
             }
 
@@ -887,18 +1236,15 @@ fn erase_seed_connected_region(
             ];
 
             for (nx, ny) in neighbors.into_iter().flatten() {
-                let nidx = (ny as usize) * (w as usize) + (nx as usize);
-                if visited[nidx] || alpha_f[nidx] < 0.08 {
-                    continue;
-                }
-                let p_off = nidx * 4;
-                if raw[p_off + 3] < BORDER_TRANSPARENT_ALPHA {
-                    continue;
-                }
-                let n_lab = rgb_to_lab([raw[p_off], raw[p_off + 1], raw[p_off + 2]]);
-                if lab_distance(n_lab, seed_lab) <= tol_lab
-                    && lab_distance(n_lab, cur_lab) <= step_tol
+                let nidx = (ny as usize) * wu + (nx as usize);
+                if visited[nidx] || raw[nidx * 4 + 3] < BORDER_TRANSPARENT_ALPHA || !can_visit(nidx)
                 {
+                    continue;
+                }
+                let n_lab = labs[nidx];
+                let d_seed = lab_distance(n_lab, seed_lab);
+                let edge_ok = edges[nidx] <= 0.24 || d_seed <= 0.55 * tol_lab;
+                if d_seed <= tol_lab && lab_distance(n_lab, cur_lab) <= step_tol && edge_ok {
                     visited[nidx] = true;
                     queue.push_back((nx, ny, n_lab));
                 }
@@ -907,16 +1253,129 @@ fn erase_seed_connected_region(
         matched
     };
 
-    let mut matched = run_bfs(base_tol);
-    if matched.len() * 100 > total * 70 {
-        matched = run_bfs((base_tol * 0.45).max(5.0));
-        if matched.len() * 100 > total * 70 {
-            return;
-        }
+    let matched = run_bfs(base_tol);
+    if matched.len() * 100 <= total * max_area_pct {
+        return matched;
+    }
+    let retry = run_bfs((base_tol * 0.45).max(5.0));
+    if retry.len() * 100 <= total * max_area_pct {
+        retry
+    } else {
+        Vec::new()
+    }
+}
+
+fn apply_refinement_points_to_alpha(
+    rgba: &RgbaImage,
+    alpha_f: &mut [f32],
+    protected_fg: &mut [bool],
+    bg_tolerance: u8,
+    refinement_points: &[StickerRefinementPoint],
+) {
+    let (w, h) = rgba.dimensions();
+    let wu = w as usize;
+    let total = wu.saturating_mul(h as usize);
+    if w == 0 || h == 0 || alpha_f.len() != total || refinement_points.is_empty() {
+        return;
     }
 
-    for idx in matched {
-        alpha_f[idx] = 0.0;
+    let labs: Vec<[f32; 3]> = rgba
+        .as_raw()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| rgb_to_lab([p[0], p[1], p[2]]))
+        .collect();
+    let edges = compute_color_gradient_map(rgba);
+
+    for pt in refinement_points {
+        let seed_xy = map_seed_point(w, h, pt.x, pt.y);
+        let sidx = (seed_xy.1 as usize) * wu + (seed_xy.0 as usize);
+        let seed_lab = labs[sidx];
+        match pt.kind {
+            StickerRefinementKind::EraseBackground => {
+                let base_tol = 6.0 + f32::from(bg_tolerance) * 0.85;
+                let snap: Vec<f32> = alpha_f.to_vec();
+                let matched = collect_lab_connected_region(
+                    rgba,
+                    &labs,
+                    &edges,
+                    seed_xy,
+                    base_tol,
+                    70,
+                    |idx| snap[idx] >= 0.04,
+                );
+                if matched.is_empty() {
+                    continue;
+                }
+                let mut erased = vec![false; total];
+                for &idx in &matched {
+                    alpha_f[idx] = 0.0;
+                    protected_fg[idx] = false;
+                    erased[idx] = true;
+                }
+                for &idx in &matched {
+                    let x = (idx % wu) as u32;
+                    let y = (idx / wu) as u32;
+                    let neighbors = [
+                        x.checked_sub(1).map(|nx| (nx, y)),
+                        (x + 1 < w).then_some((x + 1, y)),
+                        y.checked_sub(1).map(|ny| (x, ny)),
+                        (y + 1 < h).then_some((x, y + 1)),
+                    ];
+                    for (nx, ny) in neighbors.into_iter().flatten() {
+                        let nidx = (ny as usize) * wu + (nx as usize);
+                        if !erased[nidx]
+                            && alpha_f[nidx] > 0.0
+                            && lab_distance(labs[nidx], seed_lab) <= base_tol * 1.25
+                        {
+                            alpha_f[nidx] *= 0.65;
+                        }
+                    }
+                }
+            }
+            StickerRefinementKind::KeepForeground => {
+                let base_tol = 6.0 + f32::from(bg_tolerance) * 0.75;
+                let matched = collect_lab_connected_region(
+                    rgba,
+                    &labs,
+                    &edges,
+                    seed_xy,
+                    base_tol,
+                    65,
+                    |_| true,
+                );
+                if matched.is_empty() {
+                    continue;
+                }
+                let mut kept = vec![false; total];
+                for &idx in &matched {
+                    alpha_f[idx] = 1.0;
+                    protected_fg[idx] = true;
+                    kept[idx] = true;
+                }
+                for &idx in &matched {
+                    let x = (idx % wu) as u32;
+                    let y = (idx / wu) as u32;
+                    let neighbors = [
+                        x.checked_sub(1).map(|nx| (nx, y)),
+                        (x + 1 < w).then_some((x + 1, y)),
+                        y.checked_sub(1).map(|ny| (x, ny)),
+                        (y + 1 < h).then_some((x, y + 1)),
+                    ];
+                    for (nx, ny) in neighbors.into_iter().flatten() {
+                        let nidx = (ny as usize) * wu + (nx as usize);
+                        if !kept[nidx]
+                            && alpha_f[nidx] < 0.45
+                            && rgba.as_raw()[nidx * 4 + 3] >= BORDER_TRANSPARENT_ALPHA
+                            && lab_distance(labs[nidx], seed_lab) <= base_tol * 1.15
+                        {
+                            alpha_f[nidx] = alpha_f[nidx].max(0.45);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -924,13 +1383,13 @@ fn apply_ai_matte_to_rgba(
     rgba: &mut RgbaImage,
     matte: &CachedAiMatte,
     bg_tolerance: u8,
-    seed_point: Option<(f32, f32)>,
+    refinement_points: &[StickerRefinementPoint],
 ) {
     let (w, h) = rgba.dimensions();
     if w == 0 || h == 0 {
         return;
     }
-    if seed_point.is_none() && rgba_has_transparent_border(rgba) {
+    if refinement_points.is_empty() && rgba_has_transparent_border(rgba) {
         return;
     }
 
@@ -939,28 +1398,35 @@ fn apply_ai_matte_to_rgba(
         return;
     }
 
-    let t = (f32::from(bg_tolerance) - 28.0) / 52.0;
-    let center = (0.50 + t * 0.28).clamp(0.16, 0.82);
-    let low = (center - 0.36).clamp(0.02, 0.78);
-    let high = (center + 0.36).clamp(low + 0.08, 0.98);
-    let inv_range = 1.0 / (high - low);
-
+    let orig_raw = rgba.as_raw().clone();
     let total = (w as usize) * (h as usize);
     let mut alpha_f = Vec::with_capacity(total);
     for y in 0..h {
         for x in 0..w {
-            let m = sample_matte_bilinear(matte, x, y, w, h);
-            alpha_f.push(((m - low) * inv_range).clamp(0.0, 1.0));
+            let p = sample_matte_prob_bilinear(matte, x, y, w, h);
+            alpha_f.push(remap_ai_alpha(p, bg_tolerance));
         }
     }
 
-    if let Some((nx, ny)) = seed_point {
-        let seed_xy = map_seed_point(w, h, nx, ny);
-        erase_seed_connected_region(rgba, &mut alpha_f, bg_tolerance, seed_xy);
+    guided_filter_rgb_edge_band(rgba, &mut alpha_f);
+
+    let mut protected_fg = vec![false; total];
+    if !refinement_points.is_empty() {
+        apply_refinement_points_to_alpha(
+            rgba,
+            &mut alpha_f,
+            &mut protected_fg,
+            bg_tolerance,
+            refinement_points,
+        );
     }
 
-    let mut is_bg: Vec<bool> = alpha_f.iter().map(|&a| a < 0.08).collect();
-    remove_small_foreground_islands(&mut is_bg, w, h);
+    let mut is_bg: Vec<bool> = alpha_f
+        .iter()
+        .zip(protected_fg.iter())
+        .map(|(&a, &prot)| !prot && a < 0.04)
+        .collect();
+    remove_small_foreground_islands_preserving(&mut is_bg, &protected_fg, w, h);
 
     for (idx, px) in rgba.as_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let a = if is_bg[idx] { 0.0 } else { alpha_f[idx] };
@@ -968,7 +1434,7 @@ fn apply_ai_matte_to_rgba(
         px[3] = px[3].min(alpha_u8);
     }
 
-    decontaminate_foreground_edges(rgba, 235);
+    decontaminate_foreground_edges_with_source(rgba, Some(&orig_raw), 235, 16);
 }
 
 fn extract_border_lab_palette(rgba: &RgbaImage) -> Vec<[f32; 3]> {
@@ -977,8 +1443,8 @@ fn extract_border_lab_palette(rgba: &RgbaImage) -> Vec<[f32; 3]> {
         return Vec::new();
     }
 
-    const EDGE_STEPS: u32 = 8;
-    let mut coords = Vec::with_capacity(32);
+    const EDGE_STEPS: u32 = 24;
+    let mut coords = Vec::with_capacity(96);
     for s in 0..EDGE_STEPS {
         let tx = if w > 1 {
             (s * (w - 1)) / (EDGE_STEPS - 1)
@@ -1015,7 +1481,7 @@ fn extract_border_lab_palette(rgba: &RgbaImage) -> Vec<[f32; 3]> {
     }
 
     let mut centroids = vec![samples[0]];
-    while centroids.len() < 4 {
+    while centroids.len() < 6 {
         let mut best_lab = [0.0_f32; 3];
         let mut best_dist = -1.0_f32;
         for &s in &samples {
@@ -1025,7 +1491,7 @@ fn extract_border_lab_palette(rgba: &RgbaImage) -> Vec<[f32; 3]> {
                 best_lab = s;
             }
         }
-        if best_dist <= 8.0 {
+        if best_dist <= 7.5 {
             break;
         }
         centroids.push(best_lab);
@@ -1084,43 +1550,40 @@ fn extract_border_lab_palette(rgba: &RgbaImage) -> Vec<[f32; 3]> {
     kept
 }
 
-fn compute_sobel_gradient_map(rgba: &RgbaImage) -> Vec<f32> {
+fn compute_color_gradient_map(rgba: &RgbaImage) -> Vec<f32> {
     let (w, h) = rgba.dimensions();
     let total = (w as usize).saturating_mul(h as usize);
     if w == 0 || h == 0 || total == 0 {
         return Vec::new();
     }
 
-    let wu = w as usize;
-    let luma: Vec<f32> = rgba
-        .as_raw()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|p| 0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2]))
-        .collect();
-
     let mut grad = vec![0.0_f32; total];
     if w < 3 || h < 3 {
         return grad;
     }
 
+    let wu = w as usize;
+    let raw = rgba.as_raw();
     for y in 1..(h as usize - 1) {
         let r0 = (y - 1) * wu;
         let r1 = y * wu;
         let r2 = (y + 1) * wu;
         for x in 1..(wu - 1) {
-            let tl = luma[r0 + x - 1];
-            let tc = luma[r0 + x];
-            let tr = luma[r0 + x + 1];
-            let ml = luma[r1 + x - 1];
-            let mr = luma[r1 + x + 1];
-            let bl = luma[r2 + x - 1];
-            let bc = luma[r2 + x];
-            let br = luma[r2 + x + 1];
-            let gx = -tl + tr - 2.0 * ml + 2.0 * mr - bl + br;
-            let gy = -tl - 2.0 * tc - tr + bl + 2.0 * bc + br;
-            grad[r1 + x] = (gx.hypot(gy) / 1020.0).clamp(0.0, 1.0);
+            let mut max_mag = 0.0_f32;
+            for ch in 0..3usize {
+                let tl = f32::from(raw[(r0 + x - 1) * 4 + ch]);
+                let tc = f32::from(raw[(r0 + x) * 4 + ch]);
+                let tr = f32::from(raw[(r0 + x + 1) * 4 + ch]);
+                let ml = f32::from(raw[(r1 + x - 1) * 4 + ch]);
+                let mr = f32::from(raw[(r1 + x + 1) * 4 + ch]);
+                let bl = f32::from(raw[(r2 + x - 1) * 4 + ch]);
+                let bc = f32::from(raw[(r2 + x) * 4 + ch]);
+                let br = f32::from(raw[(r2 + x + 1) * 4 + ch]);
+                let gx = -tl + tr - 2.0 * ml + 2.0 * mr - bl + br;
+                let gy = -tl - 2.0 * tc - tr + bl + 2.0 * bc + br;
+                max_mag = max_mag.max(gx.hypot(gy));
+            }
+            grad[r1 + x] = (max_mag / 1020.0).clamp(0.0, 1.0);
         }
     }
     grad
@@ -1132,13 +1595,14 @@ struct BgCutoutCtx<'a> {
     edges: &'a [f32],
     border_coords: &'a [(u32, u32)],
     palette: &'a [[f32; 3]],
+    protected_fg: &'a [bool],
 }
 
 fn flood_fill_background(
     ctx: &BgCutoutCtx<'_>,
     tol_lab: f32,
     step_tol: f32,
-    seed_xy: Option<(u32, u32)>,
+    erase_seeds: &[(u32, u32)],
 ) -> (Vec<bool>, usize) {
     let (w, h) = ctx.rgba.dimensions();
     let wu = w as usize;
@@ -1150,7 +1614,7 @@ fn flood_fill_background(
 
     let mut try_seed = |x: u32, y: u32, force: bool| {
         let idx = (y as usize) * wu + (x as usize);
-        if is_bg[idx] {
+        if is_bg[idx] || ctx.protected_fg[idx] {
             return;
         }
         let a = raw[idx * 4 + 3];
@@ -1164,7 +1628,7 @@ fn flood_fill_background(
         }
     };
 
-    if let Some((sx, sy)) = seed_xy {
+    for &(sx, sy) in erase_seeds {
         try_seed(sx, sy, true);
     }
     for &(bx, by) in ctx.border_coords {
@@ -1185,7 +1649,7 @@ fn flood_fill_background(
 
         for (nx, ny) in neighbors.into_iter().flatten() {
             let nidx = (ny as usize) * wu + (nx as usize);
-            if is_bg[nidx] {
+            if is_bg[nidx] || ctx.protected_fg[nidx] {
                 continue;
             }
             if raw[nidx * 4 + 3] < BORDER_TRANSPARENT_ALPHA {
@@ -1211,8 +1675,14 @@ fn flood_fill_background(
     (is_bg, bg_count)
 }
 
-/// Removes tiny disconnected foreground islands smaller than 0.5% of total foreground area.
-fn remove_small_foreground_islands(is_bg: &mut [bool], w: u32, h: u32) {
+/// Removes tiny disconnected foreground islands smaller than 0.5% of total foreground area,
+/// while preserving any island containing user-protected foreground pixels.
+fn remove_small_foreground_islands_preserving(
+    is_bg: &mut [bool],
+    protected_fg: &[bool],
+    w: u32,
+    h: u32,
+) {
     let total = (w as usize) * (h as usize);
     if is_bg.len() != total || total == 0 {
         return;
@@ -1221,7 +1691,7 @@ fn remove_small_foreground_islands(is_bg: &mut [bool], w: u32, h: u32) {
     let wu = w as usize;
     let mut visited = vec![false; total];
     let mut queue = VecDeque::new();
-    let mut components: Vec<Vec<usize>> = Vec::new();
+    let mut components: Vec<(Vec<usize>, bool)> = Vec::new();
     let mut fg_total = 0usize;
 
     for start_y in 0..h {
@@ -1234,10 +1704,14 @@ fn remove_small_foreground_islands(is_bg: &mut [bool], w: u32, h: u32) {
             visited[start_idx] = true;
             queue.push_back((start_x, start_y));
             let mut comp = Vec::new();
+            let mut has_protected = false;
 
             while let Some((x, y)) = queue.pop_front() {
                 let idx = (y as usize) * wu + (x as usize);
                 comp.push(idx);
+                if protected_fg.get(idx).copied().unwrap_or(false) {
+                    has_protected = true;
+                }
 
                 let neighbors = [
                     x.checked_sub(1).map(|nx| (nx, y)),
@@ -1256,7 +1730,7 @@ fn remove_small_foreground_islands(is_bg: &mut [bool], w: u32, h: u32) {
             }
 
             fg_total += comp.len();
-            components.push(comp);
+            components.push((comp, has_protected));
         }
     }
 
@@ -1267,12 +1741,12 @@ fn remove_small_foreground_islands(is_bg: &mut [bool], w: u32, h: u32) {
     let largest_idx = components
         .iter()
         .enumerate()
-        .max_by_key(|(_, comp)| comp.len())
+        .max_by_key(|(_, (comp, _))| comp.len())
         .map_or(0, |(i, _)| i);
     let min_area = ((fg_total as f64) * 0.005).ceil().max(1.0) as usize;
 
-    for (i, comp) in components.iter().enumerate() {
-        if i != largest_idx && comp.len() < min_area {
+    for (i, (comp, has_protected)) in components.iter().enumerate() {
+        if i != largest_idx && !has_protected && comp.len() < min_area {
             for &idx in comp {
                 is_bg[idx] = true;
             }
@@ -1283,55 +1757,82 @@ fn remove_small_foreground_islands(is_bg: &mut [bool], w: u32, h: u32) {
 fn apply_auto_background_cutout(
     rgba: &mut RgbaImage,
     bg_tolerance: u8,
-    seed_point: Option<(f32, f32)>,
+    refinement_points: &[StickerRefinementPoint],
 ) {
     let (w, h) = rgba.dimensions();
     if w < 3 || h < 3 {
         return;
     }
-    if seed_point.is_none() && rgba_has_transparent_border(rgba) {
+    if refinement_points.is_empty() && rgba_has_transparent_border(rgba) {
         return;
     }
 
+    let orig_raw = rgba.as_raw().clone();
     let border_coords = collect_border_coords(w, h);
     let tol_lab = 5.0 + f32::from(bg_tolerance) * 0.72;
     let step_tol = (tol_lab * 0.65).max(10.0);
 
-    let labs: Vec<[f32; 3]> = rgba
-        .as_raw()
+    let labs: Vec<[f32; 3]> = orig_raw
         .as_chunks::<4>()
         .0
         .iter()
         .map(|p| rgb_to_lab([p[0], p[1], p[2]]))
         .collect();
-    let edges = compute_sobel_gradient_map(rgba);
+    let edges = compute_color_gradient_map(rgba);
 
-    let (seed_xy, palette) = if let Some((nx, ny)) = seed_point {
-        let (sx, sy) = map_seed_point(w, h, nx, ny);
-        let idx = (sy as usize) * (w as usize) + (sx as usize);
-        (Some((sx, sy)), vec![labs[idx]])
-    } else {
-        (None, extract_border_lab_palette(rgba))
-    };
+    let wu = w as usize;
+    let total_px = wu * (h as usize);
+    let mut protected_fg = vec![false; total_px];
+    let mut palette = extract_border_lab_palette(rgba);
+    let mut erase_seeds = Vec::new();
+
+    for pt in refinement_points {
+        let seed_xy = map_seed_point(w, h, pt.x, pt.y);
+        let sidx = (seed_xy.1 as usize) * wu + (seed_xy.0 as usize);
+        match pt.kind {
+            StickerRefinementKind::EraseBackground => {
+                erase_seeds.push(seed_xy);
+                let seed_lab = labs[sidx];
+                if min_palette_lab_dist(seed_lab, &palette) > 4.0 {
+                    palette.push(seed_lab);
+                }
+            }
+            StickerRefinementKind::KeepForeground => {
+                let keep_tol = 6.0 + f32::from(bg_tolerance) * 0.75;
+                let matched = collect_lab_connected_region(
+                    rgba,
+                    &labs,
+                    &edges,
+                    seed_xy,
+                    keep_tol,
+                    65,
+                    |_| true,
+                );
+                for idx in matched {
+                    protected_fg[idx] = true;
+                }
+            }
+        }
+    }
 
     if palette.is_empty() {
         return;
     }
 
-    let total_px = (w as usize) * (h as usize);
     let ctx = BgCutoutCtx {
         rgba,
         labs: &labs,
         edges: &edges,
         border_coords: &border_coords,
         palette: &palette,
+        protected_fg: &protected_fg,
     };
-    let (mut is_bg, mut bg_count) = flood_fill_background(&ctx, tol_lab, step_tol, seed_xy);
+    let (mut is_bg, mut bg_count) = flood_fill_background(&ctx, tol_lab, step_tol, &erase_seeds);
     let mut active_tol = tol_lab;
 
     if bg_count * 100 > total_px * 96 {
         active_tol = tol_lab * 0.5;
-        let retry = flood_fill_background(&ctx, active_tol, step_tol * 0.5, seed_xy);
+        let retry = flood_fill_background(&ctx, active_tol, step_tol * 0.5, &erase_seeds);
         is_bg = retry.0;
         bg_count = retry.1;
         if bg_count * 100 > total_px * 96 {
@@ -1340,60 +1841,76 @@ fn apply_auto_background_cutout(
         }
     }
 
-    remove_small_foreground_islands(&mut is_bg, w, h);
+    remove_small_foreground_islands_preserving(&mut is_bg, &protected_fg, w, h);
 
     let wi = w as isize;
     let hi = h as isize;
-    let wu = w as usize;
+    let mut alpha_f = vec![0.0_f32; total_px];
     for y in 0..h {
         for x in 0..w {
             let idx = (y as usize) * wu + (x as usize);
-            let px = rgba.get_pixel_mut(x, y);
             if is_bg[idx] {
-                px.0[3] = 0;
                 continue;
             }
-            if px.0[3] == 0 {
+            let src_a = orig_raw[idx * 4 + 3];
+            if src_a == 0 {
                 continue;
             }
+            let mut a = f32::from(src_a) / 255.0;
 
-            let mut min_bg_dist = f32::INFINITY;
-            for dy in -1isize..=1 {
-                for dx in -1isize..=1 {
-                    if dx == 0 && dy == 0 {
-                        continue;
-                    }
-                    let nx = x as isize + dx;
-                    let ny = y as isize + dy;
-                    if nx < 0 || ny < 0 || nx >= wi || ny >= hi {
-                        continue;
-                    }
-                    let nidx = (ny as usize) * wu + (nx as usize);
-                    if is_bg[nidx] {
-                        let d = if dx == 0 || dy == 0 {
-                            1.0
-                        } else {
-                            std::f32::consts::SQRT_2
-                        };
-                        if d < min_bg_dist {
-                            min_bg_dist = d;
+            if !protected_fg[idx] {
+                let mut min_bg_dist = f32::INFINITY;
+                for dy in -1isize..=1 {
+                    for dx in -1isize..=1 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let nx = x as isize + dx;
+                        let ny = y as isize + dy;
+                        if nx < 0 || ny < 0 || nx >= wi || ny >= hi {
+                            continue;
+                        }
+                        let nidx = (ny as usize) * wu + (nx as usize);
+                        if is_bg[nidx] {
+                            let d = if dx == 0 || dy == 0 {
+                                1.0
+                            } else {
+                                std::f32::consts::SQRT_2
+                            };
+                            if d < min_bg_dist {
+                                min_bg_dist = d;
+                            }
                         }
                     }
                 }
-            }
 
-            if min_bg_dist <= 1.5 {
-                let color_dist = min_palette_lab_dist(labs[idx], &palette);
-                let sim = (1.0 - (color_dist - active_tol * 0.7) / (active_tol * 1.5).max(1.0))
-                    .clamp(0.0, 1.0);
-                let dist_w = ((1.6 - min_bg_dist) / 0.8).clamp(0.0, 1.0);
-                let factor = 1.0 - sim * dist_w * 0.85;
-                px.0[3] = (f32::from(px.0[3]) * factor).round().clamp(0.0, 255.0) as u8;
+                if min_bg_dist <= 1.5 {
+                    let color_dist = min_palette_lab_dist(labs[idx], &palette);
+                    let sim = (1.0 - (color_dist - active_tol * 0.7) / (active_tol * 1.5).max(1.0))
+                        .clamp(0.0, 1.0);
+                    let dist_w = ((1.6 - min_bg_dist) / 0.8).clamp(0.0, 1.0);
+                    a *= 1.0 - sim * dist_w * 0.85;
+                }
             }
+            alpha_f[idx] = a.clamp(0.0, 1.0);
         }
     }
 
-    decontaminate_foreground_edges(rgba, 235);
+    guided_filter_rgb_edge_band(rgba, &mut alpha_f);
+
+    for (idx, px) in rgba.as_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let a = if is_bg[idx] && !protected_fg[idx] {
+            0.0
+        } else if protected_fg[idx] {
+            alpha_f[idx].max(1.0)
+        } else {
+            alpha_f[idx]
+        };
+        let alpha_u8 = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+        px[3] = px[3].min(alpha_u8);
+    }
+
+    decontaminate_foreground_edges_with_source(rgba, Some(&orig_raw), 235, 16);
 }
 
 fn apply_rounded_square_mask(rgba: &mut RgbaImage) {
@@ -1872,7 +2389,7 @@ mod tests {
             }
         }
 
-        apply_auto_background_cutout(&mut img, 28, None);
+        apply_auto_background_cutout(&mut img, 28, &[]);
 
         assert_eq!(img.get_pixel(0, 0).0[3], 0);
         assert_eq!(img.get_pixel(5, 5).0[3], 0);
@@ -2189,7 +2706,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_ai_matte_respects_tolerance_and_seed_point_hole_erase() {
+    fn apply_ai_matte_respects_tolerance_and_refinement_points() {
         let mut base = RgbaImage::from_pixel(64, 64, image::Rgba([200, 200, 200, 255]));
         let mut matte_alpha = vec![0.05_f32; 64 * 64];
 
@@ -2214,25 +2731,31 @@ mod tests {
             width: 64,
             height: 64,
             alpha: matte_alpha,
+            logits: None,
         };
 
         let mut low_tol = base.clone();
-        apply_ai_matte_to_rgba(&mut low_tol, &matte, 0, None);
-        assert_eq!(low_tol.get_pixel(0, 0).0[3], 0);
+        apply_ai_matte_to_rgba(&mut low_tol, &matte, 0, &[]);
+        assert_eq!(low_tol.get_pixel(0, 0).0, [0, 0, 0, 0]);
         assert!(low_tol.get_pixel(12, 32).0[3] > 80);
         assert!(low_tol.get_pixel(18, 32).0[3] > 230);
 
         let mut high_tol = base.clone();
-        apply_ai_matte_to_rgba(&mut high_tol, &matte, 80, None);
-        assert_eq!(high_tol.get_pixel(0, 0).0[3], 0);
+        apply_ai_matte_to_rgba(&mut high_tol, &matte, 80, &[]);
+        assert_eq!(high_tol.get_pixel(0, 0).0, [0, 0, 0, 0]);
         assert_eq!(high_tol.get_pixel(12, 32).0[3], 0);
         assert!(high_tol.get_pixel(18, 32).0[3] > 220);
 
+        let erase_center = [StickerRefinementPoint {
+            x: 0.5,
+            y: 0.5,
+            kind: StickerRefinementKind::EraseBackground,
+        }];
         let mut hole_img = base.clone();
-        apply_ai_matte_to_rgba(&mut hole_img, &matte, 28, Some((0.5, 0.5)));
+        apply_ai_matte_to_rgba(&mut hole_img, &matte, 28, &erase_center);
         assert_eq!(hole_img.get_pixel(0, 0).0[3], 0);
         assert_eq!(hole_img.get_pixel(32, 32).0[3], 0);
-        assert_eq!(hole_img.get_pixel(25, 25).0[3], 0);
+        assert_eq!(hole_img.get_pixel(26, 26).0[3], 0);
         assert_eq!(hole_img.get_pixel(18, 32).0[3], 255);
 
         let dyn_img = DynamicImage::ImageRgba8(base);
@@ -2240,7 +2763,7 @@ mod tests {
             cutout_mode: StickerCutoutMode::AutoBackground,
             bg_tolerance: 28,
             padding_px: 4,
-            seed_point: Some((0.5, 0.5)),
+            refinement_points: erase_center.to_vec(),
             ..Default::default()
         };
         let out = build_sticker_rgba_with_matte(&dyn_img, &opts, STICKER_MAX_DIM, Some(&matte))
@@ -2263,6 +2786,81 @@ mod tests {
     }
 
     #[test]
+    fn logit_matte_and_keep_refinement_preserve_dark_hair_and_unmix_white_halo() {
+        let mut dark_portrait = RgbaImage::from_pixel(64, 64, image::Rgba([0, 0, 0, 255]));
+        let mut logits = vec![-12.0_f32; 64 * 64];
+        for y in 12..52u32 {
+            for x in 12..52u32 {
+                let idx = (y as usize) * 64 + (x as usize);
+                // Top-right dark hair matching dark background (RGB 4,4,4 vs 0,0,0)
+                if x >= 32 && y < 28 {
+                    dark_portrait.put_pixel(x, y, image::Rgba([4, 4, 5, 255]));
+                } else {
+                    dark_portrait.put_pixel(x, y, image::Rgba([180, 130, 110, 255]));
+                }
+                logits[idx] = 8.0;
+            }
+        }
+        // Small detached dark accessory at (56..60, 30..34) where model had negative logit
+        for y in 30..34u32 {
+            for x in 56..60u32 {
+                dark_portrait.put_pixel(x, y, image::Rgba([35, 90, 200, 255]));
+            }
+        }
+
+        let matte = CachedAiMatte {
+            width: 64,
+            height: 64,
+            alpha: logits.iter().map(|&z| sigmoid_clamped(z)).collect(),
+            logits: Some(logits),
+        };
+
+        let keep_pt = [StickerRefinementPoint {
+            x: 58.0 / 63.0,
+            y: 32.0 / 63.0,
+            kind: StickerRefinementKind::KeepForeground,
+        }];
+        let mut out = dark_portrait.clone();
+        apply_ai_matte_to_rgba(&mut out, &matte, 28, &keep_pt);
+
+        // Dark-on-dark hair stays opaque (not eroded by guided filter)
+        assert_eq!(out.get_pixel(40, 18).0, [4, 4, 5, 255]);
+        // User KeepForeground point restores detached accessory and survives island pruning
+        assert_eq!(out.get_pixel(58, 32).0, [35, 90, 200, 255]);
+        // Background stays fully zeroed RGBA
+        assert_eq!(out.get_pixel(2, 2).0, [0, 0, 0, 0]);
+
+        // Verify dual-sided unmixing removes white background halo from dark hair edge
+        let mut white_bg = RgbaImage::from_pixel(32, 32, image::Rgba([250, 250, 250, 255]));
+        for y in 8..24u32 {
+            for x in 8..24u32 {
+                let is_edge = x == 8 || x == 23 || y == 8 || y == 23;
+                if is_edge {
+                    // 50% mix of dark hair [20, 20, 20] and white bg [250, 250, 250] => [135, 135, 135]
+                    white_bg.put_pixel(x, y, image::Rgba([135, 135, 135, 128]));
+                } else {
+                    white_bg.put_pixel(x, y, image::Rgba([20, 20, 20, 255]));
+                }
+            }
+        }
+        let orig_src = white_bg.as_raw().clone();
+        for y in 0..32u32 {
+            for x in 0..32u32 {
+                if !(8..24).contains(&x) || !(8..24).contains(&y) {
+                    white_bg.get_pixel_mut(x, y).0[3] = 0;
+                }
+            }
+        }
+        decontaminate_foreground_edges_with_source(&mut white_bg, Some(&orig_src), 240, 16);
+        let unmixed = white_bg.get_pixel(8, 16).0;
+        assert_eq!(unmixed[3], 128);
+        assert!(
+            unmixed[0] < 45 && unmixed[1] < 45 && unmixed[2] < 45,
+            "expected dual-sided unmix to recover dark hair color < 45, got {unmixed:?}"
+        );
+    }
+
+    #[test]
     fn lab_multicluster_fallback_removes_two_tone_background_and_respects_edge() {
         let mut two_tone = RgbaImage::new(128, 128);
         for y in 0..128u32 {
@@ -2278,7 +2876,7 @@ mod tests {
             }
         }
 
-        apply_auto_background_cutout(&mut two_tone, 28, None);
+        apply_auto_background_cutout(&mut two_tone, 28, &[]);
 
         assert_eq!(two_tone.get_pixel(0, 0).0[3], 0);
         assert_eq!(two_tone.get_pixel(127, 0).0[3], 0);
@@ -2304,11 +2902,58 @@ mod tests {
             }
         }
 
-        apply_auto_background_cutout(&mut edge_img, 35, None);
+        apply_auto_background_cutout(&mut edge_img, 35, &[]);
 
         assert_eq!(edge_img.get_pixel(0, 0).0[3], 0);
         assert_eq!(edge_img.get_pixel(30, 64).0[3], 0);
         assert_eq!(edge_img.get_pixel(64, 64).0, [180, 185, 190, 255]);
         assert_eq!(edge_img.get_pixel(44, 64).0[3], 255);
+
+        // Verify isoluminant colored edge (red subject on isoluminant green background) + classical Keep/Erase
+        let mut iso_img = RgbaImage::from_pixel(96, 96, image::Rgba([40, 150, 40, 255]));
+        for y in 24..72u32 {
+            for x in 24..72u32 {
+                if (40..56).contains(&x) && (40..56).contains(&y) {
+                    iso_img.put_pixel(x, y, image::Rgba([40, 150, 40, 255]));
+                } else {
+                    iso_img.put_pixel(x, y, image::Rgba([215, 75, 65, 255]));
+                }
+            }
+        }
+        let erase_inner = [StickerRefinementPoint {
+            x: 0.5,
+            y: 0.5,
+            kind: StickerRefinementKind::EraseBackground,
+        }];
+        apply_auto_background_cutout(&mut iso_img, 28, &erase_inner);
+        assert_eq!(iso_img.get_pixel(0, 0).0, [0, 0, 0, 0]);
+        assert_eq!(iso_img.get_pixel(48, 48).0, [0, 0, 0, 0]);
+        assert_eq!(iso_img.get_pixel(30, 48).0, [215, 75, 65, 255]);
+    }
+
+    #[test]
+    fn live_birefnet_ai_matte_runs_cleanly_when_model_and_ort_present() {
+        if !crate::platform::ort_win::is_onnxruntime_available() || !is_ai_model_ready() {
+            return;
+        }
+
+        let mut img = RgbaImage::from_pixel(256, 256, image::Rgba([0, 0, 0, 255]));
+        for y in 48..220u32 {
+            for x in 64..192u32 {
+                let dx = (x as f32 - 128.0) / 56.0;
+                let dy = (y as f32 - 124.0) / 76.0;
+                if dx * dx + dy * dy <= 1.0 {
+                    img.put_pixel(x, y, image::Rgba([210, 155, 130, 255]));
+                }
+            }
+        }
+        let dyn_img = DynamicImage::ImageRgba8(img);
+        let matte = infer_ai_background_matte(&dyn_img)
+            .expect("live BiRefNet_lite 512x512 inference succeeds via ort_win");
+        assert_eq!((matte.width, matte.height), (512, 512));
+        assert_eq!(matte.alpha.len(), 512 * 512);
+        assert!(matte.logits.is_some());
+        assert!(matte.alpha.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+        release_ai_segmentation_resources();
     }
 }

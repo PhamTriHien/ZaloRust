@@ -22,9 +22,10 @@ use crate::i18n::tr;
 use crate::runtime::RuntimeHandle;
 use crate::sticker_maker::{
     AiModelDownloadStatus, CachedAiMatte, STICKER_PREVIEW_MAX_DIM, StickerBuildOptions,
-    StickerCutoutMode, StickerTextPosition, ai_model_status, build_sticker_rgba_with_matte,
-    image_has_transparent_border, infer_ai_background_matte, is_animated_webp_file,
-    is_rmbg_model_ready, release_ai_segmentation_resources,
+    StickerCutoutMode, StickerRefinementKind, StickerRefinementPoint, StickerTextPosition,
+    ai_model_status, build_sticker_rgba_with_matte, image_has_transparent_border,
+    infer_ai_background_matte, is_ai_model_ready, is_animated_webp_file,
+    release_ai_segmentation_resources, reset_failed_ai_model_status,
 };
 use crate::state::{
     AppState, AttachmentRenderKind, CallSignalingAction, ConfirmAction, DocumentPreviewMeta,
@@ -28828,7 +28829,8 @@ enum StickerAiMatteSlot {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StickerAiProgressBadge {
-    DownloadingModel,
+    DownloadingModel { percent: Option<u8> },
+    DownloadFailed,
     SegmentingSubject,
 }
 
@@ -28858,7 +28860,9 @@ struct StickerEditorFields<'a> {
     bg_tolerance: &'a mut u8,
     caption_text: &'a mut String,
     caption_pos: &'a mut StickerTextPosition,
-    seed_point: &'a mut Option<(f32, f32)>,
+    refinement_points: &'a mut Vec<StickerRefinementPoint>,
+    is_anim_webp: bool,
+    ai_download_failed: bool,
 }
 
 fn custom_sticker_src_cache_id() -> egui::Id {
@@ -28920,13 +28924,50 @@ fn sticker_preview_key_hash(
     opts.padding_px.hash(&mut hasher);
     opts.caption_text.hash(&mut hasher);
     opts.caption_pos.hash(&mut hasher);
-    let quantized_seed = opts.seed_point.map(|(nx, ny)| {
-        let qx = (if nx.is_finite() { nx.clamp(0.0, 1.0) } else { 0.5 } * 1000.0).round() as u16;
-        let qy = (if ny.is_finite() { ny.clamp(0.0, 1.0) } else { 0.5 } * 1000.0).round() as u16;
-        (qx, qy)
-    });
-    quantized_seed.hash(&mut hasher);
+    opts.refinement_points.len().hash(&mut hasher);
+    for pt in &opts.refinement_points {
+        let qx = (if pt.x.is_finite() {
+            pt.x.clamp(0.0, 1.0)
+        } else {
+            0.5
+        } * 1000.0)
+            .round() as u16;
+        let qy = (if pt.y.is_finite() {
+            pt.y.clamp(0.0, 1.0)
+        } else {
+            0.5
+        } * 1000.0)
+            .round() as u16;
+        (qx, qy, pt.kind).hash(&mut hasher);
+    }
     hasher.finish()
+}
+
+fn push_sticker_refinement_point(
+    points: &mut Vec<StickerRefinementPoint>,
+    nx: f32,
+    ny: f32,
+    kind: StickerRefinementKind,
+) {
+    const DEDUP_RADIUS_SQ: f32 = 0.012 * 0.012;
+    const MAX_REFINEMENT_POINTS: usize = 24;
+
+    let x = if nx.is_finite() { nx.clamp(0.0, 1.0) } else { 0.5 };
+    let y = if ny.is_finite() { ny.clamp(0.0, 1.0) } else { 0.5 };
+    if let Some(existing) = points.iter_mut().find(|pt| {
+        let dx = pt.x - x;
+        let dy = pt.y - y;
+        dx * dx + dy * dy <= DEDUP_RADIUS_SQ
+    }) {
+        existing.x = x;
+        existing.y = y;
+        existing.kind = kind;
+        return;
+    }
+    if points.len() >= MAX_REFINEMENT_POINTS {
+        points.remove(0);
+    }
+    points.push(StickerRefinementPoint { x, y, kind });
 }
 
 fn resolve_sticker_ai_matte(
@@ -28957,7 +28998,7 @@ fn resolve_sticker_ai_matte(
         return (None, None);
     }
 
-    if !is_rmbg_model_ready() {
+    if !is_ai_model_ready() {
         match ai_model_status() {
             AiModelDownloadStatus::NotStarted => {
                 if should_trigger_modal_once(
@@ -28970,15 +29011,22 @@ fn resolve_sticker_ai_matte(
                 }
                 return (None, None);
             }
-            AiModelDownloadStatus::Downloading { .. } => {
+            AiModelDownloadStatus::Downloading { downloaded, total } => {
                 ctx.request_repaint_after(std::time::Duration::from_millis(120));
-                return (None, Some(StickerAiProgressBadge::DownloadingModel));
+                let percent = (total > 0)
+                    .then(|| ((downloaded.saturating_mul(100)) / total).min(100) as u8);
+                return (
+                    None,
+                    Some(StickerAiProgressBadge::DownloadingModel { percent }),
+                );
             }
             AiModelDownloadStatus::Ready => {
                 ctx.request_repaint();
                 return (None, None);
             }
-            AiModelDownloadStatus::Failed(_) => return (None, None),
+            AiModelDownloadStatus::Failed(_) => {
+                return (None, Some(StickerAiProgressBadge::DownloadFailed));
+            }
         }
     }
 
@@ -29005,7 +29053,10 @@ fn resolve_sticker_ai_matte(
         std::thread::spawn(move || {
             let next_slot = match infer_ai_background_matte(&img_for_thread) {
                 Ok(matte) => StickerAiMatteSlot::Ready(matte),
-                Err(_) => StickerAiMatteSlot::Unavailable,
+                Err(err) => {
+                    tracing::warn!("Sticker AI matte inference failed: {err}");
+                    StickerAiMatteSlot::Unavailable
+                }
             };
             *slot_for_thread.lock().unwrap_or_else(|e| e.into_inner()) = next_slot;
             ctx_for_thread.request_repaint();
@@ -29189,11 +29240,22 @@ fn draw_sticker_preview_pane(
             );
         }
 
-        if let Some(badge) = ai_badge {
-            let badge_text = match badge {
-                StickerAiProgressBadge::DownloadingModel => tr(lang, "Đang tải bộ lọc nền..."),
-                StickerAiProgressBadge::SegmentingSubject => tr(lang, "Đang tách nền..."),
-            };
+        let badge_text = match ai_badge {
+            Some(StickerAiProgressBadge::DownloadingModel {
+                percent: Some(pct),
+            }) => Some(format!(
+                "{} ({pct}%)",
+                tr(lang, "Đang tải bộ lọc nền...")
+            )),
+            Some(StickerAiProgressBadge::DownloadingModel { percent: None }) => {
+                Some(tr(lang, "Đang tải bộ lọc nền...").to_string())
+            }
+            Some(StickerAiProgressBadge::SegmentingSubject) => {
+                Some(tr(lang, "Đang tách nền...").to_string())
+            }
+            Some(StickerAiProgressBadge::DownloadFailed) | None => None,
+        };
+        if let Some(badge_text) = badge_text {
             let pill_rect = Rect::from_min_max(
                 Pos2::new(rect.left() + 4.0, rect.bottom() - 24.0),
                 Pos2::new(rect.right() - 4.0, rect.bottom() - 4.0),
@@ -29224,38 +29286,68 @@ fn draw_sticker_preview_pane(
             .on_hover_cursor(CursorIcon::Crosshair)
             .on_hover_text(tr(
                 lang,
-                "Nhấp vào vùng nền để chọn lại điểm tách nền",
+                "Nhấp trái: xóa thêm nền • Nhấp phải: giữ lại chủ thể",
             ));
-        if preview_resp.clicked()
-            && let Some(pos) = preview_resp.interact_pointer_pos()
-            && draw_rect.width() > 0.0
-            && draw_rect.height() > 0.0
-        {
-            *fields.seed_point = Some(map_preview_click_to_source_seed(preview, draw_rect, pos));
-            *fields.cutout_mode = StickerCutoutMode::AutoBackground;
+        if draw_rect.width() > 0.0 && draw_rect.height() > 0.0 {
+            if preview_resp.clicked()
+                && let Some(pos) = preview_resp.interact_pointer_pos()
+            {
+                let (nx, ny) = map_preview_click_to_source_seed(preview, draw_rect, pos);
+                push_sticker_refinement_point(
+                    fields.refinement_points,
+                    nx,
+                    ny,
+                    StickerRefinementKind::EraseBackground,
+                );
+                *fields.cutout_mode = StickerCutoutMode::AutoBackground;
+            } else if preview_resp.secondary_clicked()
+                && let Some(pos) = preview_resp.interact_pointer_pos()
+            {
+                let (nx, ny) = map_preview_click_to_source_seed(preview, draw_rect, pos);
+                push_sticker_refinement_point(
+                    fields.refinement_points,
+                    nx,
+                    ny,
+                    StickerRefinementKind::KeepForeground,
+                );
+                *fields.cutout_mode = StickerCutoutMode::AutoBackground;
+            }
         }
 
-        if fields.seed_point.is_some() {
+        if !fields.refinement_points.is_empty() {
             ui.add_space(4.0);
-            if ui
-                .small_button(tr(lang, "Đặt lại điểm chọn"))
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .clicked()
-            {
-                *fields.seed_point = None;
-            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if ui
+                    .small_button(tr(lang, "Hoàn tác"))
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    fields.refinement_points.pop();
+                }
+                if ui
+                    .small_button(tr(lang, "Đặt lại"))
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(tr(lang, "Đặt lại điểm chọn"))
+                    .clicked()
+                {
+                    fields.refinement_points.clear();
+                }
+            });
         }
     });
 }
 
 fn draw_sticker_controls_pane(
     ui: &mut egui::Ui,
+    runtime: &RuntimeHandle,
     pal: &ZaloPalette,
     lang: &str,
     controls_w: f32,
-    is_anim_webp: bool,
     fields: &mut StickerEditorFields<'_>,
 ) {
+    let is_anim_webp = fields.is_anim_webp;
+    let ai_download_failed = fields.ai_download_failed;
     ui.vertical(|ui| {
         ui.set_width(controls_w);
         ui.set_max_width(controls_w);
@@ -29294,28 +29386,61 @@ fn draw_sticker_controls_pane(
                 );
                 ui.add(egui::Slider::new(fields.bg_tolerance, 0..=80));
             });
+
+            if ai_download_failed {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(
+                        RichText::new(tr(lang, "Không tải được bộ lọc nền."))
+                            .size(theme::scaled_size(11.5))
+                            .color(pal.text_muted),
+                    );
+                    if ui
+                        .small_button(tr(lang, "Thử tải lại"))
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        reset_failed_ai_model_status();
+                        ui.ctx().data_mut(|d| {
+                            d.remove::<String>(egui::Id::unique("modal_once_sticker_ai_model"));
+                        });
+                        runtime.send(UiCommand::EnsureStickerAiModel);
+                    }
+                });
+            }
         }
 
-        ui.horizontal(|ui| {
-            let cap_w = (controls_w - 92.0).max(80.0);
-            ui.add_sized(
-                [cap_w, 26.0],
-                TextEdit::singleline(fields.caption_text)
-                    .hint_text(tr(lang, "Chữ trên nhãn dán...")),
-            );
-            for (pos, lbl) in [
-                (StickerTextPosition::Bottom, tr(lang, "Dưới")),
-                (StickerTextPosition::Top, tr(lang, "Trên")),
-            ] {
-                if ui
-                    .selectable_label(*fields.caption_pos == pos, lbl)
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    *fields.caption_pos = pos;
+        ui.allocate_ui_with_layout(
+            Vec2::new(controls_w, 26.0),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (pos, lbl) in [
+                    (StickerTextPosition::Top, tr(lang, "Trên")),
+                    (StickerTextPosition::Bottom, tr(lang, "Dưới")),
+                ] {
+                    if ui
+                        .selectable_label(*fields.caption_pos == pos, lbl)
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        *fields.caption_pos = pos;
+                    }
                 }
-            }
-        });
+                let cap_w = ui.available_width().max(64.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(cap_w, 26.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add_sized(
+                            [cap_w, 26.0],
+                            TextEdit::singleline(fields.caption_text)
+                                .hint_text(tr(lang, "Chữ trên nhãn dán...")),
+                        );
+                    },
+                );
+            },
+        );
 
         if is_anim_webp
             && (*fields.cutout_mode != StickerCutoutMode::KeepOriginal
@@ -29350,7 +29475,7 @@ fn draw_custom_sticker_maker_modal(
         bg_tolerance,
         caption_text,
         caption_pos,
-        seed_point,
+        refinement_points,
         error,
     } = modal
     else {
@@ -29364,7 +29489,7 @@ fn draw_custom_sticker_maker_modal(
             *name = stem.to_string_lossy().to_string();
         }
         *source_path = Some(picked);
-        *seed_point = None;
+        refinement_points.clear();
         *error = None;
         clear_custom_sticker_editor_cache(ui.ctx());
     }
@@ -29451,7 +29576,7 @@ fn draw_custom_sticker_maker_modal(
                             padding_px: 10,
                             caption_text: caption_text.clone(),
                             caption_pos: *caption_pos,
-                            seed_point: *seed_point,
+                            refinement_points: refinement_points.clone(),
                         };
                         let src_entry = load_or_update_sticker_source(ui.ctx(), src_path);
                         let (ai_matte, ai_badge) = resolve_sticker_ai_matte(
@@ -29460,6 +29585,8 @@ fn draw_custom_sticker_maker_modal(
                             &src_entry,
                             *cutout_mode,
                         );
+                        let ai_download_failed =
+                            matches!(ai_badge, Some(StickerAiProgressBadge::DownloadFailed));
                         let preview = src_entry.img.as_deref().map(|img| {
                             load_or_update_sticker_preview(
                                 ui.ctx(),
@@ -29482,7 +29609,9 @@ fn draw_custom_sticker_maker_modal(
                             bg_tolerance: &mut *bg_tolerance,
                             caption_text: &mut *caption_text,
                             caption_pos: &mut *caption_pos,
-                            seed_point: &mut *seed_point,
+                            refinement_points: &mut *refinement_points,
+                            is_anim_webp: src_entry.is_anim_webp,
+                            ai_download_failed,
                         };
 
                         ui.add_space(8.0);
@@ -29500,10 +29629,10 @@ fn draw_custom_sticker_maker_modal(
                                 );
                                 draw_sticker_controls_pane(
                                     ui,
+                                    runtime,
                                     pal,
                                     &lang,
                                     card_inner_w,
-                                    src_entry.is_anim_webp,
                                     &mut editor_fields,
                                 );
                             });
@@ -29522,10 +29651,10 @@ fn draw_custom_sticker_maker_modal(
                                 );
                                 draw_sticker_controls_pane(
                                     ui,
+                                    runtime,
                                     pal,
                                     &lang,
                                     controls_w,
-                                    src_entry.is_anim_webp,
                                     &mut editor_fields,
                                 );
                             });
@@ -29570,7 +29699,7 @@ fn draw_custom_sticker_maker_modal(
                                     padding_px: 10,
                                     caption_text: caption_text.clone(),
                                     caption_pos: *caption_pos,
-                                    seed_point: *seed_point,
+                                    refinement_points: refinement_points.clone(),
                                 };
                                 runtime.send(UiCommand::PickAndCreateCustomSticker {
                                     src_path,
@@ -29584,7 +29713,7 @@ fn draw_custom_sticker_maker_modal(
                                 *bg_tolerance = defaults.bg_tolerance;
                                 caption_text.clear();
                                 *caption_pos = defaults.caption_pos;
-                                *seed_point = defaults.seed_point;
+                                *refinement_points = defaults.refinement_points;
                                 *error = None;
                                 clear_custom_sticker_editor_cache(ui.ctx());
                             } else {

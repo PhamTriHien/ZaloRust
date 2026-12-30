@@ -2117,6 +2117,24 @@ pub fn tr<'a>(lang: &str, vi: &'a str) -> &'a str {
         "Vui lòng đăng nhập Zalo trước khi xem hoặc tham gia nhóm." => "Please sign in to Zalo before viewing or joining a group.",
         "Không chụp được màn hình để quét QR" => "Could not capture screen for QR scan",
 
+        // Custom Sticker Maker & Background Removal
+        "Tách nền:" => "Background:",
+        "Tự động" => "Auto",
+        "Bo tròn" => "Rounded",
+        "Hình tròn" => "Circle",
+        "Ảnh gốc" => "Original",
+        "Độ tách nền:" => "Cutout strength:",
+        "Chữ trên nhãn dán..." => "Sticker caption...",
+        "Dưới" => "Bottom",
+        "Trên" => "Top",
+        "Đang tải bộ lọc nền..." => "Downloading background filter...",
+        "Đang tách nền..." => "Removing background...",
+        "Không tải được bộ lọc nền." => "Could not download background filter.",
+        "Thử tải lại" => "Retry download",
+        "Nhấp trái: xóa thêm nền • Nhấp phải: giữ lại chủ thể" => "Left-click: erase background • Right-click: keep subject",
+        "Đặt lại điểm chọn" => "Reset selection points",
+        "Ảnh động chỉ giữ chuyển động khi chọn Ảnh gốc và không chữ." => "Animated images stay animated only in Original mode without caption.",
+
         _ => vi,
     }
 }
@@ -2376,6 +2394,40 @@ mod tests {
                 "Không lấy được thông tin nhóm để đồng bộ từ điện thoại. Vui lòng thử lại.",
                 "Could not load group info to sync from phone. Please try again.",
             ),
+        ];
+
+        for (vi, en) in cases {
+            assert_eq!(tr("en", vi), en);
+            assert_eq!(tr("vi", vi), vi);
+        }
+    }
+
+    #[test]
+    fn custom_sticker_cutout_phrases_translate_cleanly() {
+        let cases = [
+            ("Tách nền:", "Background:"),
+            ("Tự động", "Auto"),
+            ("Bo tròn", "Rounded"),
+            ("Hình tròn", "Circle"),
+            ("Ảnh gốc", "Original"),
+            ("Độ tách nền:", "Cutout strength:"),
+            ("Chữ trên nhãn dán...", "Sticker caption..."),
+            ("Dưới", "Bottom"),
+            ("Trên", "Top"),
+            ("Đang tải bộ lọc nền...", "Downloading background filter..."),
+            ("Đang tách nền...", "Removing background..."),
+            (
+                "Không tải được bộ lọc nền.",
+                "Could not download background filter.",
+            ),
+            ("Thử tải lại", "Retry download"),
+            (
+                "Nhấp trái: xóa thêm nền • Nhấp phải: giữ lại chủ thể",
+                "Left-click: erase background • Right-click: keep subject",
+            ),
+            ("Hoàn tác", "Undo"),
+            ("Đặt lại", "Reset"),
+            ("Đặt lại điểm chọn", "Reset selection points"),
         ];
 
         for (vi, en) in cases {
